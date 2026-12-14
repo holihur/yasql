@@ -118,15 +118,17 @@ Docker 构建与运行验证在 CI 的 `docker` job 里执行（本机不跑容�
 
 | 指标 | 值 |
 | --- | --- |
-| QPS | ~298 |
-| p50 | ~55 ms |
-| p95 | ~202 ms |
-| p99 | ~308 ms |
+| QPS | ~455 |
+| p50 | ~3.2 ms |
+| p95 | ~66 ms |
+| p99 | ~97 ms |
 | 错误 | 0 |
 
-瓶颈在存储层不在协议：写入串行化（一把写锁）+ 每次提交 `fsync`，写锁持有期间
-读者被阻塞，所以尾延迟偏高。没有组提交/行锁/MVCC；这也是"不做与 MySQL 持平
-性能"的原因。门槛值就是按该基线设的，回归时会以它为准。
+（fsync 移出状态锁之前的基线：298 / 55 / 202 / 308 ms。）
+
+当前瓶颈：写入仍串行（提交互斥）+ 每次提交一次 `fsync`；读者已不再被 fsync
+阻塞。没有组提交/行锁/MVCC，所以写吞吐仍受 IOPS 限制（455 QPS 远低于目标
+2000）。门槛值按当前基线设，回归以它为准。
 
 ## CI
 
@@ -156,10 +158,11 @@ SQL 脚本，`<name>.result` 是期望输出，runner 用真实客户端 `--batc
   超出时首包返回 `ERROR 1040 (08004) Too many connections` 并立即关闭（与 mysqld 一致）。
   仍无提交队列上限/超时回收。
 - **状态**：进程内一把全局 `RwLock<State>`；表数据、自增计数、唯一键索引都在里面。
-- **写路径**：在**写锁内**追加 WAL 并 `fsync`，然后才改内存、回 OK。durability 是对的，
-  但 fsync 期间所有读者排队。
+- **写路径**：提交互斥串行化「校验 → 追加 WAL + `fsync` → 应用内存 → 回 OK」；
+  `fsync` **不在**状态锁内（读者只在毫秒级的校验/应用窗口排队），durability 不变。
 - **读路径**：读锁；事务内是快照（首次触及表时物化），跨表无 MVCC。
-- **实测**（8 写 16 读 × 1000，WAL）：QPS ~303，p50 ~54ms，p95 ~200ms，p99 ~306ms。
+- **实测**（8 写 16 读 × 1000，WAL）：QPS ~455，p50 ~3.2ms，p95 ~66ms，p99 ~97ms
+  （把 fsync 移出状态锁之前是 303 / 54 / 200 / 306）。
 
 结论：这是**单机、低并发、可接受百毫秒尾延迟**的定位（内部工具、CI 测试库、
 协议/引擎教学与实验），**不是高并发 OLTP，也不应以"生产数据库"宣称**。
@@ -403,7 +406,7 @@ cargo test                        # 131 个测试：单元 + 引擎 + 事务 + S
 tests/mtr_subset.sh 3340          # mtr 形态套件（33 例，diff .result）
 tests/shutdown_test.sh 3331       # SHUTDOWN 优雅关闭（退出码 0 + checkpoint）
 tests/dump_roundtrip.sh 3350 3351 # mysqldump 导出→新实例导入→逐行比对
-tests/load.sh 3360                # 8 写 16 读 × 1000，QPS/p99 门禁
+tests/load.sh 3360                # 8 写 16 读 × 1000，QPS ≥400 / p99 ≤200ms 门禁
 tests/recovery_drill.sh 3307      # WAL 崩溃恢复演练（需 mysql 客户端）
 tests/interop.sh 3306             # 真实 MariaDB/MySQL 客户端互通
 python3 tests/driver_interop.py 3306   # 真实驱动 + 预处理语句互通（可选依赖）

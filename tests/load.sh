@@ -3,7 +3,7 @@
 # Gates: zero errors, QPS >= MIN_QPS, p99 <= MAX_P99_US.
 set -uo pipefail
 PORT="${1:-3360}"; HOST=127.0.0.1
-MIN_QPS="${MIN_QPS:-200}"; MAX_P99_US="${MAX_P99_US:-600000}"   # baseline: p99 ~308ms
+MIN_QPS="${MIN_QPS:-400}"; MAX_P99_US="${MAX_P99_US:-200000}"   # baseline: 455 QPS / p99 ~97ms
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"; BIN="$ROOT/target/release/yasql"
 DATA="$(mktemp -d)"; LOG="$(mktemp)"; SRV=""
 cleanup(){ [ -n "$SRV" ] && kill -9 "$SRV" 2>/dev/null; rm -rf "$DATA" "$LOG"; }

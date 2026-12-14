@@ -22,7 +22,8 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::atomic::AtomicU64;
+use std::sync::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use super::state::State;
 use super::{table_not_found, InsertOutcome, RowId, Storage, StorageKind, StoredRow, TableSchema};
@@ -573,15 +574,19 @@ fn parse_frames(buf: &[u8]) -> (Vec<WalRecord>, usize) {
 // ---------------------------------------------------------------------------
 
 pub struct WalStorage {
-    inner: RwLock<WalInner>,
+    state: RwLock<State>,
+    wal: Mutex<WalFile>,
+    /// Serialises the validate -> log -> apply sequence. It replaces the old
+    /// single write lock: validation and application need the state lock only
+    /// briefly, and **fsync never runs under a lock readers need**.
+    commit: Mutex<()>,
     dir: PathBuf,
-    scanned: std::sync::atomic::AtomicU64,
+    scanned: AtomicU64,
 }
 
-struct WalInner {
-    state: State,
-    wal: File,
-    wal_len: u64,
+struct WalFile {
+    file: File,
+    len: u64,
     syncs: u64,
     records: u64,
 }
@@ -620,22 +625,23 @@ impl WalStorage {
             truncate_handle.sync_all()?;
         }
 
-        let wal = OpenOptions::new()
+        let file = OpenOptions::new()
             .create(true)
             .read(true)
             .append(true)
             .open(&wal_path)?;
 
         Ok(WalStorage {
-            inner: RwLock::new(WalInner {
-                state,
-                wal,
-                wal_len: good_len as u64,
+            state: RwLock::new(state),
+            wal: Mutex::new(WalFile {
+                file,
+                len: good_len as u64,
                 syncs: 0,
                 records: snapshot_records + records.len() as u64,
             }),
+            commit: Mutex::new(()),
             dir: dir.to_path_buf(),
-            scanned: std::sync::atomic::AtomicU64::new(0),
+            scanned: AtomicU64::new(0),
         })
     }
 
@@ -643,47 +649,52 @@ impl WalStorage {
         &self.dir
     }
 
-    fn read(&self) -> RwLockReadGuard<'_, WalInner> {
-        self.inner.read().unwrap_or_else(|e| e.into_inner())
+    fn state_read(&self) -> RwLockReadGuard<'_, State> {
+        self.state.read().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn write(&self) -> RwLockWriteGuard<'_, WalInner> {
-        self.inner.write().unwrap_or_else(|e| e.into_inner())
+    fn state_write(&self) -> RwLockWriteGuard<'_, State> {
+        self.state.write().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Append + fsync one record. Durable before it is applied in memory.
-    fn log(&self, inner: &mut WalInner, rec: &WalRecord) -> SqlResult<()> {
+    fn wal_lock(&self) -> std::sync::MutexGuard<'_, WalFile> {
+        self.wal.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn commit_lock(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.commit.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Append one record and fsync it. No state lock is held here, so readers
+    /// keep running while the disk is busy.
+    fn append(&self, rec: &WalRecord) -> SqlResult<()> {
         let framed = frame(&rec.encode());
-        inner.wal.write_all(&framed).map_err(io_err)?;
-        inner.wal.sync_data().map_err(io_err)?;
-        inner.wal_len += framed.len() as u64;
-        inner.syncs += 1;
-        inner.records += 1;
+        let mut wal = self.wal_lock();
+        wal.file.write_all(&framed).map_err(io_err)?;
+        wal.file.sync_data().map_err(io_err)?;
+        wal.len += framed.len() as u64;
+        wal.syncs += 1;
+        wal.records += 1;
         Ok(())
     }
 
     /// Fold the log into a fresh snapshot and truncate it.
     pub fn checkpoint(&self) -> SqlResult<()> {
-        let mut inner = self.write();
-        let WalInner {
-            state,
-            wal,
-            wal_len,
-            ..
-        } = &mut *inner;
-        write_snapshot(&self.dir, state)?;
-        wal.set_len(0).map_err(io_err)?;
-        wal.sync_data().map_err(io_err)?;
-        *wal_len = 0;
+        let _commit = self.commit_lock();
+        write_snapshot(&self.dir, &self.state_read())?;
+        let mut wal = self.wal_lock();
+        wal.file.set_len(0).map_err(io_err)?;
+        wal.file.sync_data().map_err(io_err)?;
+        wal.len = 0;
         Ok(())
     }
 
     pub fn wal_len(&self) -> u64 {
-        self.read().wal_len
+        self.wal_lock().len
     }
 
     pub fn sync_count(&self) -> u64 {
-        self.read().syncs
+        self.wal_lock().syncs
     }
 }
 
@@ -775,59 +786,169 @@ impl Storage for WalStorage {
     }
 
     fn list_tables(&self) -> Vec<TableSchema> {
-        self.read().state.list_tables()
+        self.state_read().list_tables()
     }
 
     fn schema(&self, table: &str) -> Option<TableSchema> {
-        self.read().state.schema(table)
+        self.state_read().schema(table)
     }
 
     fn create_table(&self, schema: TableSchema) -> SqlResult<()> {
-        let mut inner = self.write();
-        if inner.state.has_table(&schema.name) {
+        let _commit = self.commit_lock();
+        if self.state_read().has_table(&schema.name) {
             return Err(MysqlError::new(
                 1050,
                 "42S01",
                 format!("Table '{}' already exists", schema.name),
             ));
         }
-        self.log(&mut inner, &WalRecord::CreateTable(schema.clone()))?;
-        inner.state.create_table(schema)
+        self.append(&WalRecord::CreateTable(schema.clone()))?;
+        self.state_write().create_table(schema)
     }
 
     fn drop_table(&self, table: &str) -> SqlResult<()> {
-        let mut inner = self.write();
-        if !inner.state.has_table(table) {
+        let _commit = self.commit_lock();
+        if !self.state_read().has_table(table) {
             return Err(MysqlError::new(
                 1051,
                 "42S02",
                 format!("Unknown table '{}'", table),
             ));
         }
-        self.log(&mut inner, &WalRecord::DropTable(table.to_string()))?;
-        inner.state.drop_table(table)
+        self.append(&WalRecord::DropTable(table.to_string()))?;
+        self.state_write().drop_table(table)
     }
 
     fn truncate(&self, table: &str) -> SqlResult<()> {
-        let mut inner = self.write();
-        if !inner.state.has_table(table) {
+        let _commit = self.commit_lock();
+        if !self.state_read().has_table(table) {
             return Err(err_table_missing(table));
         }
-        self.log(&mut inner, &WalRecord::Truncate(table.to_string()))?;
-        inner.state.truncate(table)
+        self.append(&WalRecord::Truncate(table.to_string()))?;
+        self.state_write().truncate(table)
     }
 
     fn scan(&self, table: &str) -> SqlResult<Vec<StoredRow>> {
-        let rows = self.read().state.scan(table)?;
+        let rows = self.state_read().scan(table)?;
         self.scanned
             .fetch_add(rows.len() as u64, std::sync::atomic::Ordering::Relaxed);
         Ok(rows)
     }
 
+    fn insert(&self, table: &str, rows: Vec<Vec<Value>>) -> SqlResult<InsertOutcome> {
+        let _commit = self.commit_lock();
+        let start = {
+            let state = self.state_read();
+            if !state.has_table(table) {
+                return Err(err_table_missing(table));
+            }
+            state.validate_insert(table, &rows)?;
+            state.next_row_id(table).unwrap_or(1)
+        };
+        let ids: Vec<RowId> = (start..start + rows.len() as u64).collect();
+        let with_ids: Vec<(RowId, Vec<Value>)> =
+            ids.iter().copied().zip(rows.into_iter()).collect();
+        self.append(&WalRecord::Insert {
+            table: table.to_string(),
+            rows: with_ids.clone(),
+        })?;
+        self.state_write()
+            .insert_with_ids_unchecked(table, with_ids)?;
+        Ok(InsertOutcome { row_ids: ids })
+    }
+
+    fn update(&self, table: &str, changes: &[(RowId, Vec<(usize, Value)>)]) -> SqlResult<u64> {
+        let _commit = self.commit_lock();
+        {
+            let state = self.state_read();
+            if !state.has_table(table) {
+                return Err(err_table_missing(table));
+            }
+        }
+        if changes.is_empty() {
+            return Ok(0);
+        }
+        self.state_read().validate_update(table, changes)?;
+        self.append(&WalRecord::Update {
+            table: table.to_string(),
+            changes: changes.to_vec(),
+        })?;
+        self.state_write().update(table, changes)
+    }
+
+    fn delete(&self, table: &str, ids: &[RowId]) -> SqlResult<u64> {
+        let _commit = self.commit_lock();
+        if !self.state_read().has_table(table) {
+            return Err(err_table_missing(table));
+        }
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        self.append(&WalRecord::Delete {
+            table: table.to_string(),
+            ids: ids.to_vec(),
+        })?;
+        self.state_write().delete(table, ids)
+    }
+
+    fn allocate_auto_ids(&self, table: &str, count: usize) -> SqlResult<Vec<i64>> {
+        let _commit = self.commit_lock();
+        let first = self
+            .state_read()
+            .auto_counter(table)
+            .ok_or_else(|| err_table_missing(table))?;
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        self.append(&WalRecord::AllocateIds {
+            table: table.to_string(),
+            first,
+            count: count as u64,
+        })?;
+        self.state_write().allocate_auto_ids(table, count)
+    }
+
+    fn insert_with_ids(&self, table: &str, rows: Vec<(RowId, Vec<Value>)>) -> SqlResult<u64> {
+        let count = rows.len() as u64;
+        let _commit = self.commit_lock();
+        {
+            let state = self.state_read();
+            if !state.has_table(table) {
+                return Err(err_table_missing(table));
+            }
+            if rows.is_empty() {
+                return Ok(0);
+            }
+            let values: Vec<Vec<Value>> = rows.iter().map(|(_, v)| v.clone()).collect();
+            state.validate_insert(table, &values)?;
+        }
+        self.append(&WalRecord::Insert {
+            table: table.to_string(),
+            rows: rows.clone(),
+        })?;
+        self.state_write()
+            .insert_with_ids_unchecked(table, rows)?;
+        Ok(count)
+    }
+
+    fn flush(&self) -> SqlResult<()> {
+        self.wal_lock().file.sync_data().map_err(io_err)
+    }
+
+    fn checkpoint(&self) -> SqlResult<()> {
+        WalStorage::checkpoint(self)
+    }
+
     fn lookup_unique(&self, table: &str, cols: &[usize], key: &[Value]) -> SqlResult<Option<RowId>> {
         self.scanned
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Ok(self.read().state.lookup_unique(table, cols, key))
+        Ok(self.state_read().lookup_unique(table, cols, key))
+    }
+
+    fn get_row(&self, table: &str, id: RowId) -> SqlResult<Option<StoredRow>> {
+        self.scanned
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(self.state_read().row_by_id(table, id))
     }
 
     fn lookup_range(
@@ -837,7 +958,7 @@ impl Storage for WalStorage {
         lo: Option<(&Value, bool)>,
         hi: Option<(&Value, bool)>,
     ) -> SqlResult<Option<Vec<RowId>>> {
-        let ids = self.read().state.lookup_range(table, col, lo, hi);
+        let ids = self.state_read().lookup_range(table, col, lo, hi);
         if let Some(ids) = &ids {
             self.scanned
                 .fetch_add(ids.len() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -845,131 +966,26 @@ impl Storage for WalStorage {
         Ok(ids)
     }
 
-    fn get_row(&self, table: &str, id: RowId) -> SqlResult<Option<StoredRow>> {
-        self.scanned
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Ok(self.read().state.row_by_id(table, id))
-    }
-
-    fn rows_scanned(&self) -> u64 {
-        self.scanned.load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    fn insert(&self, table: &str, rows: Vec<Vec<Value>>) -> SqlResult<InsertOutcome> {
-        let mut inner = self.write();
-        inner.state.validate_insert(table, &rows)?;
-        let start = inner
-            .state
-            .next_row_id(table)
-            .ok_or_else(|| err_table_missing(table))?;
-        let ids: Vec<RowId> = (start..start + rows.len() as u64).collect();
-        let with_ids: Vec<(RowId, Vec<Value>)> =
-            ids.iter().copied().zip(rows.into_iter()).collect();
-        self.log(
-            &mut inner,
-            &WalRecord::Insert {
-                table: table.to_string(),
-                rows: with_ids.clone(),
-            },
-        )?;
-        inner.state.insert_with_ids_unchecked(table, with_ids)?;
-        Ok(InsertOutcome { row_ids: ids })
-    }
-
-    fn update(&self, table: &str, changes: &[(RowId, Vec<(usize, Value)>)]) -> SqlResult<u64> {
-        let mut inner = self.write();
-        if !inner.state.has_table(table) {
-            return Err(err_table_missing(table));
-        }
-        if changes.is_empty() {
-            return Ok(0);
-        }
-        inner.state.validate_update(table, changes)?;
-        self.log(
-            &mut inner,
-            &WalRecord::Update {
-                table: table.to_string(),
-                changes: changes.to_vec(),
-            },
-        )?;
-        inner.state.update(table, changes)
-    }
-
-    fn delete(&self, table: &str, ids: &[RowId]) -> SqlResult<u64> {
-        let mut inner = self.write();
-        if !inner.state.has_table(table) {
-            return Err(err_table_missing(table));
-        }
-        if ids.is_empty() {
-            return Ok(0);
-        }
-        self.log(
-            &mut inner,
-            &WalRecord::Delete {
-                table: table.to_string(),
-                ids: ids.to_vec(),
-            },
-        )?;
-        inner.state.delete(table, ids)
-    }
-
-    fn allocate_auto_ids(&self, table: &str, count: usize) -> SqlResult<Vec<i64>> {
-        let mut inner = self.write();
-        let first = inner
-            .state
-            .auto_counter(table)
-            .ok_or_else(|| err_table_missing(table))?;
-        if count == 0 {
-            return Ok(Vec::new());
-        }
-        self.log(
-            &mut inner,
-            &WalRecord::AllocateIds {
-                table: table.to_string(),
-                first,
-                count: count as u64,
-            },
-        )?;
-        inner.state.allocate_auto_ids(table, count)
-    }
-
-    fn insert_with_ids(&self, table: &str, rows: Vec<(RowId, Vec<Value>)>) -> SqlResult<u64> {
-        let mut inner = self.write();
-        if rows.is_empty() {
-            return Ok(0);
-        }
-        let count = rows.len() as u64;
-        self.log(
-            &mut inner,
-            &WalRecord::Insert {
-                table: table.to_string(),
-                rows: rows.clone(),
-            },
-        )?;
-        inner.state.insert_with_ids_unchecked(table, rows)?;
-        Ok(count)
-    }
-
-    fn flush(&self) -> SqlResult<()> {
-        self.write().wal.sync_data().map_err(io_err)
-    }
-
-    fn checkpoint(&self) -> SqlResult<()> {
-        WalStorage::checkpoint(self)
-    }
-
     fn stats(&self) -> Vec<(String, u64)> {
-        let inner = self.read();
-        let (tables, rows, bytes) = inner.state.row_counts();
+        let (tables, rows, bytes) = self.state_read().row_counts();
+        let wal = self.wal_lock();
+        let scanned = self
+            .scanned
+            .load(std::sync::atomic::Ordering::Relaxed);
         vec![
             ("tables".to_string(), tables),
             ("rows".to_string(), rows),
             ("bytes".to_string(), bytes),
-            ("wal_bytes".to_string(), inner.wal_len),
-            ("wal_syncs".to_string(), inner.syncs),
-            ("wal_records".to_string(), inner.records),
-            ("rows_scanned".to_string(), self.rows_scanned()),
+            ("wal_bytes".to_string(), wal.len),
+            ("wal_syncs".to_string(), wal.syncs),
+            ("wal_records".to_string(), wal.records),
+            ("rows_scanned".to_string(), scanned),
         ]
+    }
+
+    fn rows_scanned(&self) -> u64 {
+        self.scanned
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 

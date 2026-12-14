@@ -1,11 +1,14 @@
 # Concurrency: current state and the product-ready target
 
-## Today (v1.0.0)
+## Today (v1.0.0 + P1a)
 
 * one thread per connection, `--max-connections` cap (ERR 1040 on overflow);
-* one process-wide `RwLock<State>`; write path appends the WAL record and
-  `fsync`s **inside the write lock**, then mutates memory and acknowledges;
-* readers take the read lock, so they queue behind a writer's `fsync`;
+* one process-wide `RwLock<State>` plus a commit mutex: the commit mutex
+  serialises validate -> append+fsync -> apply -> ack, but the state lock is
+  held only for the (millisecond) validation and apply phases, **never across
+  `fsync`**;
+* readers take the read lock briefly, so they no longer queue behind a
+  writer's `fsync`;
 * transactions materialise touched tables on first use (per-transaction
   snapshot), commit diffs against that snapshot.
 
@@ -13,14 +16,17 @@ Measured (8 writers + 16 readers x 1000 statements, WAL engine):
 
 | metric | value |
 | --- | --- |
-| QPS | ~303 |
-| p50 | ~54 ms |
-| p95 | ~200 ms |
-| p99 | ~306 ms |
+| QPS | ~455 |
+| p50 | ~3.2 ms |
+| p95 | ~66 ms |
+| p99 | ~97 ms |
 | errors | 0 |
 
-This is a single-node, low-concurrency design. Calling it "production OLTP"
-would be dishonest.
+(before moving fsync out of the state lock: 303 / 54 / 200 / 306.)
+
+Still a single-node, low-concurrency design: writes remain serialised and each
+commit fsyncs on its own. Calling it "production OLTP" would be dishonest until
+S2/S3 meet the admission targets below.
 
 ## Target
 
