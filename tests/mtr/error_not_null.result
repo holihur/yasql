@@ -1,0 +1,5 @@
+--------------
+INSERT INTO c13 (id, v) VALUES (1, NULL)
+--------------
+
+ERROR 1048 (23000) at line N: Column 'v' cannot be null

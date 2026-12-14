@@ -11,6 +11,8 @@ pub enum Value {
     Null,
     Int(i64),
     Double(f64),
+    /// Fixed-point decimal: unscaled digits + scale (12.34 => 1234, 2).
+    Decimal(i128, u8),
     Str(String),
 }
 
@@ -23,6 +25,7 @@ impl Value {
         match self {
             Value::Int(i) => Some(*i),
             Value::Double(d) => Some(*d as i64),
+            Value::Decimal(d, scale) => Some(decimal_f64(*d, *scale) as i64),
             Value::Str(s) => parse_i64(s),
             Value::Null => None,
         }
@@ -32,6 +35,7 @@ impl Value {
         match self {
             Value::Int(i) => Some(*i as f64),
             Value::Double(d) => Some(*d),
+            Value::Decimal(d, scale) => Some(decimal_f64(*d, *scale)),
             Value::Str(s) => parse_f64(s),
             Value::Null => None,
         }
@@ -43,6 +47,7 @@ impl Value {
             Value::Null => None,
             Value::Int(i) => Some(i.to_string()),
             Value::Double(d) => Some(format_double(*d)),
+            Value::Decimal(digits, scale) => Some(format_decimal(*digits, *scale)),
             Value::Str(s) => Some(s.clone()),
         }
     }
@@ -53,6 +58,7 @@ impl Value {
             Value::Null => false,
             Value::Int(i) => *i != 0,
             Value::Double(d) => *d != 0.0,
+            Value::Decimal(d, _) => *d != 0,
             Value::Str(s) => match parse_f64(s) {
                 Some(n) => n != 0.0,
                 None => false,
@@ -62,6 +68,160 @@ impl Value {
 }
 
 /// Print doubles without a trailing `.0` for integral values, like MySQL does.
+/// Unscaled digits + scale -> f64.
+pub fn decimal_f64(digits: i128, scale: u8) -> f64 {
+    digits as f64 / 10f64.powi(scale as i32)
+}
+
+/// Unscaled digits + scale -> "12.34" style text (always `scale` decimals).
+pub fn format_decimal(digits: i128, scale: u8) -> String {
+    let negative = digits < 0;
+    let mut abs = digits.unsigned_abs().to_string();
+    if scale == 0 {
+        return if negative { format!("-{}", abs) } else { abs };
+    }
+    while abs.len() <= scale as usize {
+        abs.insert(0, '0');
+    }
+    let split = abs.len() - scale as usize;
+    let out = format!("{}.{}", &abs[..split], &abs[split..]);
+    if negative {
+        format!("-{}", out)
+    } else {
+        out
+    }
+}
+
+/// Parse text/number into (digits, scale), rounding to `scale` decimals.
+pub fn parse_decimal(v: &Value, scale: u8) -> Option<i128> {
+    let factor = 10i128.checked_pow(scale as u32)?;
+    match v {
+        Value::Int(i) => (*i as i128).checked_mul(factor),
+        Value::Decimal(d, s) => rescale_decimal(*d, *s, scale),
+        Value::Double(d) => {
+            if !d.is_finite() {
+                return None;
+            }
+            Some((d * factor as f64).round() as i128)
+        }
+        Value::Str(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                return None;
+            }
+            let negative = t.starts_with('-');
+            let body = t.trim_start_matches(['-', '+']);
+            let (int_part, frac_part) = match body.split_once('.') {
+                Some((i, f)) => (i, f),
+                None => (body, ""),
+            };
+            let int_digits: i128 = if int_part.is_empty() {
+                0
+            } else {
+                int_part.parse().ok()?
+            };
+            let mut frac = String::from(frac_part);
+            while frac.len() < scale as usize {
+                frac.push('0');
+            }
+            let (keep, rest) = frac.split_at(scale as usize);
+            let frac_digits: i128 = if keep.is_empty() { 0 } else { keep.parse().ok()? };
+            let mut digits = int_digits.checked_mul(factor)?.checked_add(frac_digits)?;
+            // round half away from zero on the first dropped digit
+            if rest.chars().next().map(|c| c >= '5').unwrap_or(false) {
+                digits += 1;
+            }
+            if negative {
+                digits = -digits;
+            }
+            Some(digits)
+        }
+        Value::Null => None,
+    }
+}
+
+fn rescale_decimal(digits: i128, from: u8, to: u8) -> Option<i128> {
+    if from == to {
+        return Some(digits);
+    }
+    if from < to {
+        let factor = 10i128.checked_pow((to - from) as u32)?;
+        digits.checked_mul(factor)
+    } else {
+        let factor = 10i128.checked_pow((from - to) as u32)?;
+        Some(digits / factor)
+    }
+}
+
+/// Parse `YYYY-MM-DD[ HH:MM:SS]` / `HH:MM:SS` into `(y, m, d, h, mi, s)`.
+pub fn parse_datetime_parts(s: &str) -> Option<(i64, u32, u32, u32, u32, u32)> {
+    let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
+    // time-only literal
+    if !s.contains('-') {
+        let mut tp = s.split(':');
+        let hh: u32 = tp.next()?.parse().ok()?;
+        let mi: u32 = tp.next().unwrap_or("0").parse().ok()?;
+        let ss: u32 = tp
+            .next()
+            .map(|v| v.split('.').next().unwrap_or("0").parse())
+            .transpose()
+            .ok()?
+            .unwrap_or(0);
+        if hh > 838 {
+            return None;
+        }
+        return Some((0, 1, 1, hh, mi.min(59), ss.min(59)));
+    }
+    let (date_part, time_part) = match s.split_once(|c| c == ' ' || c == 'T') {
+        Some((d, t)) => (d, Some(t)),
+        None => (s, None),
+    };
+    let mut dp = date_part.split('-');
+    let y: i64 = dp.next()?.parse().ok()?;
+    let m: u32 = dp.next().map(|v| v.parse()).transpose().ok()?.unwrap_or(1);
+    let d: u32 = dp.next().map(|v| v.parse()).transpose().ok()?.unwrap_or(1);
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    let (mut hh, mut mi, mut ss) = (0u32, 0u32, 0u32);
+    if let Some(t) = time_part {
+        let mut tp = t.split(':');
+        hh = tp.next().map(|v| v.parse()).transpose().ok()?.unwrap_or(0);
+        mi = tp.next().map(|v| v.parse()).transpose().ok()?.unwrap_or(0);
+        ss = tp
+            .next()
+            .map(|v| v.split('.').next().unwrap_or("0").parse())
+            .transpose()
+            .ok()?
+            .unwrap_or(0);
+    }
+    Some((y, m, d, hh.min(23), mi.min(59), ss.min(59)))
+}
+
+pub fn format_parts(p: (i64, u32, u32, u32, u32, u32)) -> String {
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        p.0, p.1, p.2, p.3, p.4, p.5
+    )
+}
+
+pub fn normalize_date(s: &str) -> Option<String> {
+    let p = parse_datetime_parts(s)?;
+    Some(format!("{:04}-{:02}-{:02}", p.0, p.1, p.2))
+}
+
+pub fn normalize_datetime(s: &str) -> Option<String> {
+    parse_datetime_parts(s).map(format_parts)
+}
+
+pub fn normalize_time(s: &str) -> Option<String> {
+    let p = parse_datetime_parts(s)?;
+    Some(format!("{:02}:{:02}:{:02}", p.3, p.4, p.5))
+}
+
 pub fn format_double(d: f64) -> String {
     if d.is_finite() && d.fract() == 0.0 && d.abs() < 1e15 {
         format!("{}", d as i64)
@@ -91,8 +251,13 @@ pub enum DataType {
     Int,
     BigInt,
     Double,
+    /// Fixed-point decimal with (precision, scale).
+    Decimal { precision: u8, scale: u8 },
     VarChar(u32),
     Text,
+    Date,
+    DateTime,
+    Time,
 }
 
 impl DataType {
@@ -102,8 +267,12 @@ impl DataType {
             DataType::Int => crate::protocol::MYSQL_TYPE_LONG,
             DataType::BigInt => crate::protocol::MYSQL_TYPE_LONGLONG,
             DataType::Double => crate::protocol::MYSQL_TYPE_DOUBLE,
+            DataType::Decimal { .. } => crate::protocol::MYSQL_TYPE_NEWDECIMAL,
             DataType::VarChar(_) => crate::protocol::MYSQL_TYPE_VAR_STRING,
             DataType::Text => crate::protocol::MYSQL_TYPE_BLOB,
+            DataType::Date => crate::protocol::MYSQL_TYPE_DATE,
+            DataType::DateTime => crate::protocol::MYSQL_TYPE_DATETIME,
+            DataType::Time => crate::protocol::MYSQL_TYPE_TIME,
         }
     }
 
@@ -112,14 +281,19 @@ impl DataType {
             DataType::Int => 11,
             DataType::BigInt => 20,
             DataType::Double => 22,
+            DataType::Decimal { precision, .. } => (*precision as u32) + 2,
             DataType::VarChar(n) => (*n).max(1),
             DataType::Text => 65535,
+            DataType::Date => 10,
+            DataType::DateTime => 19,
+            DataType::Time => 10,
         }
     }
 
     pub fn decimals(&self) -> u8 {
         match self {
             DataType::Double => 31,
+            DataType::Decimal { scale, .. } => *scale,
             _ => 0,
         }
     }
@@ -129,41 +303,55 @@ impl DataType {
             DataType::Int => "int".to_string(),
             DataType::BigInt => "bigint".to_string(),
             DataType::Double => "double".to_string(),
+            DataType::Decimal { precision, scale } => format!("decimal({},{})", precision, scale),
             DataType::VarChar(n) => format!("varchar({})", n),
             DataType::Text => "text".to_string(),
+            DataType::Date => "date".to_string(),
+            DataType::DateTime => "datetime".to_string(),
+            DataType::Time => "time".to_string(),
         }
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Column {
+    /// Table alias/name this column came from (empty for schema columns).
+    /// Runtime only: never persisted.
+    pub qualifier: String,
     pub name: String,
     pub ty: DataType,
     pub nullable: bool,
     pub auto_increment: bool,
     pub primary_key: bool,
+    /// Column-level `UNIQUE` (folded into `TableSchema::uniques` when the table
+    /// is created).
+    pub unique: bool,
     pub default: Option<Value>,
 }
 
 impl Column {
     pub fn new(name: &str, ty: DataType) -> Column {
         Column {
+            qualifier: String::new(),
             name: name.to_string(),
             ty,
             nullable: true,
             auto_increment: false,
             primary_key: false,
+            unique: false,
             default: None,
         }
     }
 
     pub fn with_flags(name: &str, ty: DataType, nullable: bool, auto_increment: bool) -> Column {
         Column {
+            qualifier: String::new(),
             name: name.to_string(),
             ty,
             nullable,
             auto_increment,
             primary_key: false,
+            unique: false,
             default: None,
         }
     }
@@ -205,6 +393,15 @@ pub fn cmp_values(a: &Value, b: &Value) -> Option<Ordering> {
     match (a, b) {
         (Value::Null, _) | (_, Value::Null) => None,
         (Value::Int(x), Value::Int(y)) => Some(x.cmp(y)),
+        (Value::Decimal(x, sx), Value::Decimal(y, sy)) => {
+            if sx == sy {
+                Some(x.cmp(y))
+            } else {
+                decimal_f64(*x, *sx).partial_cmp(&decimal_f64(*y, *sy))
+            }
+        }
+        (Value::Decimal(x, s), other) => decimal_f64(*x, *s).partial_cmp(&other.as_f64()?),
+        (other, Value::Decimal(y, s)) => other.as_f64()?.partial_cmp(&decimal_f64(*y, *s)),
         (Value::Double(x), Value::Double(y)) => x.partial_cmp(y),
         (Value::Int(x), Value::Double(y)) => (*x as f64).partial_cmp(y),
         (Value::Double(x), Value::Int(y)) => x.partial_cmp(&(*y as f64)),

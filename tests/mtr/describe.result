@@ -1,0 +1,4 @@
+Field	Type	Null	Key	Default	Extra
+id	int	NO	PRI	NULL	auto_increment
+name	varchar(16)	NO		NULL
+price	decimal(8,2)	YES		NULL

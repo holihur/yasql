@@ -3,13 +3,17 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread;
 
+use crate::conn::{self, Conn};
 use crate::protocol::*;
 use crate::sha1;
-use crate::sql::engine::{self, Outcome, Session, Store};
+use crate::sql::engine::{self, Outcome, Session};
+use crate::sql::bind;
 use crate::sql::lexer;
+use crate::sql::parser;
+use crate::storage::{self, StorageKind, Storage};
 use crate::types::{Column, MysqlError, SqlResult, Value};
 
 #[derive(Debug, Clone)]
@@ -18,6 +22,18 @@ pub struct Config {
     pub port: u16,
     pub user: String,
     pub password: String,
+    /// Which storage backend to run (`--storage`).
+    pub storage: StorageKind,
+    /// Data directory for persistent backends (`--data-dir`).
+    pub data_dir: Option<String>,
+    /// PEM certificate chain for TLS (`--tls-cert`).
+    pub tls_cert: Option<String>,
+    /// PEM private key for TLS (`--tls-key`).
+    pub tls_key: Option<String>,
+    /// Minimum log level: error | warn | info | debug (`--log-level`).
+    pub log_level: String,
+    /// Statements slower than this are logged; 0 disables (`--slow-query-ms`).
+    pub slow_query_ms: u64,
 }
 
 impl Default for Config {
@@ -27,24 +43,33 @@ impl Default for Config {
             port: 3306,
             user: "root".to_string(),
             password: String::new(),
+            storage: StorageKind::Memory,
+            data_dir: None,
+            tls_cert: None,
+            tls_key: None,
+            log_level: "info".to_string(),
+            slow_query_ms: 0,
         }
     }
 }
 
 pub struct RunningServer {
     pub addr: SocketAddr,
-    pub store: Arc<Mutex<Store>>,
+    pub storage: Arc<dyn Storage>,
 }
 
 /// Bind and start accepting connections in a background thread.
 pub fn start(cfg: &Config) -> io::Result<RunningServer> {
     let listener = TcpListener::bind((cfg.host.as_str(), cfg.port))?;
     let addr = listener.local_addr()?;
-    let store = Arc::new(Mutex::new(Store::new()));
+    let storage = storage::open(cfg.storage, cfg.data_dir.as_deref())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+    let tls = load_tls(cfg)?;
     let shared_cfg = Arc::new(cfg.clone());
-    let store_for_thread = store.clone();
-    thread::spawn(move || accept_loop(listener, store_for_thread, shared_cfg));
-    Ok(RunningServer { addr, store })
+    let storage_for_thread = storage.clone();
+    let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    thread::spawn(move || accept_loop(listener, storage_for_thread, shared_cfg, tls, shutdown));
+    Ok(RunningServer { addr, storage })
 }
 
 /// Bind and accept connections on the calling thread (never returns).
@@ -57,43 +82,103 @@ pub fn serve(cfg: &Config) -> io::Result<()> {
         cfg.user,
         if cfg.password.is_empty() { "<empty>" } else { "<set>" }
     );
-    let store = Arc::new(Mutex::new(Store::new()));
-    accept_loop(listener, store, Arc::new(cfg.clone()));
+    let storage = storage::open(cfg.storage, cfg.data_dir.as_deref())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+    println!("  storage: {}", storage.kind().as_str());
+    let tls = load_tls(cfg)?;
+    println!(
+        "  tls: {}",
+        if tls.is_some() {
+            "enabled (clients may require SSL)"
+        } else {
+            "disabled (use --tls-cert/--tls-key)"
+        }
+    );
+    let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    accept_loop(
+        listener,
+        storage.clone(),
+        Arc::new(cfg.clone()),
+        tls,
+        shutdown,
+    );
+    println!("yasql: shutting down (checkpoint + close)");
+    if let Err(e) = storage.checkpoint() {
+        eprintln!("yasql: checkpoint on shutdown failed: {}", e);
+    }
     Ok(())
 }
 
-fn accept_loop(listener: TcpListener, store: Arc<Mutex<Store>>, cfg: Arc<Config>) {
+/// Load the TLS server config once, when both files are provided.
+fn load_tls(cfg: &Config) -> io::Result<Option<Arc<rustls::ServerConfig>>> {
+    match (&cfg.tls_cert, &cfg.tls_key) {
+        (Some(cert), Some(key)) => Ok(Some(conn::load_server_config(cert, key)?)),
+        (None, None) => Ok(None),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "TLS needs both --tls-cert and --tls-key",
+        )),
+    }
+}
+
+fn accept_loop(
+    listener: TcpListener,
+    storage: Arc<dyn Storage>,
+    cfg: Arc<Config>,
+    tls: Option<Arc<rustls::ServerConfig>>,
+    shutdown: Arc<std::sync::atomic::AtomicBool>,
+) {
+    use std::sync::atomic::Ordering;
+
+    let _ = listener.set_nonblocking(true);
     let mut next_id: u32 = 1;
-    for incoming in listener.incoming() {
-        let stream = match incoming {
-            Ok(s) => s,
-            Err(_) => continue,
+    loop {
+        if shutdown.load(Ordering::SeqCst) {
+            break;
+        }
+        let stream = match listener.accept() {
+            Ok((stream, _)) => stream,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(std::time::Duration::from_millis(20));
+                continue;
+            }
+            Err(_) => {
+                thread::sleep(std::time::Duration::from_millis(50));
+                continue;
+            }
         };
+        // accepted sockets must go back to blocking mode
+        let _ = stream.set_nonblocking(false);
         let conn_id = next_id;
         next_id = next_id.wrapping_add(1);
         let _ = stream.set_nodelay(true);
-        let store = store.clone();
+        let storage = storage.clone();
         let cfg = cfg.clone();
+        let tls = tls.clone();
+        let shutdown = shutdown.clone();
         thread::spawn(move || {
-            let _ = handle_connection(stream, store, cfg, conn_id);
+            let _ = handle_connection(stream, storage, cfg, conn_id, tls, shutdown);
         });
     }
 }
 
 struct Prepared {
-    sql: String,
+    /// Parsed statement with `?` placeholders (bound per execution).
+    stmt: crate::sql::ast::Stmt,
     param_count: usize,
     types: Vec<(u8, bool)>,
 }
 
 fn handle_connection(
     stream: TcpStream,
-    store: Arc<Mutex<Store>>,
+    storage: Arc<dyn Storage>,
     cfg: Arc<Config>,
     conn_id: u32,
+    tls: Option<Arc<rustls::ServerConfig>>,
+    shutdown: Arc<std::sync::atomic::AtomicBool>,
 ) -> io::Result<()> {
-    let mut io = PacketIo::new(stream);
-    let login = match handshake(&mut io, &cfg, conn_id)? {
+    let mut io = PacketIo::new(Conn::plain(stream));
+    let login = match handshake(&mut io, &cfg, conn_id, tls.as_ref())? {
         Some(v) => v,
         None => return Ok(()),
     };
@@ -128,16 +213,24 @@ fn handle_connection(
             }
             COM_QUERY => {
                 let sql = String::from_utf8_lossy(data).to_string();
-                run_query(&mut io, &store, &mut session, &sql, multi_statements)?;
+                run_query(
+                    &mut io,
+                    storage.as_ref(),
+                    &mut session,
+                    &sql,
+                    multi_statements,
+                    &cfg,
+                    &shutdown,
+                )?;
             }
             COM_STMT_PREPARE => {
                 let sql = String::from_utf8_lossy(data).to_string();
-                let prepared = {
-                    let guard = store.lock().unwrap();
-                    engine::prepare(&guard, &session, &sql)
-                };
+                let prepared = parser::parse_with_params(&sql).and_then(|(stmt, params)| {
+                    let columns = engine::prepare_stmt(storage.as_ref(), &session, &stmt)?;
+                    Ok((stmt, params as usize, columns))
+                });
                 match prepared {
-                    Ok((param_count, columns)) => {
+                    Ok((stmt, param_count, columns)) => {
                         let id = next_stmt_id;
                         next_stmt_id = next_stmt_id.wrapping_add(1);
                         if next_stmt_id == 0 {
@@ -146,7 +239,7 @@ fn handle_connection(
                         stmts.insert(
                             id,
                             Prepared {
-                                sql,
+                                stmt,
                                 param_count,
                                 types: Vec::new(),
                             },
@@ -157,7 +250,7 @@ fn handle_connection(
                 }
             }
             COM_STMT_EXECUTE => {
-                match exec_prepared(&mut io, &store, &mut session, &mut stmts, data)? {
+                match exec_prepared(&mut io, storage.as_ref(), &mut session, &mut stmts, data)? {
                     true => {}
                     false => {}
                 }
@@ -188,6 +281,11 @@ fn handle_connection(
                 } else {
                     write_err(&mut io, &MysqlError::new(1243, "HY000", "Malformed COM_STMT_RESET"))?;
                 }
+            }
+            COM_SHUTDOWN => {
+                shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
+                write_ok(&mut io)?;
+                return Ok(());
             }
             COM_SET_OPTION => {
                 io.write_packet(&eof_packet(0, SERVER_STATUS_AUTOCOMMIT))?;
@@ -227,6 +325,7 @@ fn handshake(
     io: &mut PacketIo,
     cfg: &Config,
     conn_id: u32,
+    tls: Option<&Arc<rustls::ServerConfig>>,
 ) -> io::Result<Option<(u32, Option<String>)>> {
     io.reset_seq();
     let seed = random_seed();
@@ -234,10 +333,10 @@ fn handshake(
         engine::SERVER_VERSION,
         conn_id,
         &seed,
-        SERVER_CAPS,
+        server_caps(tls.is_some()),
     ))?;
 
-    let response = io.read_packet()?;
+    let mut response = io.read_packet()?;
     if response.is_empty() {
         return Ok(None);
     }
@@ -256,12 +355,28 @@ fn handshake(
     if response.len() == 32
         && u32::from_le_bytes([response[0], response[1], response[2], response[3]]) & CAP_SSL != 0
     {
-        io.write_packet(&err_packet(
-            1043,
-            "08S01",
-            "yasql does not support SSL/TLS connections (connect with --skip-ssl)",
-        ))?;
-        return Ok(None);
+        // SSLRequest: the client starts TLS right after this packet.
+        let Some(tls_config) = tls else {
+            io.write_packet(&err_packet(
+                1043,
+                "08S01",
+                "yasql was started without TLS; pass --tls-cert/--tls-key or connect with --skip-ssl",
+            ))?;
+            return Ok(None);
+        };
+        let conn = match io.take_stream() {
+            Some(conn) => conn,
+            None => return Ok(None),
+        };
+        let upgraded = match conn.upgrade(tls_config.clone()) {
+            Ok(upgraded) => upgraded,
+            Err(_) => return Ok(None),
+        };
+        io.set_stream(upgraded);
+        response = io.read_packet()?;
+        if response.is_empty() {
+            return Ok(None);
+        }
     }
 
     let parsed = match parse_handshake_response(&response) {
@@ -342,17 +457,70 @@ fn random_seed() -> [u8; 20] {
     seed
 }
 
+// -- structured logging -----------------------------------------------------
+
+fn json_escape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    for c in value.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// One JSON object per line on stderr; numbers stay unquoted.
+fn log_json(cfg: &Config, level: &str, event: &str, fields: &[(&str, String)]) {
+    let rank = |l: &str| match l {
+        "error" => 0,
+        "warn" => 1,
+        "info" => 2,
+        _ => 3,
+    };
+    if rank(level) > rank(&cfg.log_level) {
+        return;
+    }
+    let mut out = format!(
+        "{{\"ts\":\"{}\",\"level\":\"{}\",\"event\":\"{}\"",
+        engine::now_string(),
+        level,
+        event
+    );
+    for (key, value) in fields {
+        let rendered = if !value.is_empty() && value.chars().all(|c| c.is_ascii_digit()) {
+            value.clone()
+        } else {
+            format!("\"{}\"", json_escape(value))
+        };
+        out.push_str(&format!(",\"{}\":{}", key, rendered));
+    }
+    out.push('}');
+    eprintln!("{}", out);
+}
+
 // -- query execution --------------------------------------------------------
 
 fn run_query(
     io: &mut PacketIo,
-    store: &Arc<Mutex<Store>>,
+    storage: &dyn Storage,
     session: &mut Session,
     sql: &str,
     multi_statements: bool,
+    cfg: &Config,
+    shutdown: &std::sync::atomic::AtomicBool,
 ) -> io::Result<()> {
     let trimmed = sql.trim();
     if trimmed.is_empty() {
+        return write_ok(io);
+    }
+    if trimmed.eq_ignore_ascii_case("SHUTDOWN") {
+        shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
         return write_ok(io);
     }
 
@@ -365,11 +533,19 @@ fn run_query(
         // silently and report only the last one.
         let last = parts.pop().unwrap();
         for stmt in &parts {
-            let result = {
-                let mut guard = store.lock().unwrap();
-                engine::execute_sql(&mut guard, session, stmt)
-            };
+            let result = engine::execute_sql(storage, session, stmt);
             if let Err(e) = result {
+                log_json(
+                    &cfg,
+                    "error",
+                    "query_error",
+                    &[
+                        ("code", e.code.to_string()),
+                        ("state", e.state.to_string()),
+                        ("message", e.msg.clone()),
+                        ("sql", stmt.clone()),
+                    ],
+                );
                 return write_err(io, &e);
             }
         }
@@ -379,10 +555,21 @@ fn run_query(
 
     let total = parts.len();
     for (i, stmt) in parts.iter().enumerate() {
-        let result = {
-            let mut guard = store.lock().unwrap();
-            engine::execute_sql(&mut guard, session, stmt)
-        };
+        let started = std::time::Instant::now();
+        let result = engine::execute_sql(storage, session, stmt);
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        if cfg.slow_query_ms > 0 && elapsed_ms >= cfg.slow_query_ms {
+            log_json(
+                cfg,
+                "warn",
+                "slow_query",
+                &[
+                    ("ms", elapsed_ms.to_string()),
+                    ("db", session.db_name().to_string()),
+                    ("sql", stmt.clone()),
+                ],
+            );
+        }
         match result {
             Ok(outcome) => {
                 let mut status = SERVER_STATUS_AUTOCOMMIT;
@@ -392,6 +579,18 @@ fn run_query(
                 write_outcome(io, outcome, status)?;
             }
             Err(e) => {
+                log_json(
+                    cfg,
+                    "error",
+                    "query_error",
+                    &[
+                        ("code", e.code.to_string()),
+                        ("state", e.state.to_string()),
+                        ("message", e.msg.clone()),
+                        ("db", session.db.clone()),
+                        ("sql", stmt.clone()),
+                    ],
+                );
                 return write_err(io, &e);
             }
         }
@@ -401,7 +600,7 @@ fn run_query(
 
 fn exec_prepared(
     io: &mut PacketIo,
-    store: &Arc<Mutex<Store>>,
+    storage: &dyn Storage,
     session: &mut Session,
     stmts: &mut HashMap<u32, Prepared>,
     data: &[u8],
@@ -419,7 +618,7 @@ fn exec_prepared(
     pos += 1;
     pos += 4; // iteration count
 
-    let (sql, values) = {
+    let prepared_stmt = {
         let prepared = match stmts.get_mut(&id) {
             Some(p) => p,
             None => {
@@ -497,15 +696,18 @@ fn exec_prepared(
             }
         }
 
-        let sql = engine::substitute_placeholders(&prepared.sql, &values);
-        (sql, values)
+        bind::bind(&prepared.stmt, &values)
     };
-    let _ = values;
 
-    let result = {
-        let mut guard = store.lock().unwrap();
-        engine::execute_sql(&mut guard, session, &sql)
+    let bound = match prepared_stmt {
+        Ok(stmt) => stmt,
+        Err(e) => {
+            write_err(io, &e)?;
+            return Ok(false);
+        }
     };
+
+    let result = engine::execute(storage, session, &bound);
 
     match result {
         Ok(Outcome::Rows { columns, rows }) => {
@@ -614,10 +816,9 @@ fn write_prepare_ok(
 
 /// Metadata used by tests / callers that want to inspect the engine directly.
 pub fn execute_direct(
-    store: &Arc<Mutex<Store>>,
+    storage: &dyn Storage,
     session: &mut Session,
     sql: &str,
 ) -> SqlResult<Outcome> {
-    let mut guard = store.lock().unwrap();
-    engine::execute_sql(&mut guard, session, sql)
+    engine::execute_sql(storage, session, sql)
 }

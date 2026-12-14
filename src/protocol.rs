@@ -1,9 +1,9 @@
 //! MySQL wire protocol: packet framing, length-encoded primitives, handshake,
 //! auth response parsing and packet builders (OK / ERR / EOF / column / row).
 
+use crate::conn::Conn;
 use crate::types::{Column, DataType, Value};
 use std::io::{self, Read, Write};
-use std::net::TcpStream;
 
 // -- capability flags -------------------------------------------------------
 pub const CAP_LONG_PASSWORD: u32 = 0x0000_0001;
@@ -44,6 +44,15 @@ pub const SERVER_CAPS: u32 = CAP_LONG_PASSWORD
     | CAP_CONNECT_ATTRS
     | CAP_PLUGIN_AUTH_LENENC_CLIENT_DATA;
 
+/// Advertised capabilities, with `CLIENT_SSL` only when TLS is configured.
+pub fn server_caps(tls_enabled: bool) -> u32 {
+    if tls_enabled {
+        SERVER_CAPS | CAP_SSL
+    } else {
+        SERVER_CAPS
+    }
+}
+
 // -- status flags -----------------------------------------------------------
 pub const SERVER_STATUS_IN_TRANS: u16 = 0x0001;
 pub const SERVER_STATUS_AUTOCOMMIT: u16 = 0x0002;
@@ -54,7 +63,7 @@ pub const COM_QUIT: u8 = 0x01;
 pub const COM_INIT_DB: u8 = 0x02;
 pub const COM_QUERY: u8 = 0x03;
 pub const COM_FIELD_LIST: u8 = 0x04;
-pub const COM_PROCESS_INFO: u8 = 0x0a;
+pub const COM_SHUTDOWN: u8 = 0x0a;
 pub const COM_PING: u8 = 0x0e;
 pub const COM_STMT_PREPARE: u8 = 0x16;
 pub const COM_STMT_EXECUTE: u8 = 0x17;
@@ -97,13 +106,29 @@ pub const CHARSET_UTF8: u8 = 33;
 
 /// Framed packet I/O over a TCP stream, tracking the sequence id.
 pub struct PacketIo {
-    pub stream: TcpStream,
+    stream: Option<Conn>,
     seq: u8,
 }
 
 impl PacketIo {
-    pub fn new(stream: TcpStream) -> PacketIo {
-        PacketIo { stream, seq: 0 }
+    pub fn new(stream: Conn) -> PacketIo {
+        PacketIo {
+            stream: Some(stream),
+            seq: 0,
+        }
+    }
+
+    /// Remove the transport (used to upgrade it to TLS and swap it back).
+    pub fn take_stream(&mut self) -> Option<Conn> {
+        self.stream.take()
+    }
+
+    pub fn set_stream(&mut self, stream: Conn) {
+        self.stream = Some(stream);
+    }
+
+    pub fn is_tls(&self) -> bool {
+        self.stream.as_ref().map(|s| s.is_tls()).unwrap_or(false)
     }
 
     pub fn reset_seq(&mut self) {
@@ -119,11 +144,23 @@ impl PacketIo {
         let mut out: Vec<u8> = Vec::new();
         loop {
             let mut hdr = [0u8; 4];
-            self.stream.read_exact(&mut hdr)?;
+            {
+                let stream = self
+                    .stream
+                    .as_mut()
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "connection closed"))?;
+                stream.read_exact(&mut hdr)?;
+            }
             let len = (hdr[0] as usize) | ((hdr[1] as usize) << 8) | ((hdr[2] as usize) << 16);
             self.seq = hdr[3].wrapping_add(1);
             let mut buf = vec![0u8; len];
-            self.stream.read_exact(&mut buf)?;
+            {
+                let stream = self
+                    .stream
+                    .as_mut()
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "connection closed"))?;
+                stream.read_exact(&mut buf)?;
+            }
             out.extend_from_slice(&buf);
             if len < 0xff_ffff {
                 return Ok(out);
@@ -143,14 +180,24 @@ impl PacketIo {
                 self.seq,
             ];
             self.seq = self.seq.wrapping_add(1);
-            self.stream.write_all(&hdr)?;
-            self.stream.write_all(&payload[offset..offset + chunk])?;
+            {
+                let stream = self
+                    .stream
+                    .as_mut()
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "connection closed"))?;
+                stream.write_all(&hdr)?;
+                stream.write_all(&payload[offset..offset + chunk])?;
+            }
             offset += chunk;
             if chunk < 0xff_ffff {
                 break;
             }
         }
-        self.stream.flush()
+        let stream = self
+            .stream
+            .as_mut()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "connection closed"))?;
+        stream.flush()
     }
 }
 
@@ -447,6 +494,46 @@ fn push_binary_value(p: &mut Vec<u8>, col: &Column, v: &Value) {
         }
         DataType::VarChar(_) | DataType::Text => {
             push_lenenc_bytes(p, v.to_text().unwrap_or_default().as_bytes());
+        }
+        DataType::Decimal { scale, .. } => {
+            let text = match v {
+                Value::Decimal(d, s) => crate::types::format_decimal(*d, *s),
+                other => {
+                    let scaled = other.as_f64().unwrap_or(0.0) * 10f64.powi(scale as i32);
+                    crate::types::format_decimal(scaled.round() as i128, scale)
+                }
+            };
+            push_lenenc_bytes(p, text.as_bytes());
+        }
+        DataType::Date => {
+            let parts = crate::types::parse_datetime_parts(&v.to_text().unwrap_or_default())
+                .unwrap_or((0, 0, 0, 0, 0, 0));
+            p.push(4);
+            p.extend_from_slice(&(parts.0 as u16).to_le_bytes());
+            p.push(parts.1 as u8);
+            p.push(parts.2 as u8);
+        }
+        DataType::DateTime => {
+            let parts = crate::types::parse_datetime_parts(&v.to_text().unwrap_or_default())
+                .unwrap_or((0, 0, 0, 0, 0, 0));
+            p.push(7);
+            p.extend_from_slice(&(parts.0 as u16).to_le_bytes());
+            p.push(parts.1 as u8);
+            p.push(parts.2 as u8);
+            p.push(parts.3 as u8);
+            p.push(parts.4 as u8);
+            p.push(parts.5 as u8);
+        }
+        DataType::Time => {
+            let text = v.to_text().unwrap_or_default();
+            let negative = text.trim_start().starts_with('-');
+            let parts = crate::types::parse_datetime_parts(&text).unwrap_or((0, 0, 0, 0, 0, 0));
+            p.push(8);
+            p.push(if negative { 1 } else { 0 });
+            p.extend_from_slice(&0u32.to_le_bytes()); // days
+            p.push(parts.3 as u8);
+            p.push(parts.4 as u8);
+            p.push(parts.5 as u8);
         }
     }
 }

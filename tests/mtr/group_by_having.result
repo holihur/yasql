@@ -1,0 +1,6 @@
+g	COUNT(*)	SUM(v)
+a	2	3
+b	2	3
+g	SUM(v)
+a	3
+b	3

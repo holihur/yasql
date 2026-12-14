@@ -3,6 +3,7 @@
 use std::process::ExitCode;
 
 use yasql::server::{self, Config};
+use yasql::storage::StorageKind;
 
 fn main() -> ExitCode {
     let cfg = match parse_args(std::env::args().skip(1).collect()) {
@@ -31,30 +32,29 @@ Options:
   -P, --port <PORT>       Port to listen on           [default: 3306]
   -u, --user <NAME>       Accepted user name          [default: root]
   -p, --password <PASS>   Accepted password           [default: empty]
+      --storage <KIND>    Storage backend: memory|wal[default: memory]
+      --data-dir <PATH>   Data directory (wal backend) [default: ./data]
+      --tls-cert <PEM>    Certificate chain; enables TLS with --tls-key
+      --tls-key <PEM>     Private key; enables TLS with --tls-cert
+      --config <FILE>     Read defaults from a key=value config file
+      --log-level <LVL>   error|warn|info                       [default: info]
+      --slow-query-ms <N> Log statements slower than N ms (0=off)  [default: 0]
       --help              Print this help
       --version           Print version
 ";
 
 /// Returns Ok(None) when the process should exit successfully (--help/--version).
 fn parse_args(args: Vec<String>) -> Result<Option<Config>, String> {
-    let mut cfg = Config::default();
+    // First pass: collect flag/value pairs so `--config` can act as defaults.
+    let mut pairs: Vec<(String, String)> = Vec::new();
     let mut it = args.into_iter().peekable();
-
     while let Some(arg) = it.next() {
         let (flag, inline) = match arg.split_once('=') {
             Some((f, v)) => (f.to_string(), Some(v.to_string())),
             None => (arg.clone(), None),
         };
-        let mut value = |name: &str| -> Result<String, String> {
-            if let Some(v) = inline.clone() {
-                return Ok(v);
-            }
-            it.next()
-                .ok_or_else(|| format!("option '{}' requires a value", name))
-        };
-
         match flag.as_str() {
-            "--help" | "-h" if inline.is_none() && flag == "--help" => {
+            "--help" if inline.is_none() => {
                 print!("{}", USAGE);
                 return Ok(None);
             }
@@ -62,23 +62,116 @@ fn parse_args(args: Vec<String>) -> Result<Option<Config>, String> {
                 println!("yasql {}", env!("CARGO_PKG_VERSION"));
                 return Ok(None);
             }
-            "-h" | "--host" => cfg.host = value("--host")?,
-            "-P" | "--port" => {
-                let v = value("--port")?;
-                cfg.port = v
-                    .parse::<u16>()
-                    .map_err(|_| format!("invalid port '{}'", v))?;
-            }
-            "-u" | "--user" => cfg.user = value("--user")?,
-            "-p" | "--password" => cfg.password = value("--password")?,
-            other => return Err(format!("unknown option '{}'", other)),
+            _ => {}
         }
+        let value = match inline {
+            Some(v) => v,
+            None => it
+                .next()
+                .ok_or_else(|| format!("option '{}' requires a value", flag))?,
+        };
+        pairs.push((flag, value));
+    }
+
+    let config_path = pairs
+        .iter()
+        .find(|(flag, _)| flag == "--config")
+        .map(|(_, value)| value.clone());
+
+    let mut cfg = Config::default();
+    if let Some(path) = config_path {
+        for (key, value) in read_config(&path)? {
+            let flag = config_key_to_flag(&key)?;
+            apply_flag(&mut cfg, flag, &value)?;
+        }
+    }
+    for (flag, value) in pairs {
+        if flag == "--config" {
+            continue;
+        }
+        apply_flag(&mut cfg, &flag, &value)?;
     }
 
     if cfg.host.is_empty() {
         return Err("--host must not be empty".to_string());
     }
+    if cfg.tls_cert.is_some() != cfg.tls_key.is_some() {
+        return Err("TLS needs both --tls-cert and --tls-key".to_string());
+    }
     Ok(Some(cfg))
+}
+
+/// `key = value` / `key: value` lines; `#`/`;` start a comment.
+fn read_config(path: &str) -> Result<Vec<(String, String)>, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read config '{}': {}", path, e))?;
+    let mut out = Vec::new();
+    for (lineno, raw) in text.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') || line.starts_with('[')
+        {
+            continue;
+        }
+        let (key, value) = line
+            .split_once('=')
+            .or_else(|| line.split_once(':'))
+            .ok_or_else(|| format!("{}:{}: expected 'key = value'", path, lineno + 1))?;
+        let key = key.trim().to_ascii_lowercase().replace('_', "-");
+        let value = value.trim().trim_matches('"').trim_matches('\'').to_string();
+        out.push((key, value));
+    }
+    Ok(out)
+}
+
+fn config_key_to_flag(key: &str) -> Result<&'static str, String> {
+    Ok(match key {
+        "host" => "--host",
+        "port" => "--port",
+        "user" => "--user",
+        "password" => "--password",
+        "storage" => "--storage",
+        "data-dir" => "--data-dir",
+        "tls-cert" => "--tls-cert",
+        "tls-key" => "--tls-key",
+        "log-level" => "--log-level",
+        "slow-query-ms" | "slow-query" => "--slow-query-ms",
+        other => return Err(format!("unknown config key '{}'", other)),
+    })
+}
+
+fn apply_flag(cfg: &mut Config, flag: &str, value: &str) -> Result<(), String> {
+    match flag {
+        "-h" | "--host" => cfg.host = value.to_string(),
+        "-P" | "--port" => {
+            cfg.port = value
+                .parse()
+                .map_err(|_| format!("invalid port '{}'", value))?
+        }
+        "-u" | "--user" => cfg.user = value.to_string(),
+        "-p" | "--password" => cfg.password = value.to_string(),
+        "--storage" => {
+            cfg.storage = StorageKind::parse(value).ok_or_else(|| {
+                format!("unknown storage backend '{}' (expected memory or wal)", value)
+            })?
+        }
+        "--data-dir" => cfg.data_dir = Some(value.to_string()),
+        "--tls-cert" => cfg.tls_cert = Some(value.to_string()),
+        "--tls-key" => cfg.tls_key = Some(value.to_string()),
+        "--log-level" => {
+            let level = value.to_ascii_lowercase();
+            if !matches!(level.as_str(), "error" | "warn" | "info" | "debug") {
+                return Err(format!("unknown log level '{}'", value));
+            }
+            cfg.log_level = level;
+        }
+        "--slow-query-ms" => {
+            cfg.slow_query_ms = value
+                .parse()
+                .map_err(|_| format!("invalid slow-query-ms '{}'", value))?
+        }
+        other => return Err(format!("unknown option '{}'", other)),
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -96,6 +189,53 @@ mod tests {
         assert_eq!(cfg.port, 3306);
         assert_eq!(cfg.user, "root");
         assert_eq!(cfg.password, "");
+        assert_eq!(cfg.storage, StorageKind::Memory);
+        assert_eq!(cfg.data_dir, None);
+    }
+
+    #[test]
+    fn config_file_defaults_and_cli_override() {
+        let path = std::env::temp_dir().join(format!("yasql-conf-{}.conf", std::process::id()));
+        std::fs::write(
+            &path,
+            "# my config\nport = 3399\nhost = 0.0.0.0\nstorage = wal\ndata_dir = /tmp/yasql-conf-data\nslow_query_ms = 25\nlog-level: warn\n",
+        )
+        .unwrap();
+        let cfg = parse_args(args(&["--config", path.to_str().unwrap(), "-P", "3400"]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(cfg.port, 3400, "CLI overrides the config file");
+        assert_eq!(cfg.host, "0.0.0.0");
+        assert_eq!(cfg.storage, StorageKind::Wal);
+        assert_eq!(cfg.data_dir.as_deref(), Some("/tmp/yasql-conf-data"));
+        assert_eq!(cfg.slow_query_ms, 25);
+        assert_eq!(cfg.log_level, "warn");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn bad_config_is_rejected() {
+        let path = std::env::temp_dir().join(format!("yasql-bad-{}.conf", std::process::id()));
+        std::fs::write(&path, "this is not a setting\n").unwrap();
+        assert!(parse_args(args(&["--config", path.to_str().unwrap()])).is_err());
+        std::fs::write(&path, "unknown_key = 1\n").unwrap();
+        assert!(parse_args(args(&["--config", path.to_str().unwrap()])).is_err());
+        std::fs::write(&path, "log_level = loud\n").unwrap();
+        assert!(parse_args(args(&["--config", path.to_str().unwrap()])).is_err());
+        let _ = std::fs::remove_file(&path);
+        // TLS needs both halves
+        assert!(parse_args(args(&["--tls-cert", "server.crt"])).is_err());
+        assert!(parse_args(args(&["--tls-key", "server.key"])).is_err());
+    }
+
+    #[test]
+    fn storage_options() {
+        let cfg = parse_args(args(&["--storage", "wal", "--data-dir", "/tmp/yasql-data"]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(cfg.storage, StorageKind::Wal);
+        assert_eq!(cfg.data_dir.as_deref(), Some("/tmp/yasql-data"));
+        assert!(parse_args(args(&["--storage", "bogus"])).is_err());
     }
 
     #[test]

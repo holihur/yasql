@@ -1,0 +1,4 @@
+id	select_type	table	type	possible_keys	key	rows	Extra
+1	SIMPLE	c20	const	PRIMARY	PRIMARY	1	Using index
+id	select_type	table	type	possible_keys	key	rows	Extra
+1	SIMPLE	c20	ALL	NULL	NULL	2	Using where

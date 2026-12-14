@@ -5,8 +5,18 @@ use crate::sql::lexer::{tokenize, Tok};
 use crate::types::{Column, DataType, MysqlError, SqlResult, Value};
 
 pub fn parse(sql: &str) -> SqlResult<Stmt> {
+    parse_with_params(sql).map(|(stmt, _)| stmt)
+}
+
+/// Parse a statement that may contain `?` placeholders; returns the statement
+/// and the number of placeholders found (in order of appearance).
+pub fn parse_with_params(sql: &str) -> SqlResult<(Stmt, u32)> {
     let toks = tokenize(sql);
-    let mut p = Parser { toks, pos: 0 };
+    let mut p = Parser {
+        toks,
+        pos: 0,
+        params: 0,
+    };
     let stmt = p.parse_stmt()?;
     p.skip_semis();
     if !p.at_end() {
@@ -16,17 +26,20 @@ pub fn parse(sql: &str) -> SqlResult<Stmt> {
             hint
         )));
     }
-    Ok(stmt)
+    Ok((stmt, p.params))
 }
 
 struct Parser {
     toks: Vec<Tok>,
     pos: usize,
+    /// Number of `?` placeholders seen so far.
+    params: u32,
 }
 
 const CLAUSE_WORDS: &[&str] = &[
     "FROM", "WHERE", "ORDER", "LIMIT", "GROUP", "HAVING", "UNION", "AS", "AND", "OR", "OFFSET",
-    "INTO", "VALUES", "SET", "JOIN", "ON", "USING", "ASC", "DESC",
+    "INTO", "VALUES", "SET", "JOIN", "ON", "USING", "ASC", "DESC", "LEFT", "RIGHT", "INNER",
+    "OUTER", "CROSS", "NATURAL", "STRAIGHT_JOIN",
 ];
 
 impl Parser {
@@ -237,9 +250,21 @@ impl Parser {
                 self.advance();
                 Ok(Stmt::Use { db: self.ident()? })
             }
-            "SET" | "BEGIN" | "COMMIT" | "ROLLBACK" | "FLUSH" | "SAVEPOINT" | "RELEASE"
-            | "START" | "LOCK" | "UNLOCK" | "DO" | "ANALYZE" | "OPTIMIZE" | "CHECK" | "CHECKSUM"
-            | "REPAIR" | "RESET" | "XA" | "CALL" | "KILL" => {
+            "BEGIN" | "START" => {
+                self.drain();
+                Ok(Stmt::Begin)
+            }
+            "COMMIT" | "ROLLBACK" => {
+                self.drain();
+                if kw == "COMMIT" {
+                    Ok(Stmt::Commit)
+                } else {
+                    Ok(Stmt::Rollback)
+                }
+            }
+            "SET" | "FLUSH" | "SAVEPOINT" | "RELEASE" | "LOCK" | "UNLOCK" | "DO" | "ANALYZE"
+            | "OPTIMIZE" | "CHECK" | "CHECKSUM" | "REPAIR" | "RESET" | "XA" | "CALL" | "KILL"
+            | "ALTER" | "RENAME" => {
                 self.drain();
                 Ok(Stmt::Noop {
                     kind: kw.to_string(),
@@ -255,6 +280,7 @@ impl Parser {
             let name = self.ident()?;
             self.expect_sym("(")?;
             let mut columns: Vec<Column> = Vec::new();
+            let mut uniques: Vec<Vec<String>> = Vec::new();
             loop {
                 if self.eat_sym(")") {
                     break;
@@ -270,15 +296,12 @@ impl Parser {
                     "SPATIAL",
                     "CHECK",
                 ]) {
-                    self.skip_until_top_level(&[","])?;
-                    if self.eat_sym(",") {
-                        continue;
+                    if let Some(group) = self.parse_table_constraint(&mut columns)? {
+                        uniques.push(group);
                     }
-                    self.expect_sym(")")?;
-                    break;
+                } else {
+                    columns.push(self.parse_column_def()?);
                 }
-                let col = self.parse_column_def()?;
-                columns.push(col);
                 if self.eat_sym(",") {
                     continue;
                 }
@@ -296,6 +319,7 @@ impl Parser {
                 name,
                 if_not_exists,
                 columns,
+                uniques,
             })
         } else if self.eat_any_word(&["DATABASE", "SCHEMA"]) {
             if self.eat_word("IF") {
@@ -356,6 +380,70 @@ impl Parser {
         }
     }
 
+    /// Parse one table-level constraint. Primary keys are folded into the
+    /// columns; unique constraints are returned so the executor can resolve
+    /// them to column indices.
+    fn parse_table_constraint(&mut self, columns: &mut Vec<Column>) -> SqlResult<Option<Vec<String>>> {
+        if self.eat_word("PRIMARY") {
+            self.eat_word("KEY");
+            if !self.at_sym("(") && matches!(self.peek(), Some(Tok::Word(_))) {
+                self.ident()?; // optional index name, e.g. PRIMARY KEY pk (id)
+            }
+            let cols = self.parse_ident_list()?;
+            for name in &cols {
+                let idx = columns
+                    .iter()
+                    .position(|c| c.name.eq_ignore_ascii_case(name))
+                    .ok_or_else(|| {
+                        MysqlError::new(
+                            1072,
+                            "42000",
+                            format!("Key column '{}' doesn't exist in table", name),
+                        )
+                    })?;
+                columns[idx].primary_key = true;
+                columns[idx].nullable = false;
+            }
+            return Ok(None);
+        }
+
+        if self.eat_word("UNIQUE") {
+            self.eat_word("KEY");
+            self.eat_word("INDEX");
+            if !self.at_sym("(")
+                && matches!(self.peek(), Some(Tok::Word(_)) | Some(Tok::QuotedIdent(_)))
+            {
+                self.ident()?; // optional index name
+            }
+            return Ok(Some(self.parse_ident_list()?));
+        }
+
+        if self.eat_word("CONSTRAINT") {
+            if matches!(self.peek(), Some(Tok::Word(_)))
+                && !self.is_any_word(&["UNIQUE", "PRIMARY", "FOREIGN", "CHECK"])
+            {
+                self.ident()?; // constraint name
+            }
+            if self.is_word("UNIQUE") || self.is_word("PRIMARY") {
+                return self.parse_table_constraint(columns);
+            }
+            self.skip_until_top_level(&[","])?;
+            return Ok(None);
+        }
+
+        if self.eat_word("KEY") || self.eat_word("INDEX") {
+            if !self.at_sym("(") && matches!(self.peek(), Some(Tok::Word(_))) {
+                self.ident()?; // index name
+            }
+            let _ = self.parse_ident_list()?; // plain index: parsed, not enforced
+            return Ok(None);
+        }
+
+        // FOREIGN KEY / CHECK / FULLTEXT / SPATIAL: accepted and ignored
+        self.skip_until_top_level(&[","])?;
+        Ok(None)
+    }
+
     fn parse_if_not_exists(&mut self) -> SqlResult<bool> {
         if self.eat_word("IF") {
             self.expect_word("NOT")?;
@@ -412,6 +500,7 @@ impl Parser {
                 col.nullable = false;
             } else if self.eat_word("UNIQUE") {
                 self.eat_word("KEY");
+                col.unique = true;
             } else if self.eat_word("KEY") {
                 // column-level KEY
             } else if self.eat_word("DEFAULT") {
@@ -461,6 +550,24 @@ impl Parser {
         }
     }
 
+    fn parse_cast_type(&mut self) -> SqlResult<DataType> {
+        if self.eat_any_word(&["SIGNED", "UNSIGNED"]) {
+            self.eat_word("INTEGER");
+            return Ok(DataType::BigInt);
+        }
+        if self.eat_word("CHAR") || self.eat_word("NCHAR") {
+            if self.eat_sym("(") {
+                let _ = self.parse_u64()?;
+                self.expect_sym(")")?;
+            }
+            return Ok(DataType::VarChar(255));
+        }
+        if self.eat_word("BINARY") {
+            return Ok(DataType::Text);
+        }
+        self.parse_data_type()
+    }
+
     fn parse_data_type(&mut self) -> SqlResult<DataType> {
         let word = match self.advance() {
             Some(Tok::Word(w)) => w.to_ascii_uppercase(),
@@ -471,12 +578,19 @@ impl Parser {
                 DataType::Int
             }
             "BIGINT" | "INT8" => DataType::BigInt,
-            "DOUBLE" | "FLOAT" | "REAL" | "DECIMAL" | "NUMERIC" | "FIXED" => DataType::Double,
+            "DOUBLE" | "FLOAT" | "REAL" => DataType::Double,
+            "DECIMAL" | "NUMERIC" | "FIXED" => DataType::Decimal {
+                precision: 10,
+                scale: 0,
+            },
             "VARCHAR" | "CHAR" | "CHARACTER" | "NVARCHAR" | "NCHAR" => DataType::VarChar(255),
             "TEXT" | "TINYTEXT" | "MEDIUMTEXT" | "LONGTEXT" | "BLOB" | "TINYBLOB"
             | "MEDIUMBLOB" | "LONGBLOB" | "JSON" | "GEOMETRY" | "BINARY" | "VARBINARY"
             | "ENUM" | "SET" | "BIT" => DataType::Text,
-            "DATETIME" | "TIMESTAMP" | "DATE" | "TIME" | "YEAR" => DataType::VarChar(32),
+            "DATE" => DataType::Date,
+            "DATETIME" | "TIMESTAMP" => DataType::DateTime,
+            "TIME" => DataType::Time,
+            "YEAR" => DataType::VarChar(4),
             other => {
                 return Err(MysqlError::syntax(format!(
                     "unsupported column type '{}'",
@@ -485,15 +599,14 @@ impl Parser {
             }
         };
 
-        // optional precision / enum values: (n) or (n, m) or ('a','b')
+        // optional precision / scale / enum values: (n), (p, s), ('a','b')
         if self.eat_sym("(") {
-            let mut first: Option<u32> = None;
-            let is_varchar = matches!(base, DataType::VarChar(_));
+            let mut nums: Vec<u32> = Vec::new();
             loop {
                 match self.advance() {
                     Some(Tok::Num(n)) => {
-                        if first.is_none() {
-                            first = n.parse::<u32>().ok();
+                        if let Ok(v) = n.parse::<u32>() {
+                            nums.push(v);
                         }
                     }
                     Some(Tok::Str(_)) => {}
@@ -502,10 +615,21 @@ impl Parser {
                     _ => return Err(self.syntax_near("a type length")),
                 }
             }
-            if is_varchar {
-                if let Some(n) = first {
-                    base = DataType::VarChar(n.clamp(1, 65535));
+            match base {
+                DataType::VarChar(_) => {
+                    if let Some(n) = nums.first() {
+                        base = DataType::VarChar((*n).clamp(1, 65535));
+                    }
                 }
+                DataType::Decimal { .. } => {
+                    let precision = nums.first().copied().unwrap_or(10).clamp(1, 65) as u8;
+                    let scale = nums.get(1).copied().unwrap_or(0).min(precision as u32) as u8;
+                    base = DataType::Decimal { precision, scale };
+                }
+                DataType::Text => {
+                    // TEXT(n) / BLOB(n) are ignored
+                }
+                _ => {}
             }
         }
 
@@ -609,19 +733,25 @@ impl Parser {
 
     fn parse_select(&mut self) -> SqlResult<SelectStmt> {
         self.expect_word("SELECT")?;
-        while self.eat_any_word(&[
-            "ALL",
-            "DISTINCT",
-            "DISTINCTROW",
-            "STRAIGHT_JOIN",
-            "SQL_NO_CACHE",
-            "SQL_CACHE",
-            "SQL_CALC_FOUND_ROWS",
-            "HIGH_PRIORITY",
-            "SQL_SMALL_RESULT",
-            "SQL_BIG_RESULT",
-            "SQL_BUFFER_RESULT",
-        ]) {}
+        let mut distinct = false;
+        loop {
+            if self.eat_word("DISTINCT") || self.eat_word("DISTINCTROW") {
+                distinct = true;
+            } else if self.eat_any_word(&[
+                "ALL",
+                "STRAIGHT_JOIN",
+                "SQL_NO_CACHE",
+                "SQL_CACHE",
+                "SQL_CALC_FOUND_ROWS",
+                "HIGH_PRIORITY",
+                "SQL_SMALL_RESULT",
+                "SQL_BIG_RESULT",
+                "SQL_BUFFER_RESULT",
+            ]) {
+            } else {
+                break;
+            }
+        }
 
         let mut items = Vec::new();
         loop {
@@ -632,43 +762,47 @@ impl Parser {
             break;
         }
 
+        let mut table_alias = None;
+        let mut joins = Vec::new();
         let table = if self.eat_word("FROM") {
-            let t = self.ident()?;
-            if self.is_any_word(&[
-                "JOIN",
-                "INNER",
-                "LEFT",
-                "RIGHT",
-                "CROSS",
-                "NATURAL",
-                "STRAIGHT_JOIN",
-                "LATERAL",
-            ]) || self.at_sym(",")
-            {
-                return Err(MysqlError::new(
-                    1235,
-                    "42000",
-                    "JOIN is not supported by yasql",
-                ));
-            }
-            Some(t)
+            let name = self.parse_column_name()?;
+            table_alias = self.parse_alias()?;
+            joins = self.parse_joins()?;
+            Some(name)
         } else {
             None
         };
-
-        if self.is_any_word(&["GROUP", "HAVING", "UNION", "WINDOW", "INTERSECT", "EXCEPT"]) {
-            return Err(MysqlError::new(
-                1235,
-                "42000",
-                "GROUP BY / HAVING / UNION are not supported by yasql",
-            ));
-        }
 
         let filter = if self.eat_word("WHERE") {
             Some(self.parse_expr()?)
         } else {
             None
         };
+
+        let mut group_by = Vec::new();
+        if self.eat_word("GROUP") {
+            self.expect_word("BY")?;
+            loop {
+                group_by.push(self.parse_expr()?);
+                if self.eat_sym(",") {
+                    continue;
+                }
+                break;
+            }
+        }
+        let having = if self.eat_word("HAVING") {
+            Some(self.parse_expr()?)
+        } else {
+            None
+        };
+
+        if self.is_any_word(&["UNION", "WINDOW", "INTERSECT", "EXCEPT"]) {
+            return Err(MysqlError::new(
+                1235,
+                "42000",
+                "UNION / window functions are not supported by yasql",
+            ));
+        }
 
         let mut order = Vec::new();
         if self.eat_word("ORDER") {
@@ -687,12 +821,66 @@ impl Parser {
         // trailing FOR UPDATE / LOCK IN SHARE MODE are accepted and ignored
         Ok(SelectStmt {
             items,
+            distinct,
             table,
+            table_alias,
+            joins,
             filter,
             order,
             limit,
             offset,
+            group_by,
+            having,
         })
+    }
+
+    /// `[INNER|CROSS] JOIN t [alias] [ON expr]` / `LEFT [OUTER] JOIN ...`
+    fn parse_joins(&mut self) -> SqlResult<Vec<JoinClause>> {
+        let mut joins = Vec::new();
+        loop {
+            let kind = if self.eat_word("JOIN") {
+                JoinKind::Inner
+            } else if self.eat_word("INNER") {
+                self.expect_word("JOIN")?;
+                JoinKind::Inner
+            } else if self.eat_word("CROSS") {
+                self.expect_word("JOIN")?;
+                JoinKind::Inner
+            } else if self.eat_word("LEFT") {
+                self.eat_word("OUTER");
+                self.expect_word("JOIN")?;
+                JoinKind::Left
+            } else if self.is_any_word(&["RIGHT", "NATURAL", "STRAIGHT_JOIN", "LATERAL"]) {
+                return Err(MysqlError::new(
+                    1235,
+                    "42000",
+                    "RIGHT/NATURAL/JOIN variants are not supported by yasql",
+                ));
+            } else {
+                break;
+            };
+
+            let table = self.ident()?;
+            let alias = self.parse_alias()?;
+            let on = if self.eat_word("ON") {
+                Some(self.parse_expr()?)
+            } else if self.eat_word("USING") {
+                return Err(MysqlError::new(
+                    1235,
+                    "42000",
+                    "JOIN ... USING is not supported by yasql; use ON",
+                ));
+            } else {
+                None
+            };
+            joins.push(JoinClause {
+                kind,
+                table,
+                alias,
+                on,
+            });
+        }
+        Ok(joins)
     }
 
     fn parse_select_item(&mut self) -> SqlResult<SelectItem> {
@@ -741,7 +929,7 @@ impl Parser {
                 self.advance();
                 n
             }
-            Some(Tok::Word(_)) | Some(Tok::QuotedIdent(_)) => self.ident()?,
+            Some(Tok::Word(_)) | Some(Tok::QuotedIdent(_)) => self.parse_column_name()?,
             _ => return Err(self.syntax_near("an ORDER BY column")),
         };
         let asc = if self.eat_word("ASC") {
@@ -750,6 +938,29 @@ impl Parser {
             !self.eat_word("DESC")
         };
         Ok((name, asc))
+    }
+
+    /// Identifier that keeps any `table.` qualifier (for ORDER BY / references).
+    fn parse_column_name(&mut self) -> SqlResult<String> {
+        let mut name = match self.advance() {
+            Some(Tok::Word(w)) => w,
+            Some(Tok::QuotedIdent(q)) => q,
+            _ => return Err(self.syntax_near("a column name")),
+        };
+        while self.at_sym(".") {
+            if matches!(self.peek_at(1), Some(Tok::Sym(s)) if s == "*") {
+                break;
+            }
+            self.advance();
+            let part = match self.advance() {
+                Some(Tok::Word(x)) => x,
+                Some(Tok::QuotedIdent(q)) => q,
+                _ => return Err(self.syntax_near("a column name")),
+            };
+            name.push('.');
+            name.push_str(&part);
+        }
+        Ok(name)
     }
 
     fn parse_limit(&mut self) -> SqlResult<(Option<u64>, u64)> {
@@ -849,7 +1060,26 @@ impl Parser {
                 self.parse_u64()?;
             }
             Ok(Stmt::ShowWarnings)
-        } else if self.eat_word("VARIABLES") || self.eat_word("STATUS") {
+        } else if self.eat_word("STATUS") {
+            let like = if self.eat_word("LIKE") {
+                Some(self.parse_string_literal()?)
+            } else {
+                None
+            };
+            Ok(Stmt::ShowStatus { like })
+        } else if self.eat_word("INDEX") || self.eat_word("KEYS") {
+            if !self.eat_word("FROM") && !self.eat_word("IN") {
+                return Err(self.syntax_near("FROM"));
+            }
+            let name = self.ident()?;
+            if self.eat_word("FROM") || self.eat_word("IN") {
+                self.ident()?;
+            }
+            if self.eat_word("WHERE") {
+                self.parse_expr()?;
+            }
+            Ok(Stmt::ShowIndex { name })
+        } else if self.eat_word("VARIABLES") {
             let like = if self.eat_word("LIKE") {
                 Some(self.parse_string_literal()?)
             } else {
@@ -877,9 +1107,7 @@ impl Parser {
             })
         } else if self.eat_word("PROCESSLIST") {
             Ok(Stmt::ShowWarnings)
-        } else if self.eat_word("INDEX")
-            || self.eat_word("KEYS")
-            || self.eat_word("ENGINES")
+        } else if self.eat_word("ENGINES")
             || self.eat_word("CHARSET")
             || self.eat_word("COLLATION")
             || self.eat_word("GRANTS")
@@ -1011,6 +1239,15 @@ impl Parser {
 
     fn parse_in_tail(&mut self, left: Expr, negated: bool) -> SqlResult<Expr> {
         self.expect_sym("(")?;
+        if self.is_word("SELECT") {
+            let sub = self.parse_select()?;
+            self.expect_sym(")")?;
+            return Ok(Expr::InSubquery {
+                lhs: Box::new(left),
+                sub: Box::new(sub),
+                negated,
+            });
+        }
         let mut list = Vec::new();
         loop {
             if self.eat_sym(")") {
@@ -1091,13 +1328,66 @@ impl Parser {
             Some(Tok::Num(n)) => Ok(Expr::Lit(number_value(&n))),
             Some(Tok::Str(s)) => Ok(Expr::Lit(Value::Str(s))),
             Some(Tok::QuotedIdent(q)) => Ok(Expr::Col(q)),
-            Some(Tok::Placeholder) => Ok(Expr::Lit(Value::Null)),
+            Some(Tok::Placeholder) => {
+                let index = self.params;
+                self.params += 1;
+                Ok(Expr::Param(index))
+            }
             Some(Tok::Sym(s)) if s == "(" => {
+                if self.is_word("SELECT") {
+                    let sub = self.parse_select()?;
+                    self.expect_sym(")")?;
+                    return Ok(Expr::Subquery(Box::new(sub)));
+                }
                 let e = self.parse_expr()?;
                 self.expect_sym(")")?;
                 Ok(e)
             }
             Some(Tok::Word(w)) => {
+                if w.eq_ignore_ascii_case("CASE") {
+                    let operand = if self.is_word("WHEN") {
+                        None
+                    } else {
+                        Some(Box::new(self.parse_expr()?))
+                    };
+                    let mut whens = Vec::new();
+                    while self.eat_word("WHEN") {
+                        let cond = self.parse_expr()?;
+                        self.expect_word("THEN")?;
+                        let value = self.parse_expr()?;
+                        whens.push((cond, value));
+                    }
+                    let default = if self.eat_word("ELSE") {
+                        Some(Box::new(self.parse_expr()?))
+                    } else {
+                        None
+                    };
+                    self.expect_word("END")?;
+                    return Ok(Expr::Case {
+                        operand,
+                        whens,
+                        default,
+                    });
+                }
+                if w.eq_ignore_ascii_case("INTERVAL") {
+                    let amount = self.parse_add()?;
+                    let unit = match self.advance() {
+                        Some(Tok::Word(u)) => u.to_ascii_uppercase(),
+                        _ => return Err(self.syntax_near("an interval unit")),
+                    };
+                    return Ok(Expr::Func(
+                        "INTERVAL".to_string(),
+                        vec![amount, Expr::Lit(crate::types::Value::Str(unit))],
+                    ));
+                }
+                if w.eq_ignore_ascii_case("CAST") && self.at_sym("(") {
+                    self.advance();
+                    let inner = self.parse_expr()?;
+                    self.expect_word("AS")?;
+                    let ty = self.parse_cast_type()?;
+                    self.expect_sym(")")?;
+                    return Ok(Expr::Cast(Box::new(inner), ty));
+                }
                 if w.eq_ignore_ascii_case("NULL") {
                     return Ok(Expr::Lit(Value::Null));
                 }
@@ -1130,12 +1420,19 @@ impl Parser {
                     }
                     return Ok(Expr::Func(format!("@@{}", name), Vec::new()));
                 }
-                if is_reserved_word(&w) {
-                    return Err(MysqlError::syntax(format!(
-                        "You have an error in your SQL syntax near '{}'",
-                        w
-                    )));
+                // EXISTS (SELECT ...) is an operator, not a function call
+                if w.eq_ignore_ascii_case("EXISTS") && self.at_sym("(") {
+                    self.advance();
+                    let sub = self.parse_select()?;
+                    self.expect_sym(")")?;
+                    return Ok(Expr::Func(
+                        "EXISTS".to_string(),
+                        vec![Expr::Subquery(Box::new(sub))],
+                    ));
                 }
+
+                // function call first: some function names are also reserved
+                // words (LEFT, RIGHT, ...) but `<name>(` is unambiguous
                 if self.at_sym("(") {
                     self.advance();
                     let mut args = Vec::new();
@@ -1143,6 +1440,11 @@ impl Parser {
                         loop {
                             if self.eat_sym("*") {
                                 args.push(Expr::Star);
+                            } else if self.eat_word("DISTINCT") {
+                                // COUNT(DISTINCT x): keep the marker for the
+                                // aggregate evaluator
+                                let inner = self.parse_expr()?;
+                                args.push(Expr::Func("__DISTINCT".to_string(), vec![inner]));
                             } else {
                                 args.push(self.parse_expr()?);
                             }
@@ -1155,23 +1457,29 @@ impl Parser {
                     self.expect_sym(")")?;
                     return Ok(Expr::Func(w.to_ascii_uppercase(), args));
                 }
+                if is_reserved_word(&w) {
+                    return Err(MysqlError::syntax(format!(
+                        "You have an error in your SQL syntax near '{}'",
+                        w
+                    )));
+                }
                 if self.at_sym(".") {
-                    // qualified column reference: consume and use the last part
-                    let mut last = w;
+                    // qualified column reference: keep the qualifier
+                    let mut full = w;
                     while self.at_sym(".") {
-                        if let Some(Tok::Sym(s)) = self.peek_at(1) {
-                            if s == "*" {
-                                break;
-                            }
+                        if matches!(self.peek_at(1), Some(Tok::Sym(s)) if s == "*") {
+                            break;
                         }
                         self.advance();
-                        last = match self.advance() {
+                        let part = match self.advance() {
                             Some(Tok::Word(x)) => x,
                             Some(Tok::QuotedIdent(q)) => q,
                             _ => return Err(self.syntax_near("an identifier")),
                         };
+                        full.push('.');
+                        full.push_str(&part);
                     }
-                    return Ok(Expr::Col(last));
+                    return Ok(Expr::Col(full));
                 }
                 Ok(Expr::Col(w))
             }
@@ -1238,7 +1546,7 @@ mod tests {
     #[test]
     fn create_table() {
         match p("CREATE TABLE IF NOT EXISTS t (id INT NOT NULL AUTO_INCREMENT PRIMARY KEY, name VARCHAR(32) DEFAULT 'x', note TEXT) ENGINE=InnoDB") {
-            Stmt::CreateTable { name, if_not_exists, columns } => {
+            Stmt::CreateTable { name, if_not_exists, columns, .. } => {
                 assert_eq!(name, "t");
                 assert!(if_not_exists);
                 assert_eq!(columns.len(), 3);
@@ -1258,7 +1566,10 @@ mod tests {
     #[test]
     fn create_with_table_constraints() {
         match p("CREATE TABLE t (a INT, b INT, PRIMARY KEY (a), UNIQUE KEY uk_b (b))") {
-            Stmt::CreateTable { columns, .. } => assert_eq!(columns.len(), 2),
+            Stmt::CreateTable { columns, uniques, .. } => {
+                assert_eq!(columns.len(), 2);
+                assert_eq!(uniques.len(), 1);
+            }
             other => panic!("wrong stmt {:?}", other),
         }
     }
@@ -1332,9 +1643,20 @@ mod tests {
             other => panic!("wrong stmt {:?}", other),
         }
 
-        assert!(parse("SELECT * FROM a JOIN b ON a.id = b.id").is_err());
+        match parse("SELECT * FROM a JOIN b ON a.id = b.id") {
+            Ok(Stmt::Select(sel)) => {
+                assert_eq!(sel.joins.len(), 1);
+                assert!(sel.joins[0].on.is_some());
+            }
+            other => panic!("JOIN must parse, got {:?}", other),
+        }
         assert!(parse("SELECT * FROM a, b").is_err());
-        assert!(parse("SELECT a, COUNT(*) FROM t GROUP BY a").is_err());
+        // GROUP BY now parses; UNION is still rejected
+        match parse("SELECT a, COUNT(*) FROM t GROUP BY a") {
+            Ok(Stmt::Select(sel)) => assert_eq!(sel.group_by.len(), 1),
+            other => panic!("GROUP BY must parse, got {:?}", other),
+        }
+        assert!(parse("SELECT * FROM a UNION SELECT * FROM b").is_err());
     }
 
     #[test]
@@ -1419,7 +1741,10 @@ mod tests {
         assert!(matches!(p("DESCRIBE t"), Stmt::Describe { .. }));
         assert!(matches!(p("USE mydb"), Stmt::Use { .. }));
         assert!(matches!(p("SET NAMES utf8mb4"), Stmt::Noop { .. }));
-        assert!(matches!(p("BEGIN"), Stmt::Noop { .. }));
+        assert!(matches!(p("BEGIN"), Stmt::Begin));
+        assert!(matches!(p("COMMIT"), Stmt::Commit));
+        assert!(matches!(p("ROLLBACK"), Stmt::Rollback));
+        assert!(matches!(p("START TRANSACTION"), Stmt::Begin));
     }
 
     #[test]

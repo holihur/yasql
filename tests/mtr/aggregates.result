@@ -1,0 +1,4 @@
+COUNT(*)	COUNT(v)	SUM(v)	AVG(v)	MIN(v)	MAX(v)
+4	3	6	2	1	3
+COUNT(__DISTINCT(v))
+3

@@ -1,0 +1,3 @@
+Table	Non_unique	Key_name	Seq_in_index	Column_name	Collation	Cardinality	Index_type
+c21	0	PRIMARY	1	id	A	NULL	HASH
+c21	0	code	1	code	A	NULL	HASH

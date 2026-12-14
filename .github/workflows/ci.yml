@@ -1,0 +1,88 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
+
+      - name: Install real clients
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mariadb-client python3-pip
+          python3 -m pip install --break-system-packages mysql-connector-python || true
+
+      - name: Build
+        run: cargo build --release
+
+      - name: Unit + integration tests
+        run: cargo test
+
+      - name: Clippy (informational)
+        run: cargo clippy --all-targets || true
+
+      - name: Crash recovery drill (WAL)
+        run: tests/recovery_drill.sh 3307
+
+      - name: mysql/mariadb client interop
+        run: tests/interop.sh 3306
+
+      - name: mysql-test format subset
+        run: tests/mtr_subset.sh 3340
+
+      - name: Graceful shutdown
+        run: tests/shutdown_test.sh 3331
+
+      - name: mysqldump round-trip
+        run: tests/dump_roundtrip.sh 3350 3351
+
+      - name: Load gate (8 writers x 16 readers x 1000)
+        run: tests/load.sh 3360
+
+      - name: Real driver (mysql-connector-python)
+        run: |
+          ./target/release/yasql --port 3360 --storage wal --data-dir /tmp/ci-data &
+          for i in $(seq 1 100); do
+            mysql -h 127.0.0.1 -P 3360 -u root -e "SELECT 1" >/dev/null 2>&1 && break
+            sleep 0.1
+          done
+          python3 tests/driver_interop.py 3360
+          mysql -h 127.0.0.1 -P 3360 -u root -e "SHUTDOWN" >/dev/null || true
+
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image
+        run: docker build -t yasql:ci .
+      - name: Run + persist via volume
+        run: |
+          docker run -d --name yasql-ci -p 3306:3306 -v yasql-ci-data:/data yasql:ci
+          for i in $(seq 1 60); do
+            docker exec yasql-ci sh -c 'echo > /dev/tcp/127.0.0.1/3306' 2>/dev/null && break
+            sleep 1
+          done
+          docker kill yasql-ci
+          docker rm yasql-ci
+          docker run --rm -v yasql-ci-data:/data yasql:ci --help >/dev/null

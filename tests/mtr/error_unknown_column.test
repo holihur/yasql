@@ -1,0 +1,2 @@
+CREATE TABLE c16 (a INT);
+SELECT nope FROM c16;

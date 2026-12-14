@@ -1,0 +1,10 @@
+--------------
+INSERT INTO c09 (id, v) SET id = 11, v = 'y'
+--------------
+
+ERROR 1064 (42000) at line N: You have an error in your SQL syntax; expected VALUES near 'SET id = 11 , v = 'y''
+id	v
+1	a
+2	b
+3	c
+10	x

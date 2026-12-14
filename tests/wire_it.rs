@@ -474,6 +474,55 @@ fn parse_binary_row(p: &[u8], cols: &[(String, u8)]) -> Vec<Option<String>> {
                     format!("{}", f)
                 }));
             }
+            MYSQL_TYPE_DATE => {
+                let len = p[pos] as usize;
+                pos += 1;
+                if len == 0 {
+                    out.push(Some("0000-00-00".to_string()));
+                } else {
+                    let year = u16::from_le_bytes([p[pos], p[pos + 1]]);
+                    out.push(Some(format!("{:04}-{:02}-{:02}", year, p[pos + 2], p[pos + 3])));
+                    pos += len;
+                }
+            }
+            MYSQL_TYPE_DATETIME | MYSQL_TYPE_TIMESTAMP => {
+                let len = p[pos] as usize;
+                pos += 1;
+                if len == 0 {
+                    out.push(Some("0000-00-00 00:00:00".to_string()));
+                } else {
+                    let year = u16::from_le_bytes([p[pos], p[pos + 1]]);
+                    out.push(Some(format!(
+                        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+                        year,
+                        p[pos + 2],
+                        p[pos + 3],
+                        p[pos + 4],
+                        p[pos + 5],
+                        p[pos + 6]
+                    )));
+                    pos += len;
+                }
+            }
+            MYSQL_TYPE_TIME => {
+                let len = p[pos] as usize;
+                pos += 1;
+                if len == 0 {
+                    out.push(Some("00:00:00".to_string()));
+                } else {
+                    let neg = p[pos];
+                    let days = u32::from_le_bytes([p[pos + 1], p[pos + 2], p[pos + 3], p[pos + 4]]);
+                    let hours = days * 24 + p[pos + 5] as u32;
+                    out.push(Some(format!(
+                        "{}{:02}:{:02}:{:02}",
+                        if neg == 1 { "-" } else { "" },
+                        hours,
+                        p[pos + 6],
+                        p[pos + 7]
+                    )));
+                    pos += len;
+                }
+            }
             _ => {
                 let bytes = read_lenenc_bytes(p, &mut pos).expect("binary string value");
                 out.push(Some(String::from_utf8_lossy(&bytes).into_owned()));
@@ -489,6 +538,7 @@ fn cfg_with_password(pw: &str) -> Config {
         port: 0,
         user: "root".to_string(),
         password: pw.to_string(),
+        ..Config::default()
     }
 }
 
@@ -696,6 +746,128 @@ fn prepared_statements_binary_roundtrip() {
 }
 
 #[test]
+fn aggregates_joins_and_subqueries_over_the_wire() {
+    let addr = boot();
+    let mut c = Client::connect(addr, "root", "");
+    c.query("CREATE TABLE u (id INT PRIMARY KEY, name VARCHAR(16))");
+    c.query("CREATE TABLE o (id INT PRIMARY KEY, uid INT, amount INT)");
+    c.query("INSERT INTO u VALUES (1,'a'),(2,'b'),(3,'c')");
+    c.query("INSERT INTO o VALUES (10,1,5),(11,1,7),(12,2,3)");
+
+    let r = c.query("SELECT COUNT(*), SUM(amount) FROM o");
+    assert_eq!(
+        r.rows(),
+        &vec![vec![Some("3".to_string()), Some("15".to_string())]]
+    );
+
+    let r = c.query("SELECT u.name, COUNT(*) FROM u JOIN o ON u.id = o.uid GROUP BY u.name ORDER BY u.name");
+    assert_eq!(
+        r.rows(),
+        &vec![
+            vec![Some("a".to_string()), Some("2".to_string())],
+            vec![Some("b".to_string()), Some("1".to_string())],
+        ]
+    );
+
+    let r = c.query("SELECT u.name, o.amount FROM u LEFT JOIN o ON u.id = o.uid ORDER BY u.id, o.id");
+    assert_eq!(r.rows().len(), 4);
+    assert_eq!(r.rows()[3], vec![Some("c".to_string()), None]);
+
+    let r = c.query("SELECT name FROM u WHERE id IN (SELECT uid FROM o) ORDER BY id");
+    assert_eq!(
+        r.rows(),
+        &vec![
+            vec![Some("a".to_string())],
+            vec![Some("b".to_string())],
+        ]
+    );
+
+    let r = c.query("SELECT (SELECT MAX(amount) FROM o) AS m");
+    assert_eq!(r.rows(), &vec![vec![Some("7".to_string())]]);
+
+    // dialect errors stay explicit
+    let (code, _) = c.query("SELECT name FROM u WHERE EXISTS (SELECT 1 FROM o WHERE o.uid = u.id)").err();
+    assert_eq!(code, 1235);
+    let (code, _) = c.query("SELECT * FROM u UNION SELECT * FROM o").err();
+    assert_eq!(code, 1235);
+}
+
+#[test]
+fn real_types_roundtrip_over_the_wire() {
+    let addr = boot();
+    let mut c = Client::connect(addr, "root", "");
+    c.query("CREATE TABLE ty (id INT PRIMARY KEY, price DECIMAL(10,2), d DATE, ts DATETIME, t TIME)");
+    let (affected, _) = c
+        .query("INSERT INTO ty VALUES (1, 12.35, '2024-02-29', '2024-02-29 10:11:12', '10:11:12')")
+        .ok();
+    assert_eq!(affected, 1);
+
+    // text protocol keeps the declared scale and formats
+    let r = c.query("SELECT id, price, d, ts, t FROM ty");
+    assert_eq!(
+        r.cols(),
+        &vec![
+            ("id".to_string(), MYSQL_TYPE_LONG),
+            ("price".to_string(), MYSQL_TYPE_NEWDECIMAL),
+            ("d".to_string(), MYSQL_TYPE_DATE),
+            ("ts".to_string(), MYSQL_TYPE_DATETIME),
+            ("t".to_string(), MYSQL_TYPE_TIME),
+        ]
+    );
+    assert_eq!(
+        r.rows(),
+        &vec![vec![
+            Some("1".to_string()),
+            Some("12.35".to_string()),
+            Some("2024-02-29".to_string()),
+            Some("2024-02-29 10:11:12".to_string()),
+            Some("10:11:12".to_string()),
+        ]]
+    );
+
+    // binary protocol: packed DATE/DATETIME/TIME and NEWDECIMAL as text
+    let (id, params, _) = c.prepare("SELECT id, price, d, ts, t FROM ty WHERE id = ?");
+    assert_eq!(params, 1);
+    let r = c.execute(id, &[Param::Int(1)]);
+    assert_eq!(
+        r.rows(),
+        &vec![vec![
+            Some("1".to_string()),
+            Some("12.35".to_string()),
+            Some("2024-02-29".to_string()),
+            Some("2024-02-29 10:11:12".to_string()),
+            Some("10:11:12".to_string()),
+        ]]
+    );
+
+    // a parameter bound to a DATE column arrives intact
+    let (id2, params2, _) = c.prepare("INSERT INTO ty (id, price, d, ts, t) VALUES (?, ?, ?, ?, ?)");
+    assert_eq!(params2, 5);
+    let (affected, _) = c
+        .execute(
+            id2,
+            &[
+                Param::Int(2),
+                Param::Str("7.05".into()),
+                Param::Str("2024-03-01".into()),
+                Param::Str("2024-03-01 10:11:12".into()),
+                Param::Str("10:11:12".into()),
+            ],
+        )
+        .ok();
+    assert_eq!(affected, 1);
+
+    let r = c.query("SELECT price, d FROM ty WHERE id = 2");
+    assert_eq!(
+        r.rows(),
+        &vec![vec![
+            Some("7.05".to_string()),
+            Some("2024-03-01".to_string()),
+        ]]
+    );
+}
+
+#[test]
 fn password_auth() {
     let server = start(&cfg_with_password("s3cret")).expect("start");
     let addr = server.addr;
@@ -769,7 +941,12 @@ fn ssl_request_is_rejected_cleanly() {
     let err = raw.read_packet();
     assert_eq!(err[0], 0xff);
     assert_eq!(u16::from_le_bytes([err[1], err[2]]), 1043);
-    assert!(String::from_utf8_lossy(&err[9..]).contains("SSL"));
+    let msg = String::from_utf8_lossy(&err[9..]).to_lowercase();
+    assert!(
+        msg.contains("tls") || msg.contains("ssl"),
+        "error must explain the missing TLS support: {}",
+        msg
+    );
 }
 
 #[test]
@@ -853,7 +1030,7 @@ fn large_result_set_is_split_into_valid_packets() {
     let mut c = Client::connect(addr, "root", "");
     c.query("CREATE TABLE big (id INT PRIMARY KEY AUTO_INCREMENT, v VARCHAR(64))");
     let mut values = Vec::new();
-    for i in 0..500 {
+    for i in 1..=500 {
         values.push(format!("({}, 'value-{}')", i, i));
     }
     c.query(&format!(
@@ -862,6 +1039,6 @@ fn large_result_set_is_split_into_valid_packets() {
     ));
     let r = c.query("SELECT id, v FROM big ORDER BY id");
     assert_eq!(r.rows().len(), 500);
-    assert_eq!(r.rows()[499][0].as_deref(), Some("499"));
-    assert_eq!(r.rows()[499][1].as_deref(), Some("value-499"));
+    assert_eq!(r.rows()[499][0].as_deref(), Some("500"));
+    assert_eq!(r.rows()[499][1].as_deref(), Some("value-500"));
 }

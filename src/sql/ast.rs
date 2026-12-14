@@ -32,6 +32,24 @@ pub enum Expr {
     Between(Box<Expr>, Box<Expr>, Box<Expr>, bool),
     /// Built-in function or `@@variable`.
     Func(String, Vec<Expr>),
+    /// `CASE [operand] WHEN ... THEN ... [ELSE ...] END`
+    Case {
+        operand: Option<Box<Expr>>,
+        whens: Vec<(Expr, Expr)>,
+        default: Option<Box<Expr>>,
+    },
+    /// `CAST(expr AS type)` / `CONVERT(expr, type)`
+    Cast(Box<Expr>, crate::types::DataType),
+    /// Scalar subquery: `(SELECT ...)`
+    Subquery(Box<SelectStmt>),
+    /// `?` placeholder in a prepared statement.
+    Param(u32),
+    /// `expr [NOT] IN (SELECT ...)`
+    InSubquery {
+        lhs: Box<Expr>,
+        sub: Box<SelectStmt>,
+        negated: bool,
+    },
     /// `*` inside COUNT(*) or similar (unsupported elsewhere).
     Star,
 }
@@ -43,15 +61,37 @@ pub enum SelectItem {
     Expr(Expr, Option<String>),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinKind {
+    Inner,
+    Left,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct JoinClause {
+    pub kind: JoinKind,
+    pub table: String,
+    pub alias: Option<String>,
+    pub on: Option<Expr>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct SelectStmt {
     pub items: Vec<SelectItem>,
+    pub distinct: bool,
     pub table: Option<String>,
+    /// Alias for the base table (`FROM t AS x`).
+    pub table_alias: Option<String>,
+    /// INNER / LEFT JOIN clauses, in order.
+    pub joins: Vec<JoinClause>,
     pub filter: Option<Expr>,
     /// (column name or 1-based ordinal, ascending?)
     pub order: Vec<(String, bool)>,
     pub limit: Option<u64>,
     pub offset: u64,
+    /// `GROUP BY` expressions (empty when absent).
+    pub group_by: Vec<Expr>,
+    pub having: Option<Expr>,
 }
 
 #[derive(Debug, Clone)]
@@ -60,6 +100,8 @@ pub enum Stmt {
         name: String,
         if_not_exists: bool,
         columns: Vec<Column>,
+        /// Table-level unique constraints, by column name.
+        uniques: Vec<Vec<String>>,
     },
     DropTable {
         name: String,
@@ -94,13 +136,23 @@ pub enum Stmt {
     ShowCreateTable {
         name: String,
     },
+    ShowIndex {
+        name: String,
+    },
+    ShowStatus {
+        like: Option<String>,
+    },
     Describe {
         name: String,
     },
     Use {
         db: String,
     },
-    /// Accepted and ignored: SET / BEGIN / COMMIT / ROLLBACK / FLUSH / ...
+    /// `BEGIN` / `START TRANSACTION` (implicitly commits an open txn).
+    Begin,
+    Commit,
+    Rollback,
+    /// Accepted and ignored: SET / FLUSH / LOCK / ...
     Noop {
         kind: String,
     },

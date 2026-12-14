@@ -1,0 +1,5 @@
+CREATE TABLE c05a (id INT PRIMARY KEY, name VARCHAR(8));
+CREATE TABLE c05b (id INT PRIMARY KEY, a_id INT, tag VARCHAR(8));
+INSERT INTO c05a VALUES (1,'one'),(2,'two'),(3,'three');
+INSERT INTO c05b VALUES (10,1,'x'),(11,1,'y'),(12,2,'z');
+SELECT c05a.name, c05b.tag FROM c05a JOIN c05b ON c05a.id = c05b.a_id ORDER BY c05b.id;

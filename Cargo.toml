@@ -1,10 +1,12 @@
 [package]
 name = "yasql"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
 description = "A zero-dependency MySQL protocol compatible server written in pure Rust std"
 
 [dependencies]
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-pemfile = "2.2.0"
 
 [lib]
 name = "yasql"
@@ -16,3 +18,8 @@ path = "src/main.rs"
 
 [profile.release]
 opt-level = 2
+
+[[bench]]
+name = "yasql_bench"
+path = "benches/yasql_bench.rs"
+harness = false

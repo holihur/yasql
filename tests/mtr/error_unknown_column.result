@@ -1,0 +1,5 @@
+--------------
+SELECT nope FROM c16
+--------------
+
+ERROR 1054 (42S22) at line N: Unknown column 'nope' in 'field list'

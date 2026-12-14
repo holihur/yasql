@@ -1,0 +1,5 @@
+--------------
+INSERT INTO c15 VALUES (2,'a')
+--------------
+
+ERROR 1062 (23000) at line N: Duplicate entry 'a' for key 'yasql.c15.code'

@@ -1,0 +1,505 @@
+//! Pluggable storage layer.
+//!
+//! The SQL executor in [`crate::sql::engine`] only ever talks to the
+//! [`Storage`] trait: it resolves schemas, scans rows, and submits explicit
+//! row-level mutations. Storage implementations own every detail of how those
+//! rows are kept, indexed, locked and made durable.
+//!
+//! Two implementations are planned:
+//!
+//! * [`memory::MemoryStorage`] — volatile, used for tests and `--storage memory`.
+//! * `wal::WalStorage` (t1 of the v1.0 milestone) — crash-safe WAL + snapshot.
+//!
+//! Because the trait is row/`RowId`-oriented and mutations are expressed as
+//! concrete `(row id, column index, value)` changes, a WAL engine can log and
+//! replay exactly the operations the executor requested without re-parsing SQL.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
+use std::sync::Arc;
+
+use crate::types::{parse_i64, Column, MysqlError, SqlResult, Value};
+
+pub mod memory;
+pub(crate) mod state;
+pub mod wal;
+
+#[cfg(test)]
+pub mod conformance;
+
+pub use memory::MemoryStorage;
+
+/// Stable row identity within a table. Never reused after a delete.
+pub type RowId = u64;
+
+/// Table definition as known to the storage layer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TableSchema {
+    pub name: String,
+    pub columns: Vec<Column>,
+    /// Unique constraint groups as column indices (single-column constraints
+    /// are groups of length one). The primary key is derived from the column
+    /// flags instead of being duplicated here.
+    pub uniques: Vec<Vec<usize>>,
+}
+
+impl TableSchema {
+    pub fn new(name: &str, columns: Vec<Column>) -> TableSchema {
+        TableSchema {
+            name: name.to_string(),
+            columns,
+            uniques: Vec::new(),
+        }
+    }
+
+    pub fn with_uniques(mut self, uniques: Vec<Vec<usize>>) -> TableSchema {
+        self.uniques = uniques;
+        self
+    }
+
+    /// Every enforced key, primary key first: `(label, column indices)`.
+    pub fn unique_groups(&self) -> Vec<(String, Vec<usize>)> {
+        let mut out = Vec::new();
+        let pk: Vec<usize> = self
+            .columns
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.primary_key)
+            .map(|(i, _)| i)
+            .collect();
+        if !pk.is_empty() {
+            out.push(("PRIMARY".to_string(), pk));
+        }
+        for (i, group) in self.uniques.iter().enumerate() {
+            if group.is_empty() {
+                continue;
+            }
+            let _ = i;
+            let label = group
+                .first()
+                .and_then(|c| self.columns.get(*c))
+                .map(|c| c.name.clone())
+                .unwrap_or_else(|| format!("uk_{}", i + 1));
+            out.push((label, group.clone()));
+        }
+        out
+    }
+
+    /// True when `idx` participates in a single-column unique constraint.
+    pub fn column_is_unique(&self, idx: usize) -> bool {
+        self.uniques.iter().any(|g| g.len() == 1 && g[0] == idx)
+    }
+
+    /// True when `idx` participates in a multi-column unique constraint.
+    pub fn column_is_part_of_multi_unique(&self, idx: usize) -> bool {
+        self.uniques.iter().any(|g| g.len() > 1 && g.contains(&idx))
+    }
+
+    pub fn find_column(&self, name: &str) -> Option<usize> {
+        self.columns
+            .iter()
+            .position(|c| c.name.eq_ignore_ascii_case(name))
+    }
+
+    pub fn auto_increment_column(&self) -> Option<usize> {
+        self.columns.iter().position(|c| c.auto_increment)
+    }
+
+    /// Number of bytes a row of this table roughly costs, for statistics.
+    pub fn row_width(&self) -> usize {
+        self.columns.len() * 8
+    }
+}
+
+/// A row as returned by a scan, together with its identity.
+#[derive(Debug, Clone)]
+pub struct StoredRow {
+    pub id: RowId,
+    pub values: Vec<Value>,
+}
+
+impl StoredRow {
+    pub fn new(id: RowId, values: Vec<Value>) -> StoredRow {
+        StoredRow { id, values }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct InsertOutcome {
+    pub row_ids: Vec<RowId>,
+}
+
+impl InsertOutcome {
+    pub fn affected(&self) -> u64 {
+        self.row_ids.len() as u64
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StorageKind {
+    Memory,
+    Wal,
+}
+
+impl StorageKind {
+    pub fn parse(s: &str) -> Option<StorageKind> {
+        match s.to_ascii_lowercase().as_str() {
+            "memory" | "mem" | "volatile" => Some(StorageKind::Memory),
+            "wal" | "disk" | "persistent" => Some(StorageKind::Wal),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            StorageKind::Memory => "memory",
+            StorageKind::Wal => "wal",
+        }
+    }
+}
+
+/// One table's contribution to a transaction commit.
+#[derive(Debug, Clone)]
+pub struct TableCommit {
+    pub schema: TableSchema,
+    /// The table is created by this transaction.
+    pub create: bool,
+    /// The table is dropped by this transaction.
+    pub drop: bool,
+    pub insert: Vec<(RowId, Vec<Value>)>,
+    pub update: Vec<(RowId, Vec<(usize, Value)>)>,
+    pub delete: Vec<RowId>,
+}
+
+impl TableCommit {
+    pub fn is_empty(&self) -> bool {
+        !self.create && !self.drop && self.insert.is_empty() && self.update.is_empty() && self.delete.is_empty()
+    }
+}
+
+/// Hashable projection of a value, used for unique-key comparisons.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum KeyPart {
+    Int(i64),
+    Double(u64),
+    Str(String),
+    Null,
+}
+
+impl PartialOrd for KeyPart {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for KeyPart {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        use KeyPart::*;
+        match (self, other) {
+            (Null, Null) => Ordering::Equal,
+            (Null, _) => Ordering::Less,
+            (_, Null) => Ordering::Greater,
+            (Int(a), Int(b)) => a.cmp(b),
+            (Double(a), Double(b)) => f64::from_bits(*a).total_cmp(&f64::from_bits(*b)),
+            (Str(a), Str(b)) => a.cmp(b),
+            (Int(a), Double(b)) => (*a as f64).total_cmp(&f64::from_bits(*b)),
+            (Double(a), Int(b)) => f64::from_bits(*a).total_cmp(&(*b as f64)),
+            (Int(_), Str(_)) | (Double(_), Str(_)) => Ordering::Less,
+            (Str(_), Int(_)) | (Str(_), Double(_)) => Ordering::Greater,
+        }
+    }
+}
+
+pub fn key_part(v: &Value) -> KeyPart {
+    match v {
+        Value::Null => KeyPart::Null,
+        Value::Int(i) => KeyPart::Int(*i),
+        Value::Double(d) => KeyPart::Double(d.to_bits()),
+        Value::Decimal(digits, scale) => KeyPart::Str(crate::types::format_decimal(*digits, *scale)),
+        Value::Str(s) => KeyPart::Str(s.clone()),
+    }
+}
+
+/// NULL key parts never conflict in a unique index (MySQL semantics).
+pub fn unique_key(row: &[Value], cols: &[usize]) -> Option<Vec<KeyPart>> {
+    let mut key = Vec::with_capacity(cols.len());
+    for c in cols {
+        let part = key_part(row.get(*c).unwrap_or(&Value::Null));
+        if part == KeyPart::Null {
+            return None;
+        }
+        key.push(part);
+    }
+    Some(key)
+}
+
+pub fn duplicate_error(table: &str, label: &str, row: &[Value], cols: &[usize]) -> MysqlError {
+    let shown: Vec<String> = cols
+        .iter()
+        .map(|c| row.get(*c).and_then(|v| v.to_text()).unwrap_or_default())
+        .collect();
+    MysqlError::new(
+        1062,
+        "23000",
+        format!(
+            "Duplicate entry '{}' for key '{}.{}'",
+            shown.join("-"),
+            table,
+            label
+        ),
+    )
+}
+
+/// Check every unique/primary key of `rows` (already the final state).
+pub fn validate_unique_state(
+    schema: &TableSchema,
+    rows: &BTreeMap<RowId, Vec<Value>>,
+) -> SqlResult<()> {
+    for (label, cols) in schema.unique_groups() {
+        let mut seen: HashMap<Vec<KeyPart>, RowId> = HashMap::new();
+        for (id, row) in rows {
+            if let Some(k) = unique_key(row, &cols) {
+                if seen.insert(k, *id).is_some() {
+                    return Err(duplicate_error(&schema.name, &label, row, &cols));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The contract every storage engine must satisfy.
+///
+/// All methods take `&self`: implementations are responsible for their own
+/// internal synchronisation (`RwLock`, `Mutex`, lock-free structures, ...).
+/// Consequences the executor relies on:
+///
+/// * `scan` returns rows ordered by ascending [`RowId`].
+/// * `update`/`delete` silently skip ids that no longer exist (a concurrent
+///   delete may have won the race); the returned count is the number of rows
+///   actually changed.
+/// * `allocate_auto_ids` reserves a contiguous block of auto-increment values;
+///   the counter is durable in the same way as the rows.
+pub trait Storage: Send + Sync {
+    fn kind(&self) -> StorageKind;
+
+    /// All tables, ordered by name (case-insensitive).
+    fn list_tables(&self) -> Vec<TableSchema>;
+
+    fn schema(&self, table: &str) -> Option<TableSchema>;
+
+    /// Create an empty table. Returns `ERROR 1050` when it already exists.
+    fn create_table(&self, schema: TableSchema) -> SqlResult<()>;
+
+    /// Drop a table. Returns `ERROR 1051` when it does not exist.
+    fn drop_table(&self, table: &str) -> SqlResult<()>;
+
+    /// Remove all rows and reset the auto-increment counter.
+    fn truncate(&self, table: &str) -> SqlResult<()>;
+
+    /// Full scan, ordered by row id.
+    fn scan(&self, table: &str) -> SqlResult<Vec<StoredRow>>;
+
+    fn insert(&self, table: &str, rows: Vec<Vec<Value>>) -> SqlResult<InsertOutcome>;
+
+    /// Apply partial column updates: `(row id, [(column index, value)])`.
+    fn update(&self, table: &str, changes: &[(RowId, Vec<(usize, Value)>)]) -> SqlResult<u64>;
+
+    fn delete(&self, table: &str, ids: &[RowId]) -> SqlResult<u64>;
+
+    /// Reserve `count` consecutive auto-increment values for `table`.
+    fn allocate_auto_ids(&self, table: &str, count: usize) -> SqlResult<Vec<i64>>;
+
+    /// Insert rows under explicit row ids (used by transaction commit so that
+    /// the engine and the log agree on identity).
+    fn insert_with_ids(&self, table: &str, rows: Vec<(RowId, Vec<Value>)>) -> SqlResult<u64>;
+
+    /// Apply a whole transaction. The default implementation validates every
+    /// table's final state first (so constraint violations abort before
+    /// anything is written) and then applies the operations. Durable engines
+    /// override this to log the batch atomically.
+    fn apply_txn(&self, commits: &[TableCommit]) -> SqlResult<()> {
+        // 1. validate
+        for commit in commits {
+            if commit.drop {
+                continue;
+            }
+            let mut after: BTreeMap<RowId, Vec<Value>> = if commit.create {
+                BTreeMap::new()
+            } else {
+                self.scan(&commit.schema.name)?
+                    .into_iter()
+                    .map(|r| (r.id, r.values))
+                    .collect()
+            };
+            for (id, row) in &commit.insert {
+                after.insert(*id, row.clone());
+            }
+            for (id, patch) in &commit.update {
+                if let Some(row) = after.get_mut(id) {
+                    for (idx, value) in patch {
+                        if *idx < row.len() {
+                            row[*idx] = value.clone();
+                        }
+                    }
+                }
+            }
+            for id in &commit.delete {
+                after.remove(id);
+            }
+            validate_unique_state(&commit.schema, &after)?;
+        }
+        // 2. apply
+        for commit in commits {
+            if commit.drop {
+                self.drop_table(&commit.schema.name)?;
+                continue;
+            }
+            if commit.create {
+                self.create_table(commit.schema.clone())?;
+            }
+            if !commit.insert.is_empty() {
+                self.insert_with_ids(&commit.schema.name, commit.insert.clone())?;
+            }
+            if !commit.update.is_empty() {
+                self.update(&commit.schema.name, &commit.update)?;
+            }
+            if !commit.delete.is_empty() {
+                self.delete(&commit.schema.name, &commit.delete)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Point lookup on a unique/primary key. Implementations with an index
+    /// override this; the default is a full scan (always correct).
+    fn lookup_unique(&self, table: &str, cols: &[usize], key: &[Value]) -> SqlResult<Option<RowId>> {
+        for row in self.scan(table)? {
+            let hit = cols.iter().zip(key.iter()).all(|(c, k)| {
+                row.values
+                    .get(*c)
+                    .map(|v| crate::types::cmp_values(v, k) == Some(std::cmp::Ordering::Equal))
+                    .unwrap_or(false)
+            });
+            if hit {
+                return Ok(Some(row.id));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Range scan on a single-column unique/primary key. `None` means "not
+    /// indexed": the caller falls back to a scan.
+    fn lookup_range(
+        &self,
+        _table: &str,
+        _col: usize,
+        _lo: Option<(&Value, bool)>,
+        _hi: Option<(&Value, bool)>,
+    ) -> SqlResult<Option<Vec<RowId>>> {
+        Ok(None)
+    }
+
+    /// Fetch one row by id. Overridden by engines that can do it directly.
+    fn get_row(&self, table: &str, id: RowId) -> SqlResult<Option<StoredRow>> {
+        Ok(self.scan(table)?.into_iter().find(|r| r.id == id))
+    }
+
+    /// Rows examined since start-up, for `SHOW STATUS` / EXPLAIN evidence.
+    fn rows_scanned(&self) -> u64 {
+        0
+    }
+
+    /// Persist any pending state. A no-op for volatile engines.
+    fn flush(&self) -> SqlResult<()> {
+        Ok(())
+    }
+
+    /// Fold the log into a snapshot (graceful shutdown). Volatile engines are
+    /// already in memory, so flushing is enough.
+    fn checkpoint(&self) -> SqlResult<()> {
+        self.flush()
+    }
+
+    /// Cheap operational counters for `SHOW STATUS` / metrics.
+    fn stats(&self) -> Vec<(String, u64)> {
+        Vec::new()
+    }
+
+    fn row_count(&self, table: &str) -> u64 {
+        self.scan(table).map(|r| r.len() as u64).unwrap_or(0)
+    }
+}
+
+pub fn open(kind: StorageKind, data_dir: Option<&str>) -> SqlResult<Arc<dyn Storage>> {
+    match kind {
+        StorageKind::Memory => Ok(Arc::new(MemoryStorage::new())),
+        StorageKind::Wal => {
+            let dir = data_dir.unwrap_or("./data");
+            let engine = wal::WalStorage::open(Path::new(dir)).map_err(|e| {
+                MysqlError::new(1105, "HY000", format!("cannot open wal storage at '{}': {}", dir, e))
+            })?;
+            Ok(Arc::new(engine))
+        }
+    }
+}
+
+/// `ERROR 1146` with the session's database name in the message.
+pub fn table_not_found(db: &str, table: &str) -> MysqlError {
+    MysqlError::new(
+        1146,
+        "42S02",
+        format!("Table '{}.{}' doesn't exist", db, table),
+    )
+}
+
+/// Coerce a text value coming from the WAL / a storage backend into an integer.
+pub fn value_i64(v: &Value) -> Option<i64> {
+    match v {
+        Value::Int(i) => Some(*i),
+        Value::Double(d) => Some(*d as i64),
+        Value::Decimal(digits, scale) => Some(crate::types::decimal_f64(*digits, *scale) as i64),
+        Value::Str(s) => parse_i64(s),
+        Value::Null => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::DataType;
+
+    #[test]
+    fn storage_kind_parsing() {
+        assert_eq!(StorageKind::parse("memory"), Some(StorageKind::Memory));
+        assert_eq!(StorageKind::parse("MEM"), Some(StorageKind::Memory));
+        assert_eq!(StorageKind::parse("wal"), Some(StorageKind::Wal));
+        assert_eq!(StorageKind::parse("disk"), Some(StorageKind::Wal));
+        assert_eq!(StorageKind::parse("bogus"), None);
+        assert_eq!(StorageKind::Memory.as_str(), "memory");
+        assert_eq!(StorageKind::Wal.as_str(), "wal");
+    }
+
+    #[test]
+    fn open_wal_engine_in_a_data_dir() {
+        let dir = std::env::temp_dir().join(format!("yasql-open-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let storage = open(StorageKind::Wal, Some(dir.to_str().unwrap())).expect("open wal");
+        assert_eq!(storage.kind(), StorageKind::Wal);
+        assert!(storage.list_tables().is_empty());
+        drop(storage);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn schema_helpers() {
+        let mut id = Column::new("id", DataType::Int);
+        id.auto_increment = true;
+        let schema = TableSchema::new("t", vec![id, Column::new("Name", DataType::VarChar(8))]);
+        assert_eq!(schema.find_column("name"), Some(1));
+        assert_eq!(schema.find_column("missing"), None);
+        assert_eq!(schema.auto_increment_column(), Some(0));
+        assert!(schema.row_width() > 0);
+    }
+}

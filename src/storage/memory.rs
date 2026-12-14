@@ -1,0 +1,180 @@
+//! Volatile storage engine: the shared in-memory state behind an `RwLock`.
+//!
+//! Used by `--storage memory`, by unit tests, and as the reference
+//! implementation of the [`Storage`] contract.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+use super::state::State;
+use super::{InsertOutcome, RowId, Storage, StorageKind, StoredRow, TableSchema};
+use crate::types::{SqlResult, Value};
+
+pub struct MemoryStorage {
+    inner: RwLock<State>,
+    scanned: AtomicU64,
+}
+
+impl Default for MemoryStorage {
+    fn default() -> Self {
+        MemoryStorage::new()
+    }
+}
+
+impl MemoryStorage {
+    pub fn new() -> MemoryStorage {
+        MemoryStorage {
+            inner: RwLock::new(State::new()),
+            scanned: AtomicU64::new(0),
+        }
+    }
+
+    fn read(&self) -> RwLockReadGuard<'_, State> {
+        self.inner.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn write(&self) -> RwLockWriteGuard<'_, State> {
+        self.inner.write().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl Storage for MemoryStorage {
+    fn kind(&self) -> StorageKind {
+        StorageKind::Memory
+    }
+
+    fn list_tables(&self) -> Vec<TableSchema> {
+        self.read().list_tables()
+    }
+
+    fn schema(&self, table: &str) -> Option<TableSchema> {
+        self.read().schema(table)
+    }
+
+    fn create_table(&self, schema: TableSchema) -> SqlResult<()> {
+        self.write().create_table(schema)
+    }
+
+    fn drop_table(&self, table: &str) -> SqlResult<()> {
+        self.write().drop_table(table)
+    }
+
+    fn truncate(&self, table: &str) -> SqlResult<()> {
+        self.write().truncate(table)
+    }
+
+    fn scan(&self, table: &str) -> SqlResult<Vec<StoredRow>> {
+        let rows = self.read().scan(table)?;
+        self.scanned.fetch_add(rows.len() as u64, Ordering::Relaxed);
+        Ok(rows)
+    }
+
+    fn lookup_unique(&self, table: &str, cols: &[usize], key: &[Value]) -> SqlResult<Option<RowId>> {
+        self.scanned.fetch_add(1, Ordering::Relaxed);
+        Ok(self.read().lookup_unique(table, cols, key))
+    }
+
+    fn lookup_range(
+        &self,
+        table: &str,
+        col: usize,
+        lo: Option<(&Value, bool)>,
+        hi: Option<(&Value, bool)>,
+    ) -> SqlResult<Option<Vec<RowId>>> {
+        let ids = self.read().lookup_range(table, col, lo, hi);
+        if let Some(ids) = &ids {
+            self.scanned.fetch_add(ids.len() as u64, Ordering::Relaxed);
+        }
+        Ok(ids)
+    }
+
+    fn get_row(&self, table: &str, id: RowId) -> SqlResult<Option<StoredRow>> {
+        self.scanned.fetch_add(1, Ordering::Relaxed);
+        Ok(self.read().row_by_id(table, id))
+    }
+
+    fn rows_scanned(&self) -> u64 {
+        self.scanned.load(Ordering::Relaxed)
+    }
+
+    fn insert(&self, table: &str, rows: Vec<Vec<Value>>) -> SqlResult<InsertOutcome> {
+        self.write().insert(table, rows)
+    }
+
+    fn update(&self, table: &str, changes: &[(RowId, Vec<(usize, Value)>)]) -> SqlResult<u64> {
+        self.write().update(table, changes)
+    }
+
+    fn delete(&self, table: &str, ids: &[RowId]) -> SqlResult<u64> {
+        self.write().delete(table, ids)
+    }
+
+    fn allocate_auto_ids(&self, table: &str, count: usize) -> SqlResult<Vec<i64>> {
+        self.write().allocate_auto_ids(table, count)
+    }
+
+    fn insert_with_ids(&self, table: &str, rows: Vec<(RowId, Vec<Value>)>) -> SqlResult<u64> {
+        let count = rows.len() as u64;
+        self.write().insert_with_ids(table, rows)?;
+        Ok(count)
+    }
+
+    fn stats(&self) -> Vec<(String, u64)> {
+        let state = self.read();
+        let (tables, rows, bytes) = state.row_counts();
+        vec![
+            ("tables".to_string(), tables),
+            ("rows".to_string(), rows),
+            ("bytes".to_string(), bytes),
+            ("rows_scanned".to_string(), self.rows_scanned()),
+        ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conformance() {
+        let storage = MemoryStorage::new();
+        crate::storage::conformance::run_conformance(&storage);
+    }
+
+    #[test]
+    fn scan_is_ordered_by_row_id() {
+        let s = MemoryStorage::new();
+        crate::storage::conformance::seed_simple_table(&s);
+        let rows = s.scan("t").unwrap();
+        let ids: Vec<RowId> = rows.iter().map(|r| r.id).collect();
+        let mut sorted = ids.clone();
+        sorted.sort_unstable();
+        assert_eq!(ids, sorted);
+    }
+
+    #[test]
+    fn concurrent_writers_stay_consistent() {
+        use std::sync::Arc;
+        use std::thread;
+
+        let s = Arc::new(MemoryStorage::new());
+        crate::storage::conformance::seed_simple_table(s.as_ref());
+        let mut handles = Vec::new();
+        for w in 0..4 {
+            let s = s.clone();
+            handles.push(thread::spawn(move || {
+                for i in 0..50 {
+                    s.insert("t", vec![vec![Value::Int(w * 100 + i), Value::Str("x".into())]])
+                        .unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(s.row_count("t"), 200);
+        let ids: Vec<RowId> = s.scan("t").unwrap().iter().map(|r| r.id).collect();
+        let unique: std::collections::BTreeSet<RowId> = ids.iter().copied().collect();
+        assert_eq!(unique.len(), ids.len(), "row ids must be unique");
+    }
+}

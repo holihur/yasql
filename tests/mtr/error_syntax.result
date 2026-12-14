@@ -1,0 +1,7 @@
+--------------
+SELEC 1
+--------------
+
+ERROR 1064 (42000) at line N: You have an error in your SQL syntax; expected a supported SQL statement near 'SELEC 1'
+1
+1

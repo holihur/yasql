@@ -1,0 +1,6 @@
+UPPER('abc')	LOWER('ABC')	LENGTH('abcd')	CHAR_LENGTH('ab')
+ABC	abc	4	2
+CONCAT('a', 'b', 1)	CONCAT_WS('-', 'x', 'y')	SUBSTRING('abcdef', 2, 3)	LEFT('abc', 2)	RIGHT('abc', 2)
+ab1	x-y	bcd	ab	bc
+TRIM('  x  ')	REPLACE('a-b-a', 'a', 'z')	LPAD('7', 3, '0')	RPAD('7', 3, '0')
+x	z-b-z	007	700

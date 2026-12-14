@@ -37,11 +37,28 @@ pub fn tokenize(sql: &str) -> Vec<Tok> {
                 }
             }
             '/' if i + 1 < bytes.len() && bytes[i + 1] == '*' => {
-                i += 2;
-                while i + 1 < bytes.len() && !(bytes[i] == '*' && bytes[i + 1] == '/') {
-                    i += 1;
+                if i + 2 < bytes.len() && bytes[i + 2] == '!' {
+                    // MySQL versioned comment: the contents are real SQL
+                    // (mysqldump relies on this for SET statements).
+                    i += 3;
+                    while i < bytes.len() && bytes[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                    let start = i;
+                    let mut j = i;
+                    while j + 1 < bytes.len() && !(bytes[j] == '*' && bytes[j + 1] == '/') {
+                        j += 1;
+                    }
+                    let inner: String = bytes[start..j].iter().collect();
+                    toks.extend(tokenize(&inner));
+                    i = (j + 2).min(bytes.len());
+                } else {
+                    i += 2;
+                    while i + 1 < bytes.len() && !(bytes[i] == '*' && bytes[i + 1] == '/') {
+                        i += 1;
+                    }
+                    i = (i + 2).min(bytes.len());
                 }
-                i = (i + 2).min(bytes.len());
             }
             '\'' | '"' => {
                 let quote = c;

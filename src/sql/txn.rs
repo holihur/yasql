@@ -1,0 +1,647 @@
+//! Session-scoped transactions.
+//!
+//! A transaction materialises the tables it touches into an in-memory `State`
+//! (the same transitions the engines use) and mutates only that copy. Nothing
+//! reaches storage until `COMMIT`, so other connections never see uncommitted
+//! rows; `ROLLBACK` simply drops the copy, which makes "rolled back == exactly
+//! what it was before" true by construction.
+//!
+//! `COMMIT` diffs the copy against the snapshot taken when the table was first
+//! touched and submits one [`TableCommit`] per table through
+//! [`Storage::apply_txn`], which validates every unique key before writing.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::storage::state::State;
+use crate::storage::{
+    table_not_found, InsertOutcome, RowId, Storage, StoredRow, TableCommit, TableSchema,
+};
+use crate::types::{SqlResult, Value};
+
+pub fn txn_key(name: &str) -> String {
+    name.to_ascii_lowercase()
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Txn {
+    state: State,
+    /// Rows as they were when the table was first touched.
+    base: BTreeMap<String, BTreeMap<RowId, Vec<Value>>>,
+    created: BTreeSet<String>,
+    dropped: BTreeSet<String>,
+    touched: Vec<String>,
+}
+
+impl Txn {
+    pub fn new() -> Txn {
+        Txn::default()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.touched.is_empty() && self.created.is_empty()
+    }
+
+    pub fn is_dropped(&self, name: &str) -> bool {
+        self.dropped.contains(&txn_key(name))
+    }
+
+    pub fn was_created(&self, name: &str) -> bool {
+        self.created.contains(&txn_key(name))
+    }
+
+    /// Materialise a table so reads and writes inside the transaction see a
+    /// consistent copy of it.
+    pub fn touch(&mut self, storage: &dyn Storage, name: &str) -> SqlResult<()> {
+        let k = txn_key(name);
+        if self.dropped.contains(&k) {
+            return Err(table_not_found("yasql", name));
+        }
+        if self.state.has_table(&k) {
+            return Ok(());
+        }
+        self.load(storage, name)
+    }
+
+    fn load(&mut self, storage: &dyn Storage, name: &str) -> SqlResult<()> {
+        let k = txn_key(name);
+        let schema = storage
+            .schema(name)
+            .ok_or_else(|| table_not_found("yasql", name))?;
+        let rows = storage.scan(name)?;
+        let _ = self.state.drop_table(&k);
+        self.state.create_table(schema)?;
+        let with_ids: Vec<(RowId, Vec<Value>)> =
+            rows.into_iter().map(|r| (r.id, r.values)).collect();
+        self.base
+            .insert(k.clone(), with_ids.iter().cloned().collect());
+        self.state.insert_with_ids_unchecked(&k, with_ids)?;
+        if !self.touched.contains(&k) {
+            self.touched.push(k);
+        }
+        Ok(())
+    }
+
+    pub fn schema(&self, name: &str) -> Option<TableSchema> {
+        let k = txn_key(name);
+        if self.dropped.contains(&k) {
+            return None;
+        }
+        self.state.schema(&k)
+    }
+
+    pub fn list_tables(&self) -> Vec<TableSchema> {
+        self.state
+            .list_tables()
+            .into_iter()
+            .filter(|t| !self.dropped.contains(&txn_key(&t.name)))
+            .collect()
+    }
+
+    pub fn scan(&self, name: &str) -> SqlResult<Vec<StoredRow>> {
+        self.state.scan(name)
+    }
+
+    pub fn create_table(&mut self, schema: TableSchema) -> SqlResult<()> {
+        let k = txn_key(&schema.name);
+        self.dropped.remove(&k);
+        self.state.create_table(schema)?;
+        self.created.insert(k.clone());
+        if !self.touched.contains(&k) {
+            self.touched.push(k);
+        }
+        Ok(())
+    }
+
+    pub fn drop_table(&mut self, name: &str) -> SqlResult<()> {
+        let k = txn_key(name);
+        let existed_in_txn = self.state.has_table(&k);
+        if !existed_in_txn && !self.created.contains(&k) {
+            // not touched yet: verify it exists before recording the drop
+            return Err(table_not_found("yasql", name));
+        }
+        if existed_in_txn {
+            self.state.drop_table(&k)?;
+        }
+        self.created.remove(&k);
+        self.base.remove(&k);
+        self.dropped.insert(k.clone());
+        if !self.touched.contains(&k) {
+            self.touched.push(k);
+        }
+        Ok(())
+    }
+
+    pub fn truncate(&mut self, name: &str) -> SqlResult<()> {
+        self.state.truncate(name)
+    }
+
+    pub fn insert(&mut self, table: &str, rows: Vec<Vec<Value>>) -> SqlResult<InsertOutcome> {
+        self.state.insert(table, rows)
+    }
+
+    pub fn update(
+        &mut self,
+        table: &str,
+        changes: &[(RowId, Vec<(usize, Value)>)],
+    ) -> SqlResult<u64> {
+        self.state.update(table, changes)
+    }
+
+    pub fn delete(&mut self, table: &str, ids: &[RowId]) -> SqlResult<u64> {
+        self.state.delete(table, ids)
+    }
+
+    pub fn allocate_auto_ids(&mut self, table: &str, count: usize) -> SqlResult<Vec<i64>> {
+        self.state.allocate_auto_ids(table, count)
+    }
+
+    pub fn lookup_unique(&self, table: &str, cols: &[usize], key: &[Value]) -> Option<RowId> {
+        self.state.lookup_unique(table, cols, key)
+    }
+
+    pub fn row_by_id(&self, table: &str, id: RowId) -> Option<StoredRow> {
+        self.state.row_by_id(table, id)
+    }
+
+    pub fn lookup_range(
+        &self,
+        table: &str,
+        col: usize,
+        lo: Option<(&Value, bool)>,
+        hi: Option<(&Value, bool)>,
+    ) -> Option<Vec<RowId>> {
+        self.state.lookup_range(table, col, lo, hi)
+    }
+
+    pub fn stats(&self) -> Vec<(String, u64)> {
+        let (tables, rows, bytes) = self.state.row_counts();
+        vec![
+            ("tables".to_string(), tables),
+            ("rows".to_string(), rows),
+            ("bytes".to_string(), bytes),
+        ]
+    }
+
+    /// Diff every touched table against its snapshot.
+    pub fn commits(&self) -> SqlResult<Vec<TableCommit>> {
+        let mut out = Vec::new();
+        for k in &self.touched {
+            if self.dropped.contains(k) {
+                out.push(TableCommit {
+                    schema: TableSchema::new(k, Vec::new()),
+                    create: false,
+                    drop: true,
+                    insert: Vec::new(),
+                    update: Vec::new(),
+                    delete: Vec::new(),
+                });
+                continue;
+            }
+            let schema = match self.state.schema(k) {
+                Some(s) => s,
+                None => continue,
+            };
+            let mut commit = TableCommit {
+                schema,
+                create: self.created.contains(k),
+                drop: false,
+                insert: Vec::new(),
+                update: Vec::new(),
+                delete: Vec::new(),
+            };
+            let rows = self.state.scan(k)?;
+
+            if commit.create {
+                commit.insert = rows.into_iter().map(|r| (r.id, r.values)).collect();
+            } else {
+                let empty = BTreeMap::new();
+                let base = self.base.get(k).unwrap_or(&empty);
+                for row in &rows {
+                    match base.get(&row.id) {
+                        None => commit.insert.push((row.id, row.values.clone())),
+                        Some(old) if old != &row.values => {
+                            let patch: Vec<(usize, Value)> = row
+                                .values
+                                .iter()
+                                .enumerate()
+                                .filter(|(i, v)| old.get(*i) != Some(*v))
+                                .map(|(i, v)| (i, v.clone()))
+                                .collect();
+                            if !patch.is_empty() {
+                                commit.update.push((row.id, patch));
+                            }
+                        }
+                        Some(_) => {}
+                    }
+                }
+                let present: BTreeSet<RowId> = rows.iter().map(|r| r.id).collect();
+                for id in base.keys() {
+                    if !present.contains(id) {
+                        commit.delete.push(*id);
+                    }
+                }
+            }
+
+            if !commit.is_empty() {
+                out.push(commit);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn rollback(self) {
+        // dropping the copy is the rollback: nothing was ever written
+    }
+}
+
+// ---------------------------------------------------------------------------
+// access abstraction: the executor talks to either a transaction or storage
+// ---------------------------------------------------------------------------
+
+pub trait TableAccess {
+    fn schema(&self, table: &str) -> Option<TableSchema>;
+    fn list_tables(&self) -> Vec<TableSchema>;
+    fn scan(&self, table: &str) -> SqlResult<Vec<StoredRow>>;
+    fn touch(&mut self, table: &str) -> SqlResult<()>;
+    fn create_table(&mut self, schema: TableSchema) -> SqlResult<()>;
+    fn drop_table(&mut self, table: &str) -> SqlResult<()>;
+    fn truncate(&mut self, table: &str) -> SqlResult<()>;
+    fn insert(&mut self, table: &str, rows: Vec<Vec<Value>>) -> SqlResult<InsertOutcome>;
+    fn update(&mut self, table: &str, changes: &[(RowId, Vec<(usize, Value)>)]) -> SqlResult<u64>;
+    fn delete(&mut self, table: &str, ids: &[RowId]) -> SqlResult<u64>;
+    fn allocate_auto_ids(&mut self, table: &str, count: usize) -> SqlResult<Vec<i64>>;
+    fn lookup_unique(&self, table: &str, cols: &[usize], key: &[Value]) -> SqlResult<Option<RowId>>;
+    fn get_row(&self, table: &str, id: RowId) -> SqlResult<Option<StoredRow>>;
+    fn lookup_range(
+        &self,
+        table: &str,
+        col: usize,
+        lo: Option<(&Value, bool)>,
+        hi: Option<(&Value, bool)>,
+    ) -> SqlResult<Option<Vec<RowId>>>;
+    fn stats(&self) -> Vec<(String, u64)>;
+    fn databases(&self) -> Vec<String>;
+}
+
+pub struct StoreAccess<'a> {
+    pub storage: &'a dyn Storage,
+    /// Namespace (database) used to qualify unqualified table names.
+    pub db: String,
+}
+
+impl StoreAccess<'_> {
+    fn qual(&self, table: &str) -> String {
+        if table.contains('.') {
+            table.to_string()
+        } else {
+            format!("{}.{}", self.db, table)
+        }
+    }
+
+    fn logical(name: &str) -> String {
+        match name.split_once('.') {
+            Some((_, table)) => table.to_string(),
+            None => name.to_string(),
+        }
+    }
+}
+
+impl TableAccess for StoreAccess<'_> {
+    fn schema(&self, table: &str) -> Option<TableSchema> {
+        self.storage.schema(&self.qual(table)).map(|mut s| {
+            s.name = Self::logical(&s.name);
+            s
+        })
+    }
+
+    fn list_tables(&self) -> Vec<TableSchema> {
+        let prefix = format!("{}.", self.db);
+        self.storage
+            .list_tables()
+            .into_iter()
+            .filter_map(|mut t| {
+                let rest = t.name.strip_prefix(&prefix)?.to_string();
+                t.name = rest;
+                Some(t)
+            })
+            .collect()
+    }
+
+    fn scan(&self, table: &str) -> SqlResult<Vec<StoredRow>> {
+        self.storage.scan(&self.qual(table))
+    }
+
+    fn touch(&mut self, table: &str) -> SqlResult<()> {
+        self.storage
+            .schema(&self.qual(table))
+            .map(|_| ())
+            .ok_or_else(|| table_not_found(&self.db, table))
+    }
+
+    fn create_table(&mut self, mut schema: TableSchema) -> SqlResult<()> {
+        schema.name = self.qual(&schema.name);
+        self.storage.create_table(schema)
+    }
+
+    fn drop_table(&mut self, table: &str) -> SqlResult<()> {
+        self.storage.drop_table(&self.qual(table))
+    }
+
+    fn truncate(&mut self, table: &str) -> SqlResult<()> {
+        self.storage.truncate(&self.qual(table))
+    }
+
+    fn insert(&mut self, table: &str, rows: Vec<Vec<Value>>) -> SqlResult<InsertOutcome> {
+        self.storage.insert(&self.qual(table), rows)
+    }
+
+    fn update(&mut self, table: &str, changes: &[(RowId, Vec<(usize, Value)>)]) -> SqlResult<u64> {
+        self.storage.update(&self.qual(table), changes)
+    }
+
+    fn delete(&mut self, table: &str, ids: &[RowId]) -> SqlResult<u64> {
+        self.storage.delete(&self.qual(table), ids)
+    }
+
+    fn allocate_auto_ids(&mut self, table: &str, count: usize) -> SqlResult<Vec<i64>> {
+        self.storage.allocate_auto_ids(&self.qual(table), count)
+    }
+
+    fn lookup_unique(&self, table: &str, cols: &[usize], key: &[Value]) -> SqlResult<Option<RowId>> {
+        self.storage.lookup_unique(&self.qual(table), cols, key)
+    }
+
+    fn get_row(&self, table: &str, id: RowId) -> SqlResult<Option<StoredRow>> {
+        self.storage.get_row(&self.qual(table), id)
+    }
+
+    fn lookup_range(
+        &self,
+        table: &str,
+        col: usize,
+        lo: Option<(&Value, bool)>,
+        hi: Option<(&Value, bool)>,
+    ) -> SqlResult<Option<Vec<RowId>>> {
+        self.storage.lookup_range(&self.qual(table), col, lo, hi)
+    }
+
+    fn stats(&self) -> Vec<(String, u64)> {
+        self.storage.stats()
+    }
+
+    fn databases(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .storage
+            .list_tables()
+            .into_iter()
+            .filter_map(|t| t.name.split_once('.').map(|(db, _)| db.to_string()))
+            .collect();
+        out.push(self.db.clone());
+        out.sort();
+        out.dedup();
+        out
+    }
+}
+
+pub struct TxnAccess<'a> {
+    pub txn: &'a mut Txn,
+    pub storage: &'a dyn Storage,
+    pub db: String,
+}
+
+impl TxnAccess<'_> {
+    fn qual(&self, table: &str) -> String {
+        if table.contains('.') {
+            table.to_string()
+        } else {
+            format!("{}.{}", self.db, table)
+        }
+    }
+
+    fn logical(name: &str) -> String {
+        match name.split_once('.') {
+            Some((_, table)) => table.to_string(),
+            None => name.to_string(),
+        }
+    }
+}
+
+impl TableAccess for TxnAccess<'_> {
+    fn schema(&self, table: &str) -> Option<TableSchema> {
+        let qualified = self.qual(table);
+        if let Some(mut schema) = self.txn.schema(&qualified) {
+            schema.name = Self::logical(&schema.name);
+            return Some(schema);
+        }
+        if self.txn.is_dropped(&qualified) || self.txn.was_created(&qualified) {
+            return None;
+        }
+        self.storage.schema(&qualified).map(|mut s| {
+            s.name = Self::logical(&s.name);
+            s
+        })
+    }
+
+    fn list_tables(&self) -> Vec<TableSchema> {
+        let prefix = format!("{}.", self.db);
+        let mut out: BTreeMap<String, TableSchema> = BTreeMap::new();
+        for mut t in self.storage.list_tables() {
+            if let Some(rest) = t.name.strip_prefix(&prefix) {
+                let rest = rest.to_string();
+                t.name = rest.clone();
+                out.insert(rest, t);
+            }
+        }
+        for mut t in self.txn.list_tables() {
+            if let Some(rest) = t.name.strip_prefix(&prefix) {
+                let rest = rest.to_string();
+                t.name = rest.clone();
+                out.insert(rest, t);
+            }
+        }
+        out.into_values().collect()
+    }
+
+    fn scan(&self, table: &str) -> SqlResult<Vec<StoredRow>> {
+        self.txn.scan(&self.qual(table))
+    }
+
+    fn touch(&mut self, table: &str) -> SqlResult<()> {
+        let qualified = self.qual(table);
+        self.txn.touch(self.storage, &qualified)
+    }
+
+    fn create_table(&mut self, mut schema: TableSchema) -> SqlResult<()> {
+        schema.name = self.qual(&schema.name);
+        self.txn.create_table(schema)
+    }
+
+    fn drop_table(&mut self, table: &str) -> SqlResult<()> {
+        let qualified = self.qual(table);
+        self.txn.touch(self.storage, &qualified)?;
+        self.txn.drop_table(&qualified)
+    }
+
+    fn truncate(&mut self, table: &str) -> SqlResult<()> {
+        self.txn.truncate(&self.qual(table))
+    }
+
+    fn insert(&mut self, table: &str, rows: Vec<Vec<Value>>) -> SqlResult<InsertOutcome> {
+        self.txn.insert(&self.qual(table), rows)
+    }
+
+    fn update(&mut self, table: &str, changes: &[(RowId, Vec<(usize, Value)>)]) -> SqlResult<u64> {
+        self.txn.update(&self.qual(table), changes)
+    }
+
+    fn delete(&mut self, table: &str, ids: &[RowId]) -> SqlResult<u64> {
+        self.txn.delete(&self.qual(table), ids)
+    }
+
+    fn allocate_auto_ids(&mut self, table: &str, count: usize) -> SqlResult<Vec<i64>> {
+        self.txn.allocate_auto_ids(&self.qual(table), count)
+    }
+
+    fn lookup_unique(&self, table: &str, cols: &[usize], key: &[Value]) -> SqlResult<Option<RowId>> {
+        Ok(self.txn.lookup_unique(&self.qual(table), cols, key))
+    }
+
+    fn get_row(&self, table: &str, id: RowId) -> SqlResult<Option<StoredRow>> {
+        Ok(self.txn.row_by_id(&self.qual(table), id))
+    }
+
+    fn lookup_range(
+        &self,
+        table: &str,
+        col: usize,
+        lo: Option<(&Value, bool)>,
+        hi: Option<(&Value, bool)>,
+    ) -> SqlResult<Option<Vec<RowId>>> {
+        Ok(self.txn.lookup_range(&self.qual(table), col, lo, hi))
+    }
+
+    fn stats(&self) -> Vec<(String, u64)> {
+        self.txn.stats()
+    }
+
+    fn databases(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .storage
+            .list_tables()
+            .into_iter()
+            .filter_map(|t| t.name.split_once('.').map(|(db, _)| db.to_string()))
+            .chain(
+                self.txn
+                    .list_tables()
+                    .into_iter()
+                    .filter_map(|t| t.name.split_once('.').map(|(db, _)| db.to_string())),
+            )
+            .collect();
+        out.push(self.db.clone());
+        out.sort();
+        out.dedup();
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::{conformance, MemoryStorage};
+
+    fn setup() -> (MemoryStorage, Txn) {
+        let storage = MemoryStorage::new();
+        conformance::seed_simple_table(&storage);
+        storage
+            .insert(
+                "t",
+                vec![vec![Value::Int(1), Value::Str("a".into()), Value::Null]],
+            )
+            .unwrap();
+        (storage, Txn::new())
+    }
+
+    #[test]
+    fn rollback_leaves_storage_untouched() {
+        let (storage, mut txn) = setup();
+        txn.touch(&storage, "t").unwrap();
+        txn.insert("t", vec![vec![Value::Int(2), Value::Str("b".into()), Value::Null]])
+            .unwrap();
+        assert_eq!(txn.scan("t").unwrap().len(), 2, "transaction sees its own write");
+        assert_eq!(storage.scan("t").unwrap().len(), 1, "storage does not");
+        txn.rollback();
+        assert_eq!(storage.scan("t").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn commit_applies_the_diff() {
+        let (storage, mut txn) = setup();
+        txn.touch(&storage, "t").unwrap();
+        txn.insert("t", vec![vec![Value::Int(2), Value::Str("b".into()), Value::Null]])
+            .unwrap();
+        txn.update("t", &[(2, vec![(1, Value::Str("B".into()))])]).unwrap();
+        let commits = txn.commits().unwrap();
+        assert_eq!(commits.len(), 1);
+        assert_eq!(commits[0].insert.len(), 1);
+        storage.apply_txn(&commits).unwrap();
+        let rows = storage.scan("t").unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().any(|r| r.values[1] == Value::Str("B".into())));
+    }
+
+    #[test]
+    fn empty_transaction_commits_nothing() {
+        let (_storage, txn) = setup();
+        assert!(txn.commits().unwrap().is_empty());
+        assert!(txn.is_empty());
+    }
+
+    #[test]
+    fn delete_is_committed_as_delete() {
+        let (storage, mut txn) = setup();
+        txn.touch(&storage, "t").unwrap();
+        txn.delete("t", &[1]).unwrap();
+        let commits = txn.commits().unwrap();
+        assert_eq!(commits[0].delete, vec![1]);
+        storage.apply_txn(&commits).unwrap();
+        assert!(storage.scan("t").unwrap().is_empty());
+    }
+
+    #[test]
+    fn create_and_drop_inside_transaction() {
+        let (storage, mut txn) = setup();
+        let mut col = crate::types::Column::new("id", crate::types::DataType::Int);
+        col.primary_key = true;
+        txn.create_table(TableSchema::new("fresh", vec![col])).unwrap();
+        txn.insert("fresh", vec![vec![Value::Int(1)]]).unwrap();
+        let commits = txn.commits().unwrap();
+        storage.apply_txn(&commits).unwrap();
+        assert_eq!(storage.scan("fresh").unwrap().len(), 1);
+
+        let mut txn = Txn::new();
+        txn.touch(&storage, "fresh").unwrap();
+        txn.drop_table("fresh").unwrap();
+        let commits = txn.commits().unwrap();
+        storage.apply_txn(&commits).unwrap();
+        assert!(storage.schema("fresh").is_none());
+    }
+
+    #[test]
+    fn unique_violation_aborts_commit() {
+        let storage = MemoryStorage::new();
+        let mut id = crate::types::Column::new("id", crate::types::DataType::Int);
+        id.primary_key = true;
+        storage
+            .create_table(TableSchema::new("u", vec![id]))
+            .unwrap();
+        storage.insert("u", vec![vec![Value::Int(1)]]).unwrap();
+
+        let mut txn = Txn::new();
+        txn.touch(&storage, "u").unwrap();
+        // duplicate of an existing row, invisible to the transaction snapshot
+        storage.insert("u", vec![vec![Value::Int(2)]]).unwrap();
+        txn.insert("u", vec![vec![Value::Int(2)]]).unwrap();
+        let commits = txn.commits().unwrap();
+        assert_eq!(storage.apply_txn(&commits).unwrap_err().code, 1062);
+    }
+}

@@ -1,0 +1,5 @@
+id	s
+1	small
+2	big
+CAST('42' AS bigint) + 1	CAST(3.9 AS bigint)	CAST(7 AS varchar(255))
+43	3	7
