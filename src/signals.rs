@@ -28,7 +28,7 @@ pub fn install() -> std::io::Result<()> {
     // the handler table can occur.
     unsafe {
         let mut action: libc::sigaction = std::mem::zeroed();
-        action.sa_sigaction = handle as libc::sighandler_t;
+        action.sa_sigaction = handle as *const () as libc::sighandler_t;
         action.sa_flags = libc::SA_RESTART;
         libc::sigemptyset(&mut action.sa_mask);
         for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
