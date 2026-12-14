@@ -255,10 +255,7 @@ fn handle_connection(
                 }
             }
             COM_STMT_EXECUTE => {
-                match exec_prepared(&mut io, storage.as_ref(), &mut session, &mut stmts, data)? {
-                    true => {}
-                    false => {}
-                }
+                let _ = exec_prepared(&mut io, storage.as_ref(), &mut session, &mut stmts, data)?;
             }
             COM_STMT_CLOSE => {
                 if data.len() >= 4 {
@@ -453,10 +450,10 @@ fn random_seed() -> [u8; 20] {
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(0);
         let mut x = nanos ^ (std::process::id() as u64) << 32 | 0x5eed;
-        for i in filled..seed.len() {
+        for slot in seed.iter_mut().skip(filled) {
             x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             let b = (x >> 33) as u8;
-            seed[i] = if b == 0 { 1 } else { b };
+            *slot = if b == 0 { 1 } else { b };
         }
     }
     seed
@@ -541,7 +538,7 @@ fn run_query(
             let result = engine::execute_sql(storage, session, stmt);
             if let Err(e) = result {
                 log_json(
-                    &cfg,
+                    cfg,
                     "error",
                     "query_error",
                     &[

@@ -88,6 +88,9 @@ pub fn load_server_config(cert_path: &str, key_path: &str) -> io::Result<Arc<rus
             )
         })?;
 
+    // Post-quantum key exchange is outside the v1.0 scope; the ring provider's
+    // classical defaults are what we want, so the deprecation is accepted.
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()

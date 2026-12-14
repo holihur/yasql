@@ -6,7 +6,6 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
 use crate::sql::ast::*;
-use crate::sql::lexer;
 use crate::sql::parser;
 use crate::sql::txn::{StoreAccess, TableAccess, Txn, TxnAccess};
 use crate::storage::{RowId, Storage, StoredRow, TableSchema};
@@ -222,19 +221,6 @@ fn substitute_aggs(e: &Expr, aggs: &HashMap<String, Value>) -> Expr {
         },
         other => other.clone(),
     }
-}
-
-fn count_aggregates(items: &[SelectItem], having: &Option<Expr>) -> usize {
-    let mut specs = Vec::new();
-    for item in items {
-        if let SelectItem::Expr(e, _) = item {
-            collect_aggs(e, &mut specs);
-        }
-    }
-    if let Some(h) = having {
-        collect_aggs(h, &mut specs);
-    }
-    specs.len()
 }
 
 fn aggregate_specs(items: &[SelectItem], having: &Option<Expr>) -> Vec<Expr> {
@@ -830,7 +816,7 @@ fn explain_outcome(
     session: &Session,
     rest: &str,
 ) -> SqlResult<Outcome> {
-    let mut access = StoreAccess {
+    let access = StoreAccess {
         storage,
         db: session.db_name().to_string(),
     };
