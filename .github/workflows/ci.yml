@@ -44,6 +44,9 @@ jobs:
       - name: Crash recovery drill (WAL)
         run: tests/recovery_drill.sh 3307
 
+      - name: Concurrent kill -9 durability
+        run: tests/kill9_load.sh 3370
+
       - name: mysql/mariadb client interop
         run: tests/interop.sh 3306
 
