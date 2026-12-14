@@ -1036,7 +1036,8 @@ impl Parser {
     }
 
     fn parse_show(&mut self) -> SqlResult<Stmt> {
-        self.eat_any_word(&["FULL", "EXTENDED", "GLOBAL", "SESSION", "LOCAL", "STORAGE"]);
+        let full = self.eat_word("FULL");
+        self.eat_any_word(&["EXTENDED", "GLOBAL", "SESSION", "LOCAL", "STORAGE"]);
         if self.eat_word("TABLES") {
             if self.eat_word("FROM") || self.eat_word("IN") {
                 self.ident()?;
@@ -1049,7 +1050,7 @@ impl Parser {
             if self.eat_word("WHERE") {
                 self.parse_expr()?;
             }
-            Ok(Stmt::ShowTables { like })
+            Ok(Stmt::ShowTables { like, full })
         } else if self.eat_word("DATABASES") || self.eat_word("SCHEMAS") {
             if self.eat_word("LIKE") {
                 self.parse_string_literal()?;
@@ -1722,10 +1723,14 @@ mod tests {
 
     #[test]
     fn show_and_use() {
-        assert!(matches!(p("SHOW TABLES"), Stmt::ShowTables { like: None }));
+        assert!(matches!(p("SHOW TABLES"), Stmt::ShowTables { like: None, full: false }));
+        assert!(matches!(
+            p("SHOW FULL TABLES"),
+            Stmt::ShowTables { full: true, .. }
+        ));
         assert!(matches!(
             p("SHOW TABLES LIKE 'a%'"),
-            Stmt::ShowTables { like: Some(_) }
+            Stmt::ShowTables { like: Some(_), .. }
         ));
         assert!(matches!(p("SHOW DATABASES"), Stmt::ShowDatabases));
         assert!(matches!(p("SHOW WARNINGS"), Stmt::ShowWarnings));

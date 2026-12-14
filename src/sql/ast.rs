@@ -127,6 +127,8 @@ pub enum Stmt {
     },
     ShowTables {
         like: Option<String>,
+        /// `SHOW FULL TABLES`: also return the table type column.
+        full: bool,
     },
     ShowDatabases,
     ShowWarnings,

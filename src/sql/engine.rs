@@ -1248,7 +1248,9 @@ fn execute_with(
             filter,
         } => exec_update(access, session, table, sets, filter),
         Stmt::Delete { table, filter } => exec_delete(access, session, table, filter),
-        Stmt::ShowTables { like } => exec_show_tables(access, session, like.as_deref()),
+        Stmt::ShowTables { like, full } => {
+            exec_show_tables(access, session, like.as_deref(), *full)
+        }
         Stmt::ShowDatabases => Ok(Outcome::Rows {
             columns: vec![Column::new("Database", DataType::VarChar(64))],
             rows: access
@@ -2197,7 +2199,12 @@ fn order_key_value(
 
 // -- SHOW helpers -----------------------------------------------------------
 
-fn exec_show_tables(access: &dyn TableAccess, session: &Session, like: Option<&str>) -> SqlResult<Outcome> {
+fn exec_show_tables(
+    access: &dyn TableAccess,
+    session: &Session,
+    like: Option<&str>,
+    full: bool,
+) -> SqlResult<Outcome> {
     let col_name = format!("Tables_in_{}", session.db_name());
     let mut names: Vec<String> = access
         .list_tables()
@@ -2209,9 +2216,23 @@ fn exec_show_tables(access: &dyn TableAccess, session: &Session, like: Option<&s
         })
         .collect();
     names.sort();
+    let mut columns = vec![Column::new(&col_name, DataType::VarChar(64))];
+    if full {
+        // SQLAlchemy's MySQL reflection reads row[1] == "BASE TABLE"
+        columns.push(Column::new("Table_type", DataType::VarChar(64)));
+    }
     Ok(Outcome::Rows {
-        columns: vec![Column::new(&col_name, DataType::VarChar(64))],
-        rows: names.into_iter().map(|n| vec![Value::Str(n)]).collect(),
+        columns,
+        rows: names
+            .into_iter()
+            .map(|n| {
+                let mut row = vec![Value::Str(n)];
+                if full {
+                    row.push(Value::Str("BASE TABLE".to_string()));
+                }
+                row
+            })
+            .collect(),
     })
 }
 
@@ -2351,10 +2372,16 @@ pub fn prepare_stmt(
             }
             plan_projection(&cols, sel.table.is_some(), &sel.items)?.0
         }
-        Stmt::ShowTables { .. } => vec![Column::new(
-            &format!("Tables_in_{}", session.db_name()),
-            DataType::VarChar(64),
-        )],
+        Stmt::ShowTables { full, .. } => {
+            let mut cols = vec![Column::new(
+                &format!("Tables_in_{}", session.db_name()),
+                DataType::VarChar(64),
+            )];
+            if *full {
+                cols.push(Column::new("Table_type", DataType::VarChar(64)));
+            }
+            cols
+        }
         Stmt::ShowDatabases => vec![Column::new("Database", DataType::VarChar(64))],
         Stmt::ShowWarnings => show_warnings_columns(),
         Stmt::ShowVariables { .. } => vec![
