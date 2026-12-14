@@ -262,7 +262,11 @@ impl Parser {
                     Ok(Stmt::Rollback)
                 }
             }
-            "SET" | "FLUSH" | "SAVEPOINT" | "RELEASE" | "LOCK" | "UNLOCK" | "DO" | "ANALYZE"
+            "SET" => {
+                self.advance();
+                self.parse_set()
+            }
+            "FLUSH" | "SAVEPOINT" | "RELEASE" | "LOCK" | "UNLOCK" | "DO" | "ANALYZE"
             | "OPTIMIZE" | "CHECK" | "CHECKSUM" | "REPAIR" | "RESET" | "XA" | "CALL" | "KILL"
             | "ALTER" | "RENAME" => {
                 self.drain();
@@ -1033,6 +1037,84 @@ impl Parser {
             None
         };
         Ok(Stmt::Delete { table, filter })
+    }
+
+    /// `SET [SESSION|GLOBAL|LOCAL] autocommit = {0|1|ON|OFF|TRUE|FALSE}`
+    /// Drivers spell it `SET @@session.autocommit = 0`, so the `@@` form is
+    /// accepted too; every other SET is accepted and ignored.
+    fn parse_set(&mut self) -> SqlResult<Stmt> {
+        self.eat_any_word(&["SESSION", "GLOBAL", "LOCAL"]);
+
+        let mut name: Option<String> = None;
+        match self.peek().cloned() {
+            Some(Tok::Word(ref w)) if w.starts_with("@@") => {
+                let mut full = w.to_ascii_lowercase();
+                self.advance();
+                while self.at_sym(".") {
+                    self.advance();
+                    match self.advance() {
+                        Some(Tok::Word(x)) => {
+                            full.push('.');
+                            full.push_str(&x.to_ascii_lowercase());
+                        }
+                        Some(Tok::QuotedIdent(q)) => {
+                            full.push('.');
+                            full.push_str(&q.to_ascii_lowercase());
+                        }
+                        _ => break,
+                    }
+                }
+                let mut trimmed = full.trim_start_matches("@@").to_string();
+                for prefix in ["session.", "global.", "local."] {
+                    if let Some(rest) = trimmed.strip_prefix(prefix) {
+                        trimmed = rest.to_string();
+                        break;
+                    }
+                }
+                name = Some(trimmed);
+            }
+            Some(Tok::Word(w)) => {
+                self.advance();
+                name = Some(w.to_ascii_lowercase());
+            }
+            _ => {}
+        }
+
+        if name.as_deref() == Some("autocommit") {
+            if !self.eat_sym("=") {
+                self.eat_sym(":=");
+            }
+            let on = match self.peek().cloned() {
+                Some(Tok::Num(ref v)) if v == "0" => {
+                    self.advance();
+                    false
+                }
+                Some(Tok::Num(ref v)) if v == "1" => {
+                    self.advance();
+                    true
+                }
+                Some(Tok::Word(ref w))
+                    if w.eq_ignore_ascii_case("ON") || w.eq_ignore_ascii_case("TRUE") =>
+                {
+                    self.advance();
+                    true
+                }
+                Some(Tok::Word(ref w))
+                    if w.eq_ignore_ascii_case("OFF") || w.eq_ignore_ascii_case("FALSE") =>
+                {
+                    self.advance();
+                    false
+                }
+                _ => return Err(self.syntax_near("0 or 1 for autocommit")),
+            };
+            self.drain();
+            return Ok(Stmt::SetAutocommit(on));
+        }
+
+        self.drain();
+        Ok(Stmt::Noop {
+            kind: "SET".to_string(),
+        })
     }
 
     fn parse_show(&mut self) -> SqlResult<Stmt> {

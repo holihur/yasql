@@ -246,10 +246,10 @@ fn handle_connection(
 
         match cmd {
             COM_QUIT => return Ok(()),
-            COM_PING => write_ok(&mut io)?,
+            COM_PING => write_ok(&mut io, session_status(&session))?,
             COM_INIT_DB => {
                 session.db = String::from_utf8_lossy(data).to_string();
-                write_ok(&mut io)?;
+                write_ok(&mut io, session_status(&session))?;
             }
             COM_QUERY => {
                 let sql = String::from_utf8_lossy(data).to_string();
@@ -304,7 +304,7 @@ fn handle_connection(
                     let id = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
                     if let Some(p) = stmts.get_mut(&id) {
                         p.types.clear();
-                        write_ok(&mut io)?;
+                        write_ok(&mut io, session_status(&session))?;
                     } else {
                         write_err(
                             &mut io,
@@ -321,7 +321,7 @@ fn handle_connection(
             }
             COM_SHUTDOWN => {
                 shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-                write_ok(&mut io)?;
+                write_ok(&mut io, session_status(&session))?;
                 return Ok(());
             }
             COM_SET_OPTION => {
@@ -330,7 +330,7 @@ fn handle_connection(
             COM_RESET_CONNECTION => {
                 session.db.clear();
                 stmts.clear();
-                write_ok(&mut io)?;
+                write_ok(&mut io, session_status(&session))?;
             }
             COM_FIELD_LIST => {
                 write_err(
@@ -554,16 +554,16 @@ fn run_query(
 ) -> io::Result<()> {
     let trimmed = sql.trim();
     if trimmed.is_empty() {
-        return write_ok(io);
+        return write_ok(io, session_status(session));
     }
     if trimmed.eq_ignore_ascii_case("SHUTDOWN") {
         shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-        return write_ok(io);
+        return write_ok(io, session_status(session));
     }
 
     let mut parts = lexer::split_statements(sql);
     if parts.is_empty() {
-        return write_ok(io);
+        return write_ok(io, session_status(session));
     }
     if !multi_statements && parts.len() > 1 {
         // The client expects a single response. Execute the leading statements
@@ -609,7 +609,7 @@ fn run_query(
         }
         match result {
             Ok(outcome) => {
-                let mut status = SERVER_STATUS_AUTOCOMMIT;
+                let mut status = session_status(session);
                 if i + 1 < total {
                     status |= SERVER_MORE_RESULTS_EXISTS;
                 }
@@ -768,8 +768,16 @@ fn exec_prepared(
 
 // -- packet writers ---------------------------------------------------------
 
-fn write_ok(io: &mut PacketIo) -> io::Result<()> {
-    io.write_packet(&ok_packet(0, 0, SERVER_STATUS_AUTOCOMMIT, 0, ""))
+fn session_status(session: &Session) -> u16 {
+    if session.autocommit {
+        SERVER_STATUS_AUTOCOMMIT
+    } else {
+        0
+    }
+}
+
+fn write_ok(io: &mut PacketIo, status: u16) -> io::Result<()> {
+    io.write_packet(&ok_packet(0, 0, status, 0, ""))
 }
 
 fn write_err(io: &mut PacketIo, e: &MysqlError) -> io::Result<()> {

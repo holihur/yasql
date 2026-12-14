@@ -21,6 +21,8 @@ pub struct Session {
     pub db: String,
     /// Open transaction, if the client issued BEGIN and has not committed yet.
     pub txn: Option<Txn>,
+    /// `SET autocommit`: when false, statements run inside an implicit txn.
+    pub autocommit: bool,
 }
 
 impl Session {
@@ -30,6 +32,7 @@ impl Session {
             user: user.to_string(),
             db: String::new(),
             txn: None,
+            autocommit: true,
         }
     }
 
@@ -920,7 +923,32 @@ pub fn execute(storage: &dyn Storage, session: &mut Session, stmt: &Stmt) -> Sql
             }
             Ok(Outcome::ok_empty())
         }
+        Stmt::SetAutocommit(on) => {
+            commit_open(storage, session)?;
+            session.autocommit = *on;
+            Ok(Outcome::ok_empty())
+        }
         other => {
+            // With autocommit=0 the driver expects statement changes to stay
+            // open until COMMIT/ROLLBACK (ORMs rely on this).
+            let is_dml = matches!(
+                other,
+                Stmt::Insert { .. }
+                    | Stmt::Update { .. }
+                    | Stmt::Delete { .. }
+                    | Stmt::Select(_)
+                    | Stmt::ShowTables { .. }
+                    | Stmt::ShowDatabases
+                    | Stmt::ShowVariables { .. }
+                    | Stmt::ShowWarnings
+                    | Stmt::ShowIndex { .. }
+                    | Stmt::ShowStatus { .. }
+                    | Stmt::ShowCreateTable { .. }
+                    | Stmt::Describe { .. }
+            );
+            if !session.autocommit && is_dml && session.txn.is_none() {
+                session.txn = Some(Txn::new());
+            }
             // DDL implicitly commits in MySQL, so it never runs inside a txn
             let is_ddl = matches!(
                 other,
@@ -1311,7 +1339,11 @@ fn execute_with(
             session.db = db.clone();
             Ok(Outcome::ok_empty())
         }
-        Stmt::Noop { .. } | Stmt::Begin | Stmt::Commit | Stmt::Rollback => Ok(Outcome::ok_empty()),
+        Stmt::Noop { .. }
+        | Stmt::Begin
+        | Stmt::Commit
+        | Stmt::Rollback
+        | Stmt::SetAutocommit(_) => Ok(Outcome::ok_empty()),
     }
 }
 
@@ -2756,7 +2788,7 @@ fn eval_func(
         | "@@CHARACTER_SET_RESULTS" => Ok(Value::Str("utf8".to_string())),
         "@@COLLATION_SERVER" | "@@COLLATION_CONNECTION" => Ok(Value::Str("utf8_general_ci".to_string())),
         "@@MAX_ALLOWED_PACKET" => Ok(Value::Int(16777216)),
-        "@@AUTOCOMMIT" => Ok(Value::Int(1)),
+        "@@AUTOCOMMIT" => Ok(Value::Int(session.autocommit as i64)),
         "@@SQL_MODE" => Ok(Value::Str(String::new())),
         "@@LOWER_CASE_TABLE_NAMES" => Ok(Value::Int(1)),
         "@@TRANSACTION_ISOLATION" | "@@TX_ISOLATION" => Ok(Value::Str("REPEATABLE-READ".to_string())),
@@ -4097,6 +4129,39 @@ mod tests {
             db.err("SELECT grp FROM g WHERE COUNT(*) > 1 GROUP BY grp").code,
             1111
         );
+    }
+
+    #[test]
+    fn autocommit_zero_groups_statements_into_a_transaction() {
+        let mut db = Db::new();
+        db.seed();
+
+        db.run("SET autocommit = 0");
+        let (_, rows) = db.rows("SELECT @@autocommit");
+        assert_eq!(rows[0][0], Value::Int(0));
+
+        db.run("INSERT INTO t (name) VALUES ('auto0')");
+        assert_eq!(
+            db.rows("SELECT name FROM t WHERE name = 'auto0'").1.len(),
+            1,
+            "the implicit transaction sees its own write"
+        );
+        db.run("ROLLBACK");
+        assert!(
+            db.rows("SELECT name FROM t WHERE name = 'auto0'").1.is_empty(),
+            "ROLLBACK must discard autocommit=0 writes"
+        );
+
+        db.run("INSERT INTO t (name) VALUES ('keep')");
+        db.run("COMMIT");
+        assert_eq!(db.rows("SELECT name FROM t WHERE name = 'keep'").1.len(), 1);
+
+        // switching autocommit back on commits the open transaction
+        db.run("INSERT INTO t (name) VALUES ('pending')");
+        db.run("SET autocommit = 1");
+        assert_eq!(db.rows("SELECT name FROM t WHERE name = 'pending'").1.len(), 1);
+        let (_, rows) = db.rows("SELECT @@autocommit");
+        assert_eq!(rows[0][0], Value::Int(1));
     }
 
     #[test]

@@ -152,6 +152,8 @@ pub enum Stmt {
     },
     /// `BEGIN` / `START TRANSACTION` (implicitly commits an open txn).
     Begin,
+    /// `SET autocommit = {0|1|ON|OFF}` — disables/restores per-statement commit.
+    SetAutocommit(bool),
     Commit,
     Rollback,
     /// Accepted and ignored: SET / FLUSH / LOCK / ...

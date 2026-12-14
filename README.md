@@ -249,7 +249,8 @@ mysql --ssl -h 127.0.0.1 -P 3306 -u root -e "status" | grep -i cipher
 | `SELECT ... FROM information_schema.tables / columns / schemata` | 只读虚拟视图（表、列、schema 元数据） |
 | `USE db` | 只记录当前库名（见“限制”） |
 | `BEGIN` / `START TRANSACTION`、`COMMIT`、`ROLLBACK` | 真正的事务：写操作先落在事务副本里，提交时才写入存储 |
-| `SET ...`、`FLUSH ...`、`LOCK/UNLOCK` | 接受但无实际操作 |
+| `SET autocommit = 0|1`（含 `SET @@session.autocommit`） | 关闭后语句进入隐式事务，直到 `COMMIT`/`ROLLBACK`；`SELECT @@autocommit` 反映当前值 |
+| 其它 `SET ...`、`FLUSH ...`、`LOCK/UNLOCK` | 接受但无实际操作 |
 | `CREATE DATABASE` / `DROP DATABASE` | 接受但无实际操作 |
 
 **列类型**（按 MySQL 类型码在协议层保真）：
@@ -402,14 +403,15 @@ tests/
 ## 测试
 
 ```bash
-cargo test                        # 131 个测试：单元 + 引擎 + 事务 + SQL + TLS + fuzz + 协议集成
+cargo test                        # 136 个测试：单元 + 引擎 + 事务 + SQL + TLS + fuzz + 协议集成
 tests/mtr_subset.sh 3340          # mtr 形态套件（33 例，diff .result）
 tests/shutdown_test.sh 3331       # SHUTDOWN 优雅关闭（退出码 0 + checkpoint）
 tests/dump_roundtrip.sh 3350 3351 # mysqldump 导出→新实例导入→逐行比对
 tests/load.sh 3360                # 8 写 16 读 × 1000，QPS ≥400 / p99 ≤200ms 门禁
 tests/recovery_drill.sh 3307      # WAL 崩溃恢复演练（需 mysql 客户端）
 tests/interop.sh 3306             # 真实 MariaDB/MySQL 客户端互通
-python3 tests/driver_interop.py 3306   # 真实驱动 + 预处理语句互通（可选依赖）
+python3 tests/driver_interop.py 3306   # mysql-connector：文本 + 预处理语句
+python3 tests/sqlalchemy_interop.py 3306  # SQLAlchemy：DDL/事务/反射/Numeric
 cargo bench                       # 基准（YASQL_BENCH_QUICK=1 快速模式）
 cargo llvm-cov --lib --tests      # 覆盖率报告
 ```

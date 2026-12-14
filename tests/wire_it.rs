@@ -868,6 +868,36 @@ fn real_types_roundtrip_over_the_wire() {
 }
 
 #[test]
+fn autocommit_zero_rolls_back_over_the_wire() {
+    let addr = boot();
+    let mut c = Client::connect(addr, "root", "");
+    c.query("CREATE TABLE ac (id INT PRIMARY KEY AUTO_INCREMENT, v VARCHAR(8))");
+
+    let r = c.query("SET autocommit = 0");
+    assert_eq!(r.ok().0, 0);
+    c.query("INSERT INTO ac (v) VALUES ('x')");
+    // the same session sees the row, then rolls it back
+    let r = c.query("SELECT v FROM ac");
+    assert_eq!(r.rows().len(), 1);
+    c.query("ROLLBACK");
+    let r = c.query("SELECT v FROM ac");
+    assert!(r.rows().is_empty(), "rolled back row must be gone");
+
+    // and a committed one survives
+    c.query("SET autocommit = 0");
+    c.query("INSERT INTO ac (v) VALUES ('y')");
+    c.query("COMMIT");
+    let r = c.query("SELECT v FROM ac");
+    assert_eq!(r.rows().len(), 1);
+
+    let r = c.query("SELECT @@autocommit");
+    assert_eq!(r.rows()[0][0].as_deref(), Some("0"));
+    c.query("SET autocommit = 1");
+    let r = c.query("SELECT @@autocommit");
+    assert_eq!(r.rows()[0][0].as_deref(), Some("1"));
+}
+
+#[test]
 fn connection_cap_returns_1040() {
     let server = start(&Config {
         port: 0,
