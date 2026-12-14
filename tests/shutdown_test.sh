@@ -96,6 +96,23 @@ wait "$SRV" 2>/dev/null
 eq "second shutdown also exits 0" "0" "$?"
 SRV=""
 
+echo "== SIGTERM / SIGINT =="
+start || exit 1
+M -e "CREATE TABLE sig (id INT PRIMARY KEY, v VARCHAR(8))" >/dev/null
+M -e "INSERT INTO sig VALUES (1,'a'),(2,'b')" >/dev/null
+kill -TERM "$SRV" 2>/dev/null
+for _ in $(seq 1 100); do
+    if ! kill -0 "$SRV" 2>/dev/null; then break; fi
+    sleep 0.05
+done
+wait "$SRV" 2>/dev/null
+term_code=$?
+SRV=""
+eq "SIGTERM exit code is 0" "0" "$term_code"
+[ -f "$DATA/snapshot.dat" ] && pass "checkpoint written on SIGTERM" || fail "checkpoint written on SIGTERM" "snapshot.dat missing"
+start || exit 1
+eq "rows survive SIGTERM" "2" "$(M -e "SELECT id FROM sig" | wc -l | tr -d ' ')"
+
 echo
 echo "== summary: $PASS passed, $FAIL failed =="
 [ "$FAIL" -eq 0 ]

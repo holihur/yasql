@@ -5,6 +5,7 @@ pub mod conn;
 pub mod protocol;
 pub mod server;
 pub mod sha1;
+pub mod signals;
 pub mod sql;
 pub mod storage;
 pub mod types;

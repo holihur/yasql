@@ -20,8 +20,9 @@ id	name
 ## 特性
 
 - **核心零依赖**：存储引擎、WAL、索引、SQL 解析与执行、MySQL 协议、SHA-1 全部
-  自研；唯一的第三方依赖是 TLS 用的 `rustls` + `rustls-pemfile`（共 24 个包，
-  含 rustls 自身的传递依赖）。不启用 `--tls-cert/--tls-key` 时完全不触碰这两者。
+  自研；第三方依赖只有三个：TLS 用的 `rustls` + `rustls-pemfile`，以及信号处理用的
+  `libc`（`Cargo.lock` 共 28 个包，其余都是 rustls 的传递依赖）。不用 TLS 时不触碰
+  rustls；`libc` 只用于安装 `SIGTERM/SIGINT/SIGHUP` 处理器。
 - **真实客户端可用**：MariaDB/MySQL CLI、`mysql-connector-python`（文本协议 +
   预处理语句二进制协议）均已实测互通。
 - **协议**：Handshake v10、`mysql_native_password` 认证、文本结果集、二进制结果
@@ -132,6 +133,7 @@ Docker 构建与运行验证在 CI 的 `docker` job 里执行（本机不跑容�
 `.github/workflows/ci.yml` 在一个 job 里跑：`cargo test`、Clippy（非阻断）、
 `recovery_drill.sh`、`interop.sh`、`mtr_subset.sh`、`shutdown_test.sh`、
 `dump_roundtrip.sh`、`load.sh`、真实驱动测试；另一个 job 构建 Docker 镜像并用卷验证持久化。
+`SIGTERM` 与 `SHUTDOWN` 共用同一条关闭路径。
 
 ## mysql-test 子集
 
@@ -319,9 +321,9 @@ ROLLBACK;                                -- 丢弃；或者 COMMIT 落库
 - **多库隔离**：仍未实现——只有一个全局表空间，`USE db` / `COM_INIT_DB` 只改变
   `DATABASE()` 与 `SHOW TABLES` 的列名，`information_schema` 里也只报告 `yasql`。
 - **压缩协议**：未实现（不会协商 `CLIENT_COMPRESS`）；TLS 见上表。
-- **SIGTERM**：不捕获信号（纯 std 无信号 API），`kill -TERM` 以 143 退出；
-  优雅停机请用 `SHUTDOWN` / `COM_SHUTDOWN`（会 checkpoint 并以 0 退出）。
-  数据本身不丢：每次提交已 fsync，`kill -9` 亦由恢复演练覆盖。
+- **信号**：`SIGTERM` / `SIGINT` / `SIGHUP` 已捕获——handler 只做一次原子置位，
+  accept 循环 ≤20ms 内退出并 checkpoint，**退出码 0**（`shutdown_test.sh` 覆盖）。
+  `kill -9` 无法捕获，但已提交数据不丢（恢复演练 12/12）。
 - **性能**：非目标。结果集一次性在内存里构包，不分块流式发送；不要用于生产或
   大表。
 

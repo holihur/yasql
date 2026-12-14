@@ -32,6 +32,8 @@
 ### 运维
 - `--config` 配置文件；stderr JSON 日志（`query_error`、`slow_query`）。
 - `SHUTDOWN` / `COM_SHUTDOWN` 优雅关闭：checkpoint 后以退出码 0 结束。
+- `SIGTERM` / `SIGINT` / `SIGHUP`（libc sigaction，handler 仅置原子标志）：
+  与 `SHUTDOWN` 同一关闭路径，退出码 0。
 - mysqldump 兼容导出与导入（版本化注释、`ALTER ... DISABLE KEYS` 等）。
 
 ### 测试与门禁
@@ -42,5 +44,5 @@
 
 ### 已知限制
 见 README「不支持项」：复制/集群、binlog、外键/视图/触发器/存储过程、CTE/窗口函数、
-`JOIN ... USING`、相关子查询、`CREATE INDEX`、压缩协议、SIGTERM 信号处理（用
-`SHUTDOWN` 代替）、与 MySQL 持平的性能、非 Linux 平台。
+`JOIN ... USING`、相关子查询、`CREATE INDEX`、压缩协议、与 MySQL 持平的性能、
+非 Linux 平台。

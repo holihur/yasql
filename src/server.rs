@@ -94,6 +94,7 @@ pub fn serve(cfg: &Config) -> io::Result<()> {
             "disabled (use --tls-cert/--tls-key)"
         }
     );
+    crate::signals::install()?;
     let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
     accept_loop(
         listener,
@@ -102,7 +103,11 @@ pub fn serve(cfg: &Config) -> io::Result<()> {
         tls,
         shutdown,
     );
-    println!("yasql: shutting down (checkpoint + close)");
+    if crate::signals::requested() {
+        println!("yasql: signal received, shutting down gracefully");
+    } else {
+        println!("yasql: shutting down (checkpoint + close)");
+    }
     if let Err(e) = storage.checkpoint() {
         eprintln!("yasql: checkpoint on shutdown failed: {}", e);
     }
@@ -133,7 +138,7 @@ fn accept_loop(
     let _ = listener.set_nonblocking(true);
     let mut next_id: u32 = 1;
     loop {
-        if shutdown.load(Ordering::SeqCst) {
+        if shutdown.load(Ordering::SeqCst) || crate::signals::requested() {
             break;
         }
         let stream = match listener.accept() {
