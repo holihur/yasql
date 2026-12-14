@@ -39,6 +39,7 @@ Options:
       --config <FILE>     Read defaults from a key=value config file
       --log-level <LVL>   error|warn|info                       [default: info]
       --slow-query-ms <N> Log statements slower than N ms (0=off)  [default: 0]
+      --max-connections <N> Concurrent connection cap            [default: 256]
       --help              Print this help
       --version           Print version
 ";
@@ -135,6 +136,7 @@ fn config_key_to_flag(key: &str) -> Result<&'static str, String> {
         "tls-key" => "--tls-key",
         "log-level" => "--log-level",
         "slow-query-ms" | "slow-query" => "--slow-query-ms",
+        "max-connections" | "max-conn" => "--max-connections",
         other => return Err(format!("unknown config key '{}'", other)),
     })
 }
@@ -168,6 +170,11 @@ fn apply_flag(cfg: &mut Config, flag: &str, value: &str) -> Result<(), String> {
             cfg.slow_query_ms = value
                 .parse()
                 .map_err(|_| format!("invalid slow-query-ms '{}'", value))?
+        }
+        "--max-connections" => {
+            cfg.max_connections = value
+                .parse()
+                .map_err(|_| format!("invalid max-connections '{}'", value))?
         }
         other => return Err(format!("unknown option '{}'", other)),
     }

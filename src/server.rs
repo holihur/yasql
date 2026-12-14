@@ -1,7 +1,7 @@
 //! Connection handling: handshake, command loop, prepared statements.
 
 use std::collections::HashMap;
-use std::io;
+use std::io::{self, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::thread;
@@ -34,6 +34,8 @@ pub struct Config {
     pub log_level: String,
     /// Statements slower than this are logged; 0 disables (`--slow-query-ms`).
     pub slow_query_ms: u64,
+    /// Hard cap on concurrent connections (`--max-connections`).
+    pub max_connections: usize,
 }
 
 impl Default for Config {
@@ -49,6 +51,7 @@ impl Default for Config {
             tls_key: None,
             log_level: "info".to_string(),
             slow_query_ms: 0,
+            max_connections: 256,
         }
     }
 }
@@ -135,6 +138,10 @@ fn accept_loop(
 ) {
     use std::sync::atomic::Ordering;
 
+    use std::sync::atomic::AtomicUsize;
+    let active = Arc::new(AtomicUsize::new(0));
+    let max_connections = cfg.max_connections.max(1);
+
     let _ = listener.set_nonblocking(true);
     let mut next_id: u32 = 1;
     loop {
@@ -154,6 +161,22 @@ fn accept_loop(
         };
         // accepted sockets must go back to blocking mode
         let _ = stream.set_nonblocking(false);
+
+        if active.fetch_add(1, Ordering::SeqCst) >= max_connections {
+            // ERROR 1040 (HY000): Too many connections — ERR is the very first
+            // packet, exactly as mysqld does.
+            let payload = err_packet(1040, "08004", "Too many connections");
+            let hdr = [
+                (payload.len() & 0xff) as u8,
+                ((payload.len() >> 8) & 0xff) as u8,
+                ((payload.len() >> 16) & 0xff) as u8,
+                0,
+            ];
+            let _ = (&stream).write_all(&hdr);
+            let _ = (&stream).write_all(&payload);
+            active.fetch_sub(1, Ordering::SeqCst);
+            continue;
+        }
         let conn_id = next_id;
         next_id = next_id.wrapping_add(1);
         let _ = stream.set_nodelay(true);
@@ -161,7 +184,9 @@ fn accept_loop(
         let cfg = cfg.clone();
         let tls = tls.clone();
         let shutdown = shutdown.clone();
+        let slot = ActiveGuard(active.clone());
         thread::spawn(move || {
+            let _slot = slot;
             let _ = handle_connection(stream, storage, cfg, conn_id, tls, shutdown);
         });
     }
@@ -172,6 +197,16 @@ struct Prepared {
     stmt: crate::sql::ast::Stmt,
     param_count: usize,
     types: Vec<(u8, bool)>,
+}
+
+/// Decrements the active-connection counter when the connection thread ends.
+struct ActiveGuard(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        self.0
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 fn handle_connection(

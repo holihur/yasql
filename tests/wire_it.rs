@@ -868,6 +868,42 @@ fn real_types_roundtrip_over_the_wire() {
 }
 
 #[test]
+fn connection_cap_returns_1040() {
+    let server = start(&Config {
+        port: 0,
+        max_connections: 2,
+        ..Config::default()
+    })
+    .expect("start");
+    let addr = server.addr;
+
+    let c1 = Client::connect(addr, "root", "");
+    let c2 = Client::connect(addr, "root", "");
+
+    // third connection: mysqld-style ERR 1040 as the very first packet
+    let stream = TcpStream::connect(addr).unwrap();
+    let mut raw = Client {
+        stream,
+        seq: 0,
+        caps: 0,
+        server_caps: 0,
+    };
+    let p = raw.read_packet();
+    assert_eq!(p[0], 0xff, "expected an ERR packet, got {:?}", p);
+    assert_eq!(u16::from_le_bytes([p[1], p[2]]), 1040);
+    assert!(String::from_utf8_lossy(&p[9..]).contains("Too many connections"));
+
+    // freeing a slot lets the next client in
+    drop(c1);
+    drop(c2);
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let mut c3 = Client::connect(addr, "root", "");
+    assert_eq!(c3.ping().ok().0, 0);
+    c3.quit();
+    std::mem::forget(server);
+}
+
+#[test]
 fn password_auth() {
     let server = start(&cfg_with_password("s3cret")).expect("start");
     let addr = server.addr;

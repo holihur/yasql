@@ -152,7 +152,9 @@ SQL 脚本，`<name>.result` 是期望输出，runner 用真实客户端 `--batc
 
 ## 并发模型与限制（务必先读）
 
-- **连接**：每连接一个线程（`std::thread`），无连接数上限/背压。
+- **连接**：每连接一个线程（`std::thread`）；并发上限 `--max-connections`（默认 256），
+  超出时首包返回 `ERROR 1040 (08004) Too many connections` 并立即关闭（与 mysqld 一致）。
+  仍无提交队列上限/超时回收。
 - **状态**：进程内一把全局 `RwLock<State>`；表数据、自增计数、唯一键索引都在里面。
 - **写路径**：在**写锁内**追加 WAL 并 `fsync`，然后才改内存、回 OK。durability 是对的，
   但 fsync 期间所有读者排队。
@@ -397,7 +399,7 @@ tests/
 ## 测试
 
 ```bash
-cargo test                        # 128 个测试：单元 + 引擎 + 事务 + SQL + TLS + fuzz + 协议集成
+cargo test                        # 131 个测试：单元 + 引擎 + 事务 + SQL + TLS + fuzz + 协议集成
 tests/mtr_subset.sh 3340          # mtr 形态套件（33 例，diff .result）
 tests/shutdown_test.sh 3331       # SHUTDOWN 优雅关闭（退出码 0 + checkpoint）
 tests/dump_roundtrip.sh 3350 3351 # mysqldump 导出→新实例导入→逐行比对
