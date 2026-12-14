@@ -1,0 +1,1439 @@
+//! Recursive-descent parser for the supported SQL subset.
+
+use crate::sql::ast::*;
+use crate::sql::lexer::{tokenize, Tok};
+use crate::types::{Column, DataType, MysqlError, SqlResult, Value};
+
+pub fn parse(sql: &str) -> SqlResult<Stmt> {
+    let toks = tokenize(sql);
+    let mut p = Parser { toks, pos: 0 };
+    let stmt = p.parse_stmt()?;
+    p.skip_semis();
+    if !p.at_end() {
+        let hint = p.rest_hint();
+        return Err(MysqlError::syntax(format!(
+            "You have an error in your SQL syntax near '{}'",
+            hint
+        )));
+    }
+    Ok(stmt)
+}
+
+struct Parser {
+    toks: Vec<Tok>,
+    pos: usize,
+}
+
+const CLAUSE_WORDS: &[&str] = &[
+    "FROM", "WHERE", "ORDER", "LIMIT", "GROUP", "HAVING", "UNION", "AS", "AND", "OR", "OFFSET",
+    "INTO", "VALUES", "SET", "JOIN", "ON", "USING", "ASC", "DESC",
+];
+
+impl Parser {
+    fn peek(&self) -> Option<&Tok> {
+        self.toks.get(self.pos)
+    }
+
+    fn peek_at(&self, n: usize) -> Option<&Tok> {
+        self.toks.get(self.pos + n)
+    }
+
+    fn advance(&mut self) -> Option<Tok> {
+        let t = self.toks.get(self.pos).cloned();
+        if t.is_some() {
+            self.pos += 1;
+        }
+        t
+    }
+
+    fn at_end(&self) -> bool {
+        self.pos >= self.toks.len()
+    }
+
+    fn skip_semis(&mut self) {
+        while self.eat_sym(";") {}
+    }
+
+    /// Consume the rest of the statement (used for accepted-but-ignored syntax).
+    fn drain(&mut self) {
+        while !self.at_end() && !self.at_sym(";") {
+            self.pos += 1;
+        }
+    }
+
+    fn is_word(&self, kw: &str) -> bool {
+        matches!(self.peek(), Some(Tok::Word(w)) if w.eq_ignore_ascii_case(kw))
+    }
+
+    fn is_any_word(&self, kws: &[&str]) -> bool {
+        kws.iter().any(|k| self.is_word(k))
+    }
+
+    fn at_sym(&self, s: &str) -> bool {
+        matches!(self.peek(), Some(Tok::Sym(x)) if x == s)
+    }
+
+    fn eat_word(&mut self, kw: &str) -> bool {
+        if self.is_word(kw) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn eat_any_word(&mut self, kws: &[&str]) -> bool {
+        for k in kws {
+            if self.eat_word(k) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn eat_sym(&mut self, s: &str) -> bool {
+        if self.at_sym(s) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect_word(&mut self, kw: &str) -> SqlResult<()> {
+        if self.eat_word(kw) {
+            Ok(())
+        } else {
+            Err(self.syntax_near(&format!("{}", kw)))
+        }
+    }
+
+    fn expect_sym(&mut self, s: &str) -> SqlResult<()> {
+        if self.eat_sym(s) {
+            Ok(())
+        } else {
+            Err(self.syntax_near(s))
+        }
+    }
+
+    fn syntax_near(&self, what: &str) -> MysqlError {
+        MysqlError::syntax(format!(
+            "You have an error in your SQL syntax; expected {} near '{}'",
+            what,
+            self.rest_hint()
+        ))
+    }
+
+    fn rest_hint(&self) -> String {
+        let mut out = String::new();
+        for t in self.toks.iter().skip(self.pos).take(8) {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(&tok_text(t));
+        }
+        if self.pos + 8 < self.toks.len() {
+            out.push_str(" ...");
+        }
+        if out.is_empty() {
+            out.push_str("<end of statement>");
+        }
+        out
+    }
+
+    /// Identifier, optionally qualified (`db.tbl`, `tbl.col`); returns the last
+    /// segment. Quotes are stripped.
+    fn ident(&mut self) -> SqlResult<String> {
+        let mut name = match self.advance() {
+            Some(Tok::Word(w)) => w,
+            Some(Tok::QuotedIdent(q)) => q,
+            _ => return Err(self.syntax_near("an identifier")),
+        };
+        while self.at_sym(".") {
+            // `a.b` -> take the last part, but do not consume `.` before `*`
+            if matches!(self.peek_at(1), Some(Tok::Sym(s)) if s == "*") {
+                break;
+            }
+            self.advance();
+            name = match self.advance() {
+                Some(Tok::Word(w)) => w,
+                Some(Tok::QuotedIdent(q)) => q,
+                _ => return Err(self.syntax_near("an identifier")),
+            };
+        }
+        Ok(name)
+    }
+
+    fn parse_u64(&mut self) -> SqlResult<u64> {
+        match self.advance() {
+            Some(Tok::Num(n)) => n
+                .parse::<u64>()
+                .map_err(|_| self.syntax_near("an unsigned integer")),
+            _ => Err(self.syntax_near("an unsigned integer")),
+        }
+    }
+
+    fn parse_string_literal(&mut self) -> SqlResult<String> {
+        match self.advance() {
+            Some(Tok::Str(s)) => Ok(s),
+            _ => Err(self.syntax_near("a string literal")),
+        }
+    }
+
+    // -- statements --------------------------------------------------------
+
+    fn parse_stmt(&mut self) -> SqlResult<Stmt> {
+        let kw = match self.peek() {
+            Some(Tok::Word(w)) => w.to_ascii_uppercase(),
+            Some(Tok::Sym(s)) if s == "(" => {
+                return Err(MysqlError::syntax("parenthesized statements are not supported"))
+            }
+            _ => return Err(self.syntax_near("a SQL statement")),
+        };
+
+        match kw.as_str() {
+            "CREATE" => {
+                self.advance();
+                self.parse_create()
+            }
+            "DROP" => {
+                self.advance();
+                self.parse_drop()
+            }
+            "TRUNCATE" => {
+                self.advance();
+                self.eat_word("TABLE");
+                Ok(Stmt::Truncate {
+                    name: self.ident()?,
+                })
+            }
+            "INSERT" | "REPLACE" => {
+                self.advance();
+                self.parse_insert()
+            }
+            "SELECT" => {
+                let sel = self.parse_select()?;
+                Ok(Stmt::Select(sel))
+            }
+            "UPDATE" => {
+                self.advance();
+                self.parse_update()
+            }
+            "DELETE" => {
+                self.advance();
+                self.parse_delete()
+            }
+            "SHOW" => {
+                self.advance();
+                self.parse_show()
+            }
+            "DESCRIBE" | "DESC" | "EXPLAIN" => {
+                self.advance();
+                Ok(Stmt::Describe {
+                    name: self.ident()?,
+                })
+            }
+            "USE" => {
+                self.advance();
+                Ok(Stmt::Use { db: self.ident()? })
+            }
+            "SET" | "BEGIN" | "COMMIT" | "ROLLBACK" | "FLUSH" | "SAVEPOINT" | "RELEASE"
+            | "START" | "LOCK" | "UNLOCK" | "DO" | "ANALYZE" | "OPTIMIZE" | "CHECK" | "CHECKSUM"
+            | "REPAIR" | "RESET" | "XA" | "CALL" | "KILL" => {
+                self.drain();
+                Ok(Stmt::Noop {
+                    kind: kw.to_string(),
+                })
+            }
+            _ => Err(self.syntax_near("a supported SQL statement")),
+        }
+    }
+
+    fn parse_create(&mut self) -> SqlResult<Stmt> {
+        if self.eat_word("TABLE") {
+            let if_not_exists = self.parse_if_not_exists()?;
+            let name = self.ident()?;
+            self.expect_sym("(")?;
+            let mut columns: Vec<Column> = Vec::new();
+            loop {
+                if self.eat_sym(")") {
+                    break;
+                }
+                if self.is_any_word(&[
+                    "PRIMARY",
+                    "UNIQUE",
+                    "KEY",
+                    "INDEX",
+                    "CONSTRAINT",
+                    "FOREIGN",
+                    "FULLTEXT",
+                    "SPATIAL",
+                    "CHECK",
+                ]) {
+                    self.skip_until_top_level(&[","])?;
+                    if self.eat_sym(",") {
+                        continue;
+                    }
+                    self.expect_sym(")")?;
+                    break;
+                }
+                let col = self.parse_column_def()?;
+                columns.push(col);
+                if self.eat_sym(",") {
+                    continue;
+                }
+                self.expect_sym(")")?;
+                break;
+            }
+            // table options (ENGINE=..., DEFAULT CHARSET=..., COMMENT=...) are ignored
+            while !self.at_end() && !self.at_sym(";") {
+                self.advance();
+            }
+            if columns.is_empty() {
+                return Err(MysqlError::syntax("a table must have at least one column"));
+            }
+            Ok(Stmt::CreateTable {
+                name,
+                if_not_exists,
+                columns,
+            })
+        } else if self.eat_any_word(&["DATABASE", "SCHEMA"]) {
+            if self.eat_word("IF") {
+                self.expect_word("NOT")?;
+                self.expect_word("EXISTS")?;
+            }
+            let db = self.ident()?;
+            self.drain();
+            Ok(Stmt::Noop {
+                kind: format!("CREATE DATABASE {}", db),
+            })
+        } else if self.is_word("INDEX") || self.is_word("UNIQUE") || self.is_word("VIEW") {
+            Err(MysqlError::new(
+                1235,
+                "42000",
+                "CREATE INDEX/VIEW is not supported by yasql",
+            ))
+        } else {
+            Err(self.syntax_near("TABLE"))
+        }
+    }
+
+    fn parse_drop(&mut self) -> SqlResult<Stmt> {
+        self.eat_word("TEMPORARY");
+        if self.eat_word("TABLE") {
+            let if_exists = if self.eat_word("IF") {
+                self.expect_word("EXISTS")?;
+                true
+            } else {
+                false
+            };
+            let name = self.ident()?;
+            if self.eat_sym(",") {
+                return Err(MysqlError::new(
+                    1235,
+                    "42000",
+                    "DROP TABLE with multiple tables is not supported by yasql",
+                ));
+            }
+            Ok(Stmt::DropTable { name, if_exists })
+        } else if self.eat_any_word(&["DATABASE", "SCHEMA"]) {
+            if self.eat_word("IF") {
+                self.expect_word("EXISTS")?;
+            }
+            let db = self.ident()?;
+            self.drain();
+            Ok(Stmt::Noop {
+                kind: format!("DROP DATABASE {}", db),
+            })
+        } else if self.is_word("INDEX") || self.is_word("VIEW") {
+            Err(MysqlError::new(
+                1235,
+                "42000",
+                "DROP INDEX/VIEW is not supported by yasql",
+            ))
+        } else {
+            Err(self.syntax_near("TABLE"))
+        }
+    }
+
+    fn parse_if_not_exists(&mut self) -> SqlResult<bool> {
+        if self.eat_word("IF") {
+            self.expect_word("NOT")?;
+            self.expect_word("EXISTS")?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Consume tokens until one of `stops` is seen at nesting depth 0.
+    fn skip_until_top_level(&mut self, stops: &[&str]) -> SqlResult<()> {
+        let mut depth = 0i32;
+        while let Some(t) = self.peek().cloned() {
+            match &t {
+                Tok::Sym(s) if s == "(" => {
+                    depth += 1;
+                    self.advance();
+                }
+                Tok::Sym(s) if s == ")" => {
+                    if depth == 0 {
+                        return Ok(());
+                    }
+                    depth -= 1;
+                    self.advance();
+                }
+                Tok::Sym(s) if depth == 0 && stops.contains(&s.as_str()) => return Ok(()),
+                _ => {
+                    self.advance();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn parse_column_def(&mut self) -> SqlResult<Column> {
+        let name = self.ident()?;
+        let ty = self.parse_data_type()?;
+        let mut col = Column::new(&name, ty);
+        loop {
+            if self.is_word("NOT") && self.peek_at(1).map(|t| tok_is_word(t, "NULL")).unwrap_or(false)
+            {
+                self.advance();
+                self.advance();
+                col.nullable = false;
+            } else if self.eat_word("NULL") {
+                col.nullable = true;
+            } else if self.eat_word("AUTO_INCREMENT") {
+                col.auto_increment = true;
+                col.nullable = false;
+            } else if self.eat_word("PRIMARY") {
+                self.eat_word("KEY");
+                col.primary_key = true;
+                col.nullable = false;
+            } else if self.eat_word("UNIQUE") {
+                self.eat_word("KEY");
+            } else if self.eat_word("KEY") {
+                // column-level KEY
+            } else if self.eat_word("DEFAULT") {
+                col.default = self.parse_default_value()?;
+            } else if self.eat_any_word(&["UNSIGNED", "SIGNED", "ZEROFILL", "VISIBLE", "INVISIBLE"]) {
+                // ignored modifiers
+            } else if self.eat_word("COMMENT") {
+                self.parse_string_literal()?;
+            } else if self.eat_word("COLLATE") {
+                self.ident()?;
+            } else if self.eat_word("CHARACTER") {
+                self.expect_word("SET")?;
+                self.ident()?;
+            } else if self.eat_word("ON") {
+                // ON UPDATE CURRENT_TIMESTAMP
+                self.eat_word("UPDATE");
+                self.advance();
+            } else if self.eat_word("BINARY") {
+                // ignored
+            } else {
+                break;
+            }
+        }
+        Ok(col)
+    }
+
+    fn parse_default_value(&mut self) -> SqlResult<Option<Value>> {
+        match self.advance() {
+            Some(Tok::Str(s)) => Ok(Some(Value::Str(s))),
+            Some(Tok::Num(n)) => Ok(Some(number_value(&n))),
+            Some(Tok::Sym(s)) if s == "-" => match self.advance() {
+                Some(Tok::Num(n)) => Ok(Some(match number_value(&n) {
+                    Value::Int(i) => Value::Int(-i),
+                    Value::Double(d) => Value::Double(-d),
+                    other => other,
+                })),
+                _ => Err(self.syntax_near("a number")),
+            },
+            Some(Tok::Word(w)) if w.eq_ignore_ascii_case("NULL") => Ok(None),
+            Some(Tok::Word(w)) if w.eq_ignore_ascii_case("TRUE") => Ok(Some(Value::Int(1))),
+            Some(Tok::Word(w)) if w.eq_ignore_ascii_case("FALSE") => Ok(Some(Value::Int(0))),
+            Some(Tok::Word(w)) if w.eq_ignore_ascii_case("CURRENT_TIMESTAMP") => Ok(None),
+            other => Err(MysqlError::syntax(format!(
+                "unsupported DEFAULT value: {:?}",
+                other
+            ))),
+        }
+    }
+
+    fn parse_data_type(&mut self) -> SqlResult<DataType> {
+        let word = match self.advance() {
+            Some(Tok::Word(w)) => w.to_ascii_uppercase(),
+            _ => return Err(self.syntax_near("a column type")),
+        };
+        let mut base = match word.as_str() {
+            "INT" | "INTEGER" | "MEDIUMINT" | "SMALLINT" | "TINYINT" | "INT4" | "INT2" => {
+                DataType::Int
+            }
+            "BIGINT" | "INT8" => DataType::BigInt,
+            "DOUBLE" | "FLOAT" | "REAL" | "DECIMAL" | "NUMERIC" | "FIXED" => DataType::Double,
+            "VARCHAR" | "CHAR" | "CHARACTER" | "NVARCHAR" | "NCHAR" => DataType::VarChar(255),
+            "TEXT" | "TINYTEXT" | "MEDIUMTEXT" | "LONGTEXT" | "BLOB" | "TINYBLOB"
+            | "MEDIUMBLOB" | "LONGBLOB" | "JSON" | "GEOMETRY" | "BINARY" | "VARBINARY"
+            | "ENUM" | "SET" | "BIT" => DataType::Text,
+            "DATETIME" | "TIMESTAMP" | "DATE" | "TIME" | "YEAR" => DataType::VarChar(32),
+            other => {
+                return Err(MysqlError::syntax(format!(
+                    "unsupported column type '{}'",
+                    other
+                )))
+            }
+        };
+
+        // optional precision / enum values: (n) or (n, m) or ('a','b')
+        if self.eat_sym("(") {
+            let mut first: Option<u32> = None;
+            let is_varchar = matches!(base, DataType::VarChar(_));
+            loop {
+                match self.advance() {
+                    Some(Tok::Num(n)) => {
+                        if first.is_none() {
+                            first = n.parse::<u32>().ok();
+                        }
+                    }
+                    Some(Tok::Str(_)) => {}
+                    Some(Tok::Sym(s)) if s == ")" => break,
+                    Some(Tok::Sym(s)) if s == "," => {}
+                    _ => return Err(self.syntax_near("a type length")),
+                }
+            }
+            if is_varchar {
+                if let Some(n) = first {
+                    base = DataType::VarChar(n.clamp(1, 65535));
+                }
+            }
+        }
+
+        // trailing type modifiers
+        self.eat_any_word(&["UNSIGNED", "SIGNED", "ZEROFILL"]);
+        Ok(base)
+    }
+
+    fn parse_insert(&mut self) -> SqlResult<Stmt> {
+        self.eat_any_word(&["LOW_PRIORITY", "DELAYED", "HIGH_PRIORITY", "IGNORE"]);
+        self.eat_word("INTO");
+        let table = self.ident()?;
+
+        if self.at_sym("(") {
+            let columns = self.parse_ident_list()?;
+            self.parse_insert_values(table, Some(columns))
+        } else if self.eat_word("VALUES") || self.eat_word("VALUE") {
+            self.parse_value_tuples(table, None)
+        } else if self.eat_word("SET") {
+            let mut cols = Vec::new();
+            let mut vals = Vec::new();
+            loop {
+                cols.push(self.ident()?);
+                if !self.eat_sym("=") && !self.eat_sym(":=") {
+                    return Err(self.syntax_near("="));
+                }
+                vals.push(self.parse_expr()?);
+                if self.eat_sym(",") {
+                    continue;
+                }
+                break;
+            }
+            Ok(Stmt::Insert {
+                table,
+                columns: Some(cols),
+                rows: vec![vals],
+            })
+        } else if self.is_word("SELECT") {
+            Err(MysqlError::new(
+                1235,
+                "42000",
+                "INSERT ... SELECT is not supported by yasql",
+            ))
+        } else {
+            Err(self.syntax_near("VALUES"))
+        }
+    }
+
+    fn parse_insert_values(&mut self, table: String, columns: Option<Vec<String>>) -> SqlResult<Stmt> {
+        if self.eat_word("VALUES") || self.eat_word("VALUE") {
+            self.parse_value_tuples(table, columns)
+        } else {
+            Err(self.syntax_near("VALUES"))
+        }
+    }
+
+    fn parse_value_tuples(&mut self, table: String, columns: Option<Vec<String>>) -> SqlResult<Stmt> {
+        let mut rows = Vec::new();
+        loop {
+            self.expect_sym("(")?;
+            let mut vals = Vec::new();
+            if !self.at_sym(")") {
+                loop {
+                    vals.push(self.parse_expr()?);
+                    if self.eat_sym(",") {
+                        continue;
+                    }
+                    break;
+                }
+            }
+            self.expect_sym(")")?;
+            rows.push(vals);
+            if self.eat_sym(",") {
+                continue;
+            }
+            break;
+        }
+        Ok(Stmt::Insert {
+            table,
+            columns,
+            rows,
+        })
+    }
+
+    fn parse_ident_list(&mut self) -> SqlResult<Vec<String>> {
+        self.expect_sym("(")?;
+        let mut cols = Vec::new();
+        loop {
+            if self.eat_sym(")") {
+                break;
+            }
+            cols.push(self.ident()?);
+            if self.eat_sym(",") {
+                continue;
+            }
+            self.expect_sym(")")?;
+            break;
+        }
+        Ok(cols)
+    }
+
+    fn parse_select(&mut self) -> SqlResult<SelectStmt> {
+        self.expect_word("SELECT")?;
+        while self.eat_any_word(&[
+            "ALL",
+            "DISTINCT",
+            "DISTINCTROW",
+            "STRAIGHT_JOIN",
+            "SQL_NO_CACHE",
+            "SQL_CACHE",
+            "SQL_CALC_FOUND_ROWS",
+            "HIGH_PRIORITY",
+            "SQL_SMALL_RESULT",
+            "SQL_BIG_RESULT",
+            "SQL_BUFFER_RESULT",
+        ]) {}
+
+        let mut items = Vec::new();
+        loop {
+            items.push(self.parse_select_item()?);
+            if self.eat_sym(",") {
+                continue;
+            }
+            break;
+        }
+
+        let table = if self.eat_word("FROM") {
+            let t = self.ident()?;
+            if self.is_any_word(&[
+                "JOIN",
+                "INNER",
+                "LEFT",
+                "RIGHT",
+                "CROSS",
+                "NATURAL",
+                "STRAIGHT_JOIN",
+                "LATERAL",
+            ]) || self.at_sym(",")
+            {
+                return Err(MysqlError::new(
+                    1235,
+                    "42000",
+                    "JOIN is not supported by yasql",
+                ));
+            }
+            Some(t)
+        } else {
+            None
+        };
+
+        if self.is_any_word(&["GROUP", "HAVING", "UNION", "WINDOW", "INTERSECT", "EXCEPT"]) {
+            return Err(MysqlError::new(
+                1235,
+                "42000",
+                "GROUP BY / HAVING / UNION are not supported by yasql",
+            ));
+        }
+
+        let filter = if self.eat_word("WHERE") {
+            Some(self.parse_expr()?)
+        } else {
+            None
+        };
+
+        let mut order = Vec::new();
+        if self.eat_word("ORDER") {
+            self.expect_word("BY")?;
+            loop {
+                order.push(self.parse_order_item()?);
+                if self.eat_sym(",") {
+                    continue;
+                }
+                break;
+            }
+        }
+
+        let (limit, offset) = self.parse_limit()?;
+
+        // trailing FOR UPDATE / LOCK IN SHARE MODE are accepted and ignored
+        Ok(SelectStmt {
+            items,
+            table,
+            filter,
+            order,
+            limit,
+            offset,
+        })
+    }
+
+    fn parse_select_item(&mut self) -> SqlResult<SelectItem> {
+        if self.eat_sym("*") {
+            return Ok(SelectItem::Star);
+        }
+        if let (Some(Tok::Word(_)), Some(Tok::Sym(dot)), Some(Tok::Sym(star))) =
+            (self.peek(), self.peek_at(1), self.peek_at(2))
+        {
+            if dot == "." && star == "*" {
+                self.pos += 3;
+                return Ok(SelectItem::Star);
+            }
+        }
+
+        let start = self.pos;
+        let expr = self.parse_expr()?;
+        let alias = self.parse_alias()?;
+        if alias.is_none() {
+            if let Expr::Col(name) = &expr {
+                return Ok(SelectItem::Col(name.clone()));
+            }
+        }
+        let _ = start;
+        Ok(SelectItem::Expr(expr, alias))
+    }
+
+    fn parse_alias(&mut self) -> SqlResult<Option<String>> {
+        if self.eat_word("AS") {
+            return Ok(Some(self.ident()?));
+        }
+        match self.peek() {
+            Some(Tok::Word(w)) if !CLAUSE_WORDS.contains(&w.to_ascii_uppercase().as_str()) => {
+                let name = self.ident()?;
+                Ok(Some(name))
+            }
+            Some(Tok::QuotedIdent(_)) => Ok(Some(self.ident()?)),
+            _ => Ok(None),
+        }
+    }
+
+    fn parse_order_item(&mut self) -> SqlResult<(String, bool)> {
+        let name = match self.peek() {
+            Some(Tok::Num(n)) => {
+                let n = n.clone();
+                self.advance();
+                n
+            }
+            Some(Tok::Word(_)) | Some(Tok::QuotedIdent(_)) => self.ident()?,
+            _ => return Err(self.syntax_near("an ORDER BY column")),
+        };
+        let asc = if self.eat_word("ASC") {
+            true
+        } else {
+            !self.eat_word("DESC")
+        };
+        Ok((name, asc))
+    }
+
+    fn parse_limit(&mut self) -> SqlResult<(Option<u64>, u64)> {
+        if !self.eat_word("LIMIT") {
+            return Ok((None, 0));
+        }
+        let first = self.parse_u64()?;
+        if self.eat_sym(",") {
+            let count = self.parse_u64()?;
+            Ok((Some(count), first))
+        } else if self.eat_word("OFFSET") {
+            let off = self.parse_u64()?;
+            Ok((Some(first), off))
+        } else {
+            Ok((Some(first), 0))
+        }
+    }
+
+    fn parse_update(&mut self) -> SqlResult<Stmt> {
+        self.eat_any_word(&["LOW_PRIORITY", "IGNORE"]);
+        let table = self.ident()?;
+        if self.at_sym(",") {
+            return Err(MysqlError::new(
+                1235,
+                "42000",
+                "multi-table UPDATE is not supported by yasql",
+            ));
+        }
+        self.expect_word("SET")?;
+        let mut sets = Vec::new();
+        loop {
+            let col = self.ident()?;
+            if !self.eat_sym("=") && !self.eat_sym(":=") {
+                return Err(self.syntax_near("="));
+            }
+            let val = self.parse_expr()?;
+            sets.push((col, val));
+            if self.eat_sym(",") {
+                continue;
+            }
+            break;
+        }
+        let filter = if self.eat_word("WHERE") {
+            Some(self.parse_expr()?)
+        } else {
+            None
+        };
+        // ORDER BY / LIMIT on UPDATE are accepted and ignored
+        Ok(Stmt::Update {
+            table,
+            sets,
+            filter,
+        })
+    }
+
+    fn parse_delete(&mut self) -> SqlResult<Stmt> {
+        self.eat_any_word(&["LOW_PRIORITY", "QUICK", "IGNORE"]);
+        self.expect_word("FROM")?;
+        let table = self.ident()?;
+        if self.is_word("USING") || self.at_sym(",") {
+            return Err(MysqlError::new(
+                1235,
+                "42000",
+                "multi-table DELETE is not supported by yasql",
+            ));
+        }
+        let filter = if self.eat_word("WHERE") {
+            Some(self.parse_expr()?)
+        } else {
+            None
+        };
+        Ok(Stmt::Delete { table, filter })
+    }
+
+    fn parse_show(&mut self) -> SqlResult<Stmt> {
+        self.eat_any_word(&["FULL", "EXTENDED", "GLOBAL", "SESSION", "LOCAL", "STORAGE"]);
+        if self.eat_word("TABLES") {
+            if self.eat_word("FROM") || self.eat_word("IN") {
+                self.ident()?;
+            }
+            let like = if self.eat_word("LIKE") {
+                Some(self.parse_string_literal()?)
+            } else {
+                None
+            };
+            if self.eat_word("WHERE") {
+                self.parse_expr()?;
+            }
+            Ok(Stmt::ShowTables { like })
+        } else if self.eat_word("DATABASES") || self.eat_word("SCHEMAS") {
+            if self.eat_word("LIKE") {
+                self.parse_string_literal()?;
+            }
+            Ok(Stmt::ShowDatabases)
+        } else if self.eat_word("WARNINGS") || self.eat_word("ERRORS") {
+            if self.eat_word("LIMIT") {
+                self.parse_u64()?;
+            }
+            Ok(Stmt::ShowWarnings)
+        } else if self.eat_word("VARIABLES") || self.eat_word("STATUS") {
+            let like = if self.eat_word("LIKE") {
+                Some(self.parse_string_literal()?)
+            } else {
+                None
+            };
+            Ok(Stmt::ShowVariables { like })
+        } else if self.eat_word("COLUMNS") || self.eat_word("FIELDS") {
+            if !self.eat_word("FROM") && !self.eat_word("IN") {
+                return Err(self.syntax_near("FROM"));
+            }
+            let name = self.ident()?;
+            if self.eat_word("FROM") || self.eat_word("IN") {
+                self.ident()?;
+            }
+            if self.eat_word("LIKE") {
+                self.parse_string_literal()?;
+            } else if self.eat_word("WHERE") {
+                self.parse_expr()?;
+            }
+            Ok(Stmt::Describe { name })
+        } else if self.eat_word("CREATE") {
+            self.expect_word("TABLE")?;
+            Ok(Stmt::ShowCreateTable {
+                name: self.ident()?,
+            })
+        } else if self.eat_word("PROCESSLIST") {
+            Ok(Stmt::ShowWarnings)
+        } else if self.eat_word("INDEX")
+            || self.eat_word("KEYS")
+            || self.eat_word("ENGINES")
+            || self.eat_word("CHARSET")
+            || self.eat_word("COLLATION")
+            || self.eat_word("GRANTS")
+        {
+            Err(MysqlError::new(
+                1235,
+                "42000",
+                "this SHOW variant is not supported by yasql",
+            ))
+        } else {
+            Err(self.syntax_near("TABLES / DATABASES / VARIABLES / COLUMNS / CREATE TABLE"))
+        }
+    }
+
+    // -- expressions -------------------------------------------------------
+
+    fn parse_expr(&mut self) -> SqlResult<Expr> {
+        self.parse_or()
+    }
+
+    fn parse_or(&mut self) -> SqlResult<Expr> {
+        let mut left = self.parse_and()?;
+        loop {
+            if self.eat_word("OR") || self.eat_sym("||") {
+                let right = self.parse_and()?;
+                left = Expr::Bin(Box::new(left), BinOp::Or, Box::new(right));
+            } else {
+                return Ok(left);
+            }
+        }
+    }
+
+    fn parse_and(&mut self) -> SqlResult<Expr> {
+        let mut left = self.parse_not()?;
+        loop {
+            if self.eat_word("AND") || self.eat_sym("&&") {
+                let right = self.parse_not()?;
+                left = Expr::Bin(Box::new(left), BinOp::And, Box::new(right));
+            } else {
+                return Ok(left);
+            }
+        }
+    }
+
+    fn parse_not(&mut self) -> SqlResult<Expr> {
+        if self.eat_word("NOT") {
+            let inner = self.parse_not()?;
+            return Ok(Expr::Not(Box::new(inner)));
+        }
+        self.parse_cmp()
+    }
+
+    fn parse_cmp(&mut self) -> SqlResult<Expr> {
+        let mut left = self.parse_add()?;
+        loop {
+            if self.eat_sym("=") || self.eat_sym("==") {
+                let right = self.parse_add()?;
+                left = Expr::Bin(Box::new(left), BinOp::Eq, Box::new(right));
+            } else if self.eat_sym("<>") || self.eat_sym("!=") {
+                let right = self.parse_add()?;
+                left = Expr::Bin(Box::new(left), BinOp::Ne, Box::new(right));
+            } else if self.eat_sym("<=") {
+                let right = self.parse_add()?;
+                left = Expr::Bin(Box::new(left), BinOp::Le, Box::new(right));
+            } else if self.eat_sym(">=") {
+                let right = self.parse_add()?;
+                left = Expr::Bin(Box::new(left), BinOp::Ge, Box::new(right));
+            } else if self.eat_sym("<") {
+                let right = self.parse_add()?;
+                left = Expr::Bin(Box::new(left), BinOp::Lt, Box::new(right));
+            } else if self.eat_sym(">") {
+                let right = self.parse_add()?;
+                left = Expr::Bin(Box::new(left), BinOp::Gt, Box::new(right));
+            } else if self.is_word("IS") {
+                self.advance();
+                let negated = self.eat_word("NOT");
+                if self.eat_word("NULL") {
+                    left = Expr::IsNull(Box::new(left), negated);
+                } else if self.eat_word("TRUE") {
+                    let cmp = Expr::Bin(
+                        Box::new(left.clone()),
+                        BinOp::Eq,
+                        Box::new(Expr::Lit(Value::Int(1))),
+                    );
+                    left = if negated { Expr::Not(Box::new(cmp)) } else { cmp };
+                } else if self.eat_word("FALSE") {
+                    let cmp = Expr::Bin(
+                        Box::new(left.clone()),
+                        BinOp::Eq,
+                        Box::new(Expr::Lit(Value::Int(0))),
+                    );
+                    left = if negated { Expr::Not(Box::new(cmp)) } else { cmp };
+                } else {
+                    return Err(self.syntax_near("NULL / TRUE / FALSE"));
+                }
+            } else if self.is_word("LIKE") {
+                self.advance();
+                let pat = self.parse_add()?;
+                left = Expr::Like(Box::new(left), Box::new(pat), false);
+            } else if self.is_word("IN") {
+                self.advance();
+                left = self.parse_in_tail(left, false)?;
+            } else if self.is_word("BETWEEN") {
+                self.advance();
+                left = self.parse_between_tail(left, false)?;
+            } else if self.is_word("NOT")
+                && self
+                    .peek_at(1)
+                    .map(|t| {
+                        tok_is_word(t, "LIKE") || tok_is_word(t, "IN") || tok_is_word(t, "BETWEEN")
+                    })
+                    .unwrap_or(false)
+            {
+                self.advance();
+                if self.eat_word("LIKE") {
+                    let pat = self.parse_add()?;
+                    left = Expr::Like(Box::new(left), Box::new(pat), true);
+                } else if self.eat_word("IN") {
+                    left = self.parse_in_tail(left, true)?;
+                } else {
+                    self.expect_word("BETWEEN")?;
+                    left = self.parse_between_tail(left, true)?;
+                }
+            } else {
+                return Ok(left);
+            }
+        }
+    }
+
+    fn parse_in_tail(&mut self, left: Expr, negated: bool) -> SqlResult<Expr> {
+        self.expect_sym("(")?;
+        let mut list = Vec::new();
+        loop {
+            if self.eat_sym(")") {
+                break;
+            }
+            list.push(self.parse_expr()?);
+            if self.eat_sym(",") {
+                continue;
+            }
+            self.expect_sym(")")?;
+            break;
+        }
+        Ok(Expr::In(Box::new(left), list, negated))
+    }
+
+    fn parse_between_tail(&mut self, left: Expr, negated: bool) -> SqlResult<Expr> {
+        let lo = self.parse_add()?;
+        self.expect_word("AND")?;
+        let hi = self.parse_add()?;
+        Ok(Expr::Between(
+            Box::new(left),
+            Box::new(lo),
+            Box::new(hi),
+            negated,
+        ))
+    }
+
+    fn parse_add(&mut self) -> SqlResult<Expr> {
+        let mut left = self.parse_mul()?;
+        loop {
+            if self.eat_sym("+") {
+                let right = self.parse_mul()?;
+                left = Expr::Bin(Box::new(left), BinOp::Add, Box::new(right));
+            } else if self.eat_sym("-") {
+                let right = self.parse_mul()?;
+                left = Expr::Bin(Box::new(left), BinOp::Sub, Box::new(right));
+            } else {
+                return Ok(left);
+            }
+        }
+    }
+
+    fn parse_mul(&mut self) -> SqlResult<Expr> {
+        let mut left = self.parse_unary()?;
+        loop {
+            if self.eat_sym("*") {
+                let right = self.parse_unary()?;
+                left = Expr::Bin(Box::new(left), BinOp::Mul, Box::new(right));
+            } else if self.eat_sym("/") {
+                let right = self.parse_unary()?;
+                left = Expr::Bin(Box::new(left), BinOp::Div, Box::new(right));
+            } else if self.eat_sym("%") {
+                let right = self.parse_unary()?;
+                left = Expr::Bin(Box::new(left), BinOp::Mod, Box::new(right));
+            } else {
+                return Ok(left);
+            }
+        }
+    }
+
+    fn parse_unary(&mut self) -> SqlResult<Expr> {
+        if self.eat_sym("-") {
+            let inner = self.parse_unary()?;
+            return Ok(Expr::Neg(Box::new(inner)));
+        }
+        if self.eat_sym("+") {
+            return self.parse_unary();
+        }
+        if self.eat_sym("!") {
+            let inner = self.parse_unary()?;
+            return Ok(Expr::Not(Box::new(inner)));
+        }
+        self.parse_primary()
+    }
+
+    fn parse_primary(&mut self) -> SqlResult<Expr> {
+        match self.advance() {
+            Some(Tok::Num(n)) => Ok(Expr::Lit(number_value(&n))),
+            Some(Tok::Str(s)) => Ok(Expr::Lit(Value::Str(s))),
+            Some(Tok::QuotedIdent(q)) => Ok(Expr::Col(q)),
+            Some(Tok::Placeholder) => Ok(Expr::Lit(Value::Null)),
+            Some(Tok::Sym(s)) if s == "(" => {
+                let e = self.parse_expr()?;
+                self.expect_sym(")")?;
+                Ok(e)
+            }
+            Some(Tok::Word(w)) => {
+                if w.eq_ignore_ascii_case("NULL") {
+                    return Ok(Expr::Lit(Value::Null));
+                }
+                if w.eq_ignore_ascii_case("TRUE") {
+                    return Ok(Expr::Lit(Value::Int(1)));
+                }
+                if w.eq_ignore_ascii_case("FALSE") {
+                    return Ok(Expr::Lit(Value::Int(0)));
+                }
+                if w.starts_with("@@") || w.starts_with('@') {
+                    // system/user variables may be dotted: @@session.sql_mode
+                    let mut raw = w;
+                    while self.at_sym(".") {
+                        self.advance();
+                        let part = match self.advance() {
+                            Some(Tok::Word(x)) => x,
+                            Some(Tok::QuotedIdent(q)) => q,
+                            _ => return Err(self.syntax_near("a variable name")),
+                        };
+                        raw.push('.');
+                        raw.push_str(&part);
+                    }
+                    let mut name = raw.trim_start_matches('@').to_ascii_lowercase();
+                    if let Some(rest) = name.strip_prefix("session.") {
+                        name = rest.to_string();
+                    } else if let Some(rest) = name.strip_prefix("global.") {
+                        name = rest.to_string();
+                    } else if name.contains('.') {
+                        // e.g. @@performance_schema.x -> keep, will be unknown
+                    }
+                    return Ok(Expr::Func(format!("@@{}", name), Vec::new()));
+                }
+                if is_reserved_word(&w) {
+                    return Err(MysqlError::syntax(format!(
+                        "You have an error in your SQL syntax near '{}'",
+                        w
+                    )));
+                }
+                if self.at_sym("(") {
+                    self.advance();
+                    let mut args = Vec::new();
+                    if !self.at_sym(")") {
+                        loop {
+                            if self.eat_sym("*") {
+                                args.push(Expr::Star);
+                            } else {
+                                args.push(self.parse_expr()?);
+                            }
+                            if self.eat_sym(",") {
+                                continue;
+                            }
+                            break;
+                        }
+                    }
+                    self.expect_sym(")")?;
+                    return Ok(Expr::Func(w.to_ascii_uppercase(), args));
+                }
+                if self.at_sym(".") {
+                    // qualified column reference: consume and use the last part
+                    let mut last = w;
+                    while self.at_sym(".") {
+                        if let Some(Tok::Sym(s)) = self.peek_at(1) {
+                            if s == "*" {
+                                break;
+                            }
+                        }
+                        self.advance();
+                        last = match self.advance() {
+                            Some(Tok::Word(x)) => x,
+                            Some(Tok::QuotedIdent(q)) => q,
+                            _ => return Err(self.syntax_near("an identifier")),
+                        };
+                    }
+                    return Ok(Expr::Col(last));
+                }
+                Ok(Expr::Col(w))
+            }
+            other => Err(MysqlError::syntax(format!(
+                "unexpected token in expression: {}",
+                other.map(|t| tok_text(&t)).unwrap_or_else(|| "<end>".to_string())
+            ))),
+        }
+    }
+}
+
+fn tok_is_word(t: &Tok, kw: &str) -> bool {
+    matches!(t, Tok::Word(w) if w.eq_ignore_ascii_case(kw))
+}
+
+/// Reserved words may not be used as bare identifiers/expressions.
+fn is_reserved_word(w: &str) -> bool {
+    const RESERVED: &[&str] = &[
+        "FROM", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "UNION", "JOIN",
+        "INNER", "LEFT", "RIGHT", "CROSS", "ON", "USING", "AS", "AND", "OR", "NOT", "XOR",
+        "IS", "LIKE", "IN", "BETWEEN", "SELECT", "INSERT", "UPDATE", "DELETE", "CREATE",
+        "DROP", "ALTER", "TABLE", "VALUES", "INTO", "SET", "SHOW", "USE", "DESCRIBE",
+        "ASC", "DESC", "DISTINCT", "FOR",
+    ];
+    RESERVED.iter().any(|k| w.eq_ignore_ascii_case(k))
+}
+
+fn number_value(n: &str) -> Value {
+    if n.contains('.') || n.contains('e') || n.contains('E') {
+        match n.parse::<f64>() {
+            Ok(d) => Value::Double(d),
+            Err(_) => Value::Str(n.to_string()),
+        }
+    } else {
+        match n.parse::<i64>() {
+            Ok(i) => Value::Int(i),
+            Err(_) => match n.parse::<f64>() {
+                Ok(d) => Value::Double(d),
+                Err(_) => Value::Str(n.to_string()),
+            },
+        }
+    }
+}
+
+pub fn tok_text(t: &Tok) -> String {
+    match t {
+        Tok::Word(w) => w.clone(),
+        Tok::QuotedIdent(q) => format!("`{}`", q),
+        Tok::Str(s) => format!("'{}'", s.replace('\'', "''")),
+        Tok::Num(n) => n.clone(),
+        Tok::Sym(s) => s.clone(),
+        Tok::Placeholder => "?".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(sql: &str) -> Stmt {
+        parse(sql).unwrap_or_else(|e| panic!("parse failed for {:?}: {}", sql, e))
+    }
+
+    #[test]
+    fn create_table() {
+        match p("CREATE TABLE IF NOT EXISTS t (id INT NOT NULL AUTO_INCREMENT PRIMARY KEY, name VARCHAR(32) DEFAULT 'x', note TEXT) ENGINE=InnoDB") {
+            Stmt::CreateTable { name, if_not_exists, columns } => {
+                assert_eq!(name, "t");
+                assert!(if_not_exists);
+                assert_eq!(columns.len(), 3);
+                assert_eq!(columns[0].name, "id");
+                assert_eq!(columns[0].ty, DataType::Int);
+                assert!(!columns[0].nullable);
+                assert!(columns[0].auto_increment);
+                assert!(columns[0].primary_key);
+                assert_eq!(columns[1].ty, DataType::VarChar(32));
+                assert_eq!(columns[1].default, Some(Value::Str("x".into())));
+                assert_eq!(columns[2].ty, DataType::Text);
+            }
+            other => panic!("wrong stmt {:?}", other),
+        }
+    }
+
+    #[test]
+    fn create_with_table_constraints() {
+        match p("CREATE TABLE t (a INT, b INT, PRIMARY KEY (a), UNIQUE KEY uk_b (b))") {
+            Stmt::CreateTable { columns, .. } => assert_eq!(columns.len(), 2),
+            other => panic!("wrong stmt {:?}", other),
+        }
+    }
+
+    #[test]
+    fn insert_forms() {
+        match p("INSERT INTO t (a, b) VALUES (1, 'x'), (2, 'y')") {
+            Stmt::Insert { table, columns, rows } => {
+                assert_eq!(table, "t");
+                assert_eq!(columns.unwrap(), vec!["a", "b"]);
+                assert_eq!(rows.len(), 2);
+            }
+            other => panic!("wrong stmt {:?}", other),
+        }
+        match p("INSERT INTO t SET a = 1, b = 'z'") {
+            Stmt::Insert { rows, columns, .. } => {
+                assert_eq!(rows.len(), 1);
+                assert_eq!(columns.unwrap(), vec!["a", "b"]);
+            }
+            other => panic!("wrong stmt {:?}", other),
+        }
+        match p("INSERT INTO t VALUES (NULL, -3, 1.5, TRUE)") {
+            Stmt::Insert { rows, .. } => assert_eq!(rows[0].len(), 4),
+            other => panic!("wrong stmt {:?}", other),
+        }
+    }
+
+    #[test]
+    fn select_shapes() {
+        match p("SELECT * FROM t WHERE id >= 1 AND name LIKE 'a%' ORDER BY id DESC LIMIT 2 OFFSET 1") {
+            Stmt::Select(s) => {
+                assert_eq!(s.items, vec![SelectItem::Star]);
+                assert_eq!(s.table.as_deref(), Some("t"));
+                assert!(s.filter.is_some());
+                assert_eq!(s.order, vec![("id".to_string(), false)]);
+                assert_eq!(s.limit, Some(2));
+                assert_eq!(s.offset, 1);
+            }
+            other => panic!("wrong stmt {:?}", other),
+        }
+
+        match p("SELECT 1") {
+            Stmt::Select(s) => {
+                assert!(s.table.is_none());
+                assert_eq!(s.items.len(), 1);
+            }
+            other => panic!("wrong stmt {:?}", other),
+        }
+
+        match p("SELECT @@version_comment LIMIT 1") {
+            Stmt::Select(s) => match &s.items[0] {
+                SelectItem::Expr(Expr::Func(name, _), None) => {
+                    assert_eq!(name, "@@version_comment")
+                }
+                other => panic!("wrong item {:?}", other),
+            },
+            other => panic!("wrong stmt {:?}", other),
+        }
+
+        match p("SELECT id AS i, COUNT(*) FROM t") {
+            Stmt::Select(s) => {
+                assert_eq!(s.items.len(), 2);
+                match &s.items[1] {
+                    SelectItem::Expr(Expr::Func(f, args), None) => {
+                        assert_eq!(f, "COUNT");
+                        assert_eq!(args, &vec![Expr::Star]);
+                    }
+                    other => panic!("wrong item {:?}", other),
+                }
+            }
+            other => panic!("wrong stmt {:?}", other),
+        }
+
+        assert!(parse("SELECT * FROM a JOIN b ON a.id = b.id").is_err());
+        assert!(parse("SELECT * FROM a, b").is_err());
+        assert!(parse("SELECT a, COUNT(*) FROM t GROUP BY a").is_err());
+    }
+
+    #[test]
+    fn select_expr_precedence() {
+        match p("SELECT * FROM t WHERE a = 1 OR b = 2 AND c = 3") {
+            Stmt::Select(s) => match s.filter.unwrap() {
+                Expr::Bin(_, BinOp::Or, right) => {
+                    assert!(matches!(*right, Expr::Bin(_, BinOp::And, _)))
+                }
+                other => panic!("wrong filter {:?}", other),
+            },
+            other => panic!("wrong stmt {:?}", other),
+        }
+
+        match p("SELECT * FROM t WHERE x BETWEEN 1 AND 5 AND y NOT IN (1, 2)") {
+            Stmt::Select(s) => match s.filter.unwrap() {
+                Expr::Bin(left, BinOp::And, right) => {
+                    assert!(matches!(*left, Expr::Between(_, _, _, false)));
+                    assert!(matches!(*right, Expr::In(_, _, true)));
+                }
+                other => panic!("wrong filter {:?}", other),
+            },
+            other => panic!("wrong stmt {:?}", other),
+        }
+
+        match p("SELECT * FROM t WHERE a IS NOT NULL") {
+            Stmt::Select(s) => {
+                assert!(matches!(s.filter.unwrap(), Expr::IsNull(_, true)))
+            }
+            other => panic!("wrong stmt {:?}", other),
+        }
+    }
+
+    #[test]
+    fn dml_statements() {
+        match p("UPDATE t SET a = a + 1, b = 'x' WHERE id = 3") {
+            Stmt::Update { table, sets, filter } => {
+                assert_eq!(table, "t");
+                assert_eq!(sets.len(), 2);
+                assert!(filter.is_some());
+            }
+            other => panic!("wrong stmt {:?}", other),
+        }
+        match p("DELETE FROM t WHERE id < 10") {
+            Stmt::Delete { table, filter } => {
+                assert_eq!(table, "t");
+                assert!(filter.is_some());
+            }
+            other => panic!("wrong stmt {:?}", other),
+        }
+        match p("DROP TABLE IF EXISTS `t2`") {
+            Stmt::DropTable { name, if_exists } => {
+                assert_eq!(name, "t2");
+                assert!(if_exists);
+            }
+            other => panic!("wrong stmt {:?}", other),
+        }
+        match p("truncate table t") {
+            Stmt::Truncate { name } => assert_eq!(name, "t"),
+            other => panic!("wrong stmt {:?}", other),
+        }
+    }
+
+    #[test]
+    fn show_and_use() {
+        assert!(matches!(p("SHOW TABLES"), Stmt::ShowTables { like: None }));
+        assert!(matches!(
+            p("SHOW TABLES LIKE 'a%'"),
+            Stmt::ShowTables { like: Some(_) }
+        ));
+        assert!(matches!(p("SHOW DATABASES"), Stmt::ShowDatabases));
+        assert!(matches!(p("SHOW WARNINGS"), Stmt::ShowWarnings));
+        assert!(matches!(
+            p("SHOW VARIABLES LIKE 'version'"),
+            Stmt::ShowVariables { like: Some(_) }
+        ));
+        assert!(matches!(
+            p("SHOW CREATE TABLE t"),
+            Stmt::ShowCreateTable { .. }
+        ));
+        assert!(matches!(p("SHOW COLUMNS FROM t"), Stmt::Describe { .. }));
+        assert!(matches!(p("DESCRIBE t"), Stmt::Describe { .. }));
+        assert!(matches!(p("USE mydb"), Stmt::Use { .. }));
+        assert!(matches!(p("SET NAMES utf8mb4"), Stmt::Noop { .. }));
+        assert!(matches!(p("BEGIN"), Stmt::Noop { .. }));
+    }
+
+    #[test]
+    fn syntax_errors_have_code_1064() {
+        for bad in ["SELECT FROM", "CREATE TABLE", "INSERT INTO", "UPDATE t", "FOO BAR", "SELECT * FROM"] {
+            match parse(bad) {
+                Err(e) => assert_eq!(e.code, 1064, "for {:?} got {}", bad, e),
+                Ok(other) => panic!("expected error for {:?}, parsed {:?}", bad, other),
+            }
+        }
+    }
+
+    #[test]
+    fn trailing_semicolons_ok() {
+        assert!(parse("SELECT 1;;;").is_ok());
+    }
+}

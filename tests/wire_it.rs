@@ -1,0 +1,867 @@
+//! End-to-end wire-protocol tests using a hand-written MySQL client (std only).
+//! Covers handshake + auth, COM_QUERY, error packets, prepared statements with
+//! binary rows, multi-statement resultsets, and concurrent connections.
+
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::thread;
+
+use yasql::protocol::*;
+use yasql::server::{start, Config};
+
+// ---------------------------------------------------------------------------
+// minimal client
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+enum Resp {
+    Ok {
+        affected: u64,
+        insert_id: u64,
+        status: u16,
+    },
+    Err {
+        code: u16,
+        state: String,
+        msg: String,
+    },
+    Rows {
+        cols: Vec<(String, u8)>,
+        rows: Vec<Vec<Option<String>>>,
+        status: u16,
+    },
+}
+
+impl Resp {
+    fn rows(&self) -> &Vec<Vec<Option<String>>> {
+        match self {
+            Resp::Rows { rows, .. } => rows,
+            other => panic!("expected rows, got {:?}", other),
+        }
+    }
+
+    fn cols(&self) -> &Vec<(String, u8)> {
+        match self {
+            Resp::Rows { cols, .. } => cols,
+            other => panic!("expected rows, got {:?}", other),
+        }
+    }
+
+    fn status(&self) -> u16 {
+        match self {
+            Resp::Ok { status, .. } => *status,
+            Resp::Rows { status, .. } => *status,
+            Resp::Err { .. } => 0,
+        }
+    }
+
+    fn ok(&self) -> (u64, u64) {
+        match self {
+            Resp::Ok {
+                affected,
+                insert_id,
+                ..
+            } => (*affected, *insert_id),
+            other => panic!("expected OK, got {:?}", other),
+        }
+    }
+
+    fn err(&self) -> (u16, String) {
+        match self {
+            Resp::Err { code, msg, .. } => (*code, msg.clone()),
+            other => panic!("expected ERR, got {:?}", other),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum Param {
+    Int(i64),
+    Str(String),
+    Null,
+}
+
+impl Param {
+    fn type_code(&self) -> (u8, bool) {
+        match self {
+            Param::Int(_) => (MYSQL_TYPE_LONGLONG, false),
+            Param::Str(_) => (MYSQL_TYPE_VAR_STRING, false),
+            Param::Null => (MYSQL_TYPE_NULL, false),
+        }
+    }
+
+    fn encode(&self, out: &mut Vec<u8>) {
+        match self {
+            Param::Int(i) => out.extend_from_slice(&i.to_le_bytes()),
+            Param::Str(s) => push_lenenc_bytes(out, s.as_bytes()),
+            Param::Null => {}
+        }
+    }
+
+    fn is_null(&self) -> bool {
+        matches!(self, Param::Null)
+    }
+}
+
+struct Client {
+    stream: TcpStream,
+    seq: u8,
+    caps: u32,
+    server_caps: u32,
+}
+
+impl Client {
+    fn connect(addr: SocketAddr, user: &str, password: &str) -> Client {
+        Client::connect_with(addr, user, password, None, 0)
+    }
+
+    fn connect_with(
+        addr: SocketAddr,
+        user: &str,
+        password: &str,
+        db: Option<&str>,
+        extra_caps: u32,
+    ) -> Client {
+        let stream = TcpStream::connect(addr).expect("connect");
+        stream.set_nodelay(true).ok();
+        let mut c = Client {
+            stream,
+            seq: 0,
+            caps: 0,
+            server_caps: 0,
+        };
+
+        let hs = c.read_packet();
+        assert_eq!(hs[0], 0x0a, "server must speak protocol 10");
+        let mut pos = 1;
+        let server_version = String::from_utf8_lossy(&read_nul_bytes(&hs, &mut pos).unwrap()).into_owned();
+        assert!(server_version.contains("yasql"), "version: {}", server_version);
+        let _thread_id = read_u32(&hs, &mut pos).unwrap();
+        let seed1 = hs[pos..pos + 8].to_vec();
+        pos += 9; // seed part 1 + filler
+        let caps_low = read_u16(&hs, &mut pos).unwrap() as u32;
+        assert_eq!(hs[pos], CHARSET_UTF8);
+        pos += 1;
+        assert_eq!(read_u16(&hs, &mut pos), Some(SERVER_STATUS_AUTOCOMMIT));
+        let caps_high = read_u16(&hs, &mut pos).unwrap() as u32;
+        let server_caps = (caps_high << 16) | caps_low;
+        c.server_caps = server_caps;
+
+        assert_eq!(server_caps & CAP_PROTOCOL_41, CAP_PROTOCOL_41);
+        assert_eq!(server_caps & CAP_SECURE_CONNECTION, CAP_SECURE_CONNECTION);
+        assert_eq!(server_caps & CAP_SSL, 0, "server must not advertise SSL");
+        assert_eq!(
+            server_caps & CAP_DEPRECATE_EOF,
+            0,
+            "server must not deprecate EOF"
+        );
+        assert_eq!(hs[pos], 21, "auth plugin data length");
+        pos += 1 + 10;
+        let seed2 = hs[pos..pos + 12].to_vec();
+        pos += 13;
+        let plugin = String::from_utf8_lossy(&read_nul_bytes(&hs, &mut pos).unwrap()).into_owned();
+        assert_eq!(plugin, "mysql_native_password");
+
+        let mut seed = seed1;
+        seed.extend_from_slice(&seed2);
+        assert_eq!(seed.len(), 20);
+
+        let mut caps = CAP_PROTOCOL_41 | CAP_SECURE_CONNECTION | CAP_PLUGIN_AUTH | extra_caps;
+        if db.is_some() {
+            caps |= CAP_CONNECT_WITH_DB;
+        }
+        if caps & CAP_MULTI_STATEMENTS != 0 {
+            caps |= CAP_MULTI_RESULTS;
+        }
+        c.caps = caps;
+
+        let auth = yasql::sha1::native_password_scramble(password.as_bytes(), &seed);
+        let mut p = Vec::new();
+        p.extend_from_slice(&caps.to_le_bytes());
+        p.extend_from_slice(&16_777_216u32.to_le_bytes());
+        p.push(CHARSET_UTF8);
+        p.extend_from_slice(&[0u8; 23]);
+        p.extend_from_slice(user.as_bytes());
+        p.push(0);
+        p.push(auth.len() as u8);
+        p.extend_from_slice(&auth);
+        if let Some(d) = db {
+            p.extend_from_slice(d.as_bytes());
+            p.push(0);
+        }
+        p.extend_from_slice(b"mysql_native_password");
+        p.push(0);
+
+        c.seq = 1;
+        c.write_packet(&p);
+        let ok = c.read_packet();
+        assert_eq!(ok[0], 0x00, "login rejected: {:?}", ok);
+        c
+    }
+
+    fn read_packet(&mut self) -> Vec<u8> {
+        let mut hdr = [0u8; 4];
+        self.stream.read_exact(&mut hdr).expect("read header");
+        let len = (hdr[0] as usize) | ((hdr[1] as usize) << 8) | ((hdr[2] as usize) << 16);
+        assert_eq!(hdr[3], self.seq, "unexpected sequence id");
+        self.seq = self.seq.wrapping_add(1);
+        let mut buf = vec![0u8; len];
+        self.stream.read_exact(&mut buf).expect("read payload");
+        buf
+    }
+
+    fn write_packet(&mut self, payload: &[u8]) {
+        let hdr = [
+            (payload.len() & 0xff) as u8,
+            ((payload.len() >> 8) & 0xff) as u8,
+            ((payload.len() >> 16) & 0xff) as u8,
+            self.seq,
+        ];
+        self.seq = self.seq.wrapping_add(1);
+        self.stream.write_all(&hdr).unwrap();
+        self.stream.write_all(payload).unwrap();
+        self.stream.flush().unwrap();
+    }
+
+    fn query(&mut self, sql: &str) -> Resp {
+        let mut responses = self.query_all(sql);
+        assert_eq!(responses.len(), 1, "expected one resultset for {:?}", sql);
+        responses.pop().unwrap()
+    }
+
+    fn query_all(&mut self, sql: &str) -> Vec<Resp> {
+        self.seq = 0;
+        let mut p = vec![COM_QUERY];
+        p.extend_from_slice(sql.as_bytes());
+        self.write_packet(&p);
+        let mut out = Vec::new();
+        loop {
+            let r = self.read_resultset(false);
+            let more = r.status() & SERVER_MORE_RESULTS_EXISTS != 0;
+            out.push(r);
+            if !more {
+                break;
+            }
+        }
+        out
+    }
+
+    fn ping(&mut self) -> Resp {
+        self.seq = 0;
+        self.write_packet(&[COM_PING]);
+        self.read_resultset(false)
+    }
+
+    fn init_db(&mut self, db: &str) -> Resp {
+        self.seq = 0;
+        let mut p = vec![COM_INIT_DB];
+        p.extend_from_slice(db.as_bytes());
+        self.write_packet(&p);
+        self.read_resultset(false)
+    }
+
+    fn prepare(&mut self, sql: &str) -> (u32, usize, Vec<(String, u8)>) {
+        self.seq = 0;
+        let mut p = vec![COM_STMT_PREPARE];
+        p.extend_from_slice(sql.as_bytes());
+        self.write_packet(&p);
+        let r = self.read_packet();
+        assert_eq!(r[0], 0x00, "prepare failed: {:?}", r);
+        let id = u32::from_le_bytes([r[1], r[2], r[3], r[4]]);
+        let num_columns = u16::from_le_bytes([r[5], r[6]]) as usize;
+        let num_params = u16::from_le_bytes([r[7], r[8]]) as usize;
+        assert_eq!(r[9], 0, "filler");
+
+        if num_params > 0 {
+            for _ in 0..num_params {
+                let cd = self.read_packet();
+                assert_ne!(cd[0], 0xff, "param definition error: {:?}", cd);
+            }
+            let eof = self.read_packet();
+            assert_eq!(eof[0], 0xfe);
+            assert!(eof.len() < 9);
+        }
+
+        let mut cols = Vec::new();
+        if num_columns > 0 {
+            for _ in 0..num_columns {
+                let cd = self.read_packet();
+                cols.push(parse_column_def(&cd));
+            }
+            let eof = self.read_packet();
+            assert_eq!(eof[0], 0xfe);
+            assert!(eof.len() < 9);
+        }
+        (id, num_params, cols)
+    }
+
+    fn execute(&mut self, id: u32, params: &[Param]) -> Resp {
+        self.seq = 0;
+        let mut p = vec![COM_STMT_EXECUTE];
+        p.extend_from_slice(&id.to_le_bytes());
+        p.push(0); // flags: CURSOR_TYPE_NO_CURSOR
+        p.extend_from_slice(&1u32.to_le_bytes()); // iteration count
+        if !params.is_empty() {
+            let bitmap_len = (params.len() + 7) / 8;
+            let mut bitmap = vec![0u8; bitmap_len];
+            for (i, prm) in params.iter().enumerate() {
+                if prm.is_null() {
+                    bitmap[i / 8] |= 1 << (i % 8);
+                }
+            }
+            p.extend_from_slice(&bitmap);
+            p.push(1); // new params bound
+            for prm in params {
+                let (ty, unsigned) = prm.type_code();
+                p.push(ty);
+                p.push(if unsigned { 0x80 } else { 0 });
+            }
+            for prm in params {
+                if !prm.is_null() {
+                    prm.encode(&mut p);
+                }
+            }
+        }
+        self.write_packet(&p);
+        self.read_resultset(true)
+    }
+
+    fn close_stmt(&mut self, id: u32) {
+        self.seq = 0;
+        let mut p = vec![COM_STMT_CLOSE];
+        p.extend_from_slice(&id.to_le_bytes());
+        self.write_packet(&p);
+        // COM_STMT_CLOSE has no response
+    }
+
+    fn quit(&mut self) {
+        self.seq = 0;
+        self.write_packet(&[COM_QUIT]);
+    }
+
+    fn read_resultset(&mut self, binary: bool) -> Resp {
+        let first = self.read_packet();
+        match first[0] {
+            0x00 => {
+                let mut pos = 1;
+                let affected = read_lenenc_int(&first, &mut pos).unwrap();
+                let insert_id = read_lenenc_int(&first, &mut pos).unwrap();
+                let status = read_u16(&first, &mut pos).unwrap();
+                Resp::Ok {
+                    affected,
+                    insert_id,
+                    status,
+                }
+            }
+            0xff => parse_err(&first),
+            _ => {
+                let mut pos = 0;
+                let n = read_lenenc_int(&first, &mut pos).expect("column count") as usize;
+                let mut cols = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let cd = self.read_packet();
+                    assert_ne!(cd[0], 0xff, "column definition error: {:?}", cd);
+                    cols.push(parse_column_def(&cd));
+                }
+                let eof = self.read_packet();
+                assert_eq!(eof[0], 0xfe, "expected EOF after column definitions");
+                assert!(eof.len() < 9);
+
+                let mut rows = Vec::new();
+                loop {
+                    let p = self.read_packet();
+                    if p.len() < 9 && p.first() == Some(&0xfe) {
+                        let status = u16::from_le_bytes([p[3], p[4]]);
+                        return Resp::Rows { cols, rows, status };
+                    }
+                    if p.first() == Some(&0xff) {
+                        return parse_err(&p);
+                    }
+                    rows.push(if binary {
+                        parse_binary_row(&p, &cols)
+                    } else {
+                        parse_text_row(&p, n)
+                    });
+                }
+            }
+        }
+    }
+}
+
+fn parse_err(p: &[u8]) -> Resp {
+    let code = u16::from_le_bytes([p[1], p[2]]);
+    assert_eq!(p[3], b'#');
+    let state = String::from_utf8_lossy(&p[4..9]).into_owned();
+    let msg = String::from_utf8_lossy(&p[9..]).into_owned();
+    Resp::Err { code, state, msg }
+}
+
+fn parse_column_def(p: &[u8]) -> (String, u8) {
+    let mut pos = 0;
+    // catalog, schema, table, org_table, name, org_name
+    let mut fields = Vec::new();
+    for _ in 0..6 {
+        fields.push(read_lenenc_bytes(p, &mut pos).expect("lenenc field"));
+    }
+    assert_eq!(fields[0], b"def".to_vec());
+    let name = String::from_utf8_lossy(&fields[4]).into_owned();
+    assert_eq!(p[pos], 0x0c, "fixed field length marker");
+    pos += 1;
+    let _charset = read_u16(p, &mut pos).unwrap();
+    let _length = read_u32(p, &mut pos).unwrap();
+    let ty = p[pos];
+    (name, ty)
+}
+
+fn parse_text_row(p: &[u8], expected: usize) -> Vec<Option<String>> {
+    let mut pos = 0;
+    let mut row = Vec::with_capacity(expected);
+    while pos < p.len() {
+        if p[pos] == 0xfb {
+            pos += 1;
+            row.push(None);
+        } else {
+            let bytes = read_lenenc_bytes(p, &mut pos).expect("row value");
+            row.push(Some(String::from_utf8_lossy(&bytes).into_owned()));
+        }
+    }
+    assert_eq!(row.len(), expected, "field count mismatch in text row");
+    row
+}
+
+fn parse_binary_row(p: &[u8], cols: &[(String, u8)]) -> Vec<Option<String>> {
+    assert_eq!(p[0], 0x00, "binary row must start with 0x00");
+    let mut pos = 1;
+    let bitmap_len = (cols.len() + 7 + 2) / 8;
+    let bitmap = p[pos..pos + bitmap_len].to_vec();
+    pos += bitmap_len;
+    let mut out = Vec::with_capacity(cols.len());
+    for (i, (_, ty)) in cols.iter().enumerate() {
+        let bit = i + 2;
+        if bitmap[bit / 8] & (1 << (bit % 8)) != 0 {
+            out.push(None);
+            continue;
+        }
+        match *ty {
+            MYSQL_TYPE_TINY => {
+                out.push(Some((p[pos] as i8).to_string()));
+                pos += 1;
+            }
+            MYSQL_TYPE_SHORT => {
+                let v = i16::from_le_bytes([p[pos], p[pos + 1]]);
+                pos += 2;
+                out.push(Some(v.to_string()));
+            }
+            MYSQL_TYPE_LONG => {
+                let v = i32::from_le_bytes([p[pos], p[pos + 1], p[pos + 2], p[pos + 3]]);
+                pos += 4;
+                out.push(Some(v.to_string()));
+            }
+            MYSQL_TYPE_LONGLONG => {
+                let mut b = [0u8; 8];
+                b.copy_from_slice(&p[pos..pos + 8]);
+                pos += 8;
+                out.push(Some(i64::from_le_bytes(b).to_string()));
+            }
+            MYSQL_TYPE_DOUBLE => {
+                let mut b = [0u8; 8];
+                b.copy_from_slice(&p[pos..pos + 8]);
+                pos += 8;
+                let f = f64::from_le_bytes(b);
+                out.push(Some(if f.fract() == 0.0 {
+                    format!("{}", f as i64)
+                } else {
+                    format!("{}", f)
+                }));
+            }
+            _ => {
+                let bytes = read_lenenc_bytes(p, &mut pos).expect("binary string value");
+                out.push(Some(String::from_utf8_lossy(&bytes).into_owned()));
+            }
+        }
+    }
+    out
+}
+
+fn cfg_with_password(pw: &str) -> Config {
+    Config {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        user: "root".to_string(),
+        password: pw.to_string(),
+    }
+}
+
+fn boot() -> SocketAddr {
+    let server = start(&Config {
+        port: 0,
+        ..Config::default()
+    })
+    .expect("start server");
+    let addr = server.addr;
+    // the accept loop keeps running for the life of the test process
+    std::mem::forget(server);
+    addr
+}
+
+// ---------------------------------------------------------------------------
+// tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn handshake_and_simple_queries() {
+    let addr = boot();
+    let mut c = Client::connect(addr, "root", "");
+    assert_eq!(c.server_caps & CAP_MULTI_RESULTS, CAP_MULTI_RESULTS);
+
+    let (affected, _) = c
+        .query("CREATE TABLE t (id INT PRIMARY KEY AUTO_INCREMENT, name VARCHAR(32))")
+        .ok();
+    assert_eq!(affected, 0);
+
+    let (affected, insert_id) = c
+        .query("INSERT INTO t (name) VALUES ('alice'), ('bob')")
+        .ok();
+    assert_eq!(affected, 2);
+    assert_eq!(insert_id, 2);
+
+    let r = c.query("SELECT id, name FROM t ORDER BY id");
+    assert_eq!(
+        r.cols(),
+        &vec![
+            ("id".to_string(), MYSQL_TYPE_LONG),
+            ("name".to_string(), MYSQL_TYPE_VAR_STRING)
+        ]
+    );
+    assert_eq!(
+        r.rows(),
+        &vec![
+            vec![Some("1".to_string()), Some("alice".to_string())],
+            vec![Some("2".to_string()), Some("bob".to_string())],
+        ]
+    );
+
+    // NULL travels as the 0xfb marker
+    c.query("INSERT INTO t (name) VALUES (NULL)");
+    let r = c.query("SELECT name FROM t WHERE id = 3");
+    assert_eq!(r.rows(), &vec![vec![None]]);
+
+    // SHOW TABLES / DESCRIBE
+    let r = c.query("SHOW TABLES");
+    assert_eq!(r.cols()[0].0, "Tables_in_yasql");
+    assert_eq!(r.rows()[0][0].as_deref(), Some("t"));
+
+    let r = c.query("DESCRIBE t");
+    assert_eq!(r.rows().len(), 2);
+    assert_eq!(r.rows()[0][0].as_deref(), Some("id"));
+    assert_eq!(r.rows()[0][3].as_deref(), Some("PRI"));
+
+    // multiple statements in one COM_QUERY (MULTI_STATEMENTS is advertised)
+    let mut c2 = Client::connect_with(addr, "root", "", None, CAP_MULTI_STATEMENTS);
+    let all = c2.query_all("INSERT INTO t (name) VALUES ('multi'); SELECT id FROM t ORDER BY id");
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[0].ok().0, 1);
+    assert_eq!(all[0].status() & SERVER_MORE_RESULTS_EXISTS, SERVER_MORE_RESULTS_EXISTS);
+    assert_eq!(all[1].rows().len(), 4);
+    assert_eq!(all[1].status() & SERVER_MORE_RESULTS_EXISTS, 0);
+
+    // COM_INIT_DB + SELECT DATABASE()
+    assert_eq!(c.init_db("shop").ok().0, 0);
+    let r = c.query("SELECT DATABASE()");
+    assert_eq!(r.rows()[0][0].as_deref(), Some("shop"));
+
+    // COM_PING stays healthy
+    assert_eq!(c.ping().ok().0, 0);
+
+    c.quit();
+}
+
+#[test]
+fn error_packets_keep_connection_alive() {
+    let addr = boot();
+    let mut c = Client::connect(addr, "root", "");
+    c.query("CREATE TABLE t (id INT)");
+
+    let (code, msg) = c.query("SELECT * FROM missing").err();
+    assert_eq!(code, 1146);
+    assert!(msg.contains("missing"), "message: {}", msg);
+
+    let (code, msg) = c.query("TOTALLY NOT SQL").err();
+    assert_eq!(code, 1064);
+    assert!(msg.contains("syntax"), "message: {}", msg);
+
+    let (code, _) = c.query("SELECT nope FROM t").err();
+    assert_eq!(code, 1054);
+
+    // the connection is still usable afterwards
+    assert_eq!(c.ping().ok().0, 0);
+    let r = c.query("SELECT id FROM t");
+    assert!(r.rows().is_empty());
+
+    // unknown command byte yields 1047 and keeps the connection alive
+    c.seq = 0;
+    c.write_packet(&[0x7f, 1, 2, 3]);
+    let r = c.read_resultset(false);
+    assert_eq!(r.err().0, 1047);
+    assert_eq!(c.ping().ok().0, 0);
+
+    // ERR packets carry a SQLSTATE marker and 5 characters
+    c.seq = 0;
+    let mut q = vec![COM_QUERY];
+    q.extend_from_slice(b"BOGUS");
+    c.write_packet(&q);
+    let raw = c.read_packet();
+    assert_eq!(raw[0], 0xff);
+    assert_eq!(raw[3], b'#');
+    assert_eq!(&raw[4..9], b"42000");
+}
+
+#[test]
+fn prepared_statements_binary_roundtrip() {
+    let addr = boot();
+    let mut c = Client::connect(addr, "root", "");
+    c.query("CREATE TABLE t (id INT PRIMARY KEY AUTO_INCREMENT, name VARCHAR(32), score DOUBLE)");
+    c.query("INSERT INTO t (name, score) VALUES ('alice', 9.5), ('bob', 7.25)");
+
+    // SELECT with an int placeholder
+    let (id, num_params, cols) = c.prepare("SELECT id, name, score FROM t WHERE id = ?");
+    assert_eq!(num_params, 1);
+    assert_eq!(
+        cols,
+        vec![
+            ("id".to_string(), MYSQL_TYPE_LONG),
+            ("name".to_string(), MYSQL_TYPE_VAR_STRING),
+            ("score".to_string(), MYSQL_TYPE_DOUBLE),
+        ]
+    );
+
+    let r = c.execute(id, &[Param::Int(2)]);
+    assert_eq!(r.rows(), &vec![vec![
+        Some("2".to_string()),
+        Some("bob".to_string()),
+        Some("7.25".to_string())
+    ]]);
+
+    // a second execution with new types bound works as well
+    let r = c.execute(id, &[Param::Int(1)]);
+    assert_eq!(r.rows()[0][1].as_deref(), Some("alice"));
+
+    // no matching row: still a well-formed resultset
+    let r = c.execute(id, &[Param::Int(99)]);
+    assert!(r.rows().is_empty());
+
+    // NULL parameter via the null bitmap
+    let (id2, _, _) = c.prepare("SELECT id FROM t WHERE name = ?");
+    let r = c.execute(id2, &[Param::Null]);
+    assert!(r.rows().is_empty());
+
+    // INSERT through a prepared statement with a string parameter
+    let (id3, n3, cols3) = c.prepare("INSERT INTO t (name, score) VALUES (?, ?)");
+    assert_eq!(n3, 2);
+    assert!(cols3.is_empty());
+    let (affected, insert_id) = c.execute(id3, &[Param::Str("carol".into()), Param::Int(5)]).ok();
+    assert_eq!(affected, 1);
+    assert_eq!(insert_id, 3);
+
+    let r = c.query("SELECT name, score FROM t WHERE id = 3");
+    assert_eq!(
+        r.rows(),
+        &vec![vec![Some("carol".to_string()), Some("5".to_string())]]
+    );
+
+    // prepared statement with a WHERE ... AND ... and two params
+    let (id4, n4, _) = c.prepare("SELECT name FROM t WHERE score > ? AND id < ?");
+    assert_eq!(n4, 2);
+    let r = c.execute(id4, &[Param::Int(8), Param::Int(10)]);
+    assert_eq!(r.rows(), &vec![vec![Some("alice".to_string())]]);
+
+    // unknown handler
+    let (code, _) = c.execute(9999, &[]).err();
+    assert_eq!(code, 1243);
+
+    // prepare-time syntax error
+    c.seq = 0;
+    let mut p = vec![COM_STMT_PREPARE];
+    p.extend_from_slice(b"SELEC ?");
+    c.write_packet(&p);
+    let r = c.read_resultset(false);
+    assert_eq!(r.err().0, 1064);
+
+    // closing a statement is silent and the connection still works
+    c.close_stmt(id);
+    c.close_stmt(id2);
+    c.close_stmt(id3);
+    c.close_stmt(id4);
+    assert_eq!(c.ping().ok().0, 0);
+}
+
+#[test]
+fn password_auth() {
+    let server = start(&cfg_with_password("s3cret")).expect("start");
+    let addr = server.addr;
+    std::mem::forget(server);
+
+    // correct password
+    let mut c = Client::connect(addr, "root", "s3cret");
+    assert_eq!(c.ping().ok().0, 0);
+    c.quit();
+
+    // wrong password: ERR 1045 during the handshake
+    let stream = TcpStream::connect(addr).unwrap();
+    let mut raw = Client {
+        stream,
+        seq: 0,
+        caps: 0,
+        server_caps: 0,
+    };
+    let hs = raw.read_packet();
+    let mut pos = 1;
+    let _ = read_nul_bytes(&hs, &mut pos).unwrap();
+    pos += 4;
+    let seed1 = hs[pos..pos + 8].to_vec();
+    pos += 9;
+    pos += 2 + 1 + 2 + 2;
+    pos += 1 + 10;
+    let seed2 = hs[pos..pos + 12].to_vec();
+    let mut seed = seed1;
+    seed.extend_from_slice(&seed2);
+
+    let bad = yasql::sha1::native_password_scramble(b"wrong", &seed);
+    let caps = CAP_PROTOCOL_41 | CAP_SECURE_CONNECTION | CAP_PLUGIN_AUTH;
+    let mut p = Vec::new();
+    p.extend_from_slice(&caps.to_le_bytes());
+    p.extend_from_slice(&16_777_216u32.to_le_bytes());
+    p.push(CHARSET_UTF8);
+    p.extend_from_slice(&[0u8; 23]);
+    p.extend_from_slice(b"root\0");
+    p.push(bad.len() as u8);
+    p.extend_from_slice(&bad);
+    p.extend_from_slice(b"mysql_native_password\0");
+    raw.seq = 1;
+    raw.write_packet(&p);
+    let err = raw.read_packet();
+    assert_eq!(err[0], 0xff);
+    assert_eq!(u16::from_le_bytes([err[1], err[2]]), 1045);
+    assert!(String::from_utf8_lossy(&err[9..]).contains("Access denied"));
+}
+
+#[test]
+fn ssl_request_is_rejected_cleanly() {
+    let addr = boot();
+    let stream = TcpStream::connect(addr).unwrap();
+    let mut raw = Client {
+        stream,
+        seq: 0,
+        caps: 0,
+        server_caps: 0,
+    };
+    let _hs = raw.read_packet();
+    // 32-byte SSLRequest packet: caps with CLIENT_SSL set
+    let caps = CAP_PROTOCOL_41 | CAP_SECURE_CONNECTION | CAP_SSL;
+    let mut p = Vec::new();
+    p.extend_from_slice(&caps.to_le_bytes());
+    p.extend_from_slice(&16_777_216u32.to_le_bytes());
+    p.push(CHARSET_UTF8);
+    p.extend_from_slice(&[0u8; 23]);
+    assert_eq!(p.len(), 32);
+    raw.seq = 1;
+    raw.write_packet(&p);
+    let err = raw.read_packet();
+    assert_eq!(err[0], 0xff);
+    assert_eq!(u16::from_le_bytes([err[1], err[2]]), 1043);
+    assert!(String::from_utf8_lossy(&err[9..]).contains("SSL"));
+}
+
+#[test]
+fn isolated_schema_per_new_server() {
+    let a = boot();
+    let b = boot();
+    let mut ca = Client::connect(a, "root", "");
+    let mut cb = Client::connect(b, "root", "");
+
+    ca.query("CREATE TABLE t (id INT)");
+    ca.query("INSERT INTO t VALUES (1)");
+
+    let (code, _) = cb.query("SELECT * FROM t").err();
+    assert_eq!(code, 1146, "each server must have its own store");
+
+    assert_eq!(cb.query("SELECT 1").rows()[0][0].as_deref(), Some("1"));
+    let _ = (&mut ca, &mut cb);
+}
+
+#[test]
+fn concurrent_connections_do_not_cross_talk() {
+    let addr = boot();
+    {
+        let mut setup = Client::connect(addr, "root", "");
+        setup.query("CREATE TABLE shared (id INT PRIMARY KEY AUTO_INCREMENT, owner VARCHAR(16), seq INT)");
+    }
+
+    let mut handles = Vec::new();
+    for owner in ["conn_a", "conn_b", "conn_c", "conn_d"] {
+        let handle = thread::spawn(move || {
+            let mut c = Client::connect(addr, "root", "");
+            for i in 0..25 {
+                let sql = format!(
+                    "INSERT INTO shared (owner, seq) VALUES ('{}', {})",
+                    owner, i
+                );
+                let (affected, insert_id) = c.query(&sql).ok();
+                assert_eq!(affected, 1);
+
+                let r = c.query(&format!("SELECT owner FROM shared WHERE id = {}", insert_id));
+                assert_eq!(
+                    r.rows()[0][0].as_deref(),
+                    Some(owner),
+                    "{} read back another connection's row",
+                    owner
+                );
+
+                let r = c.query(&format!(
+                    "SELECT seq FROM shared WHERE owner = '{}' ORDER BY seq",
+                    owner
+                ));
+                assert_eq!(r.rows().len(), i + 1);
+            }
+            c.quit();
+        });
+        handles.push(handle);
+    }
+    for h in handles {
+        h.join().expect("worker panicked");
+    }
+
+    let mut c = Client::connect(addr, "root", "");
+    let r = c.query("SELECT seq FROM shared ORDER BY id LIMIT 1");
+    assert_eq!(r.rows().len(), 1);
+    let mut total = 0;
+    for owner in ["conn_a", "conn_b", "conn_c", "conn_d"] {
+        let r = c.query(&format!(
+            "SELECT seq FROM shared WHERE owner = '{}'",
+            owner
+        ));
+        total += r.rows().len();
+    }
+    assert_eq!(total, 100);
+}
+
+#[test]
+fn large_result_set_is_split_into_valid_packets() {
+    // 500 rows is well under MAX_PACKET_SIZE, but it proves row framing works
+    // across many packets in both directions.
+    let addr = boot();
+    let mut c = Client::connect(addr, "root", "");
+    c.query("CREATE TABLE big (id INT PRIMARY KEY AUTO_INCREMENT, v VARCHAR(64))");
+    let mut values = Vec::new();
+    for i in 0..500 {
+        values.push(format!("({}, 'value-{}')", i, i));
+    }
+    c.query(&format!(
+        "INSERT INTO big (id, v) VALUES {}",
+        values.join(",")
+    ));
+    let r = c.query("SELECT id, v FROM big ORDER BY id");
+    assert_eq!(r.rows().len(), 500);
+    assert_eq!(r.rows()[499][0].as_deref(), Some("499"));
+    assert_eq!(r.rows()[499][1].as_deref(), Some("value-499"));
+}

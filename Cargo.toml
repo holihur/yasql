@@ -1,0 +1,18 @@
+[package]
+name = "yasql"
+version = "0.1.0"
+edition = "2021"
+description = "A zero-dependency MySQL protocol compatible server written in pure Rust std"
+
+[dependencies]
+
+[lib]
+name = "yasql"
+path = "src/lib.rs"
+
+[[bin]]
+name = "yasql"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 2
