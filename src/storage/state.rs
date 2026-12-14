@@ -38,7 +38,7 @@ pub(crate) struct State {
     indexes: BTreeMap<String, TableIndex>,
 }
 
-pub(crate) fn key(name: &str) -> String {
+pub(crate) fn key_dir(name: &str) -> String {
     name.to_ascii_lowercase()
 }
 
@@ -52,27 +52,27 @@ impl State {
     }
 
     pub fn schema(&self, table: &str) -> Option<TableSchema> {
-        self.tables.get(&key(table)).map(|t| t.schema.clone())
+        self.tables.get(&key_dir(table)).map(|t| t.schema.clone())
     }
 
     pub fn has_table(&self, table: &str) -> bool {
-        self.tables.contains_key(&key(table))
+        self.tables.contains_key(&key_dir(table))
     }
 
     fn table(&self, table: &str) -> SqlResult<&MemTable> {
         self.tables
-            .get(&key(table))
+            .get(&key_dir(table))
             .ok_or_else(|| table_not_found("yasql", table))
     }
 
     fn table_mut(&mut self, table: &str) -> SqlResult<&mut MemTable> {
         self.tables
-            .get_mut(&key(table))
+            .get_mut(&key_dir(table))
             .ok_or_else(|| table_not_found("yasql", table))
     }
 
     pub fn create_table(&mut self, schema: TableSchema) -> SqlResult<()> {
-        let k = key(&schema.name);
+        let k = key_dir(&schema.name);
         if self.tables.contains_key(&k) {
             return Err(MysqlError::new(
                 1050,
@@ -101,8 +101,8 @@ impl State {
     }
 
     pub fn drop_table(&mut self, table: &str) -> SqlResult<()> {
-        self.indexes.remove(&key(table));
-        match self.tables.remove(&key(table)) {
+        self.indexes.remove(&key_dir(table));
+        match self.tables.remove(&key_dir(table)) {
             Some(_) => Ok(()),
             None => Err(MysqlError::new(
                 1051,
@@ -113,7 +113,7 @@ impl State {
     }
 
     pub fn truncate(&mut self, table: &str) -> SqlResult<()> {
-        let k = key(table);
+        let k = key_dir(table);
         let t = self.table_mut(table)?;
         t.rows.clear();
         t.next_auto = 1;
@@ -139,14 +139,14 @@ impl State {
 
     pub fn row_by_id(&self, table: &str, id: RowId) -> Option<StoredRow> {
         self.tables
-            .get(&key(table))
+            .get(&key_dir(table))
             .and_then(|t| t.rows.get(&id))
             .map(|values| StoredRow::new(id, values.clone()))
     }
 
     /// Index-backed point lookup on a unique/primary key.
     pub fn lookup_unique(&self, table: &str, cols: &[usize], values: &[Value]) -> Option<RowId> {
-        let k = key(table);
+        let k = key_dir(table);
         let schema = self.schema(table)?;
         let index = self.indexes.get(&k)?;
         for (gi, (_, group)) in schema.unique_groups().iter().enumerate() {
@@ -175,7 +175,7 @@ impl State {
         lo: Option<(&Value, bool)>,
         hi: Option<(&Value, bool)>,
     ) -> Option<Vec<RowId>> {
-        let k = key(table);
+        let k = key_dir(table);
         let schema = self.schema(table)?;
         let index = self.indexes.get(&k)?;
         for (gi, (_, group)) in schema.unique_groups().iter().enumerate() {
@@ -216,7 +216,7 @@ impl State {
     }
 
     fn apply_insert(&mut self, table: &str, rows: Vec<(RowId, Vec<Value>)>) -> SqlResult<()> {
-        let k = key(table);
+        let k = key_dir(table);
         let t = self
             .tables
             .get_mut(&k)
@@ -341,7 +341,7 @@ impl State {
         }
         let t = self
             .tables
-            .get(&key(table))
+            .get(&key_dir(table))
             .ok_or_else(|| table_not_found("yasql", table))?;
 
         for (label, cols) in &groups {
@@ -394,7 +394,7 @@ impl State {
         table: &str,
         changes: &[(RowId, Vec<(usize, Value)>)],
     ) -> SqlResult<u64> {
-        let k = key(table);
+        let k = key_dir(table);
         let schema = self
             .schema(table)
             .ok_or_else(|| table_not_found("yasql", table))?;
@@ -464,7 +464,7 @@ impl State {
     }
 
     pub fn delete(&mut self, table: &str, ids: &[RowId]) -> SqlResult<u64> {
-        let k = key(table);
+        let k = key_dir(table);
         let t = self
             .tables
             .get_mut(&k)
@@ -500,7 +500,7 @@ impl State {
     pub fn allocate_auto_ids(&mut self, table: &str, count: usize) -> SqlResult<Vec<i64>> {
         let t = self
             .tables
-            .get_mut(&key(table))
+            .get_mut(&key_dir(table))
             .ok_or_else(|| table_not_found("yasql", table))?;
         let mut out = Vec::with_capacity(count);
         for _ in 0..count {
@@ -514,7 +514,7 @@ impl State {
     pub fn set_auto_after(&mut self, table: &str, first: i64, count: u64) -> SqlResult<()> {
         let t = self
             .tables
-            .get_mut(&key(table))
+            .get_mut(&key_dir(table))
             .ok_or_else(|| table_not_found("yasql", table))?;
         let end = first.saturating_add(count as i64);
         if end > t.next_auto {
@@ -524,11 +524,11 @@ impl State {
     }
 
     pub fn auto_counter(&self, table: &str) -> Option<i64> {
-        self.tables.get(&key(table)).map(|t| t.next_auto)
+        self.tables.get(&key_dir(table)).map(|t| t.next_auto)
     }
 
     pub fn next_row_id(&self, table: &str) -> Option<RowId> {
-        self.tables.get(&key(table)).map(|t| t.next_row_id)
+        self.tables.get(&key_dir(table)).map(|t| t.next_row_id)
     }
 
     pub fn row_counts(&self) -> (u64, u64, u64) {
@@ -541,6 +541,224 @@ impl State {
             bytes += t.rows.len() as u64 * t.schema.row_width() as u64;
         }
         (tables, rows, bytes)
+    }
+}
+
+/// Batch validation for the group-commit applier (S2).
+///
+/// The applier must reject a batch exactly when applying its records one by one
+/// would fail, including conflicts *inside* the batch (e.g. two inserts of the
+/// same unique key). This runs the same checks as the live paths, against the
+/// live state overlaid with the batch's own effects.
+#[derive(Default)]
+struct BatchSim {
+    /// key tuples removed (by delete/update) per unique-group index
+    removed: HashMap<usize, std::collections::HashSet<Vec<KeyPart>>>,
+    /// key tuples added per unique-group index
+    added: HashMap<usize, std::collections::HashSet<Vec<KeyPart>>>,
+    /// rows written by the batch, by row id
+    rows: BTreeMap<RowId, Vec<Value>>,
+    /// live rows deleted by the batch
+    deleted: std::collections::HashSet<RowId>,
+    /// live keys become irrelevant after TRUNCATE
+    truncated: bool,
+    created: bool,
+    dropped: bool,
+    /// schema for tables created inside the batch (live state has none)
+    schema: Option<TableSchema>,
+}
+
+impl State {
+    /// True when `key` exists in the live unique index for exactly `cols`.
+    fn key_exists(&self, table: &str, cols: &[usize], key: &[KeyPart]) -> bool {
+        let k = key_dir(table);
+        let Some(index) = self.indexes.get(&k) else {
+            return false;
+        };
+        let Some(schema) = self.schema(table) else {
+            return false;
+        };
+        for (gi, (_, group)) in schema.unique_groups().iter().enumerate() {
+            if group.as_slice() == cols {
+                return index
+                    .groups
+                    .get(gi)
+                    .map(|m| m.contains_key(key))
+                    .unwrap_or(false);
+            }
+        }
+        false
+    }
+
+    /// Validate a batch of WAL records in order. `Ok(())` means every record
+    /// would apply successfully in that order.
+    pub fn validate_batch(&self, recs: &[super::wal::WalRecord]) -> SqlResult<()> {
+        use super::wal::WalRecord;
+        use std::collections::HashSet;
+
+        let mut sims: BTreeMap<String, BatchSim> = BTreeMap::new();
+        let mut exists = |sims: &mut BTreeMap<String, BatchSim>, table: &str| -> bool {
+            match sims.get(&key_dir(table)) {
+                Some(sim) if sim.dropped => false,
+                Some(sim) if sim.created => true,
+                _ => self.has_table(table),
+            }
+        };
+
+        for rec in recs {
+            match rec {
+                WalRecord::CreateTable(schema) => {
+                    let k = key_dir(&schema.name);
+                    if exists(&mut sims, &schema.name) {
+                        return Err(MysqlError::new(
+                            1050,
+                            "42S01",
+                            format!("Table '{}' already exists", schema.name),
+                        ));
+                    }
+                    let sim = sims.entry(k).or_default();
+                    sim.created = true;
+                    sim.dropped = false;
+                    sim.truncated = false;
+                    sim.schema = Some(schema.clone());
+                }
+                WalRecord::DropTable(name) => {
+                    if !exists(&mut sims, name) {
+                        return Err(MysqlError::new(
+                            1051,
+                            "42S02",
+                            format!("Unknown table '{}'", name),
+                        ));
+                    }
+                    let sim = sims.entry(key_dir(name)).or_default();
+                    sim.dropped = true;
+                    sim.removed.clear();
+                    sim.added.clear();
+                    sim.rows.clear();
+                }
+                WalRecord::Truncate(name) => {
+                    if !exists(&mut sims, name) {
+                        return Err(table_not_found("yasql", name));
+                    }
+                    let sim = sims.entry(key_dir(name)).or_default();
+                    sim.truncated = true;
+                    sim.removed.clear();
+                    sim.added.clear();
+                    sim.rows.clear();
+                }
+                WalRecord::Insert { table, rows } => {
+                    if !exists(&mut sims, table) {
+                        return Err(table_not_found("yasql", table));
+                    }
+                    let schema = sims
+                        .get(&key_dir(table))
+                        .and_then(|s| s.schema.clone())
+                        .or_else(|| self.schema(table))
+                        .ok_or_else(|| table_not_found("yasql", table))?;
+                    let groups = schema.unique_groups();
+                    let sim = sims.entry(key_dir(table)).or_default();
+                    for (id, values) in rows {
+                        for (gi, (label, cols)) in groups.iter().enumerate() {
+                            let Some(key) = unique_key(values, cols) else {
+                                continue;
+                            };
+                            let added = sim.added.entry(gi).or_default();
+                            let removed = sim.removed.entry(gi).or_default();
+                            let live_conflict = !sim.truncated
+                                && self.key_exists(table, cols, &key)
+                                && !removed.contains(&key);
+                            if live_conflict || added.contains(&key) {
+                                return Err(duplicate_error(table, label, values, cols));
+                            }
+                            added.insert(key);
+                        }
+                        sim.rows.insert(*id, values.clone());
+                        sim.deleted.remove(id);
+                    }
+                }
+                WalRecord::Update { table, changes } => {
+                    if !exists(&mut sims, table) {
+                        return Err(table_not_found("yasql", table));
+                    }
+                    let schema = sims
+                        .get(&key_dir(table))
+                        .and_then(|s| s.schema.clone())
+                        .or_else(|| self.schema(table))
+                        .ok_or_else(|| table_not_found("yasql", table))?;
+                    let groups = schema.unique_groups();
+                    let sim = sims.entry(key_dir(table)).or_default();
+                    for (id, patch) in changes {
+                        let current = match sim.rows.get(id) {
+                            Some(r) => Some(r.clone()),
+                            None if sim.deleted.contains(id) => None,
+                            None => self.row_by_id(table, *id).map(|r| r.values),
+                        };
+                        let Some(old) = current else { continue };
+                        let mut new_row = old.clone();
+                        for (idx, value) in patch {
+                            if *idx < new_row.len() {
+                                new_row[*idx] = value.clone();
+                            }
+                        }
+                        for (gi, (label, cols)) in groups.iter().enumerate() {
+                            let old_key = unique_key(&old, cols);
+                            let new_key = unique_key(&new_row, cols);
+                            if old_key == new_key {
+                                continue;
+                            }
+                            let added = sim.added.entry(gi).or_default();
+                            let removed = sim.removed.entry(gi).or_default();
+                            if let Some(k) = &old_key {
+                                removed.insert(k.clone());
+                                added.remove(k);
+                            }
+                            if let Some(k) = &new_key {
+                                let live_conflict = !sim.truncated
+                                    && self.key_exists(table, cols, k)
+                                    && !removed.contains(k);
+                                if live_conflict || added.contains(k) {
+                                    return Err(duplicate_error(table, label, &new_row, cols));
+                                }
+                                added.insert(k.clone());
+                            }
+                        }
+                        sim.rows.insert(*id, new_row);
+                    }
+                }
+                WalRecord::Delete { table, ids } => {
+                    if !exists(&mut sims, table) {
+                        return Err(table_not_found("yasql", table));
+                    }
+                    let schema = sims
+                        .get(&key_dir(table))
+                        .and_then(|s| s.schema.clone())
+                        .or_else(|| self.schema(table))
+                        .ok_or_else(|| table_not_found("yasql", table))?;
+                    let groups = schema.unique_groups();
+                    let sim = sims.entry(key_dir(table)).or_default();
+                    for id in ids {
+                        let current = match sim.rows.remove(id) {
+                            Some(r) => Some(r),
+                            None => self.row_by_id(table, *id).map(|r| r.values),
+                        };
+                        let Some(row) = current else { continue };
+                        for (gi, (_, cols)) in groups.iter().enumerate() {
+                            if let Some(k) = unique_key(&row, cols) {
+                                sim.added.entry(gi).or_default().remove(&k);
+                                sim.removed.entry(gi).or_default().insert(k);
+                            }
+                        }
+                        sim.deleted.insert(*id);
+                    }
+                }
+                WalRecord::AllocateIds { table, .. } => {
+                    if !exists(&mut sims, table) {
+                        return Err(table_not_found("yasql", table));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -641,6 +859,119 @@ mod tests {
         // truncate clears everything
         s.truncate("u").unwrap();
         assert_eq!(s.lookup_unique("u", &cols, &[int(7)]), None);
+    }
+
+    #[test]
+    fn validate_batch_matches_sequential_application() {
+        use super::super::wal::WalRecord;
+
+        fn schema(name: &str) -> TableSchema {
+            let mut id = Column::new("id", DataType::Int);
+            id.primary_key = true;
+            id.nullable = false;
+            let mut code = Column::new("code", DataType::VarChar(8));
+            code.unique = true;
+            TableSchema::new(name, vec![id, code]).with_uniques(vec![vec![1]])
+        }
+
+        // deterministic LCG
+        let mut seed = 0x5eed_u64;
+        let mut rnd = |n: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 33) % n
+        };
+
+        let mut state = State::new();
+        state.create_table(schema("t")).unwrap();
+
+        for round in 0..300 {
+            let mut batch: Vec<WalRecord> = Vec::new();
+            let n = 1 + rnd(5);
+            for _ in 0..n {
+                let table = if rnd(2) == 0 { "t" } else { "u" };
+                let rec = match rnd(8) {
+                    0 => WalRecord::CreateTable(schema(table)),
+                    1 => WalRecord::DropTable(table.to_string()),
+                    2 => WalRecord::Truncate(table.to_string()),
+                    3 | 4 => {
+                        let rows = (0..1 + rnd(3))
+                            .map(|_| {
+                                let id = rnd(6) as i64;
+                                let code = if rnd(3) == 0 {
+                                    Value::Null
+                                } else {
+                                    Value::Str(format!("c{}", rnd(4)))
+                                };
+                                (id as RowId, vec![Value::Int(id), code])
+                            })
+                            .collect();
+                        WalRecord::Insert { table: table.to_string(), rows }
+                    }
+                    5 => WalRecord::Update {
+                        table: table.to_string(),
+                        changes: vec![(
+                            rnd(6) as RowId,
+                            vec![(1, Value::Str(format!("c{}", rnd(4))))],
+                        )],
+                    },
+                    6 => WalRecord::Delete {
+                        table: table.to_string(),
+                        ids: vec![rnd(6) as RowId],
+                    },
+                    _ => WalRecord::AllocateIds {
+                        table: table.to_string(),
+                        first: 1,
+                        count: 1,
+                    },
+                };
+                batch.push(rec);
+            }
+
+            // reference: apply one by one on a clone
+            let mut scratch = state.clone();
+            let mut seq_err: Option<u16> = None;
+            for rec in &batch {
+                let r = match rec {
+                    WalRecord::CreateTable(sc) => {
+                        if scratch.has_table(&sc.name) {
+                            Err(MysqlError::new(1050, "42S01", "exists"))
+                        } else {
+                            scratch.create_table(sc.clone())
+                        }
+                    }
+                    WalRecord::DropTable(name) => scratch.drop_table(name),
+                    WalRecord::Truncate(name) => scratch.truncate(name),
+                    WalRecord::Insert { table, rows } => {
+                        scratch.insert_with_ids(table, rows.clone()).map(|_| ())
+                    }
+                    WalRecord::Update { table, changes } => {
+                        scratch.update(table, changes).map(|_| ())
+                    }
+                    WalRecord::Delete { table, ids } => scratch.delete(table, ids).map(|_| ()),
+                    WalRecord::AllocateIds { table, first, count } => {
+                        scratch.set_auto_after(table, *first, *count)
+                    }
+                };
+                if let Err(e) = r {
+                    seq_err = Some(e.code);
+                    break;
+                }
+            }
+
+            let batch_err = state.validate_batch(&batch).err().map(|e| e.code);
+            assert_eq!(
+                batch_err, seq_err,
+                "round {}: batch validation differs from sequential application\n{:?}",
+                round, batch
+            );
+
+            // advance the live state with the batch (sequentially, so it is a
+            // valid reference state for the next round); ignore errors exactly
+            // like the applier would never have accepted them
+            if seq_err.is_none() {
+                state = scratch;
+            }
+        }
     }
 
     #[test]
