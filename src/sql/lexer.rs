@@ -133,6 +133,18 @@ pub fn tokenize(sql: &str) -> Vec<Tok> {
                 toks.push(Tok::Placeholder);
                 i += 1;
             }
+            '0' if i + 2 < bytes.len()
+                && (bytes[i + 1] == 'x' || bytes[i + 1] == 'X')
+                && bytes[i + 2].is_ascii_hexdigit() =>
+            {
+                let start = i;
+                i += 2;
+                while i < bytes.len() && bytes[i].is_ascii_hexdigit() {
+                    i += 1;
+                }
+                let text: String = bytes[start..i].iter().collect();
+                toks.push(Tok::Word(text));
+            }
             c if c.is_ascii_digit() || (c == '.' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit()) => {
                 let start = i;
                 let mut seen_dot = false;

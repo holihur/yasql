@@ -1,9 +1,10 @@
 # yasql 1.0.0
 
 单机 **MySQL 协议兼容服务端**：核心（存储引擎、WAL、MVCC、索引、SQL 解析与执行、
-MySQL 协议、SHA-1）全部自研，第三方依赖只有白名单里的 `rustls` + `rustls-pemfile`
-（TLS）与 `libc`（信号处理）。`mysql` / `mariadb` 客户端及 MySQL 驱动可以像连真
-MySQL 一样连上来执行 SQL。
+MySQL 协议、SHA-1）全部自研，第三方 crate 只有白名单里的 `rustls` +
+`rustls-pemfile`（TLS）；**Rust 代码无 `unsafe`**（信号处理由 `build.rs` 编译
+链接的极小 C 桩写入标志文件实现）。`mysql` / `mariadb` 客户端及 MySQL 驱动可以
+像连真 MySQL 一样连上来执行 SQL。
 
 ```
 $ cargo build --release
@@ -53,6 +54,8 @@ cargo build --release
 - **协议与客户端**：Handshake v10、`mysql_native_password`、文本/二进制结果集、
   多语句、预处理语句 AST 级参数绑定（`sql/bind.rs`）、rustls TLS 1.2/1.3、
   多库隔离（`db.table`）与 `information_schema` 只读视图。
+- **类型**：`DECIMAL`（i128 定点）、`DATE/DATETIME/TIME`、`BLOB/BINARY/VARBINARY`
+  （`Value::Bytes` 原始字节保真、UTF-8 无效字节不损坏；支持 `0x...`/`X'...'` 字面量）。
 - **SQL 兼容补充**：多表 `DROP TABLE a, b`、`ANALYZE/CHECK/OPTIMIZE/REPAIR TABLE`、`SELECT ... FOR UPDATE [NOWAIT|SKIP LOCKED]`（解析后按 MVCC 快照读执行）、`SLEEP()`、mysqldump 版本化注释（`/*M!...*/` 忽略、`/*!NNNNN ...*/` 按 80000 版本执行）。
 - **运维面**：`--config` 配置文件、stderr JSON 日志（`query_error`/`slow_query`）、
   连接上限（ERROR 1040）、`SHUTDOWN`/`SIGTERM`/`SIGINT`/`SIGHUP` 优雅关闭
@@ -72,7 +75,7 @@ cargo build --release
 | [`docs/protocol.md`](docs/protocol.md) | 协议支持矩阵、认证、TLS、预处理参数绑定、多库与 `information_schema`、错误码 |
 | [`docs/operations.md`](docs/operations.md) | CLI 选项、配置文件、日志、优雅关闭/信号、备份恢复、Docker 部署、压测基线 |
 | [`docs/concurrency.md`](docs/concurrency.md) | 并发模型、组提交/MVCC、压测历史与本机 10k QPS 不可达的硬件推导、后续路线 |
-| [`docs/testing.md`](docs/testing.md) | 141 项测试清单、门禁脚本、自撰 mtr 套件与 MySQL 官方 mysql-test 子集、CI |
+| [`docs/testing.md`](docs/testing.md) | 143 项测试清单、门禁脚本（含 TLS、Docker 卷持久化）、自撰 mtr 套件与 MySQL 官方 mysql-test 子集、CI |
 | [`CHANGELOG.md`](CHANGELOG.md) | 版本变更记录 |
 
 ## 状态与限制
@@ -94,12 +97,13 @@ cargo build --release
 ## 测试
 
 ```bash
-cargo test                           # 141 项单元/集成/并发/协议/fuzz 测试
+cargo test                           # 143 项单元/集成/并发/协议/fuzz 测试
 tests/recovery_drill.sh 3307         # WAL 崩溃恢复演练（3 轮，12/12）
 tests/kill9_load.sh 3370             # 并发 kill -9 持久性（7/7）
 tests/interop.sh 3306                # 真实 mysql/mariadb 客户端（23/23）
 tests/mtr_subset.sh 3340             # 自撰 33 例 + 官方 mysql-test 子集 31 例
 tests/shutdown_test.sh 3331          # 优雅关闭（13/13）
+tests/tls_test.sh 3332               # TLS 握手（mysql 客户端 + rustls）
 tests/dump_roundtrip.sh 3350 3351    # mysqldump 往返（5/5）
 tests/load.sh 3360                   # 8 写 16 读压测门禁
 python3 tests/driver_interop.py 3306        # mysql-connector
@@ -110,7 +114,9 @@ python3 tests/sqlalchemy_interop.py 3306    # SQLAlchemy
 
 ## 依赖与许可
 
-- 第三方 crate：`rustls`、`rustls-pemfile`（TLS 1.2/1.3，ring 后端）、`libc`
-  （信号处理）；`Cargo.lock` 共 28 个包（含传递依赖）。未启用 TLS 时不触发相关路径。
-- `unsafe` 仅 `src/signals.rs` 的信号注册（handler 只置原子标志）。
+- 第三方 crate：`rustls`、`rustls-pemfile`（TLS 1.2/1.3，ring 后端）；
+  `Cargo.lock` 共 28 个包（含 ring/getrandom 等传递依赖）。未启用 TLS 时不触发。
+- Rust 代码不含 `unsafe`：SIGTERM/SIGINT/SIGHUP 由 `build.rs` 用系统 `cc` 编译的
+  `src/signal_helper.c` 安装 handler（只创建 `/tmp/yasql-shutdown-<pid>` 标志
+  文件），`src/signals.rs` 用安全 `std::fs` 轮询。
 - 许可证：MIT（见 [`LICENSE`](LICENSE)）。

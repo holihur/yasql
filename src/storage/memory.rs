@@ -144,8 +144,8 @@ impl Storage for MemoryStorage {
         snapshot: u64,
         pred: &mut dyn FnMut(&[Value]) -> bool,
     ) -> SqlResult<Vec<StoredRow>> {
-        let rows = self.read().scan_filtered_at(table, snapshot, pred)?;
-        self.scanned.fetch_add(rows.len() as u64, Ordering::Relaxed);
+        let (rows, examined) = self.read().scan_filtered_at(table, snapshot, pred)?;
+        self.scanned.fetch_add(examined, Ordering::Relaxed);
         Ok(rows)
     }
 

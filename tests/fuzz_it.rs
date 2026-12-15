@@ -355,6 +355,11 @@ fn random_value_for(rng: &mut Rng, col: &Column) -> Value {
             rng.below(60),
             rng.below(60)
         )),
+        DataType::Blob => {
+            let n = rng.below(16) + 1;
+            let bytes: Vec<u8> = (0..n).map(|_| (rng.next_u64() & 0xff) as u8).collect();
+            Value::Bytes(bytes)
+        }
     }
 }
 

@@ -224,14 +224,17 @@ impl State {
 
     /// Like `scan_at`, but only clones rows accepted by `pred`, so callers can
     /// filter a large table without copying every row out of the engine.
+    /// Returns the matching rows plus the number of rows examined (used for
+    /// the `rows_scanned` status counter).
     pub fn scan_filtered_at(
         &self,
         table: &str,
         snap: Ts,
         pred: &mut dyn FnMut(&[Value]) -> bool,
-    ) -> SqlResult<Vec<StoredRow>> {
+    ) -> SqlResult<(Vec<StoredRow>, u64)> {
         let t = self.table(table)?;
         let mut out = Vec::new();
+        let mut examined = 0u64;
         if snap >= self.commit_ts {
             // Fast path: only the newest version of each row can be visible.
             let last_trunc = t.truncates.last().copied();
@@ -244,6 +247,7 @@ impl State {
                         continue;
                     }
                 }
+                examined += 1;
                 if pred(values) {
                     out.push(StoredRow::new(id, values.clone()));
                 }
@@ -251,13 +255,14 @@ impl State {
         } else {
             for &id in t.rows.keys() {
                 if let Some(values) = t.visible_at(id, snap) {
+                    examined += 1;
                     if pred(values) {
                         out.push(StoredRow::new(id, values.clone()));
                     }
                 }
             }
         }
-        Ok(out)
+        Ok((out, examined))
     }
 
     pub fn row_by_id_at(&self, table: &str, id: RowId, snap: Ts) -> Option<StoredRow> {

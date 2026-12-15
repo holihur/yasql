@@ -117,6 +117,36 @@ pub fn serve(cfg: &Config) -> io::Result<()> {
     Ok(())
 }
 
+/// Decode a COM_QUERY payload: valid UTF-8 is preserved as-is; raw bytes that
+/// are not valid UTF-8 (e.g. binary string literals sent by mysql-connector)
+/// are mapped to private-use chars U+E000+byte so they survive parsing and can
+/// be converted back to exact bytes for BLOB columns.
+fn decode_sql_bytes(mut data: &[u8]) -> String {
+    let mut out = String::with_capacity(data.len());
+    while !data.is_empty() {
+        match std::str::from_utf8(data) {
+            Ok(s) => {
+                out.push_str(s);
+                break;
+            }
+            Err(e) => {
+                let valid = e.valid_up_to();
+                if valid > 0 {
+                    out.push_str(std::str::from_utf8(&data[..valid]).unwrap_or(""));
+                }
+                let bad = e.error_len().unwrap_or(data.len() - valid);
+                for &b in &data[valid..valid + bad] {
+                    if let Some(c) = char::from_u32(0xE000 + b as u32) {
+                        out.push(c);
+                    }
+                }
+                data = &data[valid + bad..];
+            }
+        }
+    }
+    out
+}
+
 /// Load the TLS server config once, when both files are provided.
 fn load_tls(cfg: &Config) -> io::Result<Option<Arc<rustls::ServerConfig>>> {
     match (&cfg.tls_cert, &cfg.tls_key) {
@@ -253,7 +283,7 @@ fn handle_connection(
                 write_ok(&mut io, session_status(&session))?;
             }
             COM_QUERY => {
-                let sql = String::from_utf8_lossy(data).to_string();
+                let sql = decode_sql_bytes(data);
                 run_query(
                     &mut io,
                     storage.as_ref(),
@@ -265,7 +295,7 @@ fn handle_connection(
                 )?;
             }
             COM_STMT_PREPARE => {
-                let sql = String::from_utf8_lossy(data).to_string();
+                let sql = decode_sql_bytes(data);
                 let prepared = parser::parse_with_params(&sql).and_then(|(stmt, params)| {
                     let columns = engine::prepare_stmt(storage.as_ref(), &session, &stmt)?;
                     Ok((stmt, params as usize, columns))

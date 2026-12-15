@@ -472,6 +472,7 @@ fn information_schema_rows(
                         Value::Null,
                     ),
                     DataType::Text => ("text", Value::Int(65535), Value::Null, Value::Null),
+                    DataType::Blob => ("blob", Value::Int(65535), Value::Null, Value::Null),
                     DataType::Date => ("date", Value::Null, Value::Null, Value::Null),
                     DataType::DateTime => ("datetime", Value::Null, Value::Null, Value::Null),
                     DataType::Time => ("time", Value::Null, Value::Null, Value::Null),
@@ -2946,6 +2947,10 @@ pub fn eval_expr(e: &Expr, cols: &[Column], row: &[Value], session: &Session) ->
                 Some(d) => Ok(Value::Double(-d)),
                 None => Ok(Value::Double(0.0)),
             },
+            Value::Bytes(b) => match parse_f64(&String::from_utf8_lossy(&b)) {
+                Some(d) => Ok(Value::Double(-d)),
+                None => Ok(Value::Double(0.0)),
+            },
         },
         Expr::Not(inner) => match eval_expr(inner, cols, row, session)? {
             Value::Null => Ok(Value::Null),
@@ -3108,6 +3113,11 @@ fn cast_value(v: Value, ty: &DataType) -> Value {
             crate::types::normalize_time(&v.to_text().unwrap_or_default()).unwrap_or_default(),
         ),
         DataType::VarChar(_) | DataType::Text => Value::Str(v.to_text().unwrap_or_default()),
+        DataType::Blob => Value::Bytes(match v {
+            Value::Bytes(b) => b,
+            Value::Str(s) => crate::types::encode_blob_string(&s),
+            other => other.to_text().unwrap_or_default().into_bytes(),
+        }),
     }
 }
 
@@ -3118,6 +3128,14 @@ fn dedup_key(v: &Value) -> String {
         Value::Double(d) => format!("d:{}", d.to_bits()),
         Value::Decimal(digits, scale) => format!("m{}:{}", scale, digits),
         Value::Str(s) => format!("s:{}", s),
+        Value::Bytes(b) => {
+            let mut out = String::with_capacity(4 + b.len() * 2);
+            out.push_str("b:");
+            for byte in b {
+                out.push_str(&format!("{:02x}", byte));
+            }
+            out
+        }
     }
 }
 
@@ -3336,9 +3354,10 @@ fn eval_scalar_fn(
             Some(s) => Value::Str(s.to_lowercase()),
             None => Value::Null,
         })),
-        "LENGTH" | "OCTET_LENGTH" => Ok(Some(match text_arg(0)? {
-            Some(s) => Value::Int(s.len() as i64),
-            None => Value::Null,
+        "LENGTH" | "OCTET_LENGTH" => Ok(Some(match arg(0)? {
+            Value::Null => Value::Null,
+            Value::Bytes(b) => Value::Int(b.len() as i64),
+            other => Value::Int(other.to_text().unwrap_or_default().len() as i64),
         })),
         "CHAR_LENGTH" | "CHARACTER_LENGTH" => Ok(Some(match text_arg(0)? {
             Some(s) => Value::Int(s.chars().count() as i64),
@@ -3772,6 +3791,19 @@ fn coerce_value(v: Value, col: &Column) -> SqlResult<Value> {
                     ))
                 }
             },
+            Value::Bytes(b) => {
+                let s = String::from_utf8_lossy(&b).into_owned();
+                match parse_f64(&s) {
+                    Some(d) => Value::Int(d as i64),
+                    None => {
+                        return Err(MysqlError::new(
+                            1366,
+                            "HY000",
+                            format!("Incorrect integer value: '{}' for column '{}'", s, col.name),
+                        ))
+                    }
+                }
+            }
             Value::Null => Value::Null,
         },
         DataType::Double => match v {
@@ -3779,6 +3811,9 @@ fn coerce_value(v: Value, col: &Column) -> SqlResult<Value> {
             Value::Double(d) => Value::Double(d),
             Value::Decimal(d, s) => Value::Double(crate::types::decimal_f64(d, s)),
             Value::Str(s) => Value::Double(parse_f64(&s).unwrap_or(0.0)),
+            Value::Bytes(b) => {
+                Value::Double(parse_f64(&String::from_utf8_lossy(&b)).unwrap_or(0.0))
+            }
             Value::Null => Value::Null,
         },
         DataType::Decimal { precision, scale } => {
@@ -3840,6 +3875,11 @@ fn coerce_value(v: Value, col: &Column) -> SqlResult<Value> {
             Value::Str(truncate_chars(&s, n as usize))
         }
         DataType::Text => Value::Str(v.to_text().unwrap_or_default()),
+        DataType::Blob => Value::Bytes(match v {
+            Value::Bytes(b) => b,
+            Value::Str(s) => crate::types::encode_blob_string(&s),
+            other => other.to_text().unwrap_or_default().into_bytes(),
+        }),
     })
 }
 
@@ -3864,6 +3904,10 @@ pub fn infer_type(e: &Expr, cols: &[Column]) -> DataType {
         },
         Expr::Lit(Value::Null) => DataType::VarChar(1),
         Expr::Lit(Value::Str(s)) => DataType::VarChar(s.chars().count().max(1) as u32),
+        Expr::Lit(Value::Bytes(b)) => {
+            let _ = b;
+            DataType::Blob
+        }
         Expr::Bin(_, op, _) => match op {
             BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => DataType::Double,
             _ => DataType::BigInt,
@@ -3876,6 +3920,9 @@ pub fn infer_type(e: &Expr, cols: &[Column]) -> DataType {
             let upper = name.to_ascii_uppercase();
             match upper.as_str() {
                 "COUNT" => return DataType::BigInt,
+                "LENGTH" | "OCTET_LENGTH" | "CHAR_LENGTH" | "CHARACTER_LENGTH" | "ASCII"
+                | "ORD" | "YEAR" | "MONTH" | "DAY" | "DAYOFMONTH" | "HOUR" | "MINUTE"
+                | "SECOND" | "DATEDIFF" | "SLEEP" => return DataType::BigInt,
                 "AVG" => return DataType::Double,
                 "SUM" => {
                     return match args.first().map(|a| infer_type(a, cols)) {
@@ -4015,6 +4062,14 @@ pub fn literal_sql(v: &Value) -> String {
         Value::Int(i) => i.to_string(),
         Value::Double(d) => format_double(*d),
         Value::Decimal(digits, scale) => crate::types::format_decimal(*digits, *scale),
+        Value::Bytes(b) => {
+            let mut out = String::with_capacity(2 + b.len() * 2);
+            out.push_str("0x");
+            for byte in b {
+                out.push_str(&format!("{:02x}", byte));
+            }
+            out
+        }
         Value::Str(s) => {
             let mut out = String::with_capacity(s.len() + 2);
             out.push('\'');
@@ -5078,6 +5133,40 @@ mod tests {
         let (_, rows) = db.rows("SHOW STATUS");
         assert!(rows.iter().any(|r| r[0].to_text().as_deref() == Some("rows_scanned")));
         assert!(rows.iter().any(|r| r[0].to_text().as_deref() == Some("rows")));
+    }
+
+    #[test]
+    fn blob_real_type_roundtrip_and_metadata() {
+        let mut db = Db::new();
+        db.run("CREATE TABLE bl (id INT PRIMARY KEY, b BLOB)");
+        db.run("INSERT INTO bl VALUES (1, 0x00fffe8061626301)");
+        let data = vec![0x00u8, 0xff, 0xfe, 0x80, b'a', b'b', b'c', 0x01];
+        let (_, rows) = db.rows("SELECT b FROM bl WHERE id = 1");
+        assert_eq!(rows[0][0], Value::Bytes(data.clone()));
+        let (_, rows) = db.rows("SELECT LENGTH(b) FROM bl WHERE id = 1");
+        assert_eq!(rows[0][0], Value::Int(8));
+        let (_, desc) = db.rows("DESCRIBE bl");
+        let b_row = desc
+            .iter()
+            .find(|r| r[0].to_text().as_deref() == Some("b"))
+            .expect("column b in DESCRIBE");
+        assert_eq!(b_row[1].to_text().as_deref(), Some("blob"));
+    }
+
+    #[test]
+    fn rows_scanned_counts_examined_rows_on_filtered_scan() {
+        let mut db = Db::new();
+        db.run("CREATE TABLE rs (id INT PRIMARY KEY, v INT)");
+        let mut vals = Vec::with_capacity(1000);
+        for i in 1..=1000 {
+            vals.push(format!("({}, {})", i, i % 7));
+        }
+        db.run(&format!("INSERT INTO rs VALUES {}", vals.join(",")));
+        let before = db.storage.rows_scanned();
+        let (_, rows) = db.rows("SELECT id FROM rs WHERE v = 3");
+        let after = db.storage.rows_scanned();
+        assert_eq!(rows.len(), 143);
+        assert_eq!(after - before, 1000, "full scan must count examined rows");
     }
 
     #[test]

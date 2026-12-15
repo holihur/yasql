@@ -18,11 +18,11 @@ State (storage/state.rs)：MVCC 行/索引版本、唯一键校验、GC
 ```
 
 - **零核心依赖**：存储引擎、WAL、MVCC、索引、SQL 解析与执行、MySQL 协议、
-  SHA-1 全部自研。第三方依赖白名单只有 `rustls` + `rustls-pemfile`（TLS）与
-  `libc`（`SIGTERM/SIGINT/SIGHUP` 信号处理）；`Cargo.lock` 共 28 个包。
-- **unsafe 只出现一处**：`src/signals.rs` 的 `signal(2)` 注册（handler 只做一次
-  原子置位，无锁、无分配）；该信号处理例外已事先与用户确认，并改为用
-  `extern "C"` 直接声明，仓库不再依赖 `libc` crate。
+  SHA-1 全部自研。第三方 crate 只有白名单里的 `rustls` + `rustls-pemfile`（TLS）；
+  `Cargo.lock` 共 28 个包（含 ring/getrandom 等传递依赖）。
+- **Rust 代码无 `unsafe`**：`SIGTERM/SIGINT/SIGHUP` 由 `build.rs` 调用系统 `cc`
+  编译 `src/signal_helper.c` 并链接进二进制；C handler 只创建
+  `/tmp/yasql-shutdown-<pid>` 标志文件，`src/signals.rs` 用安全 `std::fs` 轮询。
 
 ## 代码结构
 
@@ -30,7 +30,7 @@ State (storage/state.rs)：MVCC 行/索引版本、唯一键校验、GC
 src/
   main.rs        命令行参数、--config、启动与信号
   lib.rs         库入口（协议 + 服务端 + 引擎，可被测试直接引用）
-  signals.rs     SIGTERM/SIGINT/SIGHUP 处理器（唯一 unsafe）
+  signals.rs     SIGTERM/SIGINT/SIGHUP 标志文件轮询（safe std；C 桩见 build.rs/signal_helper.c）
   protocol.rs    MySQL 包格式：长度编码、握手、OK/ERR/EOF、列定义、行编码、二进制参数解码
   server.rs      连接处理：握手/认证、命令循环、多语句、预处理语句、结果集写出、日志
   sha1.rs        手写 SHA-1 与 mysql_native_password scramble
@@ -133,9 +133,11 @@ WAL 记录类型：`CreateTable`、`DropTable`、`Truncate`、`Insert`（显式 
 
 ## 依赖与许可
 
-`Cargo.toml` 声明的第三方 crate 只有三个：
+`Cargo.toml` 声明的第三方 crate 只有两个：
 
-- `rustls` + `rustls-pemfile`（TLS 1.2/1.3，`ring` 后端；未启用 TLS 时不触发）；
-- `libc`（仅信号处理）。
+- `rustls` + `rustls-pemfile`（TLS 1.2/1.3，`ring` 后端；未启用 TLS 时不触发）。
+
+`build.rs` 在编译期用系统 `cc` 编译 `src/signal_helper.c`（仅 POSIX signal 注册 +
+标志文件写入），不引入任何 crate，也不包含 Rust `unsafe`。
 
 许可证：MIT（见 `LICENSE`）。

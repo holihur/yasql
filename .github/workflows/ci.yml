@@ -50,6 +50,9 @@ jobs:
       - name: mysql/mariadb client interop
         run: tests/interop.sh 3306
 
+      - name: TLS handshake (rustls, mysql client)
+        run: tests/tls_test.sh 3332
+
       - name: mysql-test format subset
         run: tests/mtr_subset.sh 3340
 
@@ -80,13 +83,31 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build image
         run: docker build -t yasql:ci .
-      - name: Run + persist via volume
+      - name: Install mysql client
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mariadb-client
+      - name: Run + verify data persisted in volume across container restart
         run: |
-          docker run -d --name yasql-ci -p 3306:3306 -v yasql-ci-data:/data yasql:ci
+          set -e
+          docker volume rm yasql-ci-data 2>/dev/null || true
+          docker run -d --name yasql-ci -p 127.0.0.1:3306:3306 -v yasql-ci-data:/data yasql:ci
           for i in $(seq 1 60); do
-            docker exec yasql-ci sh -c 'echo > /dev/tcp/127.0.0.1/3306' 2>/dev/null && break
+            mysql -h 127.0.0.1 -P 3306 -u root --skip-ssl --batch -e "SELECT 1" >/dev/null 2>&1 && break
             sleep 1
           done
+          mysql -h 127.0.0.1 -P 3306 -u root --skip-ssl --batch \
+            -e "CREATE TABLE t (id INT PRIMARY KEY, v VARCHAR(32), b BLOB); INSERT INTO t VALUES (1,'persisted',0x00fffe80);"
+          row=$(mysql -h 127.0.0.1 -P 3306 -u root --skip-ssl --batch -N -e "SELECT v FROM t WHERE id = 1")
+          test "$row" = "persisted"
           docker kill yasql-ci
           docker rm yasql-ci
-          docker run --rm -v yasql-ci-data:/data yasql:ci --help >/dev/null
+          docker run -d --name yasql-ci -p 127.0.0.1:3306:3306 -v yasql-ci-data:/data yasql:ci
+          for i in $(seq 1 60); do
+            mysql -h 127.0.0.1 -P 3306 -u root --skip-ssl --batch -e "SELECT 1" >/dev/null 2>&1 && break
+            sleep 1
+          done
+          row=$(mysql -h 127.0.0.1 -P 3306 -u root --skip-ssl --batch -N -e "SELECT v FROM t WHERE id = 1")
+          test "$row" = "persisted"
+          blen=$(mysql -h 127.0.0.1 -P 3306 -u root --skip-ssl --batch -N -e "SELECT LENGTH(b) FROM t WHERE id = 1")
+          test "$blen" = "4"
+          docker rm -f yasql-ci
+          docker volume rm yasql-ci-data

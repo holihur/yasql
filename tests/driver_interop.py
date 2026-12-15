@@ -87,6 +87,26 @@ def main():
     bad.execute("SELECT id FROM drv ORDER BY id LIMIT 1")
     check("session alive after errors", bad.fetchall(), [(1,)])
     bad.execute("DROP TABLE IF EXISTS drv")
+
+    # BLOB: binary parameter round-trip preserves arbitrary bytes & metadata
+    bad.execute("DROP TABLE IF EXISTS bl")
+    bad.execute("CREATE TABLE bl (id INT PRIMARY KEY AUTO_INCREMENT, b BLOB)")
+    blob = b"\x00\xff\xfe\x80abc\x01"
+    pcur = conn.cursor(prepared=True)
+    pcur.execute("INSERT INTO bl (b) VALUES (%s)", (blob,))
+    pcur.close()
+    bad.execute("SELECT b FROM bl WHERE id = 1")
+    check("blob binary param text select", bad.fetchone()[0], blob)
+    pcur = conn.cursor(prepared=True)
+    pcur.execute("SELECT b FROM bl WHERE id = %s", (1,))
+    check("blob binary select", pcur.fetchone()[0], blob)
+    pcur.close()
+    bad.execute("SHOW COLUMNS FROM bl")
+    cols_rows = bad.fetchall()
+    check("blob column type", cols_rows[1][1], "blob")
+    bad.execute("SELECT LENGTH(b) FROM bl WHERE id = 1")
+    check("blob length", bad.fetchone()[0], len(blob))
+    bad.execute("DROP TABLE IF EXISTS bl")
     conn.close()
 
     if errors:

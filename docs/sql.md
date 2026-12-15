@@ -41,13 +41,18 @@
 | `DOUBLE/FLOAT/REAL` | f64 | `MYSQL_TYPE_DOUBLE` |
 | `DECIMAL(p,s)/NUMERIC(p,s)` | i128 定点（未缩放整数 + scale） | `MYSQL_TYPE_NEWDECIMAL`（文本形式） |
 | `VARCHAR(n)/CHAR(n)` | String | `MYSQL_TYPE_VAR_STRING` |
-| `TEXT/BLOB/JSON` 系列 | String | `MYSQL_TYPE_BLOB` |
+| `TEXT/TINYTEXT/MEDIUMTEXT/LONGTEXT/JSON` | String | `MYSQL_TYPE_BLOB` |
+| `BLOB/TINYBLOB/MEDIUMBLOB/LONGBLOB/BINARY/VARBINARY` | `Vec<u8>`（原始字节，UTF-8 无效字节也逐字节保真） | `MYSQL_TYPE_BLOB`（二进制 charset 63） |
 | `DATE` / `DATETIME` / `TIMESTAMP` / `TIME` | 规范化字符串 | `MYSQL_TYPE_DATE` / `DATETIME` / `TIME`（二进制行为 MySQL 打包格式） |
 | `YEAR` | 字符串 | `MYSQL_TYPE_VAR_STRING` |
 
 `DECIMAL` 按声明 scale 四舍五入（`12.345 → 12.35`），超出精度返回 `ERROR 1264`；
 非法日期/小数返回 `ERROR 1292`。`DATE/DATETIME/TIME` 在二进制协议里按 4/7/8 字节
 打包，已用 mysql-connector-python 验证可还原成 `date/datetime/timedelta`。
+`BLOB` 列按字节数组存储与返回：二进制预处理参数、`0x...` 十六进制字面量与
+`X'...'`/`_binary'...'` 字面量均逐字节保真，`LENGTH()` 返回字节数，
+`SHOW COLUMNS`/`DESCRIBE` 报告类型 `blob`；`tests/driver_interop.py`、
+`src/protocol.rs`、`src/sql/engine.rs` 有回归用例。
 
 ## 表达式与函数
 
@@ -114,7 +119,9 @@ ROLLBACK;                                -- 丢弃；或者 COMMIT 落库
   也没有索引下推；`GROUP BY` 未开启 `ONLY_FULL_GROUP_BY`，非分组列取组内第一行。
 - **索引**：只有主键/单列唯一键有索引（哈希等值 + 有序范围）；复合唯一键只做唯一
   性校验，不能用于查询加速；普通列没有索引（`CREATE INDEX` 未实现），
-  `WHERE` 里的非唯一谓词仍是全表扫描，也没有优化器/代价模型。
+  `WHERE` 里的非唯一谓词仍是全表扫描，也没有优化器/代价模型。`SHOW STATUS` 的
+  `rows_scanned` 统计实际检查的行数（全表过滤扫描按被检查行数累加，索引等值与
+  范围按查找/返回行数累加）。
 - **多库**：表按 `db.table` 前缀隔离（`USE`/限定名/`SHOW DATABASES`/`information_schema`
   过滤均生效），但没有独立的库元数据/权限，`CREATE DATABASE`/`DROP DATABASE` 为 no-op。
 - **隔离级别**：固定快照隔离/可重复读近似；没有隔离级别配置、行锁、死锁检测；

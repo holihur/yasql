@@ -592,7 +592,11 @@ impl Parser {
             return Ok(DataType::VarChar(255));
         }
         if self.eat_word("BINARY") {
-            return Ok(DataType::Text);
+            if self.eat_sym("(") {
+                let _ = self.parse_u64()?;
+                self.expect_sym(")")?;
+            }
+            return Ok(DataType::Blob);
         }
         self.parse_data_type()
     }
@@ -613,9 +617,11 @@ impl Parser {
                 scale: 0,
             },
             "VARCHAR" | "CHAR" | "CHARACTER" | "NVARCHAR" | "NCHAR" => DataType::VarChar(255),
-            "TEXT" | "TINYTEXT" | "MEDIUMTEXT" | "LONGTEXT" | "BLOB" | "TINYBLOB"
-            | "MEDIUMBLOB" | "LONGBLOB" | "JSON" | "GEOMETRY" | "BINARY" | "VARBINARY"
+            "TEXT" | "TINYTEXT" | "MEDIUMTEXT" | "LONGTEXT" | "JSON" | "GEOMETRY"
             | "ENUM" | "SET" | "BIT" => DataType::Text,
+            "BLOB" | "TINYBLOB" | "MEDIUMBLOB" | "LONGBLOB" | "BINARY" | "VARBINARY" => {
+                DataType::Blob
+            }
             "DATE" => DataType::Date,
             "DATETIME" | "TIMESTAMP" => DataType::DateTime,
             "TIME" => DataType::Time,
@@ -655,7 +661,7 @@ impl Parser {
                     let scale = nums.get(1).copied().unwrap_or(0).min(precision as u32) as u8;
                     base = DataType::Decimal { precision, scale };
                 }
-                DataType::Text => {
+                DataType::Text | DataType::Blob => {
                     // TEXT(n) / BLOB(n) are ignored
                 }
                 _ => {}
@@ -1484,6 +1490,27 @@ impl Parser {
                 Ok(e)
             }
             Some(Tok::Word(w)) => {
+                if (w.starts_with("0x") || w.starts_with("0X")) && w.len() > 2 {
+                    if let Some(bytes) = decode_hex(&w[2..]) {
+                        return Ok(Expr::Lit(Value::Bytes(bytes)));
+                    }
+                }
+                if w.eq_ignore_ascii_case("X") {
+                    if let Some(Tok::Str(hex)) = self.peek().cloned() {
+                        self.advance();
+                        if let Some(bytes) = decode_hex(&hex) {
+                            return Ok(Expr::Lit(Value::Bytes(bytes)));
+                        }
+                    }
+                }
+                if w.eq_ignore_ascii_case("_binary") {
+                    if let Some(Tok::Str(s)) = self.peek().cloned() {
+                        self.advance();
+                        return Ok(Expr::Lit(Value::Bytes(
+                            crate::types::encode_blob_string(&s),
+                        )));
+                    }
+                }
                 if w.eq_ignore_ascii_case("CASE") {
                     let operand = if self.is_word("WHEN") {
                         None
@@ -1645,6 +1672,26 @@ fn is_reserved_word(w: &str) -> bool {
         "ASC", "DESC", "DISTINCT", "FOR",
     ];
     RESERVED.iter().any(|k| w.eq_ignore_ascii_case(k))
+}
+
+/// Decode a hex string into raw bytes (odd length is left-padded with 0).
+pub fn decode_hex(s: &str) -> Option<Vec<u8>> {
+    if s.len() % 2 == 1 {
+        let mut padded = String::with_capacity(s.len() + 1);
+        padded.push('0');
+        padded.push_str(s);
+        return decode_hex(&padded);
+    }
+    let mut out = Vec::with_capacity(s.len() / 2);
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i + 1 < b.len() {
+        let hi = (b[i] as char).to_digit(16)?;
+        let lo = (b[i + 1] as char).to_digit(16)?;
+        out.push(((hi << 4) | lo) as u8);
+        i += 2;
+    }
+    Some(out)
 }
 
 fn number_value(n: &str) -> Value {

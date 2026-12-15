@@ -14,6 +14,8 @@ pub enum Value {
     /// Fixed-point decimal: unscaled digits + scale (12.34 => 1234, 2).
     Decimal(i128, u8),
     Str(String),
+    /// Raw binary string (BLOB / BINARY / VARBINARY).
+    Bytes(Vec<u8>),
 }
 
 impl Value {
@@ -27,6 +29,7 @@ impl Value {
             Value::Double(d) => Some(*d as i64),
             Value::Decimal(d, scale) => Some(decimal_f64(*d, *scale) as i64),
             Value::Str(s) => parse_i64(s),
+            Value::Bytes(b) => parse_i64(&String::from_utf8_lossy(b)),
             Value::Null => None,
         }
     }
@@ -37,6 +40,7 @@ impl Value {
             Value::Double(d) => Some(*d),
             Value::Decimal(d, scale) => Some(decimal_f64(*d, *scale)),
             Value::Str(s) => parse_f64(s),
+            Value::Bytes(b) => parse_f64(&String::from_utf8_lossy(b)),
             Value::Null => None,
         }
     }
@@ -49,6 +53,16 @@ impl Value {
             Value::Double(d) => Some(format_double(*d)),
             Value::Decimal(digits, scale) => Some(format_decimal(*digits, *scale)),
             Value::Str(s) => Some(s.clone()),
+            Value::Bytes(b) => Some(String::from_utf8_lossy(b).into_owned()),
+        }
+    }
+
+    /// Raw bytes for binary/text values (used by BLOB handling & protocol).
+    pub fn as_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Value::Bytes(b) => Some(b),
+            Value::Str(s) => Some(s.as_bytes()),
+            _ => None,
         }
     }
 
@@ -63,8 +77,29 @@ impl Value {
                 Some(n) => n != 0.0,
                 None => false,
             },
+            Value::Bytes(b) => match parse_f64(&String::from_utf8_lossy(b)) {
+                Some(n) => n != 0.0,
+                None => false,
+            },
         }
     }
+}
+
+/// Encode a blob string literal: chars in the private-use range
+/// U+E000..U+E0FF map back to single raw bytes (used by COM_QUERY decoding for
+/// non-UTF-8 byte payloads), everything else is encoded as UTF-8.
+pub fn encode_blob_string(s: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(s.len());
+    let mut buf = [0u8; 4];
+    for c in s.chars() {
+        let u = c as u32;
+        if (0xE000..=0xE0FF).contains(&u) {
+            out.push((u - 0xE000) as u8);
+        } else {
+            out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+        }
+    }
+    out
 }
 
 /// Print doubles without a trailing `.0` for integral values, like MySQL does.
@@ -104,6 +139,7 @@ pub fn parse_decimal(v: &Value, scale: u8) -> Option<i128> {
             }
             Some((d * factor as f64).round() as i128)
         }
+        Value::Bytes(b) => parse_decimal(&Value::Str(String::from_utf8_lossy(b).into_owned()), scale),
         Value::Str(s) => {
             let t = s.trim();
             if t.is_empty() {
@@ -255,6 +291,8 @@ pub enum DataType {
     Decimal { precision: u8, scale: u8 },
     VarChar(u32),
     Text,
+    /// Raw binary string (BLOB family / BINARY / VARBINARY).
+    Blob,
     Date,
     DateTime,
     Time,
@@ -270,6 +308,7 @@ impl DataType {
             DataType::Decimal { .. } => crate::protocol::MYSQL_TYPE_NEWDECIMAL,
             DataType::VarChar(_) => crate::protocol::MYSQL_TYPE_VAR_STRING,
             DataType::Text => crate::protocol::MYSQL_TYPE_BLOB,
+            DataType::Blob => crate::protocol::MYSQL_TYPE_BLOB,
             DataType::Date => crate::protocol::MYSQL_TYPE_DATE,
             DataType::DateTime => crate::protocol::MYSQL_TYPE_DATETIME,
             DataType::Time => crate::protocol::MYSQL_TYPE_TIME,
@@ -284,6 +323,7 @@ impl DataType {
             DataType::Decimal { precision, .. } => (*precision as u32) + 2,
             DataType::VarChar(n) => (*n).max(1),
             DataType::Text => 65535,
+            DataType::Blob => 65535,
             DataType::Date => 10,
             DataType::DateTime => 19,
             DataType::Time => 10,
@@ -306,6 +346,7 @@ impl DataType {
             DataType::Decimal { precision, scale } => format!("decimal({},{})", precision, scale),
             DataType::VarChar(n) => format!("varchar({})", n),
             DataType::Text => "text".to_string(),
+            DataType::Blob => "blob".to_string(),
             DataType::Date => "date".to_string(),
             DataType::DateTime => "datetime".to_string(),
             DataType::Time => "time".to_string(),
@@ -409,6 +450,25 @@ pub fn cmp_values(a: &Value, b: &Value) -> Option<Ordering> {
             (Some(nx), Some(ny)) if looks_numeric(x) && looks_numeric(y) => nx.partial_cmp(&ny),
             _ => Some(x.cmp(y)),
         },
+        (Value::Bytes(x), Value::Bytes(y)) => Some(x.cmp(y)),
+        (Value::Bytes(x), Value::Str(y)) => Some(x.as_slice().cmp(y.as_bytes())),
+        (Value::Str(x), Value::Bytes(y)) => Some(x.as_bytes().cmp(y.as_slice())),
+        (Value::Bytes(x), other) => {
+            let st = String::from_utf8_lossy(x);
+            if looks_numeric(&st) {
+                parse_f64(&st).and_then(|n| n.partial_cmp(&other.as_f64()?))
+            } else {
+                Some(st.as_ref().cmp(other.to_text().unwrap_or_default().as_str()))
+            }
+        }
+        (other, Value::Bytes(y)) => {
+            let st = String::from_utf8_lossy(y);
+            if looks_numeric(&st) {
+                other.as_f64().and_then(|n| n.partial_cmp(&parse_f64(&st)?))
+            } else {
+                Some(other.to_text().unwrap_or_default().as_str().cmp(st.as_ref()))
+            }
+        }
         (Value::Str(s), other) => {
             if looks_numeric(s) {
                 parse_f64(s).and_then(|n| n.partial_cmp(&other.as_f64()?))

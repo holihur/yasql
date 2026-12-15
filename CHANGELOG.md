@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+### BLOB 真类型、指标与工程化修正
+- `Value::Bytes` + `DataType::Blob`：`BLOB/TINYBLOB/MEDIUMBLOB/LONGBLOB/BINARY/
+  VARBINARY` 按真实字节类型存储与编解码（协议列元数据 `MYSQL_TYPE_BLOB` +
+  二进制 charset 63；二进制参数/结果行、`0x...`/`X'...'`/`_binary'...'` 字面量、
+  WAL/快照持久化、唯一键 KeyPart、LENGTH 均字节保真；非 UTF-8 COM_QUERY 字节
+  经私有区映射无损进入词法器）；`SHOW COLUMNS`/`DESCRIBE`/`information_schema`
+  报告 `blob`；新增协议/引擎/driver_interop 回归用例。
+- `rows_scanned` 修正：`scan_filtered_at` 按实际检查行数累加（此前按过滤后返回
+  行数），新增 1000 行全表过滤=1000 的单测。
+- 移除 `unsafe` 与 `libc`：信号处理改由 `build.rs` 用系统 `cc` 编译链接的
+  `src/signal_helper.c`（仅创建 `/tmp/yasql-shutdown-<pid>` 标志文件），
+  `src/signals.rs` 用安全 `std::fs` 轮询；Rust 代码零 `unsafe`。
+- 新增 `tests/tls_test.sh`（TLS 握手 + 明文并存）并接入 CI；CI Docker job 改为
+  实际验证卷数据跨容器 kill/重启存活（含 BLOB 长度校验）。
+- 文档修正：清除 libc/sigaction/`wire_it` 覆盖 TLS 等过期描述；同步 143 项测试、
+  BLOB 类型表与 Docker 门禁说明。
+
 ### 官方 mysql-test 子集与 SQL 兼容
 - vendored MySQL 8.0.46 官方 `mysql-test` 子集到 `tests/official_mtr/`（31 例，
   保留上游 `t/`、`r/`、`suite/...` 路径，文件未修改）+ 自研 runner
@@ -22,8 +39,7 @@
 - `examples/loadgen.rs` 写者每 10 条夹 1 条 `UPDATE ctr SET n = n + 1` 并校验计数器
   等于更新总数；`tests/load.sh` 强制校验该 `verify ... ok` 行。
 - 新增 NOW()/CURDATE() 回归用例（引擎测试 + mtr date_functions 真实客户端）。
-- 移除直接依赖 `libc`：`src/signals.rs` 以 `extern "C"` 直接声明 `signal(2)`，
-  唯一 `unsafe` 仍仅此一处并附安全论证；直接依赖回到白名单。
+- 移除直接依赖 `libc`；信号处理改为 C 辅助桩（见上一节），Rust 代码无 `unsafe`。
 - CI：修复 Ubuntu runner 上 MariaDB 客户端 SSL 警告导致 mtr 子集失败的输出差异
   （`--skip-ssl` + 过滤警告行）；clippy 改为阻断门禁（`-D warnings`）并通过。
 
@@ -81,12 +97,12 @@
 ### 运维
 - `--config` 配置文件；stderr JSON 日志（`query_error`、`slow_query`）。
 - `SHUTDOWN` / `COM_SHUTDOWN` 优雅关闭：checkpoint 后以退出码 0 结束。
-- `SIGTERM` / `SIGINT` / `SIGHUP`（libc sigaction，handler 仅置原子标志）：
+- `SIGTERM` / `SIGINT` / `SIGHUP`（C 辅助桩创建标志文件，Rust 安全轮询）：
   与 `SHUTDOWN` 同一关闭路径，退出码 0。
 - mysqldump 兼容导出与导入（版本化注释、`ALTER ... DISABLE KEYS` 等）。
 
 ### 测试与门禁
-- `cargo test` 139 项（1.0.0 时为 128 项，后续 MVCC 增加快照/冲突/GC 测试）；17 个确定性 fuzz 目标；协议级 wire 测试。
+- `cargo test` 143 项（1.0.0 时为 128 项；后续增加 MVCC 快照/冲突/GC、并发 UPDATE、BLOB 真类型、rows_scanned 等测试）；17 个确定性 fuzz 目标；协议级 wire 测试。
 - `tests/recovery_drill.sh`、`tests/interop.sh`、`tests/mtr_subset.sh`（33 例）、
   `tests/shutdown_test.sh`、`tests/dump_roundtrip.sh`。
 - GitHub Actions CI（测试 + 全部脚本 + Docker 构建）与多阶段 Dockerfile。

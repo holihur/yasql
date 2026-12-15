@@ -90,6 +90,9 @@ pub const MYSQL_TYPE_YEAR: u8 = 0x0d;
 pub const MYSQL_TYPE_NEWDATE: u8 = 0x0e;
 pub const MYSQL_TYPE_VARCHAR: u8 = 0x0f;
 pub const MYSQL_TYPE_NEWDECIMAL: u8 = 0xf6;
+pub const MYSQL_TYPE_TINY_BLOB: u8 = 0xf9;
+pub const MYSQL_TYPE_MEDIUM_BLOB: u8 = 0xfa;
+pub const MYSQL_TYPE_LONG_BLOB: u8 = 0xfb;
 pub const MYSQL_TYPE_BLOB: u8 = 0xfc;
 pub const MYSQL_TYPE_VAR_STRING: u8 = 0xfd;
 pub const MYSQL_TYPE_STRING: u8 = 0xfe;
@@ -103,6 +106,7 @@ pub const AUTO_INCREMENT_FLAG: u16 = 0x0200;
 
 /// utf8_general_ci, understood by every client.
 pub const CHARSET_UTF8: u8 = 33;
+pub const CHARSET_BINARY: u8 = 63;
 
 /// Framed packet I/O over a TCP stream, tracking the sequence id.
 pub struct PacketIo {
@@ -413,7 +417,12 @@ pub fn column_def_packet(col: &Column, table: &str) -> Vec<u8> {
     push_lenenc_bytes(&mut p, col.name.as_bytes()); // name
     push_lenenc_bytes(&mut p, col.name.as_bytes()); // org name
     p.push(0x0c); // length of fixed fields
-    p.extend_from_slice(&(CHARSET_UTF8 as u16).to_le_bytes());
+    let charset: u8 = if matches!(col.ty, DataType::Blob) {
+        CHARSET_BINARY
+    } else {
+        CHARSET_UTF8
+    };
+    p.extend_from_slice(&(charset as u16).to_le_bytes());
     p.extend_from_slice(&col.ty.column_length().to_le_bytes());
     p.push(col.ty.mysql_type());
 
@@ -427,7 +436,7 @@ pub fn column_def_packet(col: &Column, table: &str) -> Vec<u8> {
     if col.auto_increment {
         flags |= AUTO_INCREMENT_FLAG;
     }
-    if matches!(col.ty, DataType::Text) {
+    if matches!(col.ty, DataType::Text | DataType::Blob) {
         flags |= BINARY_FLAG;
     }
     p.extend_from_slice(&flags.to_le_bytes());
@@ -447,9 +456,13 @@ pub fn param_def_packet(index: usize) -> Vec<u8> {
 pub fn text_row_packet(values: &[Value]) -> Vec<u8> {
     let mut p = Vec::new();
     for v in values {
-        match v.to_text() {
-            None => p.push(0xfb),
-            Some(s) => push_lenenc_bytes(&mut p, s.as_bytes()),
+        match v {
+            Value::Null => p.push(0xfb),
+            Value::Bytes(b) => push_lenenc_bytes(&mut p, b),
+            _ => match v.to_text() {
+                None => p.push(0xfb),
+                Some(s) => push_lenenc_bytes(&mut p, s.as_bytes()),
+            },
         }
     }
     p
@@ -495,6 +508,10 @@ fn push_binary_value(p: &mut Vec<u8>, col: &Column, v: &Value) {
         DataType::VarChar(_) | DataType::Text => {
             push_lenenc_bytes(p, v.to_text().unwrap_or_default().as_bytes());
         }
+        DataType::Blob => match v {
+            Value::Bytes(b) => push_lenenc_bytes(p, b),
+            other => push_lenenc_bytes(p, other.to_text().unwrap_or_default().as_bytes()),
+        },
         DataType::Decimal { scale, .. } => {
             let text = match v {
                 Value::Decimal(d, s) => crate::types::format_decimal(*d, *s),
@@ -580,10 +597,19 @@ pub fn decode_binary_param(buf: &[u8], pos: &mut usize, ty: u8, unsigned: bool) 
             let bytes = read_lenenc_bytes(buf, pos)?;
             Some(Value::Str(format_time_like(&bytes)))
         }
-        _ => {
-            // VAR_STRING, VARCHAR, STRING, BLOB, DECIMAL, and anything unknown
+        MYSQL_TYPE_BLOB | MYSQL_TYPE_TINY_BLOB | MYSQL_TYPE_MEDIUM_BLOB
+        | MYSQL_TYPE_LONG_BLOB => {
             let bytes = read_lenenc_bytes(buf, pos)?;
-            Some(Value::Str(String::from_utf8_lossy(&bytes).into_owned()))
+            Some(Value::Bytes(bytes))
+        }
+        _ => {
+            // VAR_STRING, VARCHAR, STRING, DECIMAL, and anything unknown:
+            // valid UTF-8 stays text, arbitrary bytes are preserved as Bytes.
+            let bytes = read_lenenc_bytes(buf, pos)?;
+            match String::from_utf8(bytes) {
+                Ok(s) => Some(Value::Str(s)),
+                Err(e) => Some(Value::Bytes(e.into_bytes())),
+            }
         }
     }
 }
@@ -638,6 +664,34 @@ mod tests {
             assert_eq!(read_lenenc_int(&buf, &mut pos), Some(v), "value {}", v);
             assert_eq!(pos, buf.len());
         }
+    }
+
+    #[test]
+    fn blob_binary_value_roundtrip() {
+        let data = vec![0x00u8, 0xff, 0xfe, 0x80, b'a', b'b', 0x01];
+        // binary parameter with MYSQL_TYPE_BLOB keeps exact bytes
+        let mut buf = Vec::new();
+        push_lenenc_bytes(&mut buf, &data);
+        let mut pos = 0;
+        assert_eq!(
+            decode_binary_param(&buf, &mut pos, MYSQL_TYPE_BLOB, false),
+            Some(Value::Bytes(data.clone()))
+        );
+        assert_eq!(pos, buf.len());
+
+        let mut col = Column::new("b", DataType::Blob);
+        col.nullable = true;
+        // column metadata: type BLOB + binary charset (63)
+        let def = column_def_packet(&col, "t");
+        assert!(def.windows(1).any(|w| w[0] == MYSQL_TYPE_BLOB));
+        // text row carries raw bytes
+        let row = text_row_packet(&[Value::Bytes(data.clone())]);
+        let mut p = 0;
+        assert_eq!(read_lenenc_bytes(&row, &mut p), Some(data.clone()));
+        // binary row carries raw bytes
+        let brow = binary_row_packet(&[col], &[Value::Bytes(data.clone())]);
+        let mut bp = 2usize; // 0x00 header + 1-byte null bitmap
+        assert_eq!(read_lenenc_bytes(&brow, &mut bp), Some(data));
     }
 
     #[test]

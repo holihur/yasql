@@ -195,6 +195,7 @@ pub enum KeyPart {
     Int(i64),
     Double(u64),
     Str(String),
+    Bytes(Vec<u8>),
     Null,
 }
 
@@ -217,8 +218,11 @@ impl Ord for KeyPart {
             (Str(a), Str(b)) => a.cmp(b),
             (Int(a), Double(b)) => (*a as f64).total_cmp(&f64::from_bits(*b)),
             (Double(a), Int(b)) => f64::from_bits(*a).total_cmp(&(*b as f64)),
+            (Bytes(a), Bytes(b)) => a.cmp(b),
             (Int(_), Str(_)) | (Double(_), Str(_)) => Ordering::Less,
             (Str(_), Int(_)) | (Str(_), Double(_)) => Ordering::Greater,
+            (Int(_), Bytes(_)) | (Double(_), Bytes(_)) | (Str(_), Bytes(_)) => Ordering::Less,
+            (Bytes(_), Int(_)) | (Bytes(_), Double(_)) | (Bytes(_), Str(_)) => Ordering::Greater,
         }
     }
 }
@@ -230,6 +234,7 @@ pub fn key_part(v: &Value) -> KeyPart {
         Value::Double(d) => KeyPart::Double(d.to_bits()),
         Value::Decimal(digits, scale) => KeyPart::Str(crate::types::format_decimal(*digits, *scale)),
         Value::Str(s) => KeyPart::Str(s.clone()),
+        Value::Bytes(b) => KeyPart::Bytes(b.clone()),
     }
 }
 
@@ -602,6 +607,7 @@ pub fn value_i64(v: &Value) -> Option<i64> {
         Value::Double(d) => Some(*d as i64),
         Value::Decimal(digits, scale) => Some(crate::types::decimal_f64(*digits, *scale) as i64),
         Value::Str(s) => parse_i64(s),
+        Value::Bytes(b) => parse_i64(&String::from_utf8_lossy(b)),
         Value::Null => None,
     }
 }

@@ -255,12 +255,14 @@ const TYPE_DATE: u8 = 6;
 const TYPE_DATETIME: u8 = 7;
 const TYPE_TIME: u8 = 8;
 const TYPE_DECIMAL: u8 = 9;
+const TYPE_BLOB: u8 = 10;
 
 const VAL_NULL: u8 = 0;
 const VAL_INT: u8 = 1;
 const VAL_DOUBLE: u8 = 2;
 const VAL_STR: u8 = 3;
 const VAL_DECIMAL: u8 = 4;
+const VAL_BYTES: u8 = 5;
 
 struct Writer {
     buf: Vec<u8>,
@@ -324,6 +326,10 @@ impl Writer {
                 self.u8(VAL_STR);
                 self.str(s);
             }
+            Value::Bytes(b) => {
+                self.u8(VAL_BYTES);
+                self.bytes(b);
+            }
         }
     }
 
@@ -369,6 +375,10 @@ impl Writer {
             }
             DataType::Text => {
                 self.u8(TYPE_TEXT);
+                self.u32(0);
+            }
+            DataType::Blob => {
+                self.u8(TYPE_BLOB);
                 self.u32(0);
             }
         }
@@ -483,6 +493,7 @@ impl<'a> Reader<'a> {
                 Ok(Value::Decimal(i128::from_le_bytes(arr), self.u8()?))
             }
             VAL_STR => Ok(Value::Str(self.str()?)),
+            VAL_BYTES => Ok(Value::Bytes(self.bytes()?)),
             other => Err(corruption(format!("unknown value tag {}", other))),
         }
     }
@@ -497,6 +508,7 @@ impl<'a> Reader<'a> {
             TYPE_DOUBLE => DataType::Double,
             TYPE_VARCHAR => DataType::VarChar(len),
             TYPE_TEXT => DataType::Text,
+            TYPE_BLOB => DataType::Blob,
             TYPE_DATE => DataType::Date,
             TYPE_DATETIME => DataType::DateTime,
             TYPE_TIME => DataType::Time,
@@ -1523,7 +1535,7 @@ impl Storage for WalStorage {
         snapshot: u64,
         pred: &mut dyn FnMut(&[Value]) -> bool,
     ) -> SqlResult<Vec<StoredRow>> {
-        let rows = self
+        let (rows, examined) = self
             .inner
             .state
             .read()
@@ -1531,7 +1543,7 @@ impl Storage for WalStorage {
             .scan_filtered_at(table, snapshot, pred)?;
         self.inner
             .scanned
-            .fetch_add(rows.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            .fetch_add(examined, std::sync::atomic::Ordering::Relaxed);
         Ok(rows)
     }
 

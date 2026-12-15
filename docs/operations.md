@@ -57,8 +57,9 @@ max_connections = 128
 
 - `SHUTDOWN` / `COM_SHUTDOWN`：停止接受新连接、关闭连接、checkpoint（写快照 +
   清空 WAL）后以 **退出码 0** 结束。
-- `SIGTERM` / `SIGINT` / `SIGHUP`（`src/signals.rs`，libc `sigaction`）：handler 只
-  做一次原子标志置位，accept 循环 ≤20ms 内进行与 `SHUTDOWN` 相同的关闭路径，退出码 0。
+- `SIGTERM` / `SIGINT` / `SIGHUP`：`build.rs` 编译链接的 C 桩（`src/signal_helper.c`）
+  handler 只创建 `/tmp/yasql-shutdown-<pid>` 标志文件；`src/signals.rs` 用安全
+  `std::fs` 轮询，accept 循环 ≤20ms 内进入与 `SHUTDOWN` 相同的关闭路径，退出码 0。
 - `kill -9` 无法捕获：已提交数据靠 WAL fsync 保证不丢；重启时重放 WAL、截断撕裂尾部。
 - `tests/shutdown_test.sh` 覆盖 SHUTDOWN/SIGTERM/重启一致性；`tests/recovery_drill.sh`
   覆盖 `kill -9` 与撕裂尾部。
