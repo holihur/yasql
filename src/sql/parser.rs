@@ -1752,6 +1752,17 @@ impl Parser {
                     _ => return Err(self.syntax_near("a type length")),
                 }
             }
+            if matches!(base, DataType::DateTime | DataType::Time) {
+                if let Some(n) = nums.first() {
+                    if *n > 6 {
+                        return Err(MysqlError::new(
+                            1426,
+                            "42000",
+                            format!("Too-big precision {} specified. Maximum is 6.", n),
+                        ));
+                    }
+                }
+            }
             match base {
                 DataType::VarChar(_) => {
                     if let Some(n) = nums.first() {
@@ -1760,6 +1771,14 @@ impl Parser {
                 }
                 DataType::Decimal { .. } => {
                     let raw_precision = nums.first().copied().unwrap_or(10);
+                    let raw_scale = nums.get(1).copied().unwrap_or(0);
+                    if raw_scale > 30 {
+                        return Err(MysqlError::new(
+                            1425,
+                            "42000",
+                            format!("Too big scale {} specified. Maximum is 30.", raw_scale),
+                        ));
+                    }
                     if raw_precision > 65 {
                         return Err(MysqlError::new(
                             1426,
@@ -1767,7 +1786,6 @@ impl Parser {
                             format!("Too-big precision {} specified. Maximum is 65.", raw_precision),
                         ));
                     }
-                    let raw_scale = nums.get(1).copied().unwrap_or(0);
                     if raw_scale > raw_precision {
                         return Err(MysqlError::new(
                             1425,
@@ -2312,6 +2330,15 @@ impl Parser {
                 joins = self.parse_joins()?;
             } else {
                 let name = self.parse_column_name()?;
+                if self.is_word("AS")
+                    && matches!(self.peek_at(1), Some(Tok::Word(w)) if w.eq_ignore_ascii_case("OF"))
+                {
+                    return Err(MysqlError::new(
+                        1235,
+                        "42000",
+                        "AS OF is not supported by yasql",
+                    ));
+                }
                 table_alias = self.parse_alias()?;
                 if self.at_sym("(") {
                     table_alias_cols = self.parse_ident_list()?;
@@ -4120,20 +4147,6 @@ fn validate_prefix(col: &Column, prefix: Option<u32>, primary: bool) -> SqlResul
             if p == 0 {
                 return Err(MysqlError::new(1071, "42000", "Specified key was too long; max key length is 0 bytes"));
             }
-            if !is_string {
-                return Err(MysqlError::new(
-                    1089,
-                    "HY000",
-                    "Incorrect prefix key; the used key part isn't a string, the used length is longer than the key part, or the storage engine doesn't support unique prefix keys",
-                ));
-            }
-            if primary {
-                return Err(MysqlError::new(
-                    1089,
-                    "HY000",
-                    "Incorrect prefix key; the used key part isn't a string, the used length is longer than the key part, or the storage engine doesn't support unique prefix keys",
-                ));
-            }
             if is_blob_text {
                 let limit = if col.type_name.to_ascii_lowercase().contains("text") { 768 } else { 3072 };
                 if p > limit {
@@ -4143,13 +4156,23 @@ fn validate_prefix(col: &Column, prefix: Option<u32>, primary: bool) -> SqlResul
                         format!("Specified key was too long; max key length is {} bytes", limit),
                     ));
                 }
-            } else if let Some(maxlen) = declared_type_len(&col.type_name) {
-                if p > maxlen {
-                    return Err(MysqlError::new(
-                        1089,
-                        "HY000",
-                        "Incorrect prefix key; the used key part isn't a string, the used length is longer than the key part, or the storage engine doesn't support unique prefix keys",
-                    ));
+            }
+            if !is_string || primary {
+                return Err(MysqlError::new(
+                    1089,
+                    "HY000",
+                    "Incorrect prefix key; the used key part isn't a string, the used length is longer than the key part, or the storage engine doesn't support unique prefix keys",
+                ));
+            }
+            if !is_blob_text {
+                if let Some(maxlen) = declared_type_len(&col.type_name) {
+                    if p > maxlen {
+                        return Err(MysqlError::new(
+                            1089,
+                            "HY000",
+                            "Incorrect prefix key; the used key part isn't a string, the used length is longer than the key part, or the storage engine doesn't support unique prefix keys",
+                        ));
+                    }
                 }
             }
             Ok(())

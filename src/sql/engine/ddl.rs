@@ -657,6 +657,32 @@ pub(crate) fn exec_create_table(
             });
         }
     }
+    let auto_cols: Vec<usize> = columns
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.auto_increment)
+        .map(|(i, _)| i)
+        .collect();
+    if auto_cols.len() > 1 {
+        return Err(MysqlError::new(
+            1075,
+            "42000",
+            "Incorrect table definition; there can be only one auto column and it must be defined as a key",
+        ));
+    }
+    if let Some(ai) = auto_cols.first() {
+        if columns[*ai].default.is_some()
+            || !(groups.iter().any(|g| g.first() == Some(ai))
+                || index_defs.iter().any(|ix| ix.columns.first() == Some(ai))
+                || columns[*ai].primary_key)
+        {
+            return Err(MysqlError::new(
+                1075,
+                "42000",
+                "Incorrect table definition; there can be only one auto column and it must be defined as a key",
+            ));
+        }
+    }
     let child_qualified = qualify_table_name(session, name);
     let base_schema = TableSchema::new(name, columns.to_vec()).with_uniques(groups.clone());
     let fks = prepare_foreign_keys(
@@ -907,6 +933,12 @@ fn validate_col_prefix(col: &Column, prefix: Option<u32>, primary: bool) -> SqlR
             if p == 0 {
                 return Err(MysqlError::new(1071, "42000", "Specified key was too long; max key length is 0 bytes"));
             }
+            if is_blob_text {
+                let limit = if col.type_name.to_ascii_lowercase().contains("text") { 768 } else { 3072 };
+                if p > limit {
+                    return Err(MysqlError::new(1071, "42000", format!("Specified key was too long; max key length is {} bytes", limit)));
+                }
+            }
             if !is_string || primary {
                 return Err(MysqlError::new(
                     1089,
@@ -914,18 +946,15 @@ fn validate_col_prefix(col: &Column, prefix: Option<u32>, primary: bool) -> SqlR
                     "Incorrect prefix key; the used key part isn't a string, the used length is longer than the key part, or the storage engine doesn't support unique prefix keys",
                 ));
             }
-            if is_blob_text {
-                let limit = if col.type_name.to_ascii_lowercase().contains("text") { 768 } else { 3072 };
-                if p > limit {
-                    return Err(MysqlError::new(1071, "42000", format!("Specified key was too long; max key length is {} bytes", limit)));
-                }
-            } else if let Some(maxlen) = type_declared_len(&col.type_name) {
-                if p > maxlen {
-                    return Err(MysqlError::new(
-                        1089,
-                        "HY000",
-                        "Incorrect prefix key; the used key part isn't a string, the used length is longer than the key part, or the storage engine doesn't support unique prefix keys",
-                    ));
+            if !is_blob_text {
+                if let Some(maxlen) = type_declared_len(&col.type_name) {
+                    if p > maxlen {
+                        return Err(MysqlError::new(
+                            1089,
+                            "HY000",
+                            "Incorrect prefix key; the used key part isn't a string, the used length is longer than the key part, or the storage engine doesn't support unique prefix keys",
+                        ));
+                    }
                 }
             }
             Ok(())

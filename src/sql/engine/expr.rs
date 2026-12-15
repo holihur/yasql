@@ -1801,6 +1801,22 @@ fn eval_extra_scalar_fn(
     row: &[Value],
     session: &mut Session,
 ) -> SqlResult<Option<Value>> {
+    if args.is_empty()
+        && matches!(
+            upper,
+            "JSON_ARRAY_APPEND" | "JSON_ARRAY_INSERT" | "JSON_CONTAINS" | "JSON_CONTAINS_PATH"
+                | "JSON_INSERT" | "JSON_MERGE" | "JSON_MERGE_PATCH" | "JSON_MERGE_PRESERVE"
+                | "JSON_REMOVE" | "JSON_REPLACE" | "JSON_SEARCH" | "JSON_SET" | "JSON_VALUE"
+                | "JSON_KEYS" | "JSON_LENGTH" | "JSON_DEPTH" | "JSON_TYPE" | "JSON_VALID"
+                | "JSON_QUOTE" | "JSON_UNQUOTE" | "JSON_EXTRACT" | "JSON_OVERLAPS"
+        )
+    {
+        return Err(MysqlError::new(
+            1582,
+            "42000",
+            format!("Incorrect parameter count in the call to native function '{}'", upper.to_ascii_lowercase()),
+        ));
+    }
     macro_rules! av {
         ($i:expr) => {
             arg_value(access, args, $i, cols, row, session)
@@ -2157,6 +2173,11 @@ fn eval_extra_scalar_fn(
             };
             Ok(Some(Value::Int(prefix as i64)))
         }
+        "INTERVAL" => Err(MysqlError::new(
+            1064,
+            "42000",
+            "Invalid use of INTERVAL",
+        )),
         "JSON_UNQUOTE" => {
             let v = av!(0)?;
             if v.is_null() {
@@ -2355,6 +2376,13 @@ fn eval_extra_scalar_fn(
             }
         }
         "JSON_OBJECT" => {
+            if !args.len().is_multiple_of(2) {
+                return Err(MysqlError::new(
+                    1582,
+                    "42000",
+                    "Incorrect parameter count in the call to native function 'json_object'",
+                ));
+            }
             let mut map = serde_json::Map::new();
             let mut i = 0;
             while i + 1 < args.len() {
