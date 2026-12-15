@@ -1025,6 +1025,9 @@ fn is_known_system_var(key: &str) -> bool {
             | "session_track_gtids" | "session_track_schema" | "session_track_state_change"
             | "session_track_system_variables" | "session_track_transaction_info"
             | "lock_wait_timeout" | "gtid_purged" | "gtid_mode" | "enforce_gtid_consistency"
+            | "note_verbosity" | "old_character_set_client" | "old_character_set_results"
+            | "old_collation_connection" | "old_sql_mode" | "old_sql_notes"
+            | "old_time_zone" | "old_unique_checks" | "old_foreign_key_checks"
     )
 }
 

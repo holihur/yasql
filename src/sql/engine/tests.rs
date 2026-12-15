@@ -2905,6 +2905,7 @@ fn gms_round14_system_vars_numeric_and_window_validation() {
     let (_, rows) = db.rows("SELECT @@default_storage_engine");
     assert_eq!(rows, vec![vec![s("InnoDB")]]);
     db.run("SET SQL_QUOTE_SHOW_CREATE=1");
+    db.run("/*M!100616 SET @OLD_NOTE_VERBOSITY=@@NOTE_VERBOSITY, NOTE_VERBOSITY=0 */");
     db.run("/*M!999999 enable the sandbox mode */");
     db.run("/*M!100100 SET @@MAX_STATEMENT_TIME=1.23456 */");
     let (_, rows) = db.rows("SELECT @@MAX_STATEMENT_TIME");

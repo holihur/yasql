@@ -2068,6 +2068,7 @@ fn gms_round14_system_variables_and_window_errors_over_the_wire() {
     assert_eq!(r.rows(), &vec![vec![Some("1".into())]]);
     c.query("SET default_storage_engine=InnoDB");
     c.query("SET SQL_QUOTE_SHOW_CREATE=1");
+    c.query("/*M!100616 SET @OLD_NOTE_VERBOSITY=@@NOTE_VERBOSITY, NOTE_VERBOSITY=0 */");
     let r = c.query("SELECT @@default_storage_engine");
     assert_eq!(r.rows(), &vec![vec![Some("InnoDB".into())]]);
     c.query("/*M!999999 enable the sandbox mode */");
