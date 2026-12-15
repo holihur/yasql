@@ -102,7 +102,7 @@ cargo build --release
 - 索引支持等值/范围/左前缀复合查询与索引条件下推，但仍是单机内存索引（无覆盖索引、无 join 索引嵌套循环优化）；结果集一次性在内存构包。
 - `mysql-test` 门禁含两套：自撰 mtr 形态回归套件（`tests/mtr/`，34 例）与从
   MySQL 8.0.46 `mysql-test` 套件 vendored 的官方子集（`tests/official_mtr/`，
-  31 例：28 通过、3 skip 9.7% 并逐条给出理由，diff 官方 `.result`）；见
+  33 例：30 通过、3 skip 9.1% 并逐条给出理由，diff 官方 `.result`）；见
   [`docs/testing.md`](docs/testing.md#mysql-test-子集)。
 - 本机 10k QPS 不可达的硬件推导与后续结构性路线（流式扫描、二级索引、
   `Arc<State>` 快照读、表级/行级锁）见 [`docs/concurrency.md`](docs/concurrency.md)。

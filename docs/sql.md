@@ -23,7 +23,7 @@
 | `expr [NOT] IN (SELECT ...)`、`[NOT] EXISTS (SELECT ...)`、标量 `(SELECT ...)` | 非相关与相关子查询：支持引用外层列（可多层嵌套、限定/非限定、别名、内外层同名时内层优先），可用于 SELECT/WHERE/HAVING/聚合/JOIN ON 与 DML 的 WHERE/SET；标量子查询 0 行→`NULL`、多行→`1242`、多列→`1241`；`IN`/`NOT IN` 遵循 NULL/空集的 SQL 三值逻辑；未知列 `1054`、外层歧义 `1052` |
 | `CASE [expr] WHEN ... THEN ... [ELSE ...] END`、`CAST(x AS SIGNED/CHAR/DECIMAL/...)` | |
 | `UPDATE t SET c = expr, ... [WHERE ...]` | 表达式可引用旧值 |
-| `DELETE FROM t [WHERE ...]` | |
+| `DELETE FROM t [WHERE ...] [ORDER BY col [ASC\|DESC], ...] [LIMIT n]` | 按过滤结果排序后删除前 n 行（`ORDER BY` 引用未知列 `1054`） |
 | `SELECT ... FOR UPDATE [OF ...] [NOWAIT\|SKIP LOCKED]` / `FOR SHARE` / `LOCK IN SHARE MODE` | 表意向锁 + 命中行排他/共享行锁，锁持有到事务结束；锁定读为当前读（获取锁后刷新快照并重读最新已提交行，超时 `1205`、死锁 `1213`）；`NOWAIT`/`SKIP LOCKED` 解析后忽略（按等待处理） |
 | `SHOW TABLES [LIKE 'p%']`、`SHOW DATABASES`、`SHOW VARIABLES [LIKE ...]`、`SHOW WARNINGS`、`SHOW CREATE TABLE t`、`SHOW COLUMNS FROM t`、`SHOW FULL TABLES` | |
 | `DESCRIBE t` / `DESC t` / `EXPLAIN t` | 输出 `Field/Type/Null/Key/Default/Extra` |
@@ -246,8 +246,8 @@ ROLLBACK;                                -- 丢弃；或者 COMMIT 落库
   `ERROR 1366`。
 - 排序时 `NULL` 升序在前、降序在后（MySQL 行为）。
 - 自增列插入 `NULL` 或 `0` 会分配下一个值；显式插入更大的值会推进计数器。
-- 事务内未提交的写入对其他连接不可见；`COMMIT` 失败（1213/1062）后事务已结束，
-  需重新 `BEGIN`。
+- 事务内未提交的写入对其他连接默认不可见（`READ UNCOMMITTED` 脏读除外）；
+  `COMMIT` 失败（1213/1062）后事务已结束，需重新 `BEGIN`。
 - 预处理语句：见 [`protocol.md`](protocol.md#预处理语句与参数绑定)。
 - 每个连接一个线程；连接数上限 `--max-connections`（默认 256，超出返回
   `ERROR 1040`）；没有空闲超时/心跳。

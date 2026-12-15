@@ -101,7 +101,51 @@ def parse_test(path):
         text = '\n'.join(stmt_lines)
         if text.endswith(delimiter):
             text = text[:-len(delimiter)]
-        yield ('sql', text)
+        parts = split_statements(text, delimiter)
+        if len(parts) == 1:
+            yield ('sql', parts[0])
+        else:
+            for idx, stmt in enumerate(parts):
+                if idx > 0:
+                    stmt = stmt.lstrip()
+                if stmt.strip():
+                    yield ('sql', stmt)
+
+
+def split_statements(text, delimiter):
+    """Split a line/chunk on the active delimiter outside quotes and comments."""
+    out = []
+    buf = []
+    i = 0
+    n = len(text)
+    dlen = len(delimiter)
+    quote = None
+    while i < n:
+        ch = text[i]
+        if quote:
+            buf.append(ch)
+            if ch == '\\' and i + 1 < n:
+                i += 1
+                buf.append(text[i])
+            elif ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch in ("'", '"', '`'):
+            quote = ch
+            buf.append(ch)
+            i += 1
+            continue
+        if text.startswith(delimiter, i):
+            out.append(''.join(buf))
+            buf = []
+            i += dlen
+            continue
+        buf.append(ch)
+        i += 1
+    if buf:
+        out.append(''.join(buf))
+    return out
 
 
 def format_val(v):
@@ -228,10 +272,15 @@ def run_test(conn, path):
                     out.append(f'affected rows: {cur.rowcount}')
         except Exception as e:
             errno = getattr(e, 'errno', None)
+            sqlstate = getattr(e, 'sqlstate', None) or 'HY000'
+            msg = getattr(e, 'msg', None) or str(e)
+            # Official mtr prints expected errors (--error) in the result too,
+            # in the form `ERROR <sqlstate>: <message>`.
             if st['error'] is not None and errno in st['error']:
-                pass
+                if st['result_log']:
+                    out.append(f'ERROR {sqlstate}: {msg}')
             else:
-                out.append(f'ERROR {errno}: {e}')
+                out.append(f'ERROR {sqlstate}: {msg}')
         finally:
             cur.close()
         reset_state(st)

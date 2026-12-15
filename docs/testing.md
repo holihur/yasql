@@ -26,10 +26,10 @@
 | `tests/indexes_test.sh 3388` | 真实 mysql-connector 验证 CREATE [UNIQUE] INDEX/DROP INDEX、普通/唯一/复合索引查询与 DML 维护、EXPLAIN 访问类型/命中/估计、rows_scanned 精确口径、ONLY_FULL_GROUP_BY 默认与关闭、索引相关错误码、预处理查询 | 56 checks |
 | `tests/multidb_permissions_test.sh 3389` | 真实 mysql-connector + SQLAlchemy 验证 CREATE/DROP DATABASE（含非空库清理与 IF 规则）、库隔离、information_schema 元数据、CREATE USER/GRANT/REVOKE/SHOW GRANTS、1045/1044/1142/1227/1396 等错误码；WAL `kill -9` 重启后数据库/用户/授权恢复 | 47 + 20 checks |
 | `tests/isolation_locks_test.sh 3390` | 真实 mysql-connector 多连接/多线程：四种隔离级别可观察差异（RU 脏读/RC 不可重复读/RR 快照/SERIALIZABLE 阻写）、FOR UPDATE/FOR SHARE、1205 超时、1213/40001 死锁牺牲者回滚、并发 FOR UPDATE 递增与并行不同行更新、全局隔离级别 WAL `kill -9` 重启恢复 | 34 + 2 checks |
-| `tests/mtr_subset.sh 3340` | 自撰 mtr 形态套件（34 例）+ **官方 MySQL mysql-test 子集**（31 例，diff 官方 `.result`） | 34/34；官方 28/28 通过 + 3 skip（9.7%） |
+| `tests/mtr_subset.sh 3340` | 自撰 mtr 形态套件（34 例）+ **官方 MySQL mysql-test 子集**（33 例，diff 官方 `.result`） | 34/34；官方 30/30 通过 + 3 skip（9%） |
 | `tests/shutdown_test.sh 3331` | `SHUTDOWN` / SIGTERM 优雅关闭、退出码 0、checkpoint 后重启一致 | 13/13 |
 | `tests/dump_roundtrip.sh 3350 3351` | mysqldump 导出 → 新实例导入 → 逐行比对 | 5/5 |
-| `tests/load.sh 3360` | 8 写 16 读 × 1000（写者混入 10% UPDATE 共享计数器）：0 错误、无丢失更新、QPS ≥ 2000、p99 ≤ 60ms | PASS（~2200 / ~29ms，verify updates=800 counter=800 ok） |
+| `tests/load.sh 3360` | 8 写 16 读 × 1000（写者混入 10% UPDATE 共享计数器）：0 错误、无丢失更新、QPS ≥ 2000、p99 ≤ 60ms | PASS（~2100–2250 / ~28–32ms，verify updates=800 counter=800 ok） |
 | `python3 tests/driver_interop.py <port>` | mysql-connector-python：文本 + 预处理二进制协议、错误恢复、BLOB 二进制参数逐字节往返 | 全过 |
 | `python3 tests/sqlalchemy_interop.py <port>` | SQLAlchemy：DDL、事务/回滚、反射、DECIMAL/Numeric | 全过 |
 
@@ -52,7 +52,7 @@ cargo llvm-cov --lib --tests            # 覆盖率（需 cargo-llvm-cov）
 34/34 通过、0 skip**。这是针对 yasql 支持面的自建兼容回归套件（t3/t4 语法、
 事务、类型、约束、索引等），与官方子集互补。
 
-### 2. MySQL 官方 mysql-test 子集（`tests/official_mtr/`，31 例）
+### 2. MySQL 官方 mysql-test 子集（`tests/official_mtr/`，33 例）
 
 - **来源**：Ubuntu 包 `mysql-testsuite-8.0`（`8.0.46-0ubuntu0.24.04.6`，对应
   上游 MySQL 8.0.46 `mysql-test/` 树）。`.test` 与官方 `.result` 按原样 vendored
@@ -64,10 +64,14 @@ cargo llvm-cov --lib --tests            # 覆盖率（需 cargo-llvm-cov）
   `--sorted_result`、`--replace_column/result/regex`、`--disable_*_log`、
   `--query_vertical`、`--delimiter` 等），通过 MySQL 协议连接 yasql 逐条执行，
   渲染 mtr 输出并与官方 `.result` 逐行 diff；每个用例前重置全部库表。
-- **结果**：**31 个用例：28 通过 / 0 失败 / 3 skip（9.7% ≤ 20%）**。
+- **结果**：**33 个用例：30 通过 / 0 失败 / 3 skip（9.1% ≤ 20%）**。
   `tests/official_mtr/SKIP.txt` 逐条列出 skip 用例与未支持特性理由：
   `REPLACE INTO`/`CHECK TABLE`、`UNIX_TIMESTAMP`/`SET time_zone`、DATETIME
   减法数值格式差异。
+- **收尾扩展**：t8 新增两个官方用例 `t/de_limit.test`（`DELETE ... ORDER BY ... LIMIT`，
+  顺带补齐该语法）与 `t/ix_drop_error.test`（DROP INDEX 缺失错误 `1091`；runner 修正
+  同行为多条语句拆分与 `--error`/错误输出渲染为官方 `ERROR <sqlstate>: <message>` 格式），
+  并将 DROP 缺失错误文案对齐官方 `Can't DROP '...'; check that column/key exists`。
 - **门禁**：`tests/mtr_subset.sh` 依次运行两套套件；官方子集要求 100% 通过
   （0 失败）、总数 ≥30、skip ≤20%。CI 的 `mysql-test format subset` 步骤执行同一
   脚本。
@@ -91,3 +95,35 @@ cargo llvm-cov --lib --tests            # 覆盖率（需 cargo-llvm-cov）
 - `SHUTDOWN` / SIGTERM 关闭后检查数据目录：`snapshot.dat` 存在且 `wal.log` 为空
   （checkpoint 成功）。
 - 恢复演练失败时保留 `--data-dir` 现场可手动重启重放 WAL 复查。
+
+
+## 原 143 项测试保留与断言迁移说明（t8 验收）
+
+新目标开始前（旧里程碑 HEAD `d856145`）的 **143 项测试用例全部保留**（测试函数名与
+覆盖点均在当前 `cargo test` 的 168 项中，未删除、未改名；新增 25 项）。仅因补齐
+此前"未支持/限制"能力而按 MySQL 语义更新了以下断言，并在对应里程碑的 CHANGELOG
+与新增回归中重复覆盖：
+
+- **相关子查询 / JOIN**：原先断言 `ERROR 1235` 或静态展开的子查询改用外层作用域
+  求值（结果一致并新增 `1241`/`1242`/三值逻辑断言）；`RIGHT`/`NATURAL`/`USING`
+  JOIN 从拒绝/旧语义改为真实外连接与列合并；`SELECT t.col` 输出列名按 MySQL
+  规则改为不带限定符（同步更新自撰 mtr `.result`）。
+- **事务/锁**：`SELECT ... FOR UPDATE/SHARE/LOCK IN SHARE MODE` 从"解析忽略"改为
+  真实表意向锁+行锁与当前读；`@@transaction_isolation`/`SHOW VARIABLES` 从固定
+  `REPEATABLE-READ` 改为会话/全局可设置值；`mvcc_snapshot_isolation_and_conflict`
+  中显式事务 stale UPDATE 的断言按行锁当前读更新（持锁重读最新行并成功提交），
+  唯一键 `1062` 冲突、快照读、提交冲突与恢复不变量仍由其余断言/测试覆盖。
+- **默认 SQL 模式**：`ONLY_FULL_GROUP_BY` 默认开启，原宽松分组查询断言改为在
+  `SET sql_mode=''` 下验证并新增默认模式 `1055` 断言；`rows_scanned` 断言改为
+  统一后的"检查行数"口径（全表过滤=检查行数，索引路径=匹配行数）。
+- **多库/权限与元数据**：显式数据库目录要求先 `CREATE DATABASE`/`USE`（未知库
+  `1049`），`SHOW DATABASES`/`information_schema.schemata` 包含 `information_schema`；
+  握手接入用户目录认证；原先断言为空的 `information_schema.views/triggers/
+  routines/referential_constraints/table_constraints/statistics` 改为真实填充内容。
+- **官方 mtr 子集**：旧 31 例保留并随能力补齐解除 3 个 skip（`long_tmpdir`、
+  `innodb_bug41904`、`innodb_bug52199`）；t8 再新增 `de_limit`、`ix_drop_error`
+  两个官方用例，共 33 例（30 通过 / 3 skip，9.1%），skip 理由继续在
+  `tests/official_mtr/SKIP.txt` 列明。
+
+上述迁移未弱化任何原有安全/持久性/协议断言（WAL fsync、kill -9、唯一键、并发
+不变量、TLS、协议编码等测试均保持原断言并通过）。

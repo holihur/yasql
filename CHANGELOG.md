@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+### 全量门禁、官方 mysql-test 扩展、文档与 CI 收尾
+- 官方 mysql-test 子集扩展：新增并解除 `t/de_limit.test`（顺带实现
+  `DELETE ... [WHERE ...] [ORDER BY ...] [LIMIT n]`，解析/绑定/执行/触发器替换
+  全链路支持）与 `t/ix_drop_error.test`（DROP INDEX 缺失 1091 错误文案对齐官方
+  `Can't DROP '...'; check that column/key exists`）；`tests/mtr_official.py` 支持
+  同一行多条语句拆分与官方 `ERROR <sqlstate>: <message>` 错误输出渲染，保留官方
+  `.result` 逐行 diff。子集共 33 例：30 通过 / 0 失败 / 3 skip（9.1%），自撰 mtr
+  套件 34/34，skip 理由在 `tests/official_mtr/SKIP.txt` 逐条列明。
+- 文档同步：README、`docs/sql.md`、`docs/protocol.md`、`docs/architecture.md`、
+  `docs/concurrency.md`、`docs/operations.md`、`docs/testing.md` 与 CHANGELOG
+  统一描述 168 项测试、33 例官方子集、四种隔离级别/行表锁/死锁、权限、外键、
+  索引/优化器、显式数据库目录等能力；`docs/testing.md` 新增原 143 项测试与断言
+  迁移说明，明确无删除/改名且未弱化持久性/并发/协议断言。
+- 全量门禁最终验证通过：`cargo test` 168 项、`cargo clippy --all-targets -- -D warnings`、
+  `recovery_drill.sh` 3 轮 12/12、`kill9_load.sh` 7/7、`interop.sh` 23/23、
+  `tls_test.sh` 5/5、`shutdown_test.sh` 13/13、`dump_roundtrip.sh` 5/5、
+  `load.sh` PASS（verify updates=800 counter=800 ok）、driver/sqlalchemy 全绿，
+  以及各特性 WAL kill -9 重启门禁（schema_objects/joins/foreign_keys/indexes/
+  multidb/isolation_locks）全绿；直接依赖仅白名单 `rustls`/`rustls-pemfile`，
+  Rust 代码零 `unsafe`；GitHub Actions test+docker 全绿。
+
 ### 隔离级别、行/表锁、死锁检测与并发写模型
 - 隔离级别：`Session.isolation` + `State.global_isolation`，支持
   `SET [SESSION|GLOBAL] TRANSACTION ISOLATION LEVEL READ UNCOMMITTED/READ COMMITTED/
@@ -25,7 +46,8 @@
   事务提交仍为单条 `Txn` WAL 记录原子落盘、崩溃恢复不变量不变。
 - 原 `mvcc_snapshot_isolation_and_conflict` 中显式事务 stale UPDATE 的断言按行锁
   当前读语义更新（UPDATE 持锁读取最新已提交行并成功提交；唯一键提交时 1062
-  冲突、快照读与恢复不变量保持）；其余 143 项历史测试全部保持通过。
+  冲突、快照读与恢复不变量保持）；原 143 项历史测试用例全部保留（无删除/改名），
+  其余因已实现特性而变化的断言迁移清单见 `docs/testing.md` 的 t8 说明。
 - 新增引擎并发/锁/隔离单测、WAL 全局隔离恢复单测、wire 多连接测试与
   `tests/isolation_locks_interop.py` + `tests/isolation_locks_test.sh`（34+2 项
   真实 mysql-connector 多线程 + WAL kill -9 重启），接入 CI；测试总数 168。

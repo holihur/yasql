@@ -2054,12 +2054,19 @@ fn resolve_statement(
                 filter,
             }
         }
-        Stmt::Delete { table, filter } => Stmt::Delete {
+        Stmt::Delete {
+            table,
+            filter,
+            order_by,
+            limit,
+        } => Stmt::Delete {
             table: table.clone(),
             filter: match filter {
                 Some(f) => Some(resolve_expr(access, session, f, &empty)?),
                 None => None,
             },
+            order_by: order_by.clone(),
+            limit: *limit,
         },
         other => other.clone(),
     })
@@ -2738,7 +2745,12 @@ fn execute_with(
             sets,
             filter,
         } => exec_update(access, session, table, sets, filter),
-        Stmt::Delete { table, filter } => exec_delete(access, session, table, filter),
+        Stmt::Delete {
+            table,
+            filter,
+            order_by,
+            limit,
+        } => exec_delete(access, session, table, filter, order_by, *limit),
         Stmt::ShowTables { like, full } => {
             exec_show_tables(access, session, like.as_deref(), *full)
         }
@@ -3605,7 +3617,7 @@ fn exec_alter_table(
                 return Err(MysqlError::new(
                     1091,
                     "42000",
-                    format!("Can't DROP '{}'; check that it exists", name),
+                    format!("Can't DROP '{}'; check that column/key exists", name),
                 ))
             }
         }
@@ -3717,7 +3729,7 @@ fn exec_drop_index(
             MysqlError::new(
                 1091,
                 "42000",
-                format!("Can't DROP '{}'; check that it exists", name),
+                format!("Can't DROP '{}'; check that column/key exists", name),
             )
         })?;
     let dropped = schema.indexes[pos].clone();
@@ -4480,12 +4492,19 @@ where
                 },
             }
         }
-        Stmt::Delete { table, filter } => Stmt::Delete {
+        Stmt::Delete {
+            table,
+            filter,
+            order_by,
+            limit,
+        } => Stmt::Delete {
             table: table.clone(),
             filter: match filter {
                 Some(e) => Some(f(e)?),
                 None => None,
             },
+            order_by: order_by.clone(),
+            limit: *limit,
         },
         Stmt::Call { name, args } => {
             let mut na = Vec::with_capacity(args.len());
@@ -6006,6 +6025,8 @@ fn exec_delete(
     session: &mut Session,
     table_name: &str,
     filter: &Option<Expr>,
+    order_by: &[(String, bool)],
+    limit: Option<u64>,
 ) -> SqlResult<Outcome> {
     access.touch(table_name)?;
     let schema = require_schema(&*access, table_name, session)?;
@@ -6062,6 +6083,33 @@ fn exec_delete(
         if matches {
             matched.push(stored);
         }
+    }
+    if !order_by.is_empty() {
+        let mut specs: Vec<(usize, bool)> = Vec::with_capacity(order_by.len());
+        for (name, asc) in order_by {
+            let idx = find_column(cols, name).ok_or_else(|| {
+                MysqlError::new(
+                    1054,
+                    "42S22",
+                    format!("Unknown column '{}' in 'order clause'", name),
+                )
+            })?;
+            specs.push((idx, *asc));
+        }
+        matched.sort_by(|a, b| {
+            for (idx, asc) in &specs {
+                let av = a.values.get(*idx).unwrap_or(&Value::Null);
+                let bv = b.values.get(*idx).unwrap_or(&Value::Null);
+                let ord = cmp_for_sort(av, bv);
+                if ord != Ordering::Equal {
+                    return if *asc { ord } else { ord.reverse() };
+                }
+            }
+            Ordering::Equal
+        });
+    }
+    if let Some(n) = limit {
+        matched.truncate(n as usize);
     }
     let triggers_active = access.has_triggers(table_name);
     let fks_active = !schema.foreign_keys.is_empty() || access.has_fk_involvement(table_name);

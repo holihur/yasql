@@ -49,12 +49,19 @@ pub fn bind(stmt: &Stmt, params: &[Value]) -> SqlResult<Stmt> {
                 },
             }
         }
-        Stmt::Delete { table, filter } => Stmt::Delete {
+        Stmt::Delete {
+            table,
+            filter,
+            order_by,
+            limit,
+        } => Stmt::Delete {
             table: table.clone(),
             filter: match filter {
                 Some(f) => Some(bind_expr(f, params)?),
                 None => None,
             },
+            order_by: order_by.clone(),
+            limit: *limit,
         },
         other => other.clone(),
     })

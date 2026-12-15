@@ -260,6 +260,8 @@ pub enum Stmt {
     Delete {
         table: String,
         filter: Option<Expr>,
+        order_by: Vec<(String, bool)>,
+        limit: Option<u64>,
     },
     /// ANALYZE / CHECK / OPTIMIZE / REPAIR TABLE (metadata-only ops).
     TableMaintenance {

@@ -2238,7 +2238,23 @@ impl Parser {
         } else {
             None
         };
-        Ok(Stmt::Delete { table, filter })
+        let mut order_by = Vec::new();
+        if self.eat_word("ORDER") {
+            self.expect_word("BY")?;
+            loop {
+                order_by.push(self.parse_order_item()?);
+                if !self.eat_sym(",") {
+                    break;
+                }
+            }
+        }
+        let (limit, _offset) = self.parse_limit()?;
+        Ok(Stmt::Delete {
+            table,
+            filter,
+            order_by,
+            limit,
+        })
     }
 
     fn parse_isolation_phrase(&mut self) -> SqlResult<String> {
@@ -3234,7 +3250,7 @@ mod tests {
             other => panic!("wrong stmt {:?}", other),
         }
         match p("DELETE FROM t WHERE id < 10") {
-            Stmt::Delete { table, filter } => {
+            Stmt::Delete { table, filter, .. } => {
                 assert_eq!(table, "t");
                 assert!(filter.is_some());
             }
