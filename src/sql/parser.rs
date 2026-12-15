@@ -51,6 +51,7 @@ const CLAUSE_WORDS: &[&str] = &[
     "FROM", "WHERE", "ORDER", "LIMIT", "GROUP", "HAVING", "UNION", "AS", "AND", "OR", "OFFSET",
     "INTO", "VALUES", "SET", "JOIN", "ON", "USING", "ASC", "DESC", "LEFT", "RIGHT", "INNER",
     "OUTER", "CROSS", "NATURAL", "STRAIGHT_JOIN", "FOR", "LOCK",
+    "UNION", "INTERSECT", "EXCEPT", "WINDOW", "OVER", "PARTITION", "ROWS", "RANGE",
 ];
 
 impl Parser {
@@ -210,7 +211,8 @@ impl Parser {
         let kw = match self.peek() {
             Some(Tok::Word(w)) => w.to_ascii_uppercase(),
             Some(Tok::Sym(s)) if s == "(" => {
-                return Err(MysqlError::syntax("parenthesized statements are not supported"))
+                let sel = self.parse_select()?;
+                return Ok(Stmt::Select(sel));
             }
             _ => return Err(self.syntax_near("a SQL statement")),
         };
@@ -235,7 +237,7 @@ impl Parser {
                 self.advance();
                 self.parse_insert()
             }
-            "SELECT" => {
+            "SELECT" | "WITH" => {
                 let sel = self.parse_select()?;
                 Ok(Stmt::Select(sel))
             }
@@ -767,6 +769,141 @@ impl Parser {
     }
 
     fn parse_select(&mut self) -> SqlResult<SelectStmt> {
+        let ctes = self.parse_with_clause()?;
+        let mut sel = self.parse_union_except()?;
+        if !ctes.is_empty() {
+            if !sel.ctes.is_empty() {
+                return Err(self.syntax_near("WITH"));
+            }
+            sel.ctes = ctes;
+        }
+        // Query-level ORDER BY / LIMIT / OFFSET / locking clauses.
+        let mut order = Vec::new();
+        if self.eat_word("ORDER") {
+            self.expect_word("BY")?;
+            loop {
+                order.push(self.parse_order_item()?);
+                if self.eat_sym(",") {
+                    continue;
+                }
+                break;
+            }
+        }
+        let (limit, offset) = self.parse_limit()?;
+        // Trailing locking clauses are parsed and ignored for now (row locks
+        // are layered on later in the lock milestone).
+        loop {
+            if self.eat_word("FOR") {
+                if !self.eat_word("UPDATE") && !self.eat_word("SHARE") {
+                    return Err(self.syntax_near("UPDATE"));
+                }
+                if self.eat_word("OF") {
+                    loop {
+                        let _ = self.parse_column_name()?;
+                        if !self.eat_sym(",") {
+                            break;
+                        }
+                    }
+                }
+                if !self.eat_word("NOWAIT") && self.eat_word("SKIP") {
+                    self.expect_word("LOCKED")?;
+                }
+                continue;
+            }
+            if self.eat_word("LOCK") {
+                self.expect_word("IN")?;
+                self.expect_word("SHARE")?;
+                self.expect_word("MODE")?;
+                continue;
+            }
+            break;
+        }
+        sel.order = order;
+        sel.limit = limit;
+        sel.offset = offset;
+        Ok(sel)
+    }
+
+    fn parse_with_clause(&mut self) -> SqlResult<Vec<Cte>> {
+        if !self.eat_word("WITH") {
+            return Ok(Vec::new());
+        }
+        let recursive = self.eat_word("RECURSIVE");
+        let mut ctes = Vec::new();
+        loop {
+            let name = self.ident()?;
+            let mut columns = Vec::new();
+            if self.at_sym("(") {
+                columns = self.parse_ident_list()?;
+            }
+            self.expect_word("AS")?;
+            self.expect_sym("(")?;
+            let query = self.parse_select()?;
+            self.expect_sym(")")?;
+            ctes.push(Cte {
+                name,
+                columns,
+                query,
+                recursive,
+            });
+            if self.eat_sym(",") {
+                continue;
+            }
+            break;
+        }
+        Ok(ctes)
+    }
+
+    fn parse_union_except(&mut self) -> SqlResult<SelectStmt> {
+        let mut left = self.parse_intersect()?;
+        loop {
+            let op = if self.eat_word("UNION") {
+                SetOpKind::Union
+            } else if self.eat_word("EXCEPT") {
+                SetOpKind::Except
+            } else {
+                break;
+            };
+            let all = self.eat_word("ALL");
+            if !all {
+                self.eat_word("DISTINCT");
+            }
+            let right = self.parse_intersect()?;
+            left.set_ops.push(SetBranch { op, all, stmt: right });
+        }
+        Ok(left)
+    }
+
+    fn parse_intersect(&mut self) -> SqlResult<SelectStmt> {
+        let mut left = self.parse_select_primary()?;
+        loop {
+            if !self.eat_word("INTERSECT") {
+                break;
+            }
+            let all = self.eat_word("ALL");
+            if !all {
+                self.eat_word("DISTINCT");
+            }
+            let right = self.parse_select_primary()?;
+            left.set_ops.push(SetBranch {
+                op: SetOpKind::Intersect,
+                all,
+                stmt: right,
+            });
+        }
+        Ok(left)
+    }
+
+    fn parse_select_primary(&mut self) -> SqlResult<SelectStmt> {
+        if self.eat_sym("(") {
+            let sel = self.parse_select()?;
+            self.expect_sym(")")?;
+            return Ok(sel);
+        }
+        self.parse_select_core()
+    }
+
+    fn parse_select_core(&mut self) -> SqlResult<SelectStmt> {
         self.expect_word("SELECT")?;
         let mut distinct = false;
         loop {
@@ -830,67 +967,25 @@ impl Parser {
         } else {
             None
         };
-
-        if self.is_any_word(&["UNION", "WINDOW", "INTERSECT", "EXCEPT"]) {
+        if self.is_word("WINDOW") {
             return Err(MysqlError::new(
                 1235,
                 "42000",
-                "UNION / window functions are not supported by yasql",
+                "named WINDOW clauses are not supported by yasql",
             ));
         }
-
-        let mut order = Vec::new();
-        if self.eat_word("ORDER") {
-            self.expect_word("BY")?;
-            loop {
-                order.push(self.parse_order_item()?);
-                if self.eat_sym(",") {
-                    continue;
-                }
-                break;
-            }
-        }
-
-        let (limit, offset) = self.parse_limit()?;
-
-        // Trailing locking clauses are parsed and ignored: this engine uses
-        // MVCC snapshot reads and has no row/table locks.
-        loop {
-            if self.eat_word("FOR") {
-                if !self.eat_word("UPDATE") && !self.eat_word("SHARE") {
-                    return Err(self.syntax_near("UPDATE"));
-                }
-                if self.eat_word("OF") {
-                    loop {
-                        let _ = self.parse_column_name()?;
-                        if !self.eat_sym(",") {
-                            break;
-                        }
-                    }
-                }
-                if !self.eat_word("NOWAIT") && self.eat_word("SKIP") {
-                    self.expect_word("LOCKED")?;
-                }
-                continue;
-            }
-            if self.eat_word("LOCK") {
-                self.expect_word("IN")?;
-                self.expect_word("SHARE")?;
-                self.expect_word("MODE")?;
-                continue;
-            }
-            break;
-        }
         Ok(SelectStmt {
+            ctes: Vec::new(),
+            set_ops: Vec::new(),
             items,
             distinct,
             table,
             table_alias,
             joins,
             filter,
-            order,
-            limit,
-            offset,
+            order: Vec::new(),
+            limit: None,
+            offset: 0,
             group_by,
             having,
         })
@@ -965,6 +1060,94 @@ impl Parser {
         }
         let _ = start;
         Ok(SelectItem::Expr(expr, alias))
+    }
+
+    fn parse_window_spec(&mut self, func: Expr) -> SqlResult<Expr> {
+        self.expect_sym("(")?;
+        let mut partition_by = Vec::new();
+        if self.eat_word("PARTITION") {
+            self.expect_word("BY")?;
+            loop {
+                partition_by.push(self.parse_expr()?);
+                if self.eat_sym(",") {
+                    continue;
+                }
+                break;
+            }
+        }
+        let mut order_by = Vec::new();
+        if self.eat_word("ORDER") {
+            self.expect_word("BY")?;
+            loop {
+                let e = self.parse_expr()?;
+                let asc = if self.eat_word("ASC") {
+                    true
+                } else {
+                    !self.eat_word("DESC")
+                };
+                order_by.push((e, asc));
+                if self.eat_sym(",") {
+                    continue;
+                }
+                break;
+            }
+        }
+        let frame = if self.eat_word("ROWS") {
+            Some(self.parse_window_frame(WindowUnits::Rows)?)
+        } else if self.eat_word("RANGE") {
+            Some(self.parse_window_frame(WindowUnits::Range)?)
+        } else {
+            None
+        };
+        self.expect_sym(")")?;
+        Ok(Expr::Window {
+            func: Box::new(func),
+            partition_by,
+            order_by,
+            frame,
+        })
+    }
+
+    fn parse_window_frame(&mut self, units: WindowUnits) -> SqlResult<WindowFrame> {
+        let (start, end) = if self.eat_word("BETWEEN") {
+            let start = self.parse_frame_bound()?;
+            self.expect_word("AND")?;
+            let end = self.parse_frame_bound()?;
+            (start, end)
+        } else {
+            let start = self.parse_frame_bound()?;
+            (start, FrameBound::CurrentRow)
+        };
+        Ok(WindowFrame { units, start, end })
+    }
+
+    fn parse_frame_bound(&mut self) -> SqlResult<FrameBound> {
+        if self.eat_word("UNBOUNDED") {
+            if self.eat_word("PRECEDING") {
+                return Ok(FrameBound::UnboundedPreceding);
+            }
+            self.expect_word("FOLLOWING")?;
+            return Ok(FrameBound::UnboundedFollowing);
+        }
+        if self.eat_word("CURRENT") {
+            self.expect_word("ROW")?;
+            return Ok(FrameBound::CurrentRow);
+        }
+        let e = self.parse_expr()?;
+        let n = match &e {
+            Expr::Lit(Value::Int(i)) => *i,
+            Expr::Neg(inner) => match &**inner {
+                Expr::Lit(Value::Int(i)) => -*i,
+                _ => return Err(self.syntax_near("an integer frame offset")),
+            },
+            _ => return Err(self.syntax_near("an integer frame offset")),
+        };
+        if self.eat_word("PRECEDING") {
+            Ok(FrameBound::Preceding(n))
+        } else {
+            self.expect_word("FOLLOWING")?;
+            Ok(FrameBound::Following(n))
+        }
     }
 
     fn parse_alias(&mut self) -> SqlResult<Option<String>> {
@@ -1480,7 +1663,7 @@ impl Parser {
                 Ok(Expr::Param(index))
             }
             Some(Tok::Sym(s)) if s == "(" => {
-                if self.is_word("SELECT") {
+                if self.is_word("SELECT") || self.is_word("WITH") {
                     let sub = self.parse_select()?;
                     self.expect_sym(")")?;
                     return Ok(Expr::Subquery(Box::new(sub)));
@@ -1622,7 +1805,11 @@ impl Parser {
                         }
                     }
                     self.expect_sym(")")?;
-                    return Ok(Expr::Func(w, args));
+                    let func = Expr::Func(w, args);
+                    if self.eat_word("OVER") {
+                        return self.parse_window_spec(func);
+                    }
+                    return Ok(func);
                 }
                 if is_reserved_word(&w) {
                     return Err(MysqlError::syntax(format!(
@@ -1838,12 +2025,18 @@ mod tests {
             other => panic!("JOIN must parse, got {:?}", other),
         }
         assert!(parse("SELECT * FROM a, b").is_err());
-        // GROUP BY now parses; UNION is still rejected
+        // GROUP BY and compound queries parse
         match parse("SELECT a, COUNT(*) FROM t GROUP BY a") {
             Ok(Stmt::Select(sel)) => assert_eq!(sel.group_by.len(), 1),
             other => panic!("GROUP BY must parse, got {:?}", other),
         }
-        assert!(parse("SELECT * FROM a UNION SELECT * FROM b").is_err());
+        match parse("SELECT * FROM a UNION SELECT * FROM b") {
+            Ok(Stmt::Select(sel)) => {
+                assert_eq!(sel.set_ops.len(), 1);
+                assert_eq!(sel.set_ops[0].op, SetOpKind::Union);
+            }
+            other => panic!("UNION must parse, got {:?}", other),
+        }
     }
 
     #[test]

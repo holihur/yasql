@@ -161,6 +161,27 @@ fn collect_aggs(e: &Expr, out: &mut Vec<Expr>) {
         }
         Expr::Cast(x, _) => collect_aggs(x, out),
         Expr::InSubquery { lhs, .. } => collect_aggs(lhs, out),
+        // Window functions are computed per row over the grouped/post-filter
+        // rowset; aggregates nested inside their arguments still need to be
+        // computed per group when the query is grouped.
+        Expr::Window {
+            func,
+            partition_by,
+            order_by,
+            ..
+        } => {
+            if let Expr::Func(_, args) = &**func {
+                for a in args {
+                    collect_aggs(a, out);
+                }
+            }
+            for e in partition_by {
+                collect_aggs(e, out);
+            }
+            for (e, _) in order_by {
+                collect_aggs(e, out);
+            }
+        }
         Expr::Subquery(_) | Expr::Lit(_) | Expr::Col(_) | Expr::Star | Expr::Param(_) => {}
     }
 }
@@ -217,6 +238,29 @@ fn substitute_aggs(e: &Expr, aggs: &HashMap<String, Value>) -> Expr {
             default: default.as_ref().map(|d| Box::new(substitute_aggs(d, aggs))),
         },
         Expr::Cast(x, ty) => Expr::Cast(Box::new(substitute_aggs(x, aggs)), *ty),
+        Expr::Window {
+            func,
+            partition_by,
+            order_by,
+            frame,
+        } => {
+            let new_func = match &**func {
+                Expr::Func(n, args) => Expr::Func(
+                    n.clone(),
+                    args.iter().map(|a| substitute_aggs(a, aggs)).collect(),
+                ),
+                other => substitute_aggs(other, aggs),
+            };
+            Expr::Window {
+                func: Box::new(new_func),
+                partition_by: partition_by.iter().map(|e| substitute_aggs(e, aggs)).collect(),
+                order_by: order_by
+                    .iter()
+                    .map(|(e, a)| (substitute_aggs(e, aggs), *a))
+                    .collect(),
+                frame: frame.clone(),
+            }
+        }
         Expr::InSubquery { lhs, sub, negated } => Expr::InSubquery {
             lhs: Box::new(substitute_aggs(lhs, aggs)),
             sub: sub.clone(),
@@ -996,6 +1040,16 @@ fn expr_has_subquery(e: &Expr) -> bool {
         Expr::Not(x) | Expr::Neg(x) | Expr::IsNull(x, _) | Expr::Cast(x, _) => {
             expr_has_subquery(x)
         }
+        Expr::Window {
+            func,
+            partition_by,
+            order_by,
+            ..
+        } => {
+            expr_has_subquery(func)
+                || partition_by.iter().any(expr_has_subquery)
+                || order_by.iter().any(|(e, _)| expr_has_subquery(e))
+        }
         Expr::Like(a, b, _) => expr_has_subquery(a) || expr_has_subquery(b),
         Expr::In(a, list, _) => expr_has_subquery(a) || list.iter().any(expr_has_subquery),
         Expr::Between(a, b, c, _) => {
@@ -1027,6 +1081,8 @@ fn select_has_subquery(sel: &SelectStmt) -> bool {
             .joins
             .iter()
             .any(|j| j.on.as_ref().map(expr_has_subquery).unwrap_or(false))
+        || sel.ctes.iter().any(|c| select_has_subquery(&c.query))
+        || sel.set_ops.iter().any(|b| select_has_subquery(&b.stmt))
 }
 
 fn stmt_has_subquery(stmt: &Stmt) -> bool {
@@ -1052,8 +1108,9 @@ fn resolve_statement(
     session: &mut Session,
     stmt: &Stmt,
 ) -> SqlResult<Stmt> {
+    let empty: VirtualMap = HashMap::new();
     Ok(match stmt {
-        Stmt::Select(sel) => Stmt::Select(resolve_select(access, session, sel)?),
+        Stmt::Select(sel) => Stmt::Select(resolve_select(access, session, sel, &empty)?),
         Stmt::Insert {
             table,
             columns,
@@ -1063,7 +1120,7 @@ fn resolve_statement(
             for row in rows {
                 let mut r = Vec::with_capacity(row.len());
                 for e in row {
-                    r.push(resolve_expr(access, session, e)?);
+                    r.push(resolve_expr(access, session, e, &empty)?);
                 }
                 out.push(r);
             }
@@ -1080,10 +1137,10 @@ fn resolve_statement(
         } => {
             let mut out = Vec::with_capacity(sets.len());
             for (name, e) in sets {
-                out.push((name.clone(), resolve_expr(access, session, e)?));
+                out.push((name.clone(), resolve_expr(access, session, e, &empty)?));
             }
             let filter = match filter {
-                Some(f) => Some(resolve_expr(access, session, f)?),
+                Some(f) => Some(resolve_expr(access, session, f, &empty)?),
                 None => None,
             };
             Stmt::Update {
@@ -1095,7 +1152,7 @@ fn resolve_statement(
         Stmt::Delete { table, filter } => Stmt::Delete {
             table: table.clone(),
             filter: match filter {
-                Some(f) => Some(resolve_expr(access, session, f)?),
+                Some(f) => Some(resolve_expr(access, session, f, &empty)?),
                 None => None,
             },
         },
@@ -1107,26 +1164,48 @@ fn resolve_select(
     access: &mut dyn TableAccess,
     session: &mut Session,
     sel: &SelectStmt,
+    outer: &VirtualMap,
 ) -> SqlResult<SelectStmt> {
+    let mut virtuals = outer.clone();
+    let mut ctes = Vec::with_capacity(sel.ctes.len());
+    for cte in &sel.ctes {
+        let q = resolve_select(access, session, &cte.query, &virtuals)?;
+        let resolved_cte = Cte {
+            name: cte.name.clone(),
+            columns: cte.columns.clone(),
+            query: q,
+            recursive: cte.recursive,
+        };
+        // Materialise so CTE names are visible to later CTEs and to
+        // subqueries resolved while folding the main query.
+        let vt = if resolved_cte.recursive {
+            eval_recursive_cte(access, session, &resolved_cte, &virtuals)?
+        } else {
+            let out = exec_select_query(access, session, &resolved_cte.query, &virtuals)?;
+            outcome_to_virtual(out, &cte.columns)?
+        };
+        virtuals.insert(cte.name.to_ascii_lowercase(), vt);
+        ctes.push(resolved_cte);
+    }
     let mut items = Vec::with_capacity(sel.items.len());
     for item in &sel.items {
         items.push(match item {
             SelectItem::Expr(e, alias) => {
-                SelectItem::Expr(resolve_expr(access, session, e)?, alias.clone())
+                SelectItem::Expr(resolve_expr(access, session, e, &virtuals)?, alias.clone())
             }
             other => other.clone(),
         });
     }
     let mut group_by = Vec::with_capacity(sel.group_by.len());
     for g in &sel.group_by {
-        group_by.push(resolve_expr(access, session, g)?);
+        group_by.push(resolve_expr(access, session, g, &virtuals)?);
     }
     let having = match &sel.having {
-        Some(h) => Some(resolve_expr(access, session, h)?),
+        Some(h) => Some(resolve_expr(access, session, h, &virtuals)?),
         None => None,
     };
     let filter = match &sel.filter {
-        Some(f) => Some(resolve_expr(access, session, f)?),
+        Some(f) => Some(resolve_expr(access, session, f, &virtuals)?),
         None => None,
     };
     let mut joins = Vec::with_capacity(sel.joins.len());
@@ -1136,12 +1215,22 @@ fn resolve_select(
             table: join.table.clone(),
             alias: join.alias.clone(),
             on: match &join.on {
-                Some(e) => Some(resolve_expr(access, session, e)?),
+                Some(e) => Some(resolve_expr(access, session, e, &virtuals)?),
                 None => None,
             },
         });
     }
+    let mut set_ops = Vec::with_capacity(sel.set_ops.len());
+    for branch in &sel.set_ops {
+        set_ops.push(SetBranch {
+            op: branch.op,
+            all: branch.all,
+            stmt: resolve_select(access, session, &branch.stmt, &virtuals)?,
+        });
+    }
     Ok(SelectStmt {
+        ctes,
+        set_ops,
         items,
         distinct: sel.distinct,
         table: sel.table.clone(),
@@ -1160,10 +1249,11 @@ fn resolve_expr(
     access: &mut dyn TableAccess,
     session: &mut Session,
     e: &Expr,
+    virtuals: &VirtualMap,
 ) -> SqlResult<Expr> {
     match e {
         Expr::Subquery(sel) => {
-            let mut values = run_subquery(access, session, sel)?;
+            let mut values = run_subquery(access, session, sel, virtuals)?;
             let v = if values.is_empty() {
                 Value::Null
             } else {
@@ -1172,8 +1262,8 @@ fn resolve_expr(
             Ok(Expr::Lit(v))
         }
         Expr::InSubquery { lhs, sub, negated } => {
-            let values = run_subquery(access, session, sub)?;
-            let lhs = Box::new(resolve_expr(access, session, lhs)?);
+            let values = run_subquery(access, session, sub, virtuals)?;
+            let lhs = Box::new(resolve_expr(access, session, lhs, virtuals)?);
             Ok(Expr::In(
                 lhs,
                 values.into_iter().map(Expr::Lit).collect(),
@@ -1182,53 +1272,53 @@ fn resolve_expr(
         }
         Expr::Func(name, args) if name.eq_ignore_ascii_case("EXISTS") => {
             if let Some(Expr::Subquery(sel)) = args.first() {
-                let values = run_subquery(access, session, sel)?;
+                let values = run_subquery(access, session, sel, virtuals)?;
                 return Ok(Expr::Lit(Value::Int(if values.is_empty() { 0 } else { 1 })));
             }
             let args = args
                 .iter()
-                .map(|a| resolve_expr(access, session, a))
+                .map(|a| resolve_expr(access, session, a, virtuals))
                 .collect::<SqlResult<Vec<_>>>()?;
             Ok(Expr::Func(name.clone(), args))
         }
         Expr::Func(name, args) => {
             let args = args
                 .iter()
-                .map(|a| resolve_expr(access, session, a))
+                .map(|a| resolve_expr(access, session, a, virtuals))
                 .collect::<SqlResult<Vec<_>>>()?;
             Ok(Expr::Func(name.clone(), args))
         }
         Expr::Bin(l, op, r) => Ok(Expr::Bin(
-            Box::new(resolve_expr(access, session, l)?),
+            Box::new(resolve_expr(access, session, l, virtuals)?),
             *op,
-            Box::new(resolve_expr(access, session, r)?),
+            Box::new(resolve_expr(access, session, r, virtuals)?),
         )),
-        Expr::Not(x) => Ok(Expr::Not(Box::new(resolve_expr(access, session, x)?))),
-        Expr::Neg(x) => Ok(Expr::Neg(Box::new(resolve_expr(access, session, x)?))),
+        Expr::Not(x) => Ok(Expr::Not(Box::new(resolve_expr(access, session, x, virtuals)?))),
+        Expr::Neg(x) => Ok(Expr::Neg(Box::new(resolve_expr(access, session, x, virtuals)?))),
         Expr::IsNull(x, n) => Ok(Expr::IsNull(
-            Box::new(resolve_expr(access, session, x)?),
+            Box::new(resolve_expr(access, session, x, virtuals)?),
             *n,
         )),
         Expr::Like(a, b, n) => Ok(Expr::Like(
-            Box::new(resolve_expr(access, session, a)?),
-            Box::new(resolve_expr(access, session, b)?),
+            Box::new(resolve_expr(access, session, a, virtuals)?),
+            Box::new(resolve_expr(access, session, b, virtuals)?),
             *n,
         )),
         Expr::In(a, list, n) => {
             let mut out = Vec::with_capacity(list.len());
             for item in list {
-                out.push(resolve_expr(access, session, item)?);
+                out.push(resolve_expr(access, session, item, virtuals)?);
             }
             Ok(Expr::In(
-                Box::new(resolve_expr(access, session, a)?),
+                Box::new(resolve_expr(access, session, a, virtuals)?),
                 out,
                 *n,
             ))
         }
         Expr::Between(a, b, c, n) => Ok(Expr::Between(
-            Box::new(resolve_expr(access, session, a)?),
-            Box::new(resolve_expr(access, session, b)?),
-            Box::new(resolve_expr(access, session, c)?),
+            Box::new(resolve_expr(access, session, a, virtuals)?),
+            Box::new(resolve_expr(access, session, b, virtuals)?),
+            Box::new(resolve_expr(access, session, c, virtuals)?),
             *n,
         )),
         Expr::Case {
@@ -1237,18 +1327,18 @@ fn resolve_expr(
             default,
         } => {
             let operand = match operand {
-                Some(o) => Some(Box::new(resolve_expr(access, session, o)?)),
+                Some(o) => Some(Box::new(resolve_expr(access, session, o, virtuals)?)),
                 None => None,
             };
             let mut out = Vec::with_capacity(whens.len());
             for (c, v) in whens {
                 out.push((
-                    resolve_expr(access, session, c)?,
-                    resolve_expr(access, session, v)?,
+                    resolve_expr(access, session, c, virtuals)?,
+                    resolve_expr(access, session, v, virtuals)?,
                 ));
             }
             let default = match default {
-                Some(d) => Some(Box::new(resolve_expr(access, session, d)?)),
+                Some(d) => Some(Box::new(resolve_expr(access, session, d, virtuals)?)),
                 None => None,
             };
             Ok(Expr::Case {
@@ -1258,9 +1348,31 @@ fn resolve_expr(
             })
         }
         Expr::Cast(x, ty) => Ok(Expr::Cast(
-            Box::new(resolve_expr(access, session, x)?),
+            Box::new(resolve_expr(access, session, x, virtuals)?),
             *ty,
         )),
+        Expr::Window {
+            func,
+            partition_by,
+            order_by,
+            frame,
+        } => {
+            let func = Box::new(resolve_expr(access, session, func, virtuals)?);
+            let partition_by = partition_by
+                .iter()
+                .map(|e| resolve_expr(access, session, e, virtuals))
+                .collect::<SqlResult<Vec<_>>>()?;
+            let order_by = order_by
+                .iter()
+                .map(|(e, a)| Ok((resolve_expr(access, session, e, virtuals)?, *a)))
+                .collect::<SqlResult<Vec<_>>>()?;
+            Ok(Expr::Window {
+                func,
+                partition_by,
+                order_by,
+                frame: frame.clone(),
+            })
+        }
         other => Ok(other.clone()),
     }
 }
@@ -1270,9 +1382,10 @@ fn run_subquery(
     access: &mut dyn TableAccess,
     session: &mut Session,
     sel: &SelectStmt,
+    virtuals: &VirtualMap,
 ) -> SqlResult<Vec<Value>> {
-    let sel = resolve_select(access, session, sel)?;
-    match exec_select(access, session, &sel) {
+    let sel = resolve_select(access, session, sel, virtuals)?;
+    match exec_select_query(access, session, &sel, virtuals) {
         Ok(Outcome::Rows { rows, .. }) => Ok(rows
             .into_iter()
             .map(|mut r| {
@@ -1897,7 +2010,8 @@ fn plan_projection(
                 let idx = resolve_column(src_cols, name)?;
                 proj.push(Proj::Source(idx));
                 let mut c = src_cols[idx].clone();
-                c.name = name.clone();
+                // `SELECT t.col` exposes the unqualified column name.
+                c.name = name.rsplit('.').next().unwrap_or(name).to_string();
                 out_cols.push(c);
             }
             SelectItem::Expr(expr, alias) => {
@@ -1962,6 +2076,21 @@ fn validate_expr(e: &Expr, cols: &[Column]) -> SqlResult<()> {
             Ok(())
         }
         Expr::Cast(inner, _) => validate_expr(inner, cols),
+        Expr::Window {
+            func,
+            partition_by,
+            order_by,
+            ..
+        } => {
+            validate_expr(func, cols)?;
+            for e in partition_by {
+                validate_expr(e, cols)?;
+            }
+            for (e, _) in order_by {
+                validate_expr(e, cols)?;
+            }
+            Ok(())
+        }
         // subqueries are resolved before validation of the outer statement
         Expr::Subquery(_) | Expr::Param(_) => Ok(()),
         Expr::InSubquery { lhs, .. } => validate_expr(lhs, cols),
@@ -2111,7 +2240,981 @@ impl FastPred<'_> {
     }
 }
 
+#[derive(Clone)]
+struct VirtualTable {
+    columns: Vec<Column>,
+    rows: Vec<StoredRow>,
+}
+
+type VirtualMap = HashMap<String, VirtualTable>;
+
+fn lookup_virtual<'a>(virtuals: &'a VirtualMap, name: &str) -> Option<&'a VirtualTable> {
+    let logical = split_table(name).1.to_ascii_lowercase();
+    virtuals
+        .get(&logical)
+        .or_else(|| virtuals.get(&name.to_ascii_lowercase()))
+}
+
+fn outcome_to_virtual(out: Outcome, aliases: &[String]) -> SqlResult<VirtualTable> {
+    match out {
+        Outcome::Rows { mut columns, rows } => {
+            if !aliases.is_empty() && aliases.len() != columns.len() {
+                return Err(MysqlError::new(
+                    1353,
+                    "HY000",
+                    "In definition of view, derived table or common table expression, SELECT list and column names list have different column counts",
+                ));
+            }
+            for (i, c) in columns.iter_mut().enumerate() {
+                c.qualifier.clear();
+                if let Some(name) = aliases.get(i) {
+                    c.name = name.clone();
+                }
+            }
+            let rows = rows
+                .into_iter()
+                .enumerate()
+                .map(|(i, values)| StoredRow::new(i as u64 + 1, values))
+                .collect();
+            Ok(VirtualTable { columns, rows })
+        }
+        _ => Err(MysqlError::new(
+            1105,
+            "HY000",
+            "query did not return a result set",
+        )),
+    }
+}
+
+fn row_key(row: &[Value]) -> Vec<String> {
+    row.iter().map(dedup_key).collect()
+}
+
+fn combine_set(
+    mut left: Vec<Vec<Value>>,
+    right: Vec<Vec<Value>>,
+    op: SetOpKind,
+    all: bool,
+) -> Vec<Vec<Value>> {
+    use std::collections::{HashMap, HashSet};
+    match op {
+        SetOpKind::Union => {
+            if all {
+                left.extend(right);
+                return left;
+            }
+            let mut seen: HashSet<Vec<String>> = HashSet::new();
+            let mut out = Vec::new();
+            for row in left.into_iter().chain(right) {
+                if seen.insert(row_key(&row)) {
+                    out.push(row);
+                }
+            }
+            out
+        }
+        SetOpKind::Intersect => {
+            if all {
+                let mut counts: HashMap<Vec<String>, usize> = HashMap::new();
+                for row in &right {
+                    *counts.entry(row_key(row)).or_insert(0) += 1;
+                }
+                let mut out = Vec::new();
+                for row in left {
+                    let k = row_key(&row);
+                    if let Some(c) = counts.get_mut(&k) {
+                        if *c > 0 {
+                            *c -= 1;
+                            out.push(row);
+                        }
+                    }
+                }
+                out
+            } else {
+                let rset: HashSet<Vec<String>> = right.iter().map(|r| row_key(r)).collect();
+                let mut seen: HashSet<Vec<String>> = HashSet::new();
+                let mut out = Vec::new();
+                for row in left {
+                    let k = row_key(&row);
+                    if rset.contains(&k) && seen.insert(k) {
+                        out.push(row);
+                    }
+                }
+                out
+            }
+        }
+        SetOpKind::Except => {
+            if all {
+                let mut counts: HashMap<Vec<String>, usize> = HashMap::new();
+                for row in &right {
+                    *counts.entry(row_key(row)).or_insert(0) += 1;
+                }
+                let mut out = Vec::new();
+                for row in left {
+                    let k = row_key(&row);
+                    match counts.get_mut(&k) {
+                        Some(c) if *c > 0 => *c -= 1,
+                        _ => out.push(row),
+                    }
+                }
+                out
+            } else {
+                let rset: HashSet<Vec<String>> = right.iter().map(|r| row_key(r)).collect();
+                let mut seen: HashSet<Vec<String>> = HashSet::new();
+                let mut out = Vec::new();
+                for row in left {
+                    let k = row_key(&row);
+                    if !rset.contains(&k) && seen.insert(k) {
+                        out.push(row);
+                    }
+                }
+                out
+            }
+        }
+    }
+}
+
+fn sort_output_rows(
+    rows: &mut [Vec<Value>],
+    cols: &[Column],
+    order: &[(String, bool)],
+) -> SqlResult<()> {
+    let mut specs: Vec<(usize, bool)> = Vec::with_capacity(order.len());
+    for (name, asc) in order {
+        let idx = if let Ok(n) = name.parse::<usize>() {
+            if n >= 1 && n <= cols.len() {
+                n - 1
+            } else {
+                return Err(MysqlError::new(
+                    1054,
+                    "42S22",
+                    format!("Unknown column '{}' in 'order clause'", name),
+                ));
+            }
+        } else if let Some(idx) = find_column(cols, name) {
+            idx
+        } else {
+            return Err(MysqlError::new(
+                1054,
+                "42S22",
+                format!("Unknown column '{}' in 'order clause'", name),
+            ));
+        };
+        specs.push((idx, *asc));
+    }
+    rows.sort_by(|a, b| {
+        for (idx, asc) in &specs {
+            let av = a.get(*idx).unwrap_or(&Value::Null);
+            let bv = b.get(*idx).unwrap_or(&Value::Null);
+            let ord = cmp_for_sort(av, bv);
+            if ord != Ordering::Equal {
+                return if *asc { ord } else { ord.reverse() };
+            }
+        }
+        Ordering::Equal
+    });
+    Ok(())
+}
+
+fn apply_limit_offset(rows: &mut Vec<Vec<Value>>, offset: usize, limit: Option<usize>) {
+    if offset > 0 {
+        if offset >= rows.len() {
+            rows.clear();
+        } else {
+            rows.drain(0..offset);
+        }
+    }
+    if let Some(limit) = limit {
+        rows.truncate(limit);
+    }
+}
+
+fn eval_recursive_cte(
+    access: &mut dyn TableAccess,
+    session: &mut Session,
+    cte: &Cte,
+    outer: &VirtualMap,
+) -> SqlResult<VirtualTable> {
+    if cte.query.set_ops.len() != 1 {
+        return Err(MysqlError::new(
+            1235,
+            "42000",
+            "recursive CTE must have the form anchor UNION [ALL] recursive term",
+        ));
+    }
+    let branch = &cte.query.set_ops[0];
+    let distinct = !branch.all;
+    let mut anchor_sel = cte.query.clone();
+    anchor_sel.ctes.clear();
+    anchor_sel.set_ops.clear();
+    anchor_sel.order.clear();
+    anchor_sel.limit = None;
+    anchor_sel.offset = 0;
+    let anchor_out = exec_select_single(access, session, &anchor_sel, outer)?;
+    let anchor_vt = outcome_to_virtual(anchor_out, &cte.columns)?;
+    let cols = anchor_vt.columns;
+    let mut all_rows: Vec<Vec<Value>> = anchor_vt.rows.into_iter().map(|r| r.values).collect();
+    let mut seen: std::collections::HashSet<Vec<String>> = std::collections::HashSet::new();
+    if distinct {
+        for r in &all_rows {
+            seen.insert(row_key(r));
+        }
+    }
+    let mut working: Vec<Vec<Value>> = all_rows.clone();
+    let mut iterations = 0usize;
+    while !working.is_empty() {
+        iterations += 1;
+        if iterations > 1000 {
+            return Err(MysqlError::new(
+                3636,
+                "HY000",
+                "Recursive query aborted after 1001 iterations. Try increasing @@cte_max_recursion_depth to a larger value.",
+            ));
+        }
+        let mut ctx = outer.clone();
+        let vt = VirtualTable {
+            columns: cols.clone(),
+            rows: working
+                .iter()
+                .enumerate()
+                .map(|(i, r)| StoredRow::new(i as u64 + 1, r.clone()))
+                .collect(),
+        };
+        ctx.insert(cte.name.to_ascii_lowercase(), vt);
+        let step_out = exec_select_query(access, session, &branch.stmt, &ctx)?;
+        let Outcome::Rows {
+            columns: step_cols,
+            rows: step_rows,
+        } = step_out
+        else {
+            return Err(MysqlError::new(
+                1105,
+                "HY000",
+                "query did not return a result set",
+            ));
+        };
+        if step_cols.len() != cols.len() {
+            return Err(MysqlError::new(
+                1222,
+                "21000",
+                "The used SELECT statements have a different number of columns",
+            ));
+        }
+        let mut next_working: Vec<Vec<Value>> = Vec::new();
+        for row in step_rows {
+            if distinct {
+                if seen.insert(row_key(&row)) {
+                    next_working.push(row);
+                }
+            } else {
+                next_working.push(row);
+            }
+        }
+        if next_working.is_empty() {
+            break;
+        }
+        if all_rows.len() + next_working.len() > 100_000 {
+            return Err(MysqlError::new(
+                3636,
+                "HY000",
+                "Recursive query aborted: result too large",
+            ));
+        }
+        all_rows.extend(next_working.iter().cloned());
+        working = next_working;
+    }
+    if !cte.query.order.is_empty() {
+        sort_output_rows(&mut all_rows, &cols, &cte.query.order)?;
+    }
+    apply_limit_offset(
+        &mut all_rows,
+        cte.query.offset as usize,
+        cte.query.limit.map(|v| v as usize),
+    );
+    let rows = all_rows
+        .into_iter()
+        .enumerate()
+        .map(|(i, v)| StoredRow::new(i as u64 + 1, v))
+        .collect();
+    Ok(VirtualTable { columns: cols, rows })
+}
+
+fn expr_contains_window(e: &Expr) -> bool {
+    match e {
+        Expr::Window { .. } => true,
+        Expr::Lit(_) | Expr::Col(_) | Expr::Star | Expr::Param(_) | Expr::Subquery(_) => false,
+        Expr::Bin(l, _, r) => expr_contains_window(l) || expr_contains_window(r),
+        Expr::Not(x) | Expr::Neg(x) | Expr::IsNull(x, _) | Expr::Cast(x, _) => {
+            expr_contains_window(x)
+        }
+        Expr::Like(a, b, _) => expr_contains_window(a) || expr_contains_window(b),
+        Expr::In(a, list, _) => expr_contains_window(a) || list.iter().any(expr_contains_window),
+        Expr::Between(a, b, c, _) => {
+            expr_contains_window(a) || expr_contains_window(b) || expr_contains_window(c)
+        }
+        Expr::Func(_, args) => args.iter().any(expr_contains_window),
+        Expr::Case {
+            operand,
+            whens,
+            default,
+        } => {
+            operand
+                .as_ref()
+                .map(|x| expr_contains_window(x))
+                .unwrap_or(false)
+                || whens
+                    .iter()
+                    .any(|(c, v)| expr_contains_window(c) || expr_contains_window(v))
+                || default
+                    .as_ref()
+                    .map(|x| expr_contains_window(x))
+                    .unwrap_or(false)
+        }
+        Expr::InSubquery { lhs, .. } => expr_contains_window(lhs),
+    }
+}
+
+fn collect_windows(e: &Expr, out: &mut Vec<Expr>) {
+    match e {
+        Expr::Window { .. } => {
+            let key = expr_text(e);
+            if !out.iter().any(|x| expr_text(x) == key) {
+                out.push(e.clone());
+            }
+        }
+        Expr::Bin(l, _, r) => {
+            collect_windows(l, out);
+            collect_windows(r, out);
+        }
+        Expr::Not(x) | Expr::Neg(x) | Expr::IsNull(x, _) | Expr::Cast(x, _) => {
+            collect_windows(x, out)
+        }
+        Expr::Like(a, b, _) => {
+            collect_windows(a, out);
+            collect_windows(b, out);
+        }
+        Expr::In(a, list, _) => {
+            collect_windows(a, out);
+            for x in list {
+                collect_windows(x, out);
+            }
+        }
+        Expr::Between(a, b, c, _) => {
+            collect_windows(a, out);
+            collect_windows(b, out);
+            collect_windows(c, out);
+        }
+        Expr::Func(_, args) => {
+            for a in args {
+                collect_windows(a, out);
+            }
+        }
+        Expr::Case {
+            operand,
+            whens,
+            default,
+        } => {
+            if let Some(o) = operand {
+                collect_windows(o, out);
+            }
+            for (c, v) in whens {
+                collect_windows(c, out);
+                collect_windows(v, out);
+            }
+            if let Some(d) = default {
+                collect_windows(d, out);
+            }
+        }
+        Expr::InSubquery { lhs, .. } => collect_windows(lhs, out),
+        Expr::Lit(_) | Expr::Col(_) | Expr::Star | Expr::Param(_) | Expr::Subquery(_) => {}
+    }
+}
+
+fn select_windows(sel: &SelectStmt) -> Vec<Expr> {
+    let mut out = Vec::new();
+    for item in &sel.items {
+        if let SelectItem::Expr(e, _) = item {
+            collect_windows(e, &mut out);
+        }
+    }
+    out
+}
+
+fn substitute_windows(e: &Expr, map: &HashMap<String, Value>) -> Expr {
+    match e {
+        Expr::Window { .. } => match map.get(&expr_text(e)) {
+            Some(v) => Expr::Lit(v.clone()),
+            None => e.clone(),
+        },
+        Expr::Bin(l, op, r) => Expr::Bin(
+            Box::new(substitute_windows(l, map)),
+            *op,
+            Box::new(substitute_windows(r, map)),
+        ),
+        Expr::Not(x) => Expr::Not(Box::new(substitute_windows(x, map))),
+        Expr::Neg(x) => Expr::Neg(Box::new(substitute_windows(x, map))),
+        Expr::IsNull(x, n) => Expr::IsNull(Box::new(substitute_windows(x, map)), *n),
+        Expr::Like(a, b, n) => Expr::Like(
+            Box::new(substitute_windows(a, map)),
+            Box::new(substitute_windows(b, map)),
+            *n,
+        ),
+        Expr::In(a, list, n) => Expr::In(
+            Box::new(substitute_windows(a, map)),
+            list.iter().map(|x| substitute_windows(x, map)).collect(),
+            *n,
+        ),
+        Expr::Between(a, b, c, n) => Expr::Between(
+            Box::new(substitute_windows(a, map)),
+            Box::new(substitute_windows(b, map)),
+            Box::new(substitute_windows(c, map)),
+            *n,
+        ),
+        Expr::Func(name, args) => Expr::Func(
+            name.clone(),
+            args.iter().map(|a| substitute_windows(a, map)).collect(),
+        ),
+        Expr::Case {
+            operand,
+            whens,
+            default,
+        } => Expr::Case {
+            operand: operand
+                .as_ref()
+                .map(|o| Box::new(substitute_windows(o, map))),
+            whens: whens
+                .iter()
+                .map(|(c, v)| (substitute_windows(c, map), substitute_windows(v, map)))
+                .collect(),
+            default: default
+                .as_ref()
+                .map(|d| Box::new(substitute_windows(d, map))),
+        },
+        Expr::Cast(x, ty) => Expr::Cast(Box::new(substitute_windows(x, map)), *ty),
+        Expr::InSubquery { lhs, sub, negated } => Expr::InSubquery {
+            lhs: Box::new(substitute_windows(lhs, map)),
+            sub: sub.clone(),
+            negated: *negated,
+        },
+        other => other.clone(),
+    }
+}
+
+fn eval_with_windows(
+    e: &Expr,
+    cols: &[Column],
+    row: &[Value],
+    session: &Session,
+    wins: Option<&HashMap<String, Value>>,
+) -> SqlResult<Value> {
+    if let Some(map) = wins {
+        if expr_contains_window(e) {
+            let rewritten = substitute_windows(e, map);
+            return eval_expr(&rewritten, cols, row, session);
+        }
+    }
+    eval_expr(e, cols, row, session)
+}
+
+fn window_frame_bounds(
+    frame: Option<&WindowFrame>,
+    order_by: &[(Expr, bool)],
+    okv: &[(usize, Vec<Value>)],
+    pos: usize,
+    peer_start: &[usize],
+    peer_end: &[usize],
+) -> (isize, isize) {
+    use FrameBound::*;
+    let len = okv.len();
+    if len == 0 {
+        return (0, -1);
+    }
+    let effective: WindowFrame = match frame {
+        Some(f) => f.clone(),
+        None => {
+            if order_by.is_empty() {
+                WindowFrame {
+                    units: WindowUnits::Range,
+                    start: UnboundedPreceding,
+                    end: UnboundedFollowing,
+                }
+            } else {
+                WindowFrame {
+                    units: WindowUnits::Range,
+                    start: UnboundedPreceding,
+                    end: CurrentRow,
+                }
+            }
+        }
+    };
+    let len_i = len as isize;
+    let pos_i = pos as isize;
+    let bound_pos = |b: &FrameBound, is_start: bool| -> isize {
+        match b {
+            UnboundedPreceding => 0,
+            UnboundedFollowing => len_i - 1,
+            CurrentRow => {
+                if effective.units == WindowUnits::Rows {
+                    pos_i
+                } else if is_start {
+                    peer_start[pos] as isize
+                } else {
+                    peer_end[pos] as isize
+                }
+            }
+            Preceding(_) | Following(_) => {
+                if effective.units == WindowUnits::Rows {
+                    let off = match b {
+                        Preceding(n) => -(*n as isize),
+                        Following(n) => *n as isize,
+                        _ => 0,
+                    };
+                    pos_i + off
+                } else if order_by.len() != 1 || okv[pos].1.is_empty() {
+                    if is_start {
+                        peer_start[pos] as isize
+                    } else {
+                        peer_end[pos] as isize
+                    }
+                } else if let Some(cur) = okv[pos].1[0].as_f64() {
+                    let n = match b {
+                        Preceding(n) => *n as f64,
+                        Following(n) => *n as f64,
+                        _ => 0.0,
+                    };
+                    let asc = order_by[0].1;
+                    let delta = match b {
+                        Preceding(_) => -n,
+                        Following(_) => n,
+                        _ => 0.0,
+                    };
+                    let target = if asc { cur + delta } else { cur - delta };
+                    if is_start {
+                        let mut p = 0usize;
+                        while p < len {
+                            let k = okv[p].1[0].as_f64().unwrap_or(f64::NAN);
+                            let ok = if asc { k >= target } else { k <= target };
+                            if ok {
+                                break;
+                            }
+                            p += 1;
+                        }
+                        p as isize
+                    } else {
+                        let mut p = len as isize - 1;
+                        while p >= 0 {
+                            let k = okv[p as usize].1[0].as_f64().unwrap_or(f64::NAN);
+                            let ok = if asc { k <= target } else { k >= target };
+                            if ok {
+                                break;
+                            }
+                            p -= 1;
+                        }
+                        p
+                    }
+                } else if is_start {
+                    peer_start[pos] as isize
+                } else {
+                    peer_end[pos] as isize
+                }
+            }
+        }
+    };
+    let lo_raw = bound_pos(&effective.start, true);
+    let hi_raw = bound_pos(&effective.end, false);
+    if hi_raw < 0 || lo_raw >= len_i || lo_raw > hi_raw {
+        return (0, -1);
+    }
+    (lo_raw.max(0), hi_raw.min(len_i - 1))
+}
+
+fn window_agg_arg<'a>(fname: &str, args: &'a [Expr]) -> SqlResult<(bool, &'a Expr)> {
+    match args {
+        [Expr::Func(f, inner)] if f == "__DISTINCT" => {
+            if let Some(e) = inner.first() {
+                Ok((true, e))
+            } else {
+                Err(MysqlError::new(
+                    1305,
+                    "42000",
+                    format!("{}() expects one argument", fname),
+                ))
+            }
+        }
+        [e] => Ok((false, e)),
+        [] => Err(MysqlError::new(
+            1305,
+            "42000",
+            format!("{}() expects one argument", fname),
+        )),
+        _ => Err(MysqlError::new(
+            1305,
+            "42000",
+            format!("{}() expects one argument", fname),
+        )),
+    }
+}
+
+fn compute_windows(
+    windows: &[Expr],
+    rows: &[StoredRow],
+    cols: &[Column],
+    session: &Session,
+) -> SqlResult<Vec<HashMap<String, Value>>> {
+    compute_windows_with(windows, rows.len(), |e, ri| {
+        eval_expr(e, cols, &rows[ri].values, session)
+    })
+}
+
+fn compute_windows_with<F>(
+    windows: &[Expr],
+    nrows: usize,
+    mut eval: F,
+) -> SqlResult<Vec<HashMap<String, Value>>>
+where
+    F: FnMut(&Expr, usize) -> SqlResult<Value>,
+{
+    use std::collections::HashSet;
+    let mut maps: Vec<HashMap<String, Value>> =
+        (0..nrows).map(|_| HashMap::new()).collect();
+    for win_expr in windows {
+        let Expr::Window {
+            func,
+            partition_by,
+            order_by,
+            frame,
+        } = win_expr
+        else {
+            continue;
+        };
+        let key_name = expr_text(win_expr);
+        let (fname, fargs) = match &**func {
+            Expr::Func(name, args) => (name.to_ascii_uppercase(), args.as_slice()),
+            _ => {
+                return Err(MysqlError::new(
+                    1305,
+                    "42000",
+                    "window function expected",
+                ))
+            }
+        };
+        let mut index: HashMap<Vec<String>, usize> = HashMap::new();
+        let mut partitions: Vec<Vec<usize>> = Vec::new();
+        for ri in 0..nrows {
+            let mut k = Vec::with_capacity(partition_by.len());
+            for e in partition_by {
+                k.push(dedup_key(&eval(e, ri)?));
+            }
+            match index.get(&k) {
+                Some(pi) => partitions[*pi].push(ri),
+                None => {
+                    index.insert(k, partitions.len());
+                    partitions.push(vec![ri]);
+                }
+            }
+        }
+        for part in partitions {
+            let mut okv: Vec<(usize, Vec<Value>)> = Vec::with_capacity(part.len());
+            for &ri in &part {
+                let mut kv = Vec::with_capacity(order_by.len());
+                for (e, _) in order_by {
+                    kv.push(eval(e, ri)?);
+                }
+                okv.push((ri, kv));
+            }
+            if !order_by.is_empty() {
+                okv.sort_by(|(_, ka), (_, kb)| {
+                    for (k, (_, asc)) in order_by.iter().enumerate() {
+                        let o = cmp_for_sort(&ka[k], &kb[k]);
+                        if o != Ordering::Equal {
+                            return if *asc { o } else { o.reverse() };
+                        }
+                    }
+                    Ordering::Equal
+                });
+            }
+            let len = okv.len();
+            let mut rank = vec![0i64; len];
+            let mut dense = vec![0i64; len];
+            let mut peer_start = vec![0usize; len];
+            let mut peer_end = vec![len.saturating_sub(1); len];
+            let same_peer = |a: &[Value], b: &[Value]| -> bool {
+                if order_by.is_empty() {
+                    return true;
+                }
+                a.len() == b.len()
+                    && a.iter()
+                        .zip(b.iter())
+                        .all(|(x, y)| cmp_for_sort(x, y) == Ordering::Equal)
+            };
+            if len > 0 {
+                let mut i = 0usize;
+                let mut d = 0i64;
+                while i < len {
+                    let mut j = i;
+                    while j + 1 < len && same_peer(&okv[i].1, &okv[j + 1].1) {
+                        j += 1;
+                    }
+                    d += 1;
+                    for p in i..=j {
+                        rank[p] = (i + 1) as i64;
+                        dense[p] = d;
+                        peer_start[p] = i;
+                        peer_end[p] = j;
+                    }
+                    i = j + 1;
+                }
+            }
+            for pos in 0..len {
+                let ri = okv[pos].0;
+                let (lo, hi) = window_frame_bounds(
+                    frame.as_ref(),
+                    order_by,
+                    &okv,
+                    pos,
+                    &peer_start,
+                    &peer_end,
+                );
+                let val = match fname.as_str() {
+                    "ROW_NUMBER" => Value::Int((pos + 1) as i64),
+                    "RANK" => Value::Int(rank[pos]),
+                    "DENSE_RANK" => Value::Int(dense[pos]),
+                    "LEAD" | "LAG" => {
+                        let offset = if fargs.len() >= 2 {
+                            eval(&fargs[1], ri)?.as_i64().unwrap_or(1).max(0) as isize
+                        } else {
+                            1
+                        };
+                        let target = if fname == "LEAD" {
+                            pos as isize + offset
+                        } else {
+                            pos as isize - offset
+                        };
+                        if target >= 0 && (target as usize) < len {
+                            let tr = okv[target as usize].0;
+                            eval(&fargs[0], tr)?
+                        } else if fargs.len() >= 3 {
+                            eval(&fargs[2], ri)?
+                        } else {
+                            Value::Null
+                        }
+                    }
+                    "FIRST_VALUE" | "LAST_VALUE" | "NTH_VALUE" => {
+                        if lo > hi {
+                            Value::Null
+                        } else {
+                            let target_pos: Option<usize> = if fname == "FIRST_VALUE" {
+                                Some(lo as usize)
+                            } else if fname == "LAST_VALUE" {
+                                Some(hi as usize)
+                            } else {
+                                let n = if fargs.len() >= 2 {
+                                    eval(&fargs[1], ri)?.as_i64().unwrap_or(1)
+                                } else {
+                                    1
+                                };
+                                if n >= 1 {
+                                    let p = lo + (n - 1) as isize;
+                                    if p <= hi {
+                                        Some(p as usize)
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            };
+                            match target_pos {
+                                Some(p) => {
+                                    let tr = okv[p].0;
+                                    eval(&fargs[0], tr)?
+                                }
+                                None => Value::Null,
+                            }
+                        }
+                    }
+                    "COUNT" => {
+                        if matches!(fargs, [Expr::Star]) {
+                            Value::Int(if lo > hi { 0 } else { (hi - lo + 1) as i64 })
+                        } else if fargs.is_empty() {
+                            return Err(MysqlError::new(
+                                1305,
+                                "42000",
+                                "COUNT() expects one argument",
+                            ));
+                        } else {
+                            let (distinct, e) = window_agg_arg(&fname, fargs)?;
+                            let mut seen = HashSet::new();
+                            let mut n = 0i64;
+                            if lo <= hi {
+                                for p in lo..=hi {
+                                    let tr = okv[p as usize].0;
+                                    let v = eval(e, tr)?;
+                                    if !v.is_null()
+                                        && (!distinct || seen.insert(dedup_key(&v)))
+                                    {
+                                        n += 1;
+                                    }
+                                }
+                            }
+                            Value::Int(n)
+                        }
+                    }
+                    "SUM" | "AVG" | "MIN" | "MAX" => {
+                        let (distinct, e) = window_agg_arg(&fname, fargs)?;
+                        let mut values: Vec<Value> = Vec::new();
+                        let mut seen = HashSet::new();
+                        if lo <= hi {
+                            for p in lo..=hi {
+                                let tr = okv[p as usize].0;
+                                let v = eval(e, tr)?;
+                                if v.is_null() {
+                                    continue;
+                                }
+                                if distinct && !seen.insert(dedup_key(&v)) {
+                                    continue;
+                                }
+                                values.push(v);
+                            }
+                        }
+                        if values.is_empty() {
+                            Value::Null
+                        } else {
+                            match fname.as_str() {
+                                "MIN" => values
+                                    .into_iter()
+                                    .reduce(|a, b| {
+                                        if cmp_values(&a, &b) == Some(Ordering::Greater) {
+                                            b
+                                        } else {
+                                            a
+                                        }
+                                    })
+                                    .unwrap_or(Value::Null),
+                                "MAX" => values
+                                    .into_iter()
+                                    .reduce(|a, b| {
+                                        if cmp_values(&a, &b) == Some(Ordering::Less) {
+                                            b
+                                        } else {
+                                            a
+                                        }
+                                    })
+                                    .unwrap_or(Value::Null),
+                                "SUM" => {
+                                    if values.iter().all(|v| matches!(v, Value::Int(_))) {
+                                        let sum: i64 = values.iter().filter_map(|v| v.as_i64()).sum();
+                                        Value::Int(sum)
+                                    } else {
+                                        let sum: f64 = values.iter().filter_map(|v| v.as_f64()).sum();
+                                        Value::Double(sum)
+                                    }
+                                }
+                                _ => {
+                                    let sum: f64 = values.iter().filter_map(|v| v.as_f64()).sum();
+                                    Value::Double(sum / values.len() as f64)
+                                }
+                            }
+                        }
+                    }
+                    other => {
+                        return Err(MysqlError::new(
+                            1305,
+                            "42000",
+                            format!("FUNCTION {} does not exist in yasql", other),
+                        ))
+                    }
+                };
+                maps[ri].insert(key_name.clone(), val);
+            }
+        }
+    }
+    Ok(maps)
+}
+
+fn exec_select_query(
+    access: &mut dyn TableAccess,
+    session: &mut Session,
+    sel: &SelectStmt,
+    outer: &VirtualMap,
+) -> SqlResult<Outcome> {
+    let mut virtuals = outer.clone();
+    for cte in &sel.ctes {
+        let vt = if cte.recursive {
+            eval_recursive_cte(access, session, cte, &virtuals)?
+        } else {
+            let out = exec_select_query(access, session, &cte.query, &virtuals)?;
+            outcome_to_virtual(out, &cte.columns)?
+        };
+        virtuals.insert(cte.name.to_ascii_lowercase(), vt);
+    }
+    if sel.set_ops.is_empty() {
+        return exec_select_single(access, session, sel, &virtuals);
+    }
+    let mut core = sel.clone();
+    core.ctes.clear();
+    core.set_ops.clear();
+    core.order.clear();
+    core.limit = None;
+    core.offset = 0;
+    let left = exec_select_single(access, session, &core, &virtuals)?;
+    let Outcome::Rows {
+        columns: out_cols,
+        mut rows,
+    } = left
+    else {
+        return Err(MysqlError::new(
+            1105,
+            "HY000",
+            "query did not return a result set",
+        ));
+    };
+    for branch in &sel.set_ops {
+        let right = exec_select_query(access, session, &branch.stmt, &virtuals)?;
+        let Outcome::Rows {
+            columns: rcols,
+            rows: rrows,
+        } = right
+        else {
+            return Err(MysqlError::new(
+                1105,
+                "HY000",
+                "query did not return a result set",
+            ));
+        };
+        if rcols.len() != out_cols.len() {
+            return Err(MysqlError::new(
+                1222,
+                "21000",
+                "The used SELECT statements have a different number of columns",
+            ));
+        }
+        rows = combine_set(rows, rrows, branch.op, branch.all);
+    }
+    if !sel.order.is_empty() {
+        sort_output_rows(&mut rows, &out_cols, &sel.order)?;
+    }
+    apply_limit_offset(
+        &mut rows,
+        sel.offset as usize,
+        sel.limit.map(|v| v as usize),
+    );
+    Ok(Outcome::Rows {
+        columns: out_cols,
+        rows,
+    })
+}
+
 fn exec_select(access: &mut dyn TableAccess, session: &mut Session, sel: &SelectStmt) -> SqlResult<Outcome> {
+    let virtuals: VirtualMap = HashMap::new();
+    exec_select_query(access, session, sel, &virtuals)
+}
+
+fn exec_select_single(
+    access: &mut dyn TableAccess,
+    session: &mut Session,
+    sel: &SelectStmt,
+    virtuals: &VirtualMap,
+) -> SqlResult<Outcome> {
     // Aggregates are not allowed in WHERE (checked before any scan runs so the
     // raw aggregate call is never evaluated as a scalar expression).
     if let Some(f) = &sel.filter {
@@ -2122,6 +3225,31 @@ fn exec_select(access: &mut dyn TableAccess, session: &mut Session, sel: &Select
                 1111,
                 "HY000",
                 "Invalid use of group function",
+            ));
+        }
+        if expr_contains_window(f) {
+            return Err(MysqlError::new(
+                3593,
+                "HY000",
+                "You cannot use the window function in this context.",
+            ));
+        }
+    }
+    if let Some(h) = &sel.having {
+        if expr_contains_window(h) {
+            return Err(MysqlError::new(
+                3593,
+                "HY000",
+                "You cannot use the window function in this context.",
+            ));
+        }
+    }
+    for g in &sel.group_by {
+        if expr_contains_window(g) {
+            return Err(MysqlError::new(
+                3593,
+                "HY000",
+                "You cannot use the window function in this context.",
             ));
         }
     }
@@ -2139,6 +3267,15 @@ fn exec_select(access: &mut dyn TableAccess, session: &mut Session, sel: &Select
                     .map(|(i, values)| StoredRow::new(i as u64, values))
                     .collect();
                 Some((columns, stored))
+            } else if sel.joins.is_empty() {
+                lookup_virtual(virtuals, name).map(|vt| {
+                    let qualifier = sel.table_alias.clone().unwrap_or_else(|| table.to_string());
+                    let mut cols = vt.columns.clone();
+                    for c in &mut cols {
+                        c.qualifier = qualifier.clone();
+                    }
+                    (cols, vt.rows.clone())
+                })
             } else {
                 None
             }
@@ -2215,7 +3352,7 @@ fn exec_select(access: &mut dyn TableAccess, session: &mut Session, sel: &Select
             (cols, rows)
         }
         Some(_) => {
-            let (cols, rows) = load_joined_sources(access, session, sel)?;
+            let (cols, rows) = load_joined_sources(access, session, sel, virtuals)?;
             let stored = rows
                 .into_iter()
                 .enumerate()
@@ -2280,6 +3417,12 @@ fn exec_select(access: &mut dyn TableAccess, session: &mut Session, sel: &Select
 
     let specs = aggregate_specs(&sel.items, &sel.having);
     let grouped = !sel.group_by.is_empty() || !specs.is_empty();
+    let windows = select_windows(sel);
+    let win_maps: Option<Vec<HashMap<String, Value>>> = if !windows.is_empty() && !grouped {
+        Some(compute_windows(&windows, &matched, &src_cols, session)?)
+    } else {
+        None
+    };
 
     // Fast path for plain SELECT (no aggregates, no DISTINCT): avoid
     // projecting/ordering rows that LIMIT is going to discard anyway.
@@ -2290,18 +3433,23 @@ fn exec_select(access: &mut dyn TableAccess, session: &mut Session, sel: &Select
                 Some(l) => offset.saturating_add(l as usize).min(matched.len()),
                 None => matched.len(),
             };
-            let slice: &[StoredRow] = if offset < end { &matched[offset..end] } else { &[] };
-            let mut out_rows: Vec<Vec<Value>> = Vec::with_capacity(slice.len());
-            for row in slice {
-                let mut out = Vec::with_capacity(proj.len());
-                for p in &proj {
-                    let v = match p {
-                        Proj::Source(i) => row.values.get(*i).cloned().unwrap_or(Value::Null),
-                        Proj::Value(e) => eval_expr(e, &src_cols, &row.values, session)?,
-                    };
-                    out.push(v);
+            let mut out_rows: Vec<Vec<Value>> = Vec::with_capacity(end.saturating_sub(offset));
+            if offset < end {
+                for ri in offset..end {
+                    let row = &matched[ri];
+                    let wm = win_maps.as_ref().map(|m| &m[ri]);
+                    let mut out = Vec::with_capacity(proj.len());
+                    for p in &proj {
+                        let v = match p {
+                            Proj::Source(i) => row.values.get(*i).cloned().unwrap_or(Value::Null),
+                            Proj::Value(e) => {
+                                eval_with_windows(e, &src_cols, &row.values, session, wm)?
+                            }
+                        };
+                        out.push(v);
+                    }
+                    out_rows.push(out);
                 }
-                out_rows.push(out);
             }
             return Ok(Outcome::Rows {
                 columns: out_cols,
@@ -2342,14 +3490,17 @@ fn exec_select(access: &mut dyn TableAccess, session: &mut Session, sel: &Select
         }
         let n = matched.len();
         let mut keys: Vec<Vec<Value>> = Vec::with_capacity(n);
-        for row in &matched {
+        for (ri, row) in matched.iter().enumerate() {
+            let wm = win_maps.as_ref().map(|m| &m[ri]);
             let mut row_keys = Vec::with_capacity(ord_srcs.len());
             for src in &ord_srcs {
                 let v = match src {
                     OrdSrc::Src(idx) => row.values.get(*idx).cloned().unwrap_or(Value::Null),
                     OrdSrc::Out(oi) => match &proj[*oi] {
                         Proj::Source(si) => row.values.get(*si).cloned().unwrap_or(Value::Null),
-                        Proj::Value(e) => eval_expr(e, &src_cols, &row.values, session)?,
+                        Proj::Value(e) => {
+                            eval_with_windows(e, &src_cols, &row.values, session, wm)?
+                        }
                     },
                 };
                 row_keys.push(v);
@@ -2390,11 +3541,14 @@ fn exec_select(access: &mut dyn TableAccess, session: &mut Session, sel: &Select
         if offset < end {
             for &ri in &idx[offset..end] {
                 let row = &matched[ri];
+                let wm = win_maps.as_ref().map(|m| &m[ri]);
                 let mut out = Vec::with_capacity(proj.len());
                 for p in &proj {
                     let v = match p {
                         Proj::Source(i) => row.values.get(*i).cloned().unwrap_or(Value::Null),
-                        Proj::Value(e) => eval_expr(e, &src_cols, &row.values, session)?,
+                        Proj::Value(e) => {
+                            eval_with_windows(e, &src_cols, &row.values, session, wm)?
+                        }
                     };
                     out.push(v);
                 }
@@ -2436,6 +3590,11 @@ fn exec_select(access: &mut dyn TableAccess, session: &mut Session, sel: &Select
             groups.push(Vec::new());
         }
 
+        struct GroupCtx {
+            first: Vec<Value>,
+            aggs: HashMap<String, Value>,
+        }
+        let mut ctxs: Vec<GroupCtx> = Vec::new();
         for idxs in groups {
             let first = match idxs.first() {
                 Some(i) => matched[*i].values.clone(),
@@ -2446,35 +3605,56 @@ fn exec_select(access: &mut dyn TableAccess, session: &mut Session, sel: &Select
                 let v = compute_aggregate(spec, &idxs, &matched, &src_cols, session)?;
                 aggs.insert(expr_text(spec), v);
             }
-
             if let Some(h) = &sel.having {
                 let rewritten = substitute_aggs(h, &aggs);
                 if !eval_bool(&rewritten, &src_cols, &first, session)? {
                     continue;
                 }
             }
-
+            ctxs.push(GroupCtx { first, aggs });
+        }
+        let group_wins: Option<Vec<HashMap<String, Value>>> = if !windows.is_empty() {
+            let sess: &Session = &*session;
+            let cols_ref = &src_cols;
+            let ctxs_ref = &ctxs;
+            Some(compute_windows_with(&windows, ctxs.len(), |e, gi| {
+                let ctx = &ctxs_ref[gi];
+                let rewritten = substitute_aggs(e, &ctx.aggs);
+                eval_expr(&rewritten, cols_ref, &ctx.first, sess)
+            })?)
+        } else {
+            None
+        };
+        for (gi, ctx) in ctxs.iter().enumerate() {
+            let wm = group_wins.as_ref().map(|m| &m[gi]);
             let mut out = Vec::with_capacity(proj.len());
             for p in &proj {
                 let v = match p {
-                    Proj::Source(i) => first.get(*i).cloned().unwrap_or(Value::Null),
+                    Proj::Source(i) => ctx.first.get(*i).cloned().unwrap_or(Value::Null),
                     Proj::Value(e) => {
-                        let rewritten = substitute_aggs(e, &aggs);
-                        eval_expr(&rewritten, &src_cols, &first, session)?
+                        let rewritten = if let Some(map) = wm {
+                            substitute_aggs(&substitute_windows(e, map), &ctx.aggs)
+                        } else {
+                            substitute_aggs(e, &ctx.aggs)
+                        };
+                        eval_expr(&rewritten, &src_cols, &ctx.first, session)?
                     }
                 };
                 out.push(v);
             }
             out_rows.push(out);
-            origin_rows.push(first);
+            origin_rows.push(ctx.first.clone());
         }
     } else {
-        for row in &matched {
+        for (ri, row) in matched.iter().enumerate() {
+            let wm = win_maps.as_ref().map(|m| &m[ri]);
             let mut out = Vec::with_capacity(proj.len());
             for p in &proj {
                 let v = match p {
                     Proj::Source(i) => row.values.get(*i).cloned().unwrap_or(Value::Null),
-                    Proj::Value(e) => eval_expr(e, &src_cols, &row.values, session)?,
+                    Proj::Value(e) => {
+                        eval_with_windows(e, &src_cols, &row.values, session, wm)?
+                    }
                 };
                 out.push(v);
             }
@@ -2555,44 +3735,69 @@ fn load_joined_sources(
     access: &mut dyn TableAccess,
     session: &Session,
     sel: &SelectStmt,
+    virtuals: &VirtualMap,
 ) -> SqlResult<(Vec<Column>, Vec<Vec<Value>>)> {
     let base = sel
         .table
         .clone()
         .ok_or_else(|| MysqlError::syntax("missing FROM"))?;
-    access.touch(&base)?;
-    let base_schema = require_schema(&*access, &base, session)?;
-    let base_rows = access.scan(&base)?;
-    let base_qualifier = sel
-        .table_alias
-        .clone()
-        .unwrap_or_else(|| split_table(&base).1.to_string());
-    let mut cols: Vec<Column> = base_schema
-        .columns
-        .iter()
-        .map(|c| {
-            let mut c = c.clone();
-            c.qualifier = base_qualifier.clone();
-            c
-        })
-        .collect();
+    let (mut cols, base_rows): (Vec<Column>, Vec<StoredRow>) =
+        if let Some(vt) = lookup_virtual(virtuals, &base) {
+            let qualifier = sel
+                .table_alias
+                .clone()
+                .unwrap_or_else(|| split_table(&base).1.to_string());
+            let mut cols = vt.columns.clone();
+            for c in &mut cols {
+                c.qualifier = qualifier.clone();
+            }
+            (cols, vt.rows.clone())
+        } else {
+            access.touch(&base)?;
+            let base_schema = require_schema(&*access, &base, session)?;
+            let base_rows = access.scan(&base)?;
+            let base_qualifier = sel
+                .table_alias
+                .clone()
+                .unwrap_or_else(|| split_table(&base).1.to_string());
+            let cols: Vec<Column> = base_schema
+                .columns
+                .iter()
+                .map(|c| {
+                    let mut c = c.clone();
+                    c.qualifier = base_qualifier.clone();
+                    c
+                })
+                .collect();
+            (cols, base_rows)
+        };
     let mut rows: Vec<Vec<Value>> = base_rows.into_iter().map(|r| r.values).collect();
 
     for join in &sel.joins {
         let join_table = split_table(&join.table).1.to_string();
-        access.touch(&join_table)?;
-        let schema = require_schema(&*access, &join_table, session)?;
-        let right_rows = access.scan(&join_table)?;
         let qualifier = join.alias.clone().unwrap_or_else(|| join.table.clone());
-        let right_cols: Vec<Column> = schema
-            .columns
-            .iter()
-            .map(|c| {
-                let mut c = c.clone();
-                c.qualifier = qualifier.clone();
-                c
-            })
-            .collect();
+        let (right_cols, right_rows): (Vec<Column>, Vec<StoredRow>) =
+            if let Some(vt) = lookup_virtual(virtuals, &join.table) {
+                let mut cols = vt.columns.clone();
+                for c in &mut cols {
+                    c.qualifier = qualifier.clone();
+                }
+                (cols, vt.rows.clone())
+            } else {
+                access.touch(&join_table)?;
+                let schema = require_schema(&*access, &join_table, session)?;
+                let right_rows = access.scan(&join_table)?;
+                let cols: Vec<Column> = schema
+                    .columns
+                    .iter()
+                    .map(|c| {
+                        let mut c = c.clone();
+                        c.qualifier = qualifier.clone();
+                        c
+                    })
+                    .collect();
+                (cols, right_rows)
+            };
 
         let mut visible = cols.clone();
         visible.extend(right_cols.iter().cloned());
@@ -3085,6 +4290,11 @@ pub fn eval_expr(e: &Expr, cols: &[Column], row: &[Value], session: &Session) ->
             "subquery was not resolved before execution",
         )),
         Expr::Func(name, args) => eval_func(name, args, cols, row, session),
+        Expr::Window { .. } => Err(MysqlError::new(
+            3593,
+            "HY000",
+            "You cannot use the window function in this context.",
+        )),
     }
 }
 
@@ -3975,7 +5185,18 @@ pub fn infer_type(e: &Expr, cols: &[Column]) -> DataType {
         Expr::Param(_) => DataType::VarChar(255),
         Expr::Subquery(_) => DataType::VarChar(255),
         Expr::InSubquery { .. } => DataType::BigInt,
+        Expr::Window { func, .. } => infer_type(func, cols),
         Expr::Star => DataType::VarChar(1),
+    }
+}
+
+fn frame_bound_text(b: &FrameBound) -> String {
+    match b {
+        FrameBound::UnboundedPreceding => "UNBOUNDED PRECEDING".to_string(),
+        FrameBound::Preceding(n) => format!("{} PRECEDING", n),
+        FrameBound::CurrentRow => "CURRENT ROW".to_string(),
+        FrameBound::Following(n) => format!("{} FOLLOWING", n),
+        FrameBound::UnboundedFollowing => "UNBOUNDED FOLLOWING".to_string(),
     }
 }
 
@@ -4020,6 +5241,52 @@ pub fn expr_text(e: &Expr) -> String {
             expr_text(lhs),
             if *negated { "NOT " } else { "" }
         ),
+        Expr::Window {
+            func,
+            partition_by,
+            order_by,
+            frame,
+        } => {
+            let mut s = format!("{} OVER (", expr_text(func));
+            if !partition_by.is_empty() {
+                s.push_str("PARTITION BY ");
+                s.push_str(
+                    &partition_by
+                        .iter()
+                        .map(expr_text)
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                );
+                if !order_by.is_empty() || frame.is_some() {
+                    s.push(' ');
+                }
+            }
+            if !order_by.is_empty() {
+                s.push_str("ORDER BY ");
+                let parts: Vec<String> = order_by
+                    .iter()
+                    .map(|(e, asc)| {
+                        format!("{} {}", expr_text(e), if *asc { "ASC" } else { "DESC" })
+                    })
+                    .collect();
+                s.push_str(&parts.join(", "));
+                if frame.is_some() {
+                    s.push(' ');
+                }
+            }
+            if let Some(f) = frame {
+                s.push_str(match f.units {
+                    WindowUnits::Rows => "ROWS",
+                    WindowUnits::Range => "RANGE",
+                });
+                s.push_str(" BETWEEN ");
+                s.push_str(&frame_bound_text(&f.start));
+                s.push_str(" AND ");
+                s.push_str(&frame_bound_text(&f.end));
+            }
+            s.push(')');
+            s
+        }
         Expr::Func(name, args) => {
             if name.starts_with("@@") {
                 name.clone()
@@ -4511,6 +5778,151 @@ mod tests {
         let err = db.err("SELECT name FROM u WHERE EXISTS (SELECT 1 FROM o WHERE o.uid = u.id)");
         assert_eq!(err.code, 1235);
         assert!(err.msg.contains("correlated"), "message: {}", err.msg);
+    }
+
+    #[test]
+    fn set_operations_union_intersect_except() {
+        let mut db = Db::new();
+        db.run("CREATE TABLE s (id INT PRIMARY KEY, g VARCHAR(8), v INT)");
+        db.run("INSERT INTO s VALUES (1,'a',10),(2,'a',20),(3,'b',5),(4,'b',15),(5,'c',30)");
+        let (_, rows) = db.rows("SELECT 1 AS x UNION SELECT 2 UNION SELECT 1 ORDER BY x DESC");
+        assert_eq!(rows, vec![vec![Value::Int(2)], vec![Value::Int(1)]]);
+        let (_, rows) = db.rows("SELECT id FROM s WHERE v > 10 INTERSECT SELECT id FROM s WHERE g='a' ORDER BY id");
+        assert_eq!(rows, vec![vec![Value::Int(2)]]);
+        let (_, rows) = db.rows("SELECT id FROM s WHERE g='a' EXCEPT SELECT id FROM s WHERE id=1 ORDER BY id");
+        assert_eq!(rows, vec![vec![Value::Int(2)]]);
+        // INTERSECT binds tighter than UNION
+        let (_, rows) = db.rows("SELECT 1 AS x UNION SELECT 2 INTERSECT SELECT 2");
+        assert_eq!(rows, vec![vec![Value::Int(1)], vec![Value::Int(2)]]);
+        let (_, rows) = db.rows("(SELECT 1 AS x UNION ALL SELECT 1 AS x UNION ALL SELECT 1 AS x) INTERSECT ALL (SELECT 1 AS x UNION ALL SELECT 1 AS x)");
+        assert_eq!(rows, vec![vec![Value::Int(1)], vec![Value::Int(1)]]);
+        let (_, rows) = db.rows("(SELECT 1 AS x UNION ALL SELECT 1 AS x UNION ALL SELECT 2 AS x) EXCEPT ALL (SELECT 1 AS x)");
+        assert_eq!(rows, vec![vec![Value::Int(1)], vec![Value::Int(2)]]);
+        let (cols, rows) = db.rows("SELECT id, g FROM s WHERE id=1 UNION SELECT id, v FROM s WHERE id=2");
+        assert_eq!(cols, vec!["id".to_string(), "g".to_string()]);
+        assert_eq!(rows.len(), 2);
+        let err = db.err("SELECT id, g FROM s UNION SELECT id FROM s");
+        assert_eq!(err.code, 1222);
+        // ORDER BY / LIMIT apply to the combined result
+        let (_, rows) = db.rows("SELECT id FROM s UNION SELECT id FROM s WHERE id <= 2 ORDER BY id DESC LIMIT 3");
+        assert_eq!(rows, vec![vec![Value::Int(5)], vec![Value::Int(4)], vec![Value::Int(3)]]);
+    }
+
+    #[test]
+    fn ctes_and_recursive_ctes() {
+        let mut db = Db::new();
+        db.run("CREATE TABLE s (id INT PRIMARY KEY, g VARCHAR(8), v INT)");
+        db.run("INSERT INTO s VALUES (1,'a',10),(2,'a',20),(3,'b',5),(4,'b',15),(5,'c',30)");
+        let (_, rows) = db.rows("WITH a AS (SELECT g, SUM(v) s FROM s GROUP BY g), b AS (SELECT g, s*2 AS s2 FROM a) SELECT g, s2 FROM b ORDER BY g");
+        assert_eq!(
+            rows,
+            vec![
+                vec![s("a"), Value::Int(60)],
+                vec![s("b"), Value::Int(40)],
+                vec![s("c"), Value::Int(60)],
+            ]
+        );
+        let (_, rows) = db.rows("WITH RECURSIVE nums(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM nums WHERE n < 5) SELECT n FROM nums");
+        assert_eq!(
+            rows,
+            (1..=5).map(|n| vec![Value::Int(n)]).collect::<Vec<_>>()
+        );
+        let (_, rows) = db.rows("WITH RECURSIVE nodes(n) AS (SELECT 1 UNION SELECT CASE WHEN n < 3 THEN n+1 ELSE 1 END FROM nodes) SELECT n FROM nodes ORDER BY n");
+        assert_eq!(
+            rows,
+            (1..=3).map(|n| vec![Value::Int(n)]).collect::<Vec<_>>()
+        );
+        let (_, rows) = db.rows("WITH c(x, y) AS (SELECT id, v FROM s WHERE id <= 2) SELECT x, y FROM c ORDER BY x");
+        assert_eq!(
+            rows,
+            vec![
+                vec![Value::Int(1), Value::Int(10)],
+                vec![Value::Int(2), Value::Int(20)],
+            ]
+        );
+        // CTE visible inside subqueries
+        let (_, rows) = db.rows("WITH c AS (SELECT id, v FROM s WHERE v >= 15) SELECT id FROM s WHERE id IN (SELECT id FROM c) ORDER BY id");
+        assert_eq!(rows, vec![vec![Value::Int(2)], vec![Value::Int(4)], vec![Value::Int(5)]]);
+        let (_, rows) = db.rows("WITH a AS (SELECT id FROM s WHERE id <= 2), b AS (SELECT s.id FROM s JOIN a ON s.id = a.id) SELECT id FROM b ORDER BY id");
+        assert_eq!(rows, vec![vec![Value::Int(1)], vec![Value::Int(2)]]);
+        let err = db.err("WITH c(x, y) AS (SELECT id FROM s) SELECT * FROM c");
+        assert_eq!(err.code, 1353);
+    }
+
+    #[test]
+    fn window_functions_and_frames() {
+        let mut db = Db::new();
+        db.run("CREATE TABLE w (id INT PRIMARY KEY, g VARCHAR(4), v INT)");
+        db.run("INSERT INTO w VALUES (1,'a',10),(2,'a',10),(3,'a',20),(4,'b',5),(5,'b',NULL)");
+        let (_, rows) = db.rows(
+            "SELECT id, ROW_NUMBER() OVER (PARTITION BY g ORDER BY v) rn,              RANK() OVER (PARTITION BY g ORDER BY v) rk,              DENSE_RANK() OVER (PARTITION BY g ORDER BY v) dr              FROM w ORDER BY id",
+        );
+        assert_eq!(
+            rows,
+            vec![
+                vec![Value::Int(1), Value::Int(1), Value::Int(1), Value::Int(1)],
+                vec![Value::Int(2), Value::Int(2), Value::Int(1), Value::Int(1)],
+                vec![Value::Int(3), Value::Int(3), Value::Int(3), Value::Int(2)],
+                vec![Value::Int(4), Value::Int(2), Value::Int(2), Value::Int(2)],
+                vec![Value::Int(5), Value::Int(1), Value::Int(1), Value::Int(1)],
+            ]
+        );
+        let (_, rows) = db.rows(
+            "SELECT id, SUM(v) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) s,              COUNT(v) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) c              FROM w ORDER BY id",
+        );
+        assert_eq!(
+            rows,
+            vec![
+                vec![Value::Int(1), Value::Int(20), Value::Int(2)],
+                vec![Value::Int(2), Value::Int(40), Value::Int(3)],
+                vec![Value::Int(3), Value::Int(35), Value::Int(3)],
+                vec![Value::Int(4), Value::Int(25), Value::Int(2)],
+                vec![Value::Int(5), Value::Int(5), Value::Int(1)],
+            ]
+        );
+        let (_, rows) = db.rows(
+            "SELECT id, LAG(v) OVER (ORDER BY id) p, LEAD(v, 2, -1) OVER (ORDER BY id) n              FROM w ORDER BY id",
+        );
+        assert_eq!(
+            rows,
+            vec![
+                vec![Value::Int(1), Value::Null, Value::Int(20)],
+                vec![Value::Int(2), Value::Int(10), Value::Int(5)],
+                vec![Value::Int(3), Value::Int(10), Value::Null],
+                vec![Value::Int(4), Value::Int(20), Value::Int(-1)],
+                vec![Value::Int(5), Value::Int(5), Value::Int(-1)],
+            ]
+        );
+        let (_, rows) = db.rows(
+            "SELECT id, FIRST_VALUE(v) OVER (PARTITION BY g ORDER BY id) fv,              LAST_VALUE(v) OVER (PARTITION BY g ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) lv              FROM w ORDER BY id",
+        );
+        assert_eq!(
+            rows,
+            vec![
+                vec![Value::Int(1), Value::Int(10), Value::Int(20)],
+                vec![Value::Int(2), Value::Int(10), Value::Int(20)],
+                vec![Value::Int(3), Value::Int(10), Value::Int(20)],
+                vec![Value::Int(4), Value::Int(5), Value::Null],
+                vec![Value::Int(5), Value::Int(5), Value::Null],
+            ]
+        );
+        // Grouped query with window over aggregate values
+        let (_, rows) = db.rows(
+            "SELECT g, SUM(v) s, SUM(SUM(v)) OVER () total,              RANK() OVER (ORDER BY SUM(v) DESC) rk              FROM w GROUP BY g ORDER BY g",
+        );
+        assert_eq!(
+            rows,
+            vec![
+                vec![s("a"), Value::Int(40), Value::Int(45), Value::Int(1)],
+                vec![s("b"), Value::Int(5), Value::Int(45), Value::Int(2)],
+            ]
+        );
+        // Empty partition / empty result
+        let (_, rows) = db.rows("SELECT id, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) rn FROM w WHERE g='zzz'");
+        assert_eq!(rows.len(), 0);
+        // Window functions are rejected in WHERE
+        let err = db.err("SELECT id FROM w WHERE ROW_NUMBER() OVER () = 1");
+        assert_eq!(err.code, 3593);
     }
 
     #[test]

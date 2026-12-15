@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### SQL 集合运算、CTE 与窗口函数
+- 集合运算：`UNION [ALL]`、`INTERSECT [ALL]`、`EXCEPT [ALL]`（含括号/嵌套、
+  `INTERSECT` 优先级、列数校验 `ERROR 1222`、结果级 `ORDER BY`/`LIMIT`/`OFFSET`）；
+  `SELECT t.col` 输出列名按 MySQL 规则使用不带限定符的列名。
+- CTE：`WITH` 多 CTE、列别名、递归 `WITH RECURSIVE`（`UNION ALL` 递归深度保护
+  `ERROR 3636`、`UNION` 去重终止、列数校验 `ERROR 1353`）；CTE 可用于
+  FROM/JOIN/标量与 IN 子查询（resolve 阶段物化 CTE 供子查询展开）。
+- 窗口函数：`OVER (PARTITION BY ... ORDER BY ... ROWS/RANGE frame)`，覆盖
+  `ROW_NUMBER`/`RANK`/`DENSE_RANK`/`LEAD`/`LAG`/`FIRST_VALUE`/`LAST_VALUE`/
+  `NTH_VALUE` 与窗口聚合 `SUM/AVG/COUNT/MIN/MAX`（含 DISTINCT），支持与
+  `GROUP BY` 组合及 HAVING 后窗口计算；WHERE/HAVING/GROUP BY 中使用返回
+  `ERROR 3593`。新增引擎、wire 协议与自撰 mtr 真实客户端回归（147 项测试、
+  mtr 自撰 34 例）。
+
 ### BLOB 真类型、指标与工程化修正
 - `Value::Bytes` + `DataType::Blob`：`BLOB/TINYBLOB/MEDIUMBLOB/LONGBLOB/BINARY/
   VARBINARY` 按真实字节类型存储与编解码（协议列元数据 `MYSQL_TYPE_BLOB` +

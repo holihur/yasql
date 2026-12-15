@@ -788,8 +788,6 @@ fn aggregates_joins_and_subqueries_over_the_wire() {
     // dialect errors stay explicit
     let (code, _) = c.query("SELECT name FROM u WHERE EXISTS (SELECT 1 FROM o WHERE o.uid = u.id)").err();
     assert_eq!(code, 1235);
-    let (code, _) = c.query("SELECT * FROM u UNION SELECT * FROM o").err();
-    assert_eq!(code, 1235);
 }
 
 #[test]
@@ -1086,6 +1084,68 @@ fn concurrent_connections_do_not_cross_talk() {
         total += r.rows().len();
     }
     assert_eq!(total, 100);
+}
+
+#[test]
+fn set_ops_ctes_and_window_functions_over_the_wire() {
+    let addr = boot();
+    let mut c = Client::connect(addr, "root", "");
+    c.query("CREATE TABLE q (id INT PRIMARY KEY, g VARCHAR(4), v INT)");
+    c.query("INSERT INTO q VALUES (1,'a',10),(2,'a',20),(3,'b',5),(4,'b',15),(5,'c',30)");
+
+    let r = c.query("SELECT 1 AS x UNION SELECT 2 UNION SELECT 1 ORDER BY x DESC");
+    assert_eq!(r.cols()[0].0, "x");
+    assert_eq!(
+        r.rows(),
+        &vec![vec![Some("2".to_string())], vec![Some("1".to_string())]]
+    );
+
+    let r = c.query("SELECT id FROM q WHERE v > 10 INTERSECT SELECT id FROM q WHERE g='a' ORDER BY id");
+    assert_eq!(r.rows(), &vec![vec![Some("2".to_string())]]);
+
+    let r = c.query("SELECT id FROM q WHERE g='a' EXCEPT SELECT id FROM q WHERE id=1 ORDER BY id");
+    assert_eq!(r.rows(), &vec![vec![Some("2".to_string())]]);
+
+    let r = c.query("WITH s AS (SELECT g, SUM(v) AS total FROM q GROUP BY g) SELECT g, total FROM s ORDER BY g");
+    assert_eq!(
+        r.rows(),
+        &vec![
+            vec![Some("a".to_string()), Some("30".to_string())],
+            vec![Some("b".to_string()), Some("20".to_string())],
+            vec![Some("c".to_string()), Some("30".to_string())],
+        ]
+    );
+
+    let r = c.query("WITH RECURSIVE nums(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM nums WHERE n < 4) SELECT n FROM nums");
+    assert_eq!(
+        r.rows(),
+        &vec![
+            vec![Some("1".to_string())],
+            vec![Some("2".to_string())],
+            vec![Some("3".to_string())],
+            vec![Some("4".to_string())],
+        ]
+    );
+
+    let r = c.query(
+        "SELECT id, ROW_NUMBER() OVER (PARTITION BY g ORDER BY v) AS rn, \
+         RANK() OVER (PARTITION BY g ORDER BY v) AS rk, \
+         SUM(v) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS run \
+         FROM q ORDER BY id",
+    );
+    assert_eq!(r.cols().len(), 4);
+    assert_eq!(
+        r.rows()[2],
+        vec![
+            Some("3".to_string()),
+            Some("1".to_string()),
+            Some("1".to_string()),
+            Some("35".to_string()),
+        ]
+    );
+    // window in WHERE is rejected with 3593
+    let (code, _) = c.query("SELECT id FROM q WHERE ROW_NUMBER() OVER () = 1").err();
+    assert_eq!(code, 3593);
 }
 
 #[test]

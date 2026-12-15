@@ -50,8 +50,59 @@ pub enum Expr {
         sub: Box<SelectStmt>,
         negated: bool,
     },
+    /// Window function call: `<func>(args) OVER (PARTITION BY ... ORDER BY ... frame)`.
+    Window {
+        func: Box<Expr>,
+        partition_by: Vec<Expr>,
+        order_by: Vec<(Expr, bool)>,
+        frame: Option<WindowFrame>,
+    },
     /// `*` inside COUNT(*) or similar (unsupported elsewhere).
     Star,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetOpKind {
+    Union,
+    Intersect,
+    Except,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SetBranch {
+    pub op: SetOpKind,
+    pub all: bool,
+    pub stmt: SelectStmt,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Cte {
+    pub name: String,
+    pub columns: Vec<String>,
+    pub query: SelectStmt,
+    pub recursive: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowUnits {
+    Rows,
+    Range,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum FrameBound {
+    UnboundedPreceding,
+    Preceding(i64),
+    CurrentRow,
+    Following(i64),
+    UnboundedFollowing,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowFrame {
+    pub units: WindowUnits,
+    pub start: FrameBound,
+    pub end: FrameBound,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -77,6 +128,10 @@ pub struct JoinClause {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SelectStmt {
+    /// `WITH ...` CTE definitions attached to this query.
+    pub ctes: Vec<Cte>,
+    /// Additional compound-query branches applied left-to-right on this query.
+    pub set_ops: Vec<SetBranch>,
     pub items: Vec<SelectItem>,
     pub distinct: bool,
     pub table: Option<String>,
@@ -95,6 +150,7 @@ pub struct SelectStmt {
 }
 
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum Stmt {
     CreateTable {
         name: String,

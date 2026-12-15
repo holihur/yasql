@@ -84,7 +84,26 @@ fn bind_select(sel: &SelectStmt, params: &[Value]) -> SqlResult<SelectStmt> {
     for g in &sel.group_by {
         group_by.push(bind_expr(g, params)?);
     }
+    let mut ctes = Vec::with_capacity(sel.ctes.len());
+    for cte in &sel.ctes {
+        ctes.push(Cte {
+            name: cte.name.clone(),
+            columns: cte.columns.clone(),
+            query: bind_select(&cte.query, params)?,
+            recursive: cte.recursive,
+        });
+    }
+    let mut set_ops = Vec::with_capacity(sel.set_ops.len());
+    for branch in &sel.set_ops {
+        set_ops.push(SetBranch {
+            op: branch.op,
+            all: branch.all,
+            stmt: bind_select(&branch.stmt, params)?,
+        });
+    }
     Ok(SelectStmt {
+        ctes,
+        set_ops,
         items,
         distinct: sel.distinct,
         table: sel.table.clone(),
@@ -178,6 +197,27 @@ fn bind_expr(e: &Expr, params: &[Value]) -> SqlResult<Expr> {
             }
         }
         Expr::Cast(x, ty) => Expr::Cast(Box::new(bind_expr(x, params)?), *ty),
+        Expr::Window {
+            func,
+            partition_by,
+            order_by,
+            frame,
+        } => {
+            let mut pb = Vec::with_capacity(partition_by.len());
+            for e in partition_by {
+                pb.push(bind_expr(e, params)?);
+            }
+            let mut ob = Vec::with_capacity(order_by.len());
+            for (e, asc) in order_by {
+                ob.push((bind_expr(e, params)?, *asc));
+            }
+            Expr::Window {
+                func: Box::new(bind_expr(func, params)?),
+                partition_by: pb,
+                order_by: ob,
+                frame: frame.clone(),
+            }
+        }
         Expr::Func(name, args) => {
             let mut out = Vec::with_capacity(args.len());
             for a in args {

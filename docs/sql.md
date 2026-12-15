@@ -10,6 +10,9 @@
 | `INSERT INTO t [(cols)] VALUES (...), (...)` / `INSERT INTO t SET a=1` | 多行插入，省略的列取 `DEFAULT`；`NULL`/`0` 自增列自动分配 |
 | `SELECT ... [FROM t] [WHERE ...] [GROUP BY ...] [HAVING ...] [ORDER BY ...] [LIMIT ...]` | 支持无 `FROM` 的单行查询 |
 | `SELECT DISTINCT ...` | 结果集去重 |
+| `UNION [ALL]` / `INTERSECT [ALL]` / `EXCEPT [ALL]` | 集合运算（`INTERSECT` 优先级高于 `UNION`/`EXCEPT`，同级左结合）；列数不一致返回 `ERROR 1222`；`ORDER BY`/`LIMIT`/`OFFSET` 作用于合并结果；支持括号与嵌套 |
+| `WITH [RECURSIVE] name [(cols)] AS (...)` | 多 CTE、列别名、普通/递归 CTE（`UNION [ALL]` 递归项；`UNION ALL` 超过 1000 轮返回 `ERROR 3636`）；CTE 可用于 FROM/JOIN 与子查询，列数不一致返回 `ERROR 1353` |
+| 窗口函数 `func(...) OVER ([PARTITION BY ...] [ORDER BY ...] [ROWS|RANGE ...])` | `ROW_NUMBER`、`RANK`、`DENSE_RANK`、`LEAD`、`LAG`、`FIRST_VALUE`、`LAST_VALUE`、`NTH_VALUE` 及窗口聚合 `SUM/AVG/COUNT/MIN/MAX`（含 DISTINCT）；支持 `ROWS`/`RANGE` 帧与 `UNBOUNDED/CURRENT ROW/n PRECEDING/FOLLOWING`；可与 `GROUP BY` 组合（窗口参数/排序中嵌套聚合）；窗口函数出现在 WHERE/HAVING/GROUP BY 返回 `ERROR 3593` |
 | 聚合 `COUNT/SUM/AVG/MIN/MAX`、`COUNT(DISTINCT x)` | 无 `GROUP BY` 时整表一组；与 `GROUP BY`/`HAVING` 配合 |
 | `[INNER] JOIN t [AS a] ON ...` / `LEFT [OUTER] JOIN t [AS a] ON ...` | 表别名、`ON` 条件、`t.col` 限定列；`USING`/`RIGHT`/`NATURAL` 返回 `ERROR 1235` |
 | `expr [NOT] IN (SELECT ...)`、`EXISTS (SELECT ...)`、标量 `(SELECT ...)` | 非相关子查询；相关子查询返回 `ERROR 1235` |
@@ -112,9 +115,10 @@ ROLLBACK;                                -- 丢弃；或者 COMMIT 落库
 
 ## 不支持项（明确边界）
 
-- **SQL 方言边界**：`UNION`/`INTERSECT`/`EXCEPT`、窗口函数、CTE（`WITH`）、
-  视图、触发器、存储过程、外键、`RIGHT`/`NATURAL` JOIN、`JOIN ... USING`、
-  相关子查询、`CREATE INDEX` 均返回 `ERROR 1235`（未知函数为 `ERROR 1305`）。
+- **SQL 方言边界**：视图、触发器、存储过程、外键、`RIGHT`/`NATURAL` JOIN、
+  `JOIN ... USING`、相关子查询、`CREATE INDEX`、命名 `WINDOW` 子句均返回
+  `ERROR 1235`（未知函数为 `ERROR 1305`）；窗口函数只能出现在 SELECT 列表
+  （WHERE/HAVING/GROUP BY 返回 `ERROR 3593`），`ORDER BY` 仅支持列名/别名/序号。
 - **JOIN 限制**：只支持 `INNER`/`LEFT` + `ON`，没有优化器（嵌套循环执行），
   也没有索引下推；`GROUP BY` 未开启 `ONLY_FULL_GROUP_BY`，非分组列取组内第一行。
 - **索引**：只有主键/单列唯一键有索引（哈希等值 + 有序范围）；复合唯一键只做唯一

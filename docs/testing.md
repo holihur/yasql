@@ -2,13 +2,13 @@
 
 ## 测试清单
 
-`cargo test` 共 **143** 项：
+`cargo test` 共 **147** 项：
 
 | 测试 | 内容 |
 | --- | --- |
-| lib 单元测试（104） | 存储 conformance/恢复/撕裂尾部/幂等重放/自增、MVCC 快照与 GC、事务提交/冲突、SQL 解析与执行（聚合/JOIN/子查询/函数/类型/DECIMAL/DATE/TIME/BLOB 字节保真与 hex 字面量/rows_scanned 计数/日期）、索引与 EXPLAIN、绑定参数、协议编解码（含 BLOB 参数与行）等 |
+| lib 单元测试（107） | 存储 conformance/恢复/撕裂尾部/幂等重放/自增、MVCC 快照与 GC、事务提交/冲突、SQL 解析与执行（聚合/JOIN/子查询/函数/类型/DECIMAL/DATE/TIME/BLOB 字节保真与 hex 字面量/rows_scanned 计数/日期）、索引与 EXPLAIN、绑定参数、协议编解码（含 BLOB 参数与行）等 |
 | `src/main.rs`（6） | CLI 参数、配置文件默认值与 CLI 覆盖 |
-| `tests/wire_it.rs`（12） | 手写 std 客户端的协议级集成测试：握手、查询、错误、预处理、`autocommit=0` 回滚、多语句、未配置 TLS 时 SSLRequest 拒绝路径等 |
+| `tests/wire_it.rs`（13） | 手写 std 客户端的协议级集成测试：握手、查询、错误、预处理、`autocommit=0` 回滚、多语句、未配置 TLS 时 SSLRequest 拒绝路径等 |
 | `tests/concurrency_it.rs`（4） | 并发不变量：唯一键唯一赢家、自增唯一、读一致、并发 UPDATE 无丢失更新（内存 + WAL） |
 | `tests/fuzz_it.rs`（17） | 确定性 fuzz 目标（解析/绑定/二进制参数/协议/WAL 解码等，种子可复现） |
 
@@ -20,7 +20,7 @@
 | `tests/kill9_load.sh 3370` | 并发写入时随机 `kill -9`，重启后已 ack 数据不丢、无重复/损坏 | 7/7 |
 | `tests/interop.sh 3306` | 真实 mysql/mariadb 客户端：类型、事务、DDL 等 | 23/23 |
 | `tests/tls_test.sh 3332` | 自签证书启动 TLS（rustls），`mysql --ssl` 握手（含 cipher 校验）+ `--skip-ssl` 明文仍可用 | 全过 |
-| `tests/mtr_subset.sh 3340` | 自撰 mtr 形态套件（33 例）+ **官方 MySQL mysql-test 子集**（31 例，diff 官方 `.result`） | 33/33；官方 25/25 通过 + 6 skip（19%） |
+| `tests/mtr_subset.sh 3340` | 自撰 mtr 形态套件（34 例）+ **官方 MySQL mysql-test 子集**（31 例，diff 官方 `.result`） | 34/34；官方 25/25 通过 + 6 skip（19%） |
 | `tests/shutdown_test.sh 3331` | `SHUTDOWN` / SIGTERM 优雅关闭、退出码 0、checkpoint 后重启一致 | 13/13 |
 | `tests/dump_roundtrip.sh 3350 3351` | mysqldump 导出 → 新实例导入 → 逐行比对 | 5/5 |
 | `tests/load.sh 3360` | 8 写 16 读 × 1000（写者混入 10% UPDATE 共享计数器）：0 错误、无丢失更新、QPS ≥ 2000、p99 ≤ 60ms | PASS（~2240 / ~30ms，verify updates=800 counter=800 ok） |
@@ -39,11 +39,11 @@ cargo llvm-cov --lib --tests            # 覆盖率（需 cargo-llvm-cov）
 
 `tests/mtr_subset.sh` 包含两套门禁，均以真实 MySQL 协议客户端/连接执行：
 
-### 1. 自撰 mtr 形态回归套件（`tests/mtr/`，33 例）
+### 1. 自撰 mtr 形态回归套件（`tests/mtr/`，34 例）
 
 每个 `<name>.test` 是纯 SQL 脚本，`<name>.result` 是期望输出；用真实 `mysql`
-客户端 `--batch --force` 执行并 diff（归一化行号等易变输出）。当前 **33 例、
-33/33 通过、0 skip**。这是针对 yasql 支持面的自建兼容回归套件（t3/t4 语法、
+客户端 `--batch --force` 执行并 diff（归一化行号等易变输出）。当前 **34 例、
+34/34 通过、0 skip**。这是针对 yasql 支持面的自建兼容回归套件（t3/t4 语法、
 事务、类型、约束、索引等），与官方子集互补。
 
 ### 2. MySQL 官方 mysql-test 子集（`tests/official_mtr/`，31 例）
