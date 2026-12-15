@@ -127,6 +127,18 @@ impl StoredRow {
 #[derive(Debug, Clone)]
 pub struct InsertOutcome {
     pub row_ids: Vec<RowId>,
+    /// Value of the auto-increment column for each inserted row (empty when
+    /// the table has no auto-increment column).
+    pub auto_ids: Vec<i64>,
+}
+
+/// True when a column value triggers auto-increment allocation (missing, NULL,
+/// or 0), matching MySQL's `NO_AUTO_VALUE_ON_ZERO` default-off behaviour.
+pub fn needs_auto_value(v: Option<&Value>) -> bool {
+    match v {
+        None => true,
+        Some(v) => v.is_null() || matches!(v, Value::Int(0)),
+    }
 }
 
 impl InsertOutcome {
@@ -303,6 +315,46 @@ pub trait Storage: Send + Sync {
 
     fn insert(&self, table: &str, rows: Vec<Vec<Value>>) -> SqlResult<InsertOutcome>;
 
+    /// Insert rows, assigning auto-increment values for rows whose `auto_col`
+    /// is missing/NULL/0. Durable engines override this to commit the
+    /// allocation and the rows in a single record/fsync.
+    fn insert_auto(
+        &self,
+        table: &str,
+        rows: Vec<Vec<Value>>,
+        auto_col: usize,
+    ) -> SqlResult<InsertOutcome> {
+        let needs = rows
+            .iter()
+            .filter(|r| needs_auto_value(r.get(auto_col)))
+            .count();
+        let ids = if needs > 0 {
+            self.allocate_auto_ids(table, needs)?
+        } else {
+            Vec::new()
+        };
+        let mut it = ids.into_iter();
+        let mut rows = rows;
+        let mut auto_ids = Vec::with_capacity(rows.len());
+        for r in rows.iter_mut() {
+            if needs_auto_value(r.get(auto_col)) {
+                if let Some(id) = it.next() {
+                    if let Some(slot) = r.get_mut(auto_col) {
+                        *slot = Value::Int(id);
+                    }
+                }
+            }
+            if let Some(slot) = r.get(auto_col) {
+                auto_ids.push(crate::storage::value_i64(slot).unwrap_or(0));
+            } else {
+                auto_ids.push(0);
+            }
+        }
+        let mut out = self.insert(table, rows)?;
+        out.auto_ids = auto_ids;
+        Ok(out)
+    }
+
     /// Apply partial column updates: `(row id, [(column index, value)])`.
     fn update(&self, table: &str, changes: &[(RowId, Vec<(usize, Value)>)]) -> SqlResult<u64>;
 
@@ -320,6 +372,17 @@ pub trait Storage: Send + Sync {
     fn scan_at(&self, table: &str, snapshot: u64) -> SqlResult<Vec<StoredRow>> {
         let _ = snapshot;
         self.scan(table)
+    }
+
+    /// Snapshot scan that only materialises rows accepted by `pred`.
+    fn scan_filtered_at(
+        &self,
+        table: &str,
+        snapshot: u64,
+        pred: &mut dyn FnMut(&[Value]) -> bool,
+    ) -> SqlResult<Vec<StoredRow>> {
+        let rows = self.scan_at(table, snapshot)?;
+        Ok(rows.into_iter().filter(|r| pred(&r.values)).collect())
     }
 
     fn lookup_unique_at(

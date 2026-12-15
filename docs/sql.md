@@ -1,0 +1,133 @@
+# SQL 参考与方言边界
+
+## DDL / DML
+
+| 语句 | 说明 |
+| --- | --- |
+| `CREATE TABLE [IF NOT EXISTS] name (...)` | 列定义、`NOT NULL`、`DEFAULT`、`AUTO_INCREMENT`、`PRIMARY KEY`、表级 `PRIMARY KEY (...)`、`UNIQUE`；表选项（`ENGINE=`、`CHARSET=` 等）解析后忽略 |
+| `DROP TABLE [IF EXISTS] name` | 多表 `DROP TABLE a, b` 返回 `ERROR 1235` |
+| `TRUNCATE TABLE name` | 清空行并把自增计数复位（MVCC 下记时间戳，旧快照仍可见截断前行） |
+| `INSERT INTO t [(cols)] VALUES (...), (...)` / `INSERT INTO t SET a=1` | 多行插入，省略的列取 `DEFAULT`；`NULL`/`0` 自增列自动分配 |
+| `SELECT ... [FROM t] [WHERE ...] [GROUP BY ...] [HAVING ...] [ORDER BY ...] [LIMIT ...]` | 支持无 `FROM` 的单行查询 |
+| `SELECT DISTINCT ...` | 结果集去重 |
+| 聚合 `COUNT/SUM/AVG/MIN/MAX`、`COUNT(DISTINCT x)` | 无 `GROUP BY` 时整表一组；与 `GROUP BY`/`HAVING` 配合 |
+| `[INNER] JOIN t [AS a] ON ...` / `LEFT [OUTER] JOIN t [AS a] ON ...` | 表别名、`ON` 条件、`t.col` 限定列；`USING`/`RIGHT`/`NATURAL` 返回 `ERROR 1235` |
+| `expr [NOT] IN (SELECT ...)`、`EXISTS (SELECT ...)`、标量 `(SELECT ...)` | 非相关子查询；相关子查询返回 `ERROR 1235` |
+| `CASE [expr] WHEN ... THEN ... [ELSE ...] END`、`CAST(x AS SIGNED/CHAR/DECIMAL/...)` | |
+| `UPDATE t SET c = expr, ... [WHERE ...]` | 表达式可引用旧值 |
+| `DELETE FROM t [WHERE ...]` | |
+| `SHOW TABLES [LIKE 'p%']`、`SHOW DATABASES`、`SHOW VARIABLES [LIKE ...]`、`SHOW WARNINGS`、`SHOW CREATE TABLE t`、`SHOW COLUMNS FROM t`、`SHOW FULL TABLES` | |
+| `DESCRIBE t` / `DESC t` / `EXPLAIN t` | 输出 `Field/Type/Null/Key/Default/Extra` |
+| `EXPLAIN SELECT ...` | 单行查询计划：`type=const`（唯一键等值）、`type=range`（唯一键范围）或 `type=ALL`（全表扫描） |
+| `SHOW INDEX FROM t` | 主键/唯一键的索引元数据 |
+| `SHOW STATUS [LIKE 'p%']` | 引擎指标：`tables`、`rows`、`bytes`、`wal_bytes`/`wal_syncs`/`wal_records`、`rows_scanned` 等 |
+| `SELECT ... FROM information_schema.*` | 只读虚拟视图，见 [`protocol.md`](protocol.md#多库与-information_schema) |
+| `USE db` / `COM_INIT_DB` | 切换当前库（表按 `db.table` 命名空间隔离） |
+| `BEGIN` / `START TRANSACTION`、`COMMIT`、`ROLLBACK` | 真正的事务，见下文 |
+| `SET autocommit = 0|1`（含 `SET @@session.autocommit`） | 关闭后语句进入隐式事务，直到 `COMMIT`/`ROLLBACK`；`SELECT @@autocommit` 反映当前值 |
+| `CREATE DATABASE` / `DROP DATABASE` | 接受但无实际操作（库由 `db.table` 命名空间隐式存在） |
+| 其它 `SET ...`、`FLUSH ...`、`LOCK/UNLOCK` | 接受但无实际操作 |
+
+## 列类型
+
+按 MySQL 类型码在协议层保真：
+
+| 声明 | 内部表示 | 协议类型 |
+| --- | --- | --- |
+| `INT/INTEGER/SMALLINT/TINYINT/MEDIUMINT` | i64 | `MYSQL_TYPE_LONG` |
+| `BIGINT` | i64 | `MYSQL_TYPE_LONGLONG` |
+| `DOUBLE/FLOAT/REAL` | f64 | `MYSQL_TYPE_DOUBLE` |
+| `DECIMAL(p,s)/NUMERIC(p,s)` | i128 定点（未缩放整数 + scale） | `MYSQL_TYPE_NEWDECIMAL`（文本形式） |
+| `VARCHAR(n)/CHAR(n)` | String | `MYSQL_TYPE_VAR_STRING` |
+| `TEXT/BLOB/JSON` 系列 | String | `MYSQL_TYPE_BLOB` |
+| `DATE` / `DATETIME` / `TIMESTAMP` / `TIME` | 规范化字符串 | `MYSQL_TYPE_DATE` / `DATETIME` / `TIME`（二进制行为 MySQL 打包格式） |
+| `YEAR` | 字符串 | `MYSQL_TYPE_VAR_STRING` |
+
+`DECIMAL` 按声明 scale 四舍五入（`12.345 → 12.35`），超出精度返回 `ERROR 1264`；
+非法日期/小数返回 `ERROR 1292`。`DATE/DATETIME/TIME` 在二进制协议里按 4/7/8 字节
+打包，已用 mysql-connector-python 验证可还原成 `date/datetime/timedelta`。
+
+## 表达式与函数
+
+**表达式**：`= <> != < <= > >=`、`AND OR NOT`、`IS [NOT] NULL`、
+`[NOT] LIKE`（`%`、`_`、`\` 转义）、`[NOT] IN (...)`、`[NOT] BETWEEN ... AND ...`、
+算术 `+ - * / %`、括号、字面量（数字/字符串/`NULL`/`TRUE`/`FALSE`）、列引用
+（可带 `t.col` 前缀）、`ORDER BY` 列名或序号。
+
+**内建函数**：
+
+- 字符串：`CONCAT`、`CONCAT_WS`、`UPPER`/`LOWER`、`LENGTH`、`CHAR_LENGTH`、
+  `SUBSTRING`/`SUBSTR`、`LEFT`、`RIGHT`、`TRIM`/`LTRIM`/`RTRIM`、`REPLACE`、
+  `LPAD`/`RPAD`。
+- 数值：`ABS`、`ROUND`、`CEIL`/`CEILING`、`FLOOR`、`MOD`、`POW`/`POWER`、`SQRT`。
+- 日期：`NOW`/`CURRENT_TIMESTAMP`、`CURDATE`、`CURTIME`、`YEAR`、`MONTH`、`DAY`、
+  `HOUR`、`MINUTE`、`SECOND`、`DATEDIFF`、`DATE_ADD`/`DATE_SUB`（`INTERVAL n DAY|
+  MONTH|YEAR|HOUR|MINUTE|SECOND`）、`DATE_FORMAT`（`%Y %m %d %H %i %s %M %b %a %W %T`）。
+- 系统/会话：`VERSION()`、`DATABASE()`、`CONNECTION_ID()`、`USER()` /
+  `CURRENT_USER()`、`ASCII()` / `ORD()`。
+
+**系统变量**（`SELECT @@x` / `@@session.x`）：`version`、`version_comment`、
+`character_set_*`、`collation_*`、`autocommit`、`sql_mode`、`max_allowed_packet`、
+`lower_case_table_names`、`transaction_isolation`、`tx_isolation`、`hostname`、
+`port`、`server_id`、`wait_timeout`、`interactive_timeout`、`sql_auto_is_null`、
+`auto_increment_increment`、`foreign_key_checks`、`have_ssl`、`protocol_version` 等；
+未知变量返回 `ERROR 1193`。
+
+## 事务
+
+```sql
+BEGIN;                                   -- 开事务（已有事务会被隐式提交）
+INSERT INTO t (name) VALUES ('x');       -- 只对本会话可见
+SELECT * FROM t;                         -- 能看到自己的写入
+ROLLBACK;                                -- 丢弃；或者 COMMIT 落库
+```
+
+语义（明确边界）：
+
+- **未提交不可见**：事务写进内存副本，只有 `COMMIT` 才以单条 `Txn` WAL 记录
+  原子落盘，因此其他连接读不到未提交数据（无脏读）。
+- **回滚即丢弃**：`ROLLBACK` 直接丢掉副本并释放快照，所以"回滚后与事务前逐行
+  一致"是构造上成立的。
+- **快照隔离**：事务在 `BEGIN`（或 `autocommit=0` 首条语句）记录提交时间戳并
+  注册活跃快照，事务内所有读都在该快照上（可重复读近似，看不到之后其他会话
+  提交的新行/新值）。
+- **提交时校验**：`COMMIT` 用副本与快照的差异生成变更，先做首次提交者胜冲突
+  检测（任何行版本晚于快照 → `ERROR 1213`/SQLSTATE 40001），再在最新已提交
+  状态上复检主键/唯一键（冲突 `ERROR 1062`，不写入任何表），最后统一落盘。
+- **GC**：旧版本按最老活跃快照裁剪；无活跃快照时每 256 次提交顺带回收。
+- **DDL 隐式提交**：`CREATE TABLE` / `DROP TABLE` / `TRUNCATE` 会先提交当前事务
+  （与 MySQL 一致）。
+- **不做**：隔离级别配置、行锁/表锁、跨会话死锁检测、分布式事务。
+
+## 不支持项（明确边界）
+
+- **SQL 方言边界**：`UNION`/`INTERSECT`/`EXCEPT`、窗口函数、CTE（`WITH`）、
+  视图、触发器、存储过程、外键、`RIGHT`/`NATURAL` JOIN、`JOIN ... USING`、
+  相关子查询、`CREATE INDEX` 均返回 `ERROR 1235`（未知函数为 `ERROR 1305`）。
+- **JOIN 限制**：只支持 `INNER`/`LEFT` + `ON`，没有优化器（嵌套循环执行），
+  也没有索引下推；`GROUP BY` 未开启 `ONLY_FULL_GROUP_BY`，非分组列取组内第一行。
+- **索引**：只有主键/单列唯一键有索引（哈希等值 + 有序范围）；复合唯一键只做唯一
+  性校验，不能用于查询加速；普通列没有索引（`CREATE INDEX` 未实现），
+  `WHERE` 里的非唯一谓词仍是全表扫描，也没有优化器/代价模型。
+- **多库**：表按 `db.table` 前缀隔离（`USE`/限定名/`SHOW DATABASES`/`information_schema`
+  过滤均生效），但没有独立的库元数据/权限，`CREATE DATABASE`/`DROP DATABASE` 为 no-op。
+- **隔离级别**：固定快照隔离/可重复读近似；没有隔离级别配置、行锁、死锁检测；
+  写由单个 applier 串行提交，跨表事务以单条 `Txn` 记录原子落盘。
+- **持久化覆盖**：`wal` 引擎保证单机崩溃不丢已提交数据，但没有压缩、归档、
+  增量备份、时间点恢复；`memory` 引擎退出即丢。
+- **性能**：定位单机低并发（实测 8w16r × 1000：QPS ~2819、p99 ~28ms，本机
+  2 vCPU / 2.25ms fsync；详见 [`concurrency.md`](concurrency.md)）。结果集一次性
+  在内存里构包，不分块流式发送；未索引列查询是全表扫描；不要用于生产 OLTP 或大表。
+
+## 其他已知行为细节
+
+- `VARCHAR(n)` 超长时**截断**而不是报 `ERROR 1406`；非数字文本写入整型列报
+  `ERROR 1366`。
+- 排序时 `NULL` 升序在前、降序在后（MySQL 行为）。
+- 自增列插入 `NULL` 或 `0` 会分配下一个值；显式插入更大的值会推进计数器。
+- 事务内未提交的写入对其他连接不可见；`COMMIT` 失败（1213/1062）后事务已结束，
+  需重新 `BEGIN`。
+- 预处理语句：见 [`protocol.md`](protocol.md#预处理语句与参数绑定)。
+- 每个连接一个线程；连接数上限 `--max-connections`（默认 256，超出返回
+  `ERROR 1040`）；没有空闲超时/心跳。
+- 报错信息为英文、格式接近 MySQL，但错误文案/`SHOW WARNINGS` 内容不与官方逐字一致。

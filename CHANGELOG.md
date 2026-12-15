@@ -1,5 +1,29 @@
 # Changelog
 
+## Unreleased
+
+### MVCC
+- 行与唯一/范围索引按提交时间戳版本化；事务在快照上读取（可重复读近似）。
+- 提交时首次提交者胜冲突检测（`ERROR 1213` / SQLSTATE 40001）、最新状态唯一键
+  复检（1062）、整笔事务单条 `WalRecord::Txn` 原子落盘；快照格式升为 `YSNAP003`
+  并携带 `commit_ts`。
+- 活跃快照注册/释放（含连接断开与 `COM_RESET_CONNECTION`）与按最老快照的版本 GC。
+
+### 并发与性能
+- 自增分配与插入融合为 `Storage::insert_auto`：单条 `Insert` 记录、单次往返。
+- 单 applier 约 250µs 聚合窗口 + 批内一次 fdatasync 组提交。
+- 读路径：存储层过滤下推 `scan_filtered_at`、编译式谓词 `FastPred`、
+  `ORDER BY ... LIMIT` top-K、无子查询跳过 AST 拷贝、缓存唯一列组。
+- 8 写 16 读 × 1000 实测从 1355 QPS / p99 54ms 提升到 ~2819 QPS / p99 ~28ms；
+  `tests/load.sh` 门禁提高到 QPS ≥ 2000、p99 ≤ 60ms。
+
+### 文档
+- 文档拆分：`docs/architecture.md`、`docs/sql.md`、`docs/protocol.md`、
+  `docs/operations.md`、`docs/concurrency.md`、`docs/testing.md`；README 精简为
+  概览与索引。
+- 如实声明：`tests/mtr` 为自撰 mtr 形态用例（33/33），非官方 `.test/.result` 原文；
+  Docker 验证由 CI 产出（本机不启容器）。
+
 ## 1.0.0
 
 单机 MySQL 协议兼容数据库的第一个可交付版本。
@@ -37,12 +61,12 @@
 - mysqldump 兼容导出与导入（版本化注释、`ALTER ... DISABLE KEYS` 等）。
 
 ### 测试与门禁
-- `cargo test` 128 项；17 个确定性 fuzz 目标；协议级 wire 测试。
+- `cargo test` 139 项（1.0.0 时为 128 项，后续 MVCC 增加快照/冲突/GC 测试）；17 个确定性 fuzz 目标；协议级 wire 测试。
 - `tests/recovery_drill.sh`、`tests/interop.sh`、`tests/mtr_subset.sh`（33 例）、
   `tests/shutdown_test.sh`、`tests/dump_roundtrip.sh`。
 - GitHub Actions CI（测试 + 全部脚本 + Docker 构建）与多阶段 Dockerfile。
 
 ### 已知限制
-见 README「不支持项」：复制/集群、binlog、外键/视图/触发器/存储过程、CTE/窗口函数、
-`JOIN ... USING`、相关子查询、`CREATE INDEX`、压缩协议、与 MySQL 持平的性能、
-非 Linux 平台。
+见 `docs/sql.md`「不支持项」与 `docs/concurrency.md`：复制/集群、binlog、
+外键/视图/触发器/存储过程、CTE/窗口函数、`JOIN ... USING`、相关子查询、
+`CREATE INDEX`、压缩协议、与 MySQL 持平的性能、非 Linux 平台。

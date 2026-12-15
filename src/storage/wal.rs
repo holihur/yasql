@@ -622,6 +622,13 @@ enum Msg {
         rows: Vec<Vec<Value>>,
         reply: Reply,
     },
+    /// Fused auto-increment allocation + insert: one WAL record, one fsync.
+    InsertAuto {
+        table: String,
+        rows: Vec<Vec<Value>>,
+        auto_col: usize,
+        reply: Reply,
+    },
     Allocate {
         table: String,
         count: usize,
@@ -777,6 +784,66 @@ fn flush(inner: &Inner, pending: Vec<Msg>) {
                                 },
                                 OkVal::Insert(InsertOutcome {
                                     row_ids: ids,
+                                    auto_ids: Vec::new(),
+                                }),
+                                reply,
+                            ));
+                        }
+                    }
+                }
+                Msg::InsertAuto {
+                    table,
+                    rows,
+                    auto_col,
+                    reply,
+                } => {
+                    let base = next_row
+                        .get(&table)
+                        .copied()
+                        .or_else(|| state.next_row_id(&table));
+                    match base {
+                        None => errors.push((reply, Err(err_table_missing(&table)))),
+                        Some(start) => {
+                            let mut rows = rows;
+                            {
+                                let entry = next_auto.entry(table.clone()).or_insert_with(|| {
+                                    state.auto_counter(&table).unwrap_or(1)
+                                });
+                                for r in rows.iter_mut() {
+                                    if super::needs_auto_value(r.get(auto_col)) {
+                                        if let Some(slot) = r.get_mut(auto_col) {
+                                            *slot = Value::Int(*entry);
+                                        }
+                                        *entry += 1;
+                                    } else if let Some(n) =
+                                        r.get(auto_col).and_then(super::value_i64)
+                                    {
+                                        if n >= *entry {
+                                            *entry = n + 1;
+                                        }
+                                    }
+                                }
+                            }
+                            let ids: Vec<RowId> = (start..start + rows.len() as u64).collect();
+                            next_row.insert(table.clone(), start + rows.len() as u64);
+                            let auto_ids: Vec<i64> = rows
+                                .iter()
+                                .map(|r| {
+                                    r.get(auto_col)
+                                        .and_then(super::value_i64)
+                                        .unwrap_or(0)
+                                })
+                                .collect();
+                            let with_ids: Vec<(RowId, Vec<Value>)> =
+                                ids.iter().copied().zip(rows).collect();
+                            planned.push((
+                                WalRecord::Insert {
+                                    table: table.clone(),
+                                    rows: with_ids,
+                                },
+                                OkVal::Insert(InsertOutcome {
+                                    row_ids: ids,
+                                    auto_ids,
                                 }),
                                 reply,
                             ));
@@ -893,9 +960,18 @@ fn run_applier(inner: Arc<Inner>, rx: std::sync::mpsc::Receiver<Msg>) {
             Ok(m) => m,
             Err(_) => break,
         };
+        // Small coalescing window: give peer connections that are racing to
+        // enqueue a chance to share this fsync, then drain what arrived.
+        const COALESCE_US: u64 = 250;
         let mut batch = vec![first];
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_micros(COALESCE_US);
         while batch.len() < 256 {
-            match rx.try_recv() {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            match rx.recv_timeout(deadline - now) {
                 Ok(m) => batch.push(m),
                 Err(_) => break,
             }
@@ -1223,7 +1299,35 @@ impl Storage for WalStorage {
             .map_err(|_| closed())?;
         match rx.recv().map_err(|_| closed())? {
             Ok(OkVal::Insert(outcome)) => Ok(outcome),
-            Ok(_) => Ok(InsertOutcome { row_ids: Vec::new() }),
+            Ok(_) => Ok(InsertOutcome {
+                row_ids: Vec::new(),
+                auto_ids: Vec::new(),
+            }),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn insert_auto(
+        &self,
+        table: &str,
+        rows: Vec<Vec<Value>>,
+        auto_col: usize,
+    ) -> SqlResult<InsertOutcome> {
+        let (reply, rx) = std::sync::mpsc::sync_channel(1);
+        self.tx
+            .send(Msg::InsertAuto {
+                table: table.to_string(),
+                rows,
+                auto_col,
+                reply,
+            })
+            .map_err(|_| closed())?;
+        match rx.recv().map_err(|_| closed())? {
+            Ok(OkVal::Insert(outcome)) => Ok(outcome),
+            Ok(_) => Ok(InsertOutcome {
+                row_ids: Vec::new(),
+                auto_ids: Vec::new(),
+            }),
             Err(e) => Err(e),
         }
     }
@@ -1339,6 +1443,24 @@ impl Storage for WalStorage {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .scan_at(table, snapshot)?;
+        self.inner
+            .scanned
+            .fetch_add(rows.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        Ok(rows)
+    }
+
+    fn scan_filtered_at(
+        &self,
+        table: &str,
+        snapshot: u64,
+        pred: &mut dyn FnMut(&[Value]) -> bool,
+    ) -> SqlResult<Vec<StoredRow>> {
+        let rows = self
+            .inner
+            .state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .scan_filtered_at(table, snapshot, pred)?;
         self.inner
             .scanned
             .fetch_add(rows.len() as u64, std::sync::atomic::Ordering::Relaxed);

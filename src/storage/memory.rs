@@ -129,6 +129,17 @@ impl Storage for MemoryStorage {
         Ok(rows)
     }
 
+    fn scan_filtered_at(
+        &self,
+        table: &str,
+        snapshot: u64,
+        pred: &mut dyn FnMut(&[Value]) -> bool,
+    ) -> SqlResult<Vec<StoredRow>> {
+        let rows = self.read().scan_filtered_at(table, snapshot, pred)?;
+        self.scanned.fetch_add(rows.len() as u64, Ordering::Relaxed);
+        Ok(rows)
+    }
+
     fn lookup_unique_at(
         &self,
         table: &str,

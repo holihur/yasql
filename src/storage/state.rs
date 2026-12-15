@@ -25,6 +25,9 @@ pub(crate) struct MemTable {
     pub next_auto: i64,
     /// commit timestamps of TRUNCATE operations, ascending
     pub truncates: Vec<Ts>,
+    /// Unique/primary key column groups, cached from the schema so point
+    /// lookups and index maintenance avoid rebuilding them per call.
+    pub unique_cols: Vec<Vec<usize>>,
 }
 
 impl MemTable {
@@ -144,7 +147,12 @@ impl State {
                 format!("Table '{}' already exists", schema.name),
             ));
         }
-        let groups = schema.unique_groups().len();
+        let unique_cols: Vec<Vec<usize>> = schema
+            .unique_groups()
+            .into_iter()
+            .map(|(_, cols)| cols)
+            .collect();
+        let groups = unique_cols.len();
         self.tables.insert(
             k.clone(),
             MemTable {
@@ -153,6 +161,7 @@ impl State {
                 next_row_id: 1,
                 next_auto: 1,
                 truncates: Vec::new(),
+                unique_cols,
             },
         );
         self.indexes.insert(
@@ -209,6 +218,44 @@ impl State {
         self.scan_at(table, self.commit_ts)
     }
 
+    /// Like `scan_at`, but only clones rows accepted by `pred`, so callers can
+    /// filter a large table without copying every row out of the engine.
+    pub fn scan_filtered_at(
+        &self,
+        table: &str,
+        snap: Ts,
+        pred: &mut dyn FnMut(&[Value]) -> bool,
+    ) -> SqlResult<Vec<StoredRow>> {
+        let t = self.table(table)?;
+        let mut out = Vec::new();
+        if snap >= self.commit_ts {
+            // Fast path: only the newest version of each row can be visible.
+            let last_trunc = t.truncates.last().copied();
+            for (&id, hist) in &t.rows {
+                let Some((ts, Some(values))) = hist.last_key_value() else {
+                    continue;
+                };
+                if let Some(trunc_ts) = last_trunc {
+                    if *ts <= trunc_ts {
+                        continue;
+                    }
+                }
+                if pred(values) {
+                    out.push(StoredRow::new(id, values.clone()));
+                }
+            }
+        } else {
+            for &id in t.rows.keys() {
+                if let Some(values) = t.visible_at(id, snap) {
+                    if pred(values) {
+                        out.push(StoredRow::new(id, values.clone()));
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
     pub fn row_by_id_at(&self, table: &str, id: RowId, snap: Ts) -> Option<StoredRow> {
         let t = self.tables.get(&key_dir(table))?;
         t.visible_at(id, snap).map(|values| StoredRow::new(id, values.clone()))
@@ -227,10 +274,9 @@ impl State {
         snap: Ts,
     ) -> Option<RowId> {
         let k = key_dir(table);
-        let schema = self.schema(table)?;
         let index = self.indexes.get(&k)?;
         let t = self.tables.get(&k)?;
-        for (gi, (_, group)) in schema.unique_groups().iter().enumerate() {
+        for (gi, group) in t.unique_cols.iter().enumerate() {
             if group.as_slice() != cols {
                 continue;
             }
@@ -267,10 +313,9 @@ impl State {
         snap: Ts,
     ) -> Option<Vec<RowId>> {
         let k = key_dir(table);
-        let schema = self.schema(table)?;
         let index = self.indexes.get(&k)?;
         let t = self.tables.get(&k)?;
-        for (gi, (_, group)) in schema.unique_groups().iter().enumerate() {
+        for (gi, group) in t.unique_cols.iter().enumerate() {
             if group.as_slice() != [col] {
                 continue;
             }
@@ -322,7 +367,7 @@ impl State {
         let with_ids: Vec<(RowId, Vec<Value>)> = ids.iter().copied().zip(rows.into_iter()).collect();
         let ts = self.next_ts();
         self.apply_insert_at(table, with_ids, ts)?;
-        Ok(InsertOutcome { row_ids: ids })
+        Ok(InsertOutcome { row_ids: ids, auto_ids: Vec::new() })
     }
 
     fn apply_insert_at(
@@ -332,10 +377,12 @@ impl State {
         ts: Ts,
     ) -> SqlResult<()> {
         let k = key_dir(table);
-        let schema = self
-            .schema(table)
-            .ok_or_else(|| table_not_found("yasql", table))?;
-        let groups = schema.unique_groups();
+        let groups: Vec<Vec<usize>> = self
+            .tables
+            .get(&k)
+            .ok_or_else(|| table_not_found("yasql", table))?
+            .unique_cols
+            .clone();
         let snap = self.commit_ts;
 
         let mut stale: Vec<(usize, Vec<KeyPart>)> = Vec::new();
@@ -361,7 +408,7 @@ impl State {
                 if id >= t.next_row_id {
                     t.next_row_id = id + 1;
                 }
-                for (gi, (_, cols)) in groups.iter().enumerate() {
+                for (gi, cols) in groups.iter().enumerate() {
                     let old_key = old.as_ref().and_then(|r| unique_key(r, cols));
                     let new_key = unique_key(&values, cols);
                     if old_key != new_key {
@@ -570,10 +617,12 @@ impl State {
         ts: Ts,
     ) -> SqlResult<u64> {
         let k = key_dir(table);
-        let schema = self
-            .schema(table)
-            .ok_or_else(|| table_not_found("yasql", table))?;
-        let groups = schema.unique_groups();
+        let groups: Vec<Vec<usize>> = self
+            .tables
+            .get(&k)
+            .ok_or_else(|| table_not_found("yasql", table))?
+            .unique_cols
+            .clone();
         let snap = self.commit_ts;
 
         let mut stale: Vec<(usize, Vec<KeyPart>)> = Vec::new();
@@ -598,7 +647,7 @@ impl State {
                         new_row[*idx] = value.clone();
                     }
                 }
-                for (gi, (_, cols)) in groups.iter().enumerate() {
+                for (gi, cols) in groups.iter().enumerate() {
                     let old_key = unique_key(&old, cols);
                     let new_key = unique_key(&new_row, cols);
                     if old_key != new_key {
@@ -674,10 +723,12 @@ impl State {
 
     fn apply_delete_at(&mut self, table: &str, ids: &[RowId], ts: Ts) -> SqlResult<u64> {
         let k = key_dir(table);
-        let schema = self
-            .schema(table)
-            .ok_or_else(|| table_not_found("yasql", table))?;
-        let groups = schema.unique_groups();
+        let groups: Vec<Vec<usize>> = self
+            .tables
+            .get(&k)
+            .ok_or_else(|| table_not_found("yasql", table))?
+            .unique_cols
+            .clone();
         let snap = self.commit_ts;
         let mut removed: Vec<(usize, Vec<KeyPart>)> = Vec::new();
         let mut removed_ranges: Vec<(usize, KeyPart)> = Vec::new();
@@ -692,7 +743,7 @@ impl State {
                     continue;
                 };
                 let row = row_ref.clone();
-                for (gi, (_, cols)) in groups.iter().enumerate() {
+                for (gi, cols) in groups.iter().enumerate() {
                     if let Some(key) = unique_key(&row, cols) {
                         removed.push((gi, key));
                     }

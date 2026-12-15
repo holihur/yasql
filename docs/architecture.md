@@ -1,0 +1,140 @@
+# 架构与存储
+
+## 组件一览
+
+```
+客户端 (mysql CLI / mysql-connector / SQLAlchemy)
+        │  TCP: MySQL 协议 (protocol.rs, server.rs)
+        ▼
+SQL 引擎 (sql/: lexer → parser → engine)
+        │  面向 trait TableAccess（存储直连 或 事务副本）
+        ▼
+存储引擎 (storage/: trait Storage)
+        ├── memory.rs   易失：RwLock<State>
+        └── wal.rs      持久：WAL + snapshot + 单 applier 组提交
+              │
+              ▼
+State (storage/state.rs)：MVCC 行/索引版本、唯一键校验、GC
+```
+
+- **零核心依赖**：存储引擎、WAL、MVCC、索引、SQL 解析与执行、MySQL 协议、
+  SHA-1 全部自研。第三方依赖白名单只有 `rustls` + `rustls-pemfile`（TLS）与
+  `libc`（`SIGTERM/SIGINT/SIGHUP` 信号处理）；`Cargo.lock` 共 28 个包。
+- **unsafe 只出现一处**：`src/signals.rs` 的 `sigaction` 注册（handler 只做一次
+  原子置位，无锁、无分配）。
+
+## 代码结构
+
+```
+src/
+  main.rs        命令行参数、--config、启动与信号
+  lib.rs         库入口（协议 + 服务端 + 引擎，可被测试直接引用）
+  signals.rs     SIGTERM/SIGINT/SIGHUP 处理器（唯一 unsafe）
+  protocol.rs    MySQL 包格式：长度编码、握手、OK/ERR/EOF、列定义、行编码、二进制参数解码
+  server.rs      连接处理：握手/认证、命令循环、多语句、预处理语句、结果集写出、日志
+  sha1.rs        手写 SHA-1 与 mysql_native_password scramble
+  types.rs       Value / DataType / Column / 错误类型 / 比较与 LIKE 匹配
+  sql/
+    lexer.rs     词法分析（字符串转义、注释、反引号、占位符、语句切分）
+    ast.rs       AST
+    parser.rs    递归下降语法分析
+    bind.rs      预处理参数在 AST 层绑定（Param → Lit），无字面量拼接
+    engine.rs    执行器：TableAccess 抽象、表达式求值/类型转换/排序/投影/聚合/JOIN/子查询
+    txn.rs       会话事务：快照时间戳 + 表副本 + 差异提交 + TableAccess 适配
+  storage/
+    mod.rs       trait Storage（含 MVCC 快照读与 insert_auto）+ 引擎选择
+    state.rs     MVCC 状态：版本化行与索引、快照读、事务规划/冲突检测、GC
+    memory.rs    易失引擎：RwLock<State>
+    wal.rs       崩溃安全引擎：WAL 帧/CRC32/fsync、单 applier 组提交、重放、checkpoint
+    conformance.rs  任何 Storage 实现都必须通过的契约测试
+examples/
+  loadgen.rs     压测客户端（8 写 16 读 × N 条，统计 QPS/p50/p95/p99）
+```
+
+## 存储引擎
+
+| 引擎 | 持久化 | 说明 |
+| --- | --- | --- |
+| `memory` | 否 | 进程内 `RwLock<State>`，测试与临时库用；退出即丢 |
+| `wal` | 是 | 追加 WAL + batched fsync，启动时重放；checkpoint 折叠为快照 |
+
+数据目录（`--data-dir`）：
+
+```
+data/
+  wal.log        追加日志：每条记录 = magic "YWAL" + 长度 + CRC32 + 载荷
+  snapshot.dat   最近一次 checkpoint 的完整状态（tmp + fsync + rename 原子替换）
+```
+
+WAL 记录类型：`CreateTable`、`DropTable`、`Truncate`、`Insert`（显式 row id）、
+`Update`（row id + 列下标补丁）、`Delete`（row id 列表）、`AllocateIds`（预占自增）、
+`Txn(Vec<WalRecord>)`（整笔事务，共享一个提交时间戳）。
+快照格式为 `YSNAP003`，头部带 `commit_ts`，重启后提交时间戳继续单调递增。
+
+### 持久性保证
+
+- **提交即持久**：记录 append 且 `sync_data()`（fdatasync）成功后才向调用方 ack；
+  `kill -9` 不会丢已确认的行（`tests/recovery_drill.sh` 连跑 3 轮验证）。
+- **损坏尾部**：magic / 长度 / CRC 任一不匹配即视为未完成记录，截断到最后一个完好
+  记录，其余日志继续重放，进程不崩溃（恢复不 panic）。
+- **幂等重放**：记录是绝对操作（显式 row id、列下标、id 删除、自增预占/显式值推进），
+  同一日志重放两次结果一致。
+- **checkpoint**：`Drop` 时自动折叠；`SHUTDOWN`/SIGTERM 优雅关闭路径同样会写快照
+  并清空 `wal.log`；快照通过 tmp + fsync + rename 原子替换。
+
+## MVCC
+
+`State` 维护单调递增的 `commit_ts`，行与索引都按提交时间戳保留历史：
+
+- 行：`RowId -> BTreeMap<Ts, Option<Vec<Value>>>`（`None` 为墓碑）；
+- 唯一键哈希索引：`key -> BTreeMap<Ts, Option<RowId>>`；
+- 单列唯一键有序索引（范围查询）：`key -> BTreeMap<Ts, Option<RowId>>`；
+- `TRUNCATE` 记录时间戳，旧快照仍能看到截断前的行。
+
+读取 API 分带快照与不带快照两组（`scan_at` / `lookup_unique_at` / `get_row_at` /
+`lookup_range_at` / `scan_filtered_at`；不带快照即读最新已提交状态）。
+
+### 事务语义
+
+- `BEGIN`（或 `autocommit=0` 的首条 DML）时记录快照时间戳并注册活跃快照，会话内
+  所有读都在该快照上（可重复读近似，看不到之后其他会话提交的行/值）。
+- `COMMIT`：先做**首次提交者胜**写-写冲突检测（任何行版本晚于快照 → `ERROR 1213` /
+  SQLSTATE 40001），再在最新已提交状态上复检唯一键（1062），为插入行重新分配
+  row id，最后以单个 `WalRecord::Txn` 原子落盘/重放，所有操作共享一个提交时间戳。
+- `ROLLBACK` 直接丢弃副本并释放快照。
+- **GC**：按最老活跃快照裁剪历史（保留 `> min` 的全部版本 + `<= min` 的最新版本，
+  墓碑历史可整段回收）；无活跃快照时每 256 次提交顺带清理一次。
+- 连接断开 / `COM_RESET_CONNECTION` 时回滚事务并释放快照，避免泄漏的快照阻塞 GC。
+
+### 写路径（`wal` 引擎）
+
+1. 引擎把 `INSERT` 的自增分配与插入融合：`Storage::insert_auto` 只发一条消息、
+   落一条 `Insert` 记录（显式自增值随记录重放推进自增计数器）。
+2. 单 applier 线程聚合排队提交（约 250µs 窗口）：批内校验（含批内唯一键与同批
+   建表 schema）→ 追加整批记录并**一次 fdatasync** → 按日志顺序应用到 `State` →
+   批量 ack。`fsync` 期间不持有状态锁；若整批校验失败则回退逐条提交，单条坏语句
+   不连累同批其他语句。
+3. durability 不变：所有 ack 都发生在 fsync 成功之后。
+
+### 读路径
+
+- `WHERE` 等值/范围命中主键或单列唯一键时走索引（`EXPLAIN` 显示 `const`/`range`）。
+- 全表扫描：简单谓词在编译期解析列下标（`FastPred`）并下推到存储层
+  （`scan_filtered_at`），被过滤掉的行不克隆；`ORDER BY ... LIMIT` 用部分选择
+  （top-K）并只投影最终保留的行。
+- 无子查询的语句跳过 AST 拷贝；预处理语句只解析一次，`EXECUTE` 在 AST 上绑定参数。
+
+## 并发模型
+
+见 [`docs/concurrency.md`](concurrency.md)：单进程一把 `RwLock<State>`、单 applier
+组提交、MVCC 快照读、连接上限与背压现状，以及本机压测基线与 10k QPS 不可达的
+硬件推导。
+
+## 依赖与许可
+
+`Cargo.toml` 声明的第三方 crate 只有三个：
+
+- `rustls` + `rustls-pemfile`（TLS 1.2/1.3，`ring` 后端；未启用 TLS 时不触发）；
+- `libc`（仅信号处理）。
+
+许可证：MIT（见 `LICENSE`）。

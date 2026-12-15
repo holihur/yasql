@@ -1,0 +1,85 @@
+# 协议、认证、TLS 与多库
+
+## 协议支持矩阵
+
+| 能力 | 状态 |
+| --- | --- |
+| Handshake v10 + `mysql_native_password`（空密码 / 口令 scramble 校验） | ✅ |
+| `COM_QUERY`（文本结果集，EOF 结尾） | ✅ |
+| `COM_PING`、`COM_QUIT`、`COM_INIT_DB` | ✅ |
+| `COM_STMT_PREPARE` / `COM_STMT_EXECUTE` / `COM_STMT_CLOSE` / `COM_STMT_RESET` | ✅（`?` 占位符、二进制参数解码、二进制行编码、AST 级绑定） |
+| `COM_SET_OPTION`、`COM_RESET_CONNECTION` | ✅（后者回滚事务、释放快照、清预处理/库名） |
+| 多语句（`CLIENT_MULTI_STATEMENTS` + `SERVER_MORE_RESULTS_EXISTS`） | ✅ |
+| OK / ERR / EOF 包，`#` + 5 字符 SQLSTATE | ✅ |
+| `CLIENT_SSL` / TLS 1.2 + 1.3 | ✅ 配置证书后启用；未配置时返回 `ERROR 1043` |
+| `SHUTDOWN` / `COM_SHUTDOWN` | ✅ 优雅关闭（见 [`operations.md`](operations.md#优雅关闭与信号)） |
+| `CLIENT_DEPRECATE_EOF` | ❌ 不宣告，始终使用 EOF 包 |
+| 压缩协议、`LOAD DATA LOCAL INFILE`、游标（`COM_STMT_FETCH`）、`COM_FIELD_LIST` | ❌ 返回错误包 |
+| 权限 / 用户体系（单一用户口令） | ❌ |
+
+## 认证
+
+- 单用户：`--user`（默认 `root`）、`--password`（默认空，空表示任意密码通过）。
+- `mysql_native_password`：`SHA1(password) XOR SHA1(scramble + SHA1(SHA1(password)))`，
+  手写 SHA-1 实现（`src/sha1.rs`），不引入加密库。
+- 没有权限表/多用户/角色。
+
+## TLS
+
+```bash
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 \
+  -keyout server.key -out server.crt -subj "/CN=localhost"
+./target/release/yasql --tls-cert server.crt --tls-key server.key
+
+mysql --ssl -h 127.0.0.1 -P 3306 -u root -e "status" | grep -i cipher
+# SSL:  Cipher in use is TLS_AES_256_GCM_SHA384
+```
+
+- 只有同时提供证书与私钥时才启用；只给一个会在启动时报错。
+- 启用后服务端在握手包中宣告 `CLIENT_SSL`，客户端请求 SSL 时先完成 TLS 握手
+  （rustls，`ring` 后端，TLS 1.2 + 1.3），再继续 MySQL 认证。
+- 客户端不请求 SSL 时仍可明文连接（与 MySQL 的 PREFERRED 语义一致）；
+  未启用 TLS 的服务端收到 SSLRequest 会返回 `ERROR 1043`。
+- 没有客户端证书校验（`with_no_client_auth`），也没有证书热加载。
+
+## 预处理语句与参数绑定
+
+- `COM_STMT_PREPARE` 只解析 SQL 并推导列元数据/参数个数（按 schema 与投影计划，
+  不执行语句、无副作用）。
+- `COM_STMT_EXECUTE` 按参数类型解码二进制值（`Value::Int/Double/Str/Null/Decimal`），
+  再在 **AST 层**把 `Expr::Param(i)` 替换为 `Expr::Lit(value)`（`src/sql/bind.rs`），
+  不拼接 SQL 文本，不受引号/转义注入影响。
+- 每次 `EXECUTE` 返回自己的列定义，客户端看到的类型与本次响应一致。
+- `COM_STMT_CLOSE` / `COM_STMT_RESET` 释放或重置语句；重连/`COM_RESET_CONNECTION`
+  清空本会话语句表。
+
+## 多库与 information_schema
+
+- 表名以 `db.table` 形式存在（小写归一）；未限定名自动补当前会话库名（默认
+  `yasql`）。`USE db` / `COM_INIT_DB` 切换当前库；`SHOW DATABASES` 列出已有库；
+  `SHOW TABLES` 只列当前库的表。
+- 不同库的同名表互相隔离（独立 schema、数据、索引、自增计数）。
+- `information_schema` 为只读虚拟库（`SELECT ... FROM information_schema.<view>`），
+  实现的视图：
+  - `tables`、`columns`、`schemata`、`views`、`statistics`、
+    `table_constraints`、`key_column_usage`（其余返回 `ERROR 1146`）。
+- 视图内容按当前会话库过滤；`CREATE DATABASE` / `DROP DATABASE` 接受为 no-op
+  （库由表名前缀隐式存在）。
+
+## 错误码
+
+错误包使用 MySQL 错误码 + 5 字符 SQLSTATE（`#xxxxx` 之后）。常见：
+
+| 错误 | 码 / SQLSTATE | 触发 |
+| --- | --- | --- |
+| Table doesn't exist | 1146 / 42S02 | 表不存在 |
+| Table already exists | 1050 / 42S01 | 重复建表 |
+| Duplicate entry | 1062 / 23000 | 主键/唯一键冲突 |
+| Column cannot be null | 1048 / 23000 | NOT NULL 违反 |
+| Unknown column | 1054 / 42S22 | 未知列/歧义以外的字段错误 |
+| Ambiguous column | 1052 / 23000 | JOIN 中裸列名歧义 |
+| Syntax error | 1064 / 42000 | 语法错误 |
+| Deadlock / write-write conflict | 1213 / 40001 | MVCC 首次提交者胜冲突 |
+| Unsupported feature | 1235 / 42000 | 方言边界内的不支持语句 |
+| Too many connections | 1040 / 08004 | 超过 `--max-connections` |
+| Access denied | 1045 / 28000 | 认证失败 |

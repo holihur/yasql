@@ -988,6 +988,64 @@ pub fn execute(storage: &dyn Storage, session: &mut Session, stmt: &Stmt) -> Sql
     }
 }
 
+fn expr_has_subquery(e: &Expr) -> bool {
+    match e {
+        Expr::Subquery(_) | Expr::InSubquery { .. } => true,
+        Expr::Lit(_) | Expr::Col(_) | Expr::Star | Expr::Param(_) => false,
+        Expr::Bin(l, _, r) => expr_has_subquery(l) || expr_has_subquery(r),
+        Expr::Not(x) | Expr::Neg(x) | Expr::IsNull(x, _) | Expr::Cast(x, _) => {
+            expr_has_subquery(x)
+        }
+        Expr::Like(a, b, _) => expr_has_subquery(a) || expr_has_subquery(b),
+        Expr::In(a, list, _) => expr_has_subquery(a) || list.iter().any(expr_has_subquery),
+        Expr::Between(a, b, c, _) => {
+            expr_has_subquery(a) || expr_has_subquery(b) || expr_has_subquery(c)
+        }
+        Expr::Func(_, args) => args.iter().any(expr_has_subquery),
+        Expr::Case {
+            operand,
+            whens,
+            default,
+        } => {
+            operand.as_ref().map(|x| expr_has_subquery(x)).unwrap_or(false)
+                || whens
+                    .iter()
+                    .any(|(c, v)| expr_has_subquery(c) || expr_has_subquery(v))
+                || default.as_ref().map(|x| expr_has_subquery(x)).unwrap_or(false)
+        }
+    }
+}
+
+fn select_has_subquery(sel: &SelectStmt) -> bool {
+    sel.items.iter().any(|it| match it {
+        SelectItem::Expr(e, _) => expr_has_subquery(e),
+        _ => false,
+    }) || sel.group_by.iter().any(expr_has_subquery)
+        || sel.having.as_ref().map(expr_has_subquery).unwrap_or(false)
+        || sel.filter.as_ref().map(expr_has_subquery).unwrap_or(false)
+        || sel
+            .joins
+            .iter()
+            .any(|j| j.on.as_ref().map(expr_has_subquery).unwrap_or(false))
+}
+
+fn stmt_has_subquery(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Select(sel) => select_has_subquery(sel),
+        Stmt::Insert { rows, .. } => {
+            rows.iter().any(|r| r.iter().any(expr_has_subquery))
+        }
+        Stmt::Update { sets, filter, .. } => {
+            sets.iter().any(|(_, e)| expr_has_subquery(e))
+                || filter.as_ref().map(expr_has_subquery).unwrap_or(false)
+        }
+        Stmt::Delete { filter, .. } => {
+            filter.as_ref().map(expr_has_subquery).unwrap_or(false)
+        }
+        _ => false,
+    }
+}
+
 /// Fold every subquery in the statement into the values it produces.
 fn resolve_statement(
     access: &mut dyn TableAccess,
@@ -1259,9 +1317,15 @@ fn execute_with(
     stmt: &Stmt,
 ) -> SqlResult<Outcome> {
     // Uncorrelated subqueries are evaluated up-front and folded into literals,
-    // so the rest of the executor never sees them.
-    let resolved = resolve_statement(access, session, stmt)?;
-    let stmt = &resolved;
+    // so the rest of the executor never sees them. Statements without any
+    // subquery skip the AST copy entirely.
+    let resolved;
+    let stmt = if stmt_has_subquery(stmt) {
+        resolved = resolve_statement(access, session, stmt)?;
+        &resolved
+    } else {
+        stmt
+    };
 
     match stmt {
         Stmt::CreateTable {
@@ -1588,7 +1652,6 @@ fn exec_insert(
 
     let auto_idx = schema.auto_increment_column();
     let mut new_rows: Vec<Vec<Value>> = Vec::with_capacity(rows.len());
-    let mut needs_auto = 0usize;
 
     for (row_no, exprs) in rows.iter().enumerate() {
         if exprs.len() != indices.len() {
@@ -1621,36 +1684,26 @@ fn exec_insert(
             }
         }
 
-        if let Some(ai) = auto_idx {
-            if row[ai].is_null() || matches!(row[ai], Value::Int(0)) {
-                needs_auto += 1;
-            }
-        }
         new_rows.push(row);
     }
 
-    // Reserve auto-increment values before writing anything.
-    let mut reserved = if needs_auto > 0 {
-        access.allocate_auto_ids(table_name, needs_auto)?
-    } else {
-        Vec::new()
-    };
-    let mut reserved_iter = reserved.drain(..);
-    let mut last_insert_id = 0u64;
-    if let Some(ai) = auto_idx {
-        for row in new_rows.iter_mut() {
-            if row[ai].is_null() || matches!(row[ai], Value::Int(0)) {
-                if let Some(id) = reserved_iter.next() {
-                    row[ai] = Value::Int(id);
-                }
-            }
-            last_insert_id = row[ai].as_i64().unwrap_or(0).max(0) as u64;
+    let affected = new_rows.len() as u64;
+    match auto_idx {
+        Some(ai) => {
+            let outcome = access.insert_auto(table_name, new_rows, ai)?;
+            let last_insert_id = outcome
+                .auto_ids
+                .last()
+                .copied()
+                .unwrap_or(0)
+                .max(0) as u64;
+            Ok(Outcome::ok(affected, last_insert_id))
+        }
+        None => {
+            access.insert(table_name, new_rows)?;
+            Ok(Outcome::ok(affected, 0))
         }
     }
-
-    let affected = new_rows.len() as u64;
-    access.insert(table_name, new_rows)?;
-    Ok(Outcome::ok(affected, last_insert_id))
 }
 
 fn exec_update(
@@ -1856,7 +1909,169 @@ fn validate_expr(e: &Expr, cols: &[Column]) -> SqlResult<()> {
     }
 }
 
+
+/// Compiled row filter used on the storage scan path: resolves column names
+/// once and evaluates simple comparisons/boolean combinations without
+/// allocating. Anything else falls back to the generic evaluator.
+enum FastVal<'a> {
+    Col(usize),
+    Lit(&'a Value),
+}
+
+enum FastPred<'a> {
+    Col(usize),
+    Const(bool),
+    IsNull(FastVal<'a>, bool),
+    Not(Box<FastPred<'a>>),
+    Cmp(FastVal<'a>, &'a BinOp, FastVal<'a>),
+    And(Box<FastPred<'a>>, Box<FastPred<'a>>),
+    Or(Box<FastPred<'a>>, Box<FastPred<'a>>),
+    Slow(&'a Expr),
+}
+
+fn compile_fast_val<'a>(e: &'a Expr, cols: &[Column]) -> Option<FastVal<'a>> {
+    match e {
+        Expr::Col(name) => resolve_column(cols, name).ok().map(FastVal::Col),
+        Expr::Lit(v) => Some(FastVal::Lit(v)),
+        _ => None,
+    }
+}
+
+fn compile_fast_pred<'a>(e: &'a Expr, cols: &[Column]) -> FastPred<'a> {
+    match e {
+        Expr::Col(name) => match resolve_column(cols, name) {
+            Ok(idx) => FastPred::Col(idx),
+            Err(_) => FastPred::Slow(e),
+        },
+        Expr::Lit(v) => FastPred::Const(v.truthy()),
+        Expr::Bin(l, BinOp::And, r) => FastPred::And(
+            Box::new(compile_fast_pred(l, cols)),
+            Box::new(compile_fast_pred(r, cols)),
+        ),
+        Expr::Bin(l, BinOp::Or, r) => FastPred::Or(
+            Box::new(compile_fast_pred(l, cols)),
+            Box::new(compile_fast_pred(r, cols)),
+        ),
+        Expr::Not(x) => FastPred::Not(Box::new(compile_fast_pred(x, cols))),
+        Expr::IsNull(x, neg) => match compile_fast_val(x, cols) {
+            Some(v) => FastPred::IsNull(v, *neg),
+            None => FastPred::Slow(e),
+        },
+        Expr::Bin(l, op @ (BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge), r) => {
+            match (compile_fast_val(l, cols), compile_fast_val(r, cols)) {
+                (Some(a), Some(b)) => FastPred::Cmp(a, op, b),
+                _ => FastPred::Slow(e),
+            }
+        }
+        _ => FastPred::Slow(e),
+    }
+}
+
+fn fast_val<'a>(v: &FastVal<'a>, row: &'a [Value]) -> Option<&'a Value> {
+    match v {
+        FastVal::Col(i) => row.get(*i),
+        FastVal::Lit(v) => Some(v),
+    }
+}
+
+impl FastPred<'_> {
+    fn eval(&self, row: &[Value], cols: &[Column], session: &Session) -> SqlResult<bool> {
+        Ok(match self.eval_opt(row, cols, session)? {
+            Some(b) => b,
+            None => false,
+        })
+    }
+
+    fn eval_opt(
+        &self,
+        row: &[Value],
+        cols: &[Column],
+        session: &Session,
+    ) -> SqlResult<Option<bool>> {
+        match self {
+            FastPred::Col(i) => Ok(Some(row.get(*i).map(|v| v.truthy()).unwrap_or(false))),
+            FastPred::Const(b) => Ok(Some(*b)),
+            FastPred::IsNull(v, neg) => {
+                let is_null = match v {
+                    FastVal::Col(i) => row.get(*i).map(|x| x.is_null()).unwrap_or(true),
+                    FastVal::Lit(x) => x.is_null(),
+                };
+                Ok(Some(if *neg { !is_null } else { is_null }))
+            }
+            FastPred::Not(x) => Ok(match x.eval_opt(row, cols, session)? {
+                Some(b) => Some(!b),
+                None => None,
+            }),
+            FastPred::Cmp(l, op, r) => {
+                let (Some(lv), Some(rv)) = (fast_val(l, row), fast_val(r, row)) else {
+                    return Ok(None);
+                };
+                if lv.is_null() || rv.is_null() {
+                    return Ok(None);
+                }
+                match crate::types::cmp_values(lv, rv) {
+                    Some(o) => {
+                        let hit = match op {
+                            BinOp::Eq => o == Ordering::Equal,
+                            BinOp::Ne => o != Ordering::Equal,
+                            BinOp::Lt => o == Ordering::Less,
+                            BinOp::Le => o != Ordering::Greater,
+                            BinOp::Gt => o == Ordering::Greater,
+                            BinOp::Ge => o != Ordering::Less,
+                            _ => false,
+                        };
+                        Ok(Some(hit))
+                    }
+                    None => Ok(None),
+                }
+            }
+            FastPred::And(l, r) => {
+                let lv = l.eval_opt(row, cols, session)?;
+                if lv == Some(false) {
+                    return Ok(Some(false));
+                }
+                let rv = r.eval_opt(row, cols, session)?;
+                if rv == Some(false) {
+                    return Ok(Some(false));
+                }
+                Ok(match (lv, rv) {
+                    (Some(true), Some(true)) => Some(true),
+                    _ => None,
+                })
+            }
+            FastPred::Or(l, r) => {
+                let lv = l.eval_opt(row, cols, session)?;
+                if lv == Some(true) {
+                    return Ok(Some(true));
+                }
+                let rv = r.eval_opt(row, cols, session)?;
+                if rv == Some(true) {
+                    return Ok(Some(true));
+                }
+                Ok(match (lv, rv) {
+                    (Some(false), Some(false)) => Some(false),
+                    _ => None,
+                })
+            }
+            FastPred::Slow(e) => Ok(Some(eval_bool(e, cols, row, session)?)),
+        }
+    }
+}
+
 fn exec_select(access: &mut dyn TableAccess, session: &mut Session, sel: &SelectStmt) -> SqlResult<Outcome> {
+    // Aggregates are not allowed in WHERE (checked before any scan runs so the
+    // raw aggregate call is never evaluated as a scalar expression).
+    if let Some(f) = &sel.filter {
+        let mut inner = Vec::new();
+        collect_aggs(f, &mut inner);
+        if !inner.is_empty() {
+            return Err(MysqlError::new(
+                1111,
+                "HY000",
+                "Invalid use of group function",
+            ));
+        }
+    }
     // `information_schema` is a virtual, read-only schema.
     let virtual_source: Option<(Vec<Column>, Vec<StoredRow>)> = match &sel.table {
         Some(name) => {
@@ -1878,6 +2093,7 @@ fn exec_select(access: &mut dyn TableAccess, session: &mut Session, sel: &Select
         None => None,
     };
 
+    let mut prefiltered = false;
     let (src_cols, src_rows): (Vec<Column>, Vec<StoredRow>) = match virtual_source {
         Some(source) => source,
         None => match &sel.table {
@@ -1886,16 +2102,12 @@ fn exec_select(access: &mut dyn TableAccess, session: &mut Session, sel: &Select
             access.touch(name)?;
             let schema = require_schema(&*access, name, session)?;
             let qualifier = sel.table_alias.clone().unwrap_or(logical);
-            let cols: Vec<Column> = schema
-                .columns
-                .iter()
-                .map(|c| {
-                    let mut c = c.clone();
-                    c.qualifier = qualifier.clone();
-                    c
-                })
-                .collect();
-            let rows = match plan_for(&schema, &sel.filter) {
+            let plan = plan_for(&schema, &sel.filter);
+            let mut cols: Vec<Column> = schema.columns;
+            for c in &mut cols {
+                c.qualifier = qualifier.clone();
+            }
+            let rows = match plan {
                 Plan::Const { col, value, .. } => {
                     match access.lookup_unique(name, &[col], &[value])? {
                         Some(id) => access.get_row(name, id)?.into_iter().collect(),
@@ -1920,7 +2132,32 @@ fn exec_select(access: &mut dyn TableAccess, session: &mut Session, sel: &Select
                         None => access.scan(name)?,
                     }
                 }
-                Plan::Scan => access.scan(name)?,
+                Plan::Scan => match &sel.filter {
+                    Some(f) => {
+                        prefiltered = true;
+                        let cols_ref = &cols;
+                        let sess: &Session = &*session;
+                        let compiled = compile_fast_pred(f, cols_ref);
+                        let mut err: Option<MysqlError> = None;
+                        let rows = access.scan_filtered(name, &mut |values: &[Value]| {
+                            if err.is_some() {
+                                return false;
+                            }
+                            match compiled.eval(values, cols_ref, sess) {
+                                Ok(k) => k,
+                                Err(e) => {
+                                    err = Some(e);
+                                    false
+                                }
+                            }
+                        })?;
+                        if let Some(e) = err {
+                            return Err(e);
+                        }
+                        rows
+                    }
+                    None => access.scan(name)?,
+                },
             };
             (cols, rows)
         }
@@ -1971,20 +2208,151 @@ fn exec_select(access: &mut dyn TableAccess, session: &mut Session, sel: &Select
         }
     }
 
-    // Filter.
-    let mut matched: Vec<StoredRow> = Vec::with_capacity(src_rows.len());
-    for row in src_rows {
-        let keep = match &sel.filter {
-            Some(f) => eval_bool(f, &src_cols, &row.values, session)?,
-            None => true,
-        };
-        if keep {
-            matched.push(row);
+    // Filter (already applied by the storage scan when `prefiltered`).
+    let mut matched: Vec<StoredRow> = if prefiltered {
+        src_rows
+    } else {
+        let mut out: Vec<StoredRow> = Vec::with_capacity(src_rows.len());
+        for row in src_rows {
+            let keep = match &sel.filter {
+                Some(f) => eval_bool(f, &src_cols, &row.values, session)?,
+                None => true,
+            };
+            if keep {
+                out.push(row);
+            }
         }
-    }
+        out
+    };
 
     let specs = aggregate_specs(&sel.items, &sel.having);
     let grouped = !sel.group_by.is_empty() || !specs.is_empty();
+
+    // Fast path for plain SELECT (no aggregates, no DISTINCT): avoid
+    // projecting/ordering rows that LIMIT is going to discard anyway.
+    if !grouped && !sel.distinct {
+        if sel.order.is_empty() {
+            let offset = sel.offset as usize;
+            let end = match sel.limit {
+                Some(l) => offset.saturating_add(l as usize).min(matched.len()),
+                None => matched.len(),
+            };
+            let slice: &[StoredRow] = if offset < end { &matched[offset..end] } else { &[] };
+            let mut out_rows: Vec<Vec<Value>> = Vec::with_capacity(slice.len());
+            for row in slice {
+                let mut out = Vec::with_capacity(proj.len());
+                for p in &proj {
+                    let v = match p {
+                        Proj::Source(i) => row.values.get(*i).cloned().unwrap_or(Value::Null),
+                        Proj::Value(e) => eval_expr(e, &src_cols, &row.values, session)?,
+                    };
+                    out.push(v);
+                }
+                out_rows.push(out);
+            }
+            return Ok(Outcome::Rows {
+                columns: out_cols,
+                rows: out_rows,
+            });
+        }
+
+        enum OrdSrc {
+            Out(usize),
+            Src(usize),
+        }
+        let mut ord_srcs: Vec<OrdSrc> = Vec::with_capacity(sel.order.len());
+        for (name, _) in &sel.order {
+            let src = if let Ok(n) = name.parse::<usize>() {
+                if n >= 1 && n <= proj.len() {
+                    OrdSrc::Out(n - 1)
+                } else if let Some(idx) = find_column(&src_cols, name) {
+                    OrdSrc::Src(idx)
+                } else {
+                    return Err(MysqlError::new(
+                        1054,
+                        "42S22",
+                        format!("Unknown column '{}' in 'order clause'", name),
+                    ));
+                }
+            } else if let Some(idx) = find_column(&out_cols, name) {
+                OrdSrc::Out(idx)
+            } else if let Some(idx) = find_column(&src_cols, name) {
+                OrdSrc::Src(idx)
+            } else {
+                return Err(MysqlError::new(
+                    1054,
+                    "42S22",
+                    format!("Unknown column '{}' in 'order clause'", name),
+                ));
+            };
+            ord_srcs.push(src);
+        }
+        let n = matched.len();
+        let mut keys: Vec<Vec<Value>> = Vec::with_capacity(n);
+        for row in &matched {
+            let mut row_keys = Vec::with_capacity(ord_srcs.len());
+            for src in &ord_srcs {
+                let v = match src {
+                    OrdSrc::Src(idx) => row.values.get(*idx).cloned().unwrap_or(Value::Null),
+                    OrdSrc::Out(oi) => match &proj[*oi] {
+                        Proj::Source(si) => row.values.get(*si).cloned().unwrap_or(Value::Null),
+                        Proj::Value(e) => eval_expr(e, &src_cols, &row.values, session)?,
+                    },
+                };
+                row_keys.push(v);
+            }
+            keys.push(row_keys);
+        }
+        let mut idx: Vec<usize> = (0..n).collect();
+        let cmp = |a: &usize, b: &usize| -> Ordering {
+            for (k, (_, asc)) in sel.order.iter().enumerate() {
+                let ord = cmp_for_sort(&keys[*a][k], &keys[*b][k]);
+                if ord != Ordering::Equal {
+                    return if *asc { ord } else { ord.reverse() };
+                }
+            }
+            Ordering::Equal
+        };
+        let offset = sel.offset as usize;
+        let want = match sel.limit {
+            Some(l) => offset.saturating_add(l as usize),
+            None => n,
+        };
+        if want < n {
+            if want > 0 {
+                idx.select_nth_unstable_by(want, cmp);
+                idx[..want].sort_by(cmp);
+                idx.truncate(want);
+            } else {
+                idx.clear();
+            }
+        } else if n > 1 {
+            idx.sort_by(cmp);
+        }
+        let end = match sel.limit {
+            Some(l) => offset.saturating_add(l as usize).min(idx.len()),
+            None => idx.len(),
+        };
+        let mut out_rows: Vec<Vec<Value>> = Vec::with_capacity(end.saturating_sub(offset));
+        if offset < end {
+            for &ri in &idx[offset..end] {
+                let row = &matched[ri];
+                let mut out = Vec::with_capacity(proj.len());
+                for p in &proj {
+                    let v = match p {
+                        Proj::Source(i) => row.values.get(*i).cloned().unwrap_or(Value::Null),
+                        Proj::Value(e) => eval_expr(e, &src_cols, &row.values, session)?,
+                    };
+                    out.push(v);
+                }
+                out_rows.push(out);
+            }
+        }
+        return Ok(Outcome::Rows {
+            columns: out_cols,
+            rows: out_rows,
+        });
+    }
 
     // Project.
     let mut out_rows: Vec<Vec<Value>> = Vec::with_capacity(matched.len());

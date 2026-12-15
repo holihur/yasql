@@ -276,11 +276,59 @@ pub trait TableAccess {
     fn schema(&self, table: &str) -> Option<TableSchema>;
     fn list_tables(&self) -> Vec<TableSchema>;
     fn scan(&self, table: &str) -> SqlResult<Vec<StoredRow>>;
+    /// Scan returning only rows accepted by `pred`. Storage-backed access
+    /// evaluates the predicate without cloning rejected rows.
+    fn scan_filtered(
+        &self,
+        table: &str,
+        pred: &mut dyn FnMut(&[Value]) -> bool,
+    ) -> SqlResult<Vec<StoredRow>> {
+        let rows = self.scan(table)?;
+        Ok(rows.into_iter().filter(|r| pred(&r.values)).collect())
+    }
     fn touch(&mut self, table: &str) -> SqlResult<()>;
     fn create_table(&mut self, schema: TableSchema) -> SqlResult<()>;
     fn drop_table(&mut self, table: &str) -> SqlResult<()>;
     fn truncate(&mut self, table: &str) -> SqlResult<()>;
     fn insert(&mut self, table: &str, rows: Vec<Vec<Value>>) -> SqlResult<InsertOutcome>;
+    /// Insert rows with auto-increment assignment. The default reserves ids
+    /// then inserts; storage-backed access overrides it to commit once.
+    fn insert_auto(
+        &mut self,
+        table: &str,
+        rows: Vec<Vec<Value>>,
+        auto_col: usize,
+    ) -> SqlResult<InsertOutcome> {
+        let needs = rows
+            .iter()
+            .filter(|r| crate::storage::needs_auto_value(r.get(auto_col)))
+            .count();
+        let ids = if needs > 0 {
+            self.allocate_auto_ids(table, needs)?
+        } else {
+            Vec::new()
+        };
+        let mut it = ids.into_iter();
+        let mut rows = rows;
+        let mut auto_ids = Vec::with_capacity(rows.len());
+        for r in rows.iter_mut() {
+            if crate::storage::needs_auto_value(r.get(auto_col)) {
+                if let Some(id) = it.next() {
+                    if let Some(slot) = r.get_mut(auto_col) {
+                        *slot = Value::Int(id);
+                    }
+                }
+            }
+            if let Some(slot) = r.get(auto_col) {
+                auto_ids.push(crate::storage::value_i64(slot).unwrap_or(0));
+            } else {
+                auto_ids.push(0);
+            }
+        }
+        let mut out = self.insert(table, rows)?;
+        out.auto_ids = auto_ids;
+        Ok(out)
+    }
     fn update(&mut self, table: &str, changes: &[(RowId, Vec<(usize, Value)>)]) -> SqlResult<u64>;
     fn delete(&mut self, table: &str, ids: &[RowId]) -> SqlResult<u64>;
     fn allocate_auto_ids(&mut self, table: &str, count: usize) -> SqlResult<Vec<i64>>;
@@ -345,11 +393,21 @@ impl TableAccess for StoreAccess<'_> {
         self.storage.scan(&self.qual(table))
     }
 
-    fn touch(&mut self, table: &str) -> SqlResult<()> {
+    fn scan_filtered(
+        &self,
+        table: &str,
+        pred: &mut dyn FnMut(&[Value]) -> bool,
+    ) -> SqlResult<Vec<StoredRow>> {
+        let snap = self.storage.current_ts();
         self.storage
-            .schema(&self.qual(table))
-            .map(|_| ())
-            .ok_or_else(|| table_not_found(&self.db, table))
+            .scan_filtered_at(&self.qual(table), snap, pred)
+    }
+
+    fn touch(&mut self, _table: &str) -> SqlResult<()> {
+        // Stored-backed access reads live storage on every call, so there is
+        // no transaction copy to load; the following operation reports a
+        // missing table with the right error.
+        Ok(())
     }
 
     fn create_table(&mut self, mut schema: TableSchema) -> SqlResult<()> {
@@ -367,6 +425,15 @@ impl TableAccess for StoreAccess<'_> {
 
     fn insert(&mut self, table: &str, rows: Vec<Vec<Value>>) -> SqlResult<InsertOutcome> {
         self.storage.insert(&self.qual(table), rows)
+    }
+
+    fn insert_auto(
+        &mut self,
+        table: &str,
+        rows: Vec<Vec<Value>>,
+        auto_col: usize,
+    ) -> SqlResult<InsertOutcome> {
+        self.storage.insert_auto(&self.qual(table), rows, auto_col)
     }
 
     fn update(&mut self, table: &str, changes: &[(RowId, Vec<(usize, Value)>)]) -> SqlResult<u64> {
