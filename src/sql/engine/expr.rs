@@ -1026,6 +1026,7 @@ pub(crate) fn eval_func(
                 "innodb_autoinc_lock_mode" => Some(Value::Int(2)),
                 "innodb_adaptive_hash_index" => Some(Value::Int(0)),
                 "allow_ddl_in_prepared_statements" => Some(Value::Int(0)),
+                "note_verbosity" => Some(Value::Int(1)),
                 _ => None,
             };
             match default {
