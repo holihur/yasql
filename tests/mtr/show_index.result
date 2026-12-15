@@ -1,3 +1,3 @@
-Table	Non_unique	Key_name	Seq_in_index	Column_name	Collation	Cardinality	Index_type
-c21	0	PRIMARY	1	id	A	NULL	HASH
-c21	0	code	1	code	A	NULL	HASH
+Table	Non_unique	Key_name	Seq_in_index	Column_name	Collation	Cardinality	Sub_part	Packed	Null	Index_type	Comment	Index_comment	Visible	Expression
+c21	0	PRIMARY	1	id	A	0	NULL	NULL		BTREE			YES	NULL
+c21	0	code	1	code	A	0	NULL	NULL	YES	BTREE			YES	NULL

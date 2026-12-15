@@ -1108,9 +1108,33 @@ pub(crate) fn exec_alter_table(
                 }
             }
             AlterColumnOp::DropPrimary => {
+                if !schema.columns.iter().any(|c| c.primary_key) {
+                    return Err(MysqlError::new(
+                        1091,
+                        "42000",
+                        "Can't DROP 'PRIMARY'; check that column/key exists",
+                    ));
+                }
                 for c in &mut schema.columns {
                     c.primary_key = false;
                 }
+            }
+            AlterColumnOp::Change { old, new } => {
+                let pos = find_column(&schema.columns, old).ok_or_else(|| {
+                    MysqlError::new(
+                        1054,
+                        "42S22",
+                        format!("Unknown column '{}' in '{}'", old, table),
+                    )
+                })?;
+                let mut nc = new.clone();
+                let oldc = &schema.columns[pos];
+                nc.primary_key = oldc.primary_key;
+                nc.unique = oldc.unique;
+                if nc.auto_increment {
+                    nc.nullable = false;
+                }
+                schema.columns[pos] = nc;
             }
             AlterColumnOp::Modify(c) => {
                 let pos = find_column(&schema.columns, &c.name).ok_or_else(|| {

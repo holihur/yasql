@@ -1056,7 +1056,7 @@ pub(crate) fn execute_with(
             if_not_exists,
         } => {
             access.create_database(name, *if_not_exists)?;
-            Ok(Outcome::ok_empty())
+            Ok(Outcome::ok(1, 0))
         }
         Stmt::DropDatabase { name, if_exists } => {
             access.drop_database(name, *if_exists)?;
@@ -1602,6 +1602,91 @@ pub(crate) fn execute_with(
             Err(e) => Err(e),
         },
         Stmt::Call { name, args } => exec_call(access, session, name, args),
+        Stmt::PrepareSql { name, source } => {
+            let v = eval_expr(access, source, &[], &[], session)?;
+            if v.is_null() {
+                return Err(MysqlError::new(
+                    1064,
+                    "42000",
+                    "syntax error at position 5 near 'NULL'",
+                ));
+            }
+            let sql = v.to_text().unwrap_or_default().trim().to_string();
+            let lower = sql.to_ascii_lowercase();
+            let allow_ddl = session
+                .system_vars
+                .get("allow_ddl_in_prepared_statements")
+                .map(|v| v.as_i64().unwrap_or(0) != 0)
+                .unwrap_or(false);
+            if !allow_ddl {
+                for bad in [
+                    "create event",
+                    "alter event",
+                    "drop event",
+                    "create procedure",
+                    "drop procedure",
+                    "create function",
+                    "drop function",
+                    "create trigger",
+                    "drop trigger",
+                ] {
+                    if lower.starts_with(bad) {
+                        return Err(MysqlError::new(
+                            1295,
+                            "HY000",
+                            "This command is not supported in the prepared statement protocol yet",
+                        ));
+                    }
+                }
+            }
+            let _ = parser::parse_with_params(&sql)?;
+            session.prepared_sql.insert(name.clone(), sql);
+            Ok(Outcome::ok_empty())
+        }
+        Stmt::ExecuteSql { name, using } => {
+            let Some(sql) = session.prepared_sql.get(name).cloned() else {
+                return Err(MysqlError::new(
+                    1243,
+                    "HY000",
+                    format!("Unknown prepared statement handler ({}) given to EXECUTE", name),
+                ));
+            };
+            let (stmt, nparams) = parser::parse_with_params(&sql)?;
+            if using.len() < nparams as usize {
+                return Err(MysqlError::new(
+                    1210,
+                    "HY000",
+                    format!("bind variable not provided: 'v{}'", using.len() + 1),
+                ));
+            }
+            if using.len() > nparams as usize {
+                return Err(MysqlError::new(
+                    1210,
+                    "HY000",
+                    format!(
+                        "invalid arguments. expected: {}, found: {}",
+                        nparams,
+                        using.len()
+                    ),
+                ));
+            }
+            let mut vals: Vec<Value> = Vec::with_capacity(nparams as usize);
+            for e in using.iter().take(nparams as usize) {
+                vals.push(eval_expr(access, e, &[], &[], session)?);
+            }
+            let bound = crate::sql::bind::bind(&stmt, &vals)?;
+            execute_with(access, session, &bound)
+        }
+        Stmt::DeallocatePrepare { name } => {
+            if session.prepared_sql.remove(name).is_none() {
+                return Err(MysqlError::new(
+                    1243,
+                    "HY000",
+                    format!("Unknown prepared statement handler ({}) given to DEALLOCATE PREPARE", name),
+                ));
+            }
+            Ok(Outcome::ok_empty())
+        }
         Stmt::SetUserVar { name, expr } => {
             let v = eval_expr(access, expr, &[], &[], session)?;
             session.user_vars.insert(name.clone(), v);

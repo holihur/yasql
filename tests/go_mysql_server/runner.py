@@ -762,14 +762,19 @@ def check_rows(expected, actual, ordered=True):
 def ok_expectation(expected):
     if isinstance(expected, list) and len(expected) == 1:
         row = expected[0]
-        if isinstance(row, list) and len(row) == 1 and isinstance(row[0], dict):
+        if isinstance(row, list) and len(row) == 1:
             cell = row[0]
-            if "$ok_result" in cell:
-                return ("ok", cell["$ok_result"], cell)
-            if "$update_result" in cell:
-                return ("update", cell["$update_result"], cell)
-            if "RowsAffected" in cell and not any(str(k).startswith('$') for k in cell):
-                return ("ok_struct", cell, cell)
+            if cell == []:
+                return ("ok", 0, {"RowsAffected": 0})
+            if isinstance(cell, dict):
+                if "$ok_result" in cell:
+                    return ("ok", cell["$ok_result"], cell)
+                if "$update_result" in cell:
+                    return ("update", cell["$update_result"], cell)
+                if "RowsAffected" in cell and not any(str(k).startswith('$') for k in cell):
+                    return ("ok_struct", cell, cell)
+                if set(cell.keys()) == {"Info"} and cell.get("Info") == []:
+                    return ("ok", 0, cell)
     return None
 
 

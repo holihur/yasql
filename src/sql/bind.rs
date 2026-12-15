@@ -88,6 +88,14 @@ pub fn bind(stmt: &Stmt, params: &[Value]) -> SqlResult<Stmt> {
             order_by: order_by.clone(),
             limit: *limit,
         },
+        Stmt::ShowIndex { name, db, filter } => Stmt::ShowIndex {
+            name: name.clone(),
+            db: db.clone(),
+            filter: match filter {
+                Some(f) => Some(bind_expr(f, params)?),
+                None => None,
+            },
+        },
         other => other.clone(),
     })
 }

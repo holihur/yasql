@@ -73,7 +73,7 @@ def main():
     check(
         "SHOW INDEX explicit BTREE",
         any(
-            r[2] == "idx_a" and r[1] == 1 and r[7] == "BTREE"
+            r[2] == "idx_a" and r[1] == 1 and r[10] == "BTREE"
             for r in idx_rows
         ),
         True,

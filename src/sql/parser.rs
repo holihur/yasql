@@ -520,6 +520,46 @@ impl Parser {
                 self.advance();
                 Ok(Stmt::Return(self.parse_expr()?))
             }
+            "PREPARE" => {
+                self.advance();
+                let name = self.ident()?.to_ascii_lowercase();
+                self.expect_word("FROM")?;
+                let source = if let Some(Tok::Word(w)) = self.peek().cloned() {
+                    if w.starts_with('@') && !w.starts_with("@@") {
+                        self.advance();
+                        Expr::UserVar(w.trim_start_matches('@').to_ascii_lowercase())
+                    } else {
+                        self.parse_expr()?
+                    }
+                } else {
+                    self.parse_expr()?
+                };
+                self.drain();
+                Ok(Stmt::PrepareSql { name, source })
+            }
+            "EXECUTE" => {
+                self.advance();
+                let name = self.ident()?.to_ascii_lowercase();
+                let mut using = Vec::new();
+                if self.eat_word("USING") {
+                    loop {
+                        using.push(self.parse_expr()?);
+                        if self.eat_sym(",") {
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                self.drain();
+                Ok(Stmt::ExecuteSql { name, using })
+            }
+            "DEALLOCATE" => {
+                self.advance();
+                self.eat_word("PREPARE");
+                let name = self.ident()?.to_ascii_lowercase();
+                self.drain();
+                Ok(Stmt::DeallocatePrepare { name })
+            }
             "CALL" => {
                 self.advance();
                 let name = self.parse_column_name()?;
@@ -1533,6 +1573,11 @@ impl Parser {
                 self.eat_word("COLUMN");
                 let (col, _) = self.parse_column_def()?;
                 column_ops.push(AlterColumnOp::Modify(col));
+            } else if self.eat_word("CHANGE") {
+                self.eat_word("COLUMN");
+                let old = self.ident()?;
+                let (new_col, _) = self.parse_column_def()?;
+                column_ops.push(AlterColumnOp::Change { old, new: new_col });
             } else if self.eat_word("DROP") {
                 if self.eat_word("FOREIGN") {
                     self.expect_word("KEY")?;
@@ -3587,7 +3632,23 @@ impl Parser {
         match self.advance() {
             Some(Tok::Num(n)) => Ok(Expr::Lit(number_value(&n))),
             Some(Tok::Str(s)) => Ok(Expr::Lit(Value::Str(s))),
-            Some(Tok::QuotedIdent(q)) => Ok(Expr::Col(q)),
+            Some(Tok::QuotedIdent(q)) => {
+                let mut full = q;
+                while self.at_sym(".") {
+                    if matches!(self.peek_at(1), Some(Tok::Sym(s)) if s == "*") {
+                        break;
+                    }
+                    self.advance();
+                    let part = match self.advance() {
+                        Some(Tok::Word(x)) => x,
+                        Some(Tok::QuotedIdent(q)) => q,
+                        _ => return Err(self.syntax_near("an identifier")),
+                    };
+                    full.push('.');
+                    full.push_str(&part);
+                }
+                Ok(Expr::Col(full))
+            }
             Some(Tok::Placeholder) => {
                 let index = self.params;
                 self.params += 1;

@@ -192,6 +192,10 @@ pub enum AlterColumnOp {
     Add(Column),
     Drop(String),
     Modify(Column),
+    Change {
+        old: String,
+        new: Column,
+    },
     AddIndex {
         name: String,
         cols: Vec<(String, Option<u32>)>,
@@ -437,6 +441,17 @@ pub enum Stmt {
     Call {
         name: String,
         args: Vec<Expr>,
+    },
+    PrepareSql {
+        name: String,
+        source: Expr,
+    },
+    ExecuteSql {
+        name: String,
+        using: Vec<Expr>,
+    },
+    DeallocatePrepare {
+        name: String,
     },
     SetNew {
         column: String,
