@@ -1,0 +1,1276 @@
+use super::*;
+
+pub fn execute(storage: &dyn Storage, session: &mut Session, stmt: &Stmt) -> SqlResult<Outcome> {
+    match stmt {
+        Stmt::Begin => {
+            // BEGIN implicitly commits an open transaction (MySQL semantics)
+            commit_open(storage, session)?;
+            let snap = storage.current_ts();
+            storage.register_snapshot(snap);
+            session.txn = Some(Txn::with_snapshot(snap));
+            Ok(Outcome::ok_empty())
+        }
+        Stmt::Commit => {
+            commit_open(storage, session)?;
+            Ok(Outcome::ok_empty())
+        }
+        Stmt::Rollback => {
+            if let Some(txn) = session.txn.take() {
+                let snap = txn.snapshot_ts();
+                txn.rollback();
+                storage.unregister_snapshot(snap);
+            }
+            storage.clear_uncommitted(session.conn_id);
+            storage.release_locks(session.conn_id);
+            Ok(Outcome::ok_empty())
+        }
+        Stmt::SetIsolation { global, level } => {
+            let lvl = IsolationLevel::from_mysql(level).ok_or_else(|| {
+                MysqlError::new(
+                    1231,
+                    "42000",
+                    format!(
+                        "Variable 'transaction_isolation' can't be set to the value of '{}'",
+                        level
+                    ),
+                )
+            })?;
+            if *global {
+                if !is_superuser(session) {
+                    return Err(operation_denied(&session.user, "SUPER"));
+                }
+                storage.set_global_isolation(lvl)?;
+            } else {
+                if session.txn.is_some() {
+                    return Err(MysqlError::new(
+                        1568,
+                        "25001",
+                        "Transaction characteristics can't be changed while a transaction is in progress",
+                    ));
+                }
+                session.isolation = lvl;
+            }
+            Ok(Outcome::ok_empty())
+        }
+        Stmt::SetAutocommit(on) => {
+            commit_open(storage, session)?;
+            session.autocommit = *on;
+            Ok(Outcome::ok_empty())
+        }
+        other => {
+            authorize(storage, session, other)?;
+            let _dirty_guard = if session.isolation == IsolationLevel::ReadUncommitted {
+                Some(DirtyViewGuard::install(session.conn_id))
+            } else {
+                None
+            };
+            // With autocommit=0 the driver expects statement changes to stay
+            // open until COMMIT/ROLLBACK (ORMs rely on this).
+            let is_dml = matches!(
+                other,
+                Stmt::Insert { .. }
+                    | Stmt::Update { .. }
+                    | Stmt::Delete { .. }
+                    | Stmt::Select(_)
+                    | Stmt::ShowTables { .. }
+                    | Stmt::ShowDatabases
+                    | Stmt::ShowVariables { .. }
+                    | Stmt::ShowWarnings
+                    | Stmt::ShowIndex { .. }
+                    | Stmt::ShowStatus { .. }
+                    | Stmt::ShowCreateTable { .. }
+                    | Stmt::Describe { .. }
+            );
+            if !session.autocommit && is_dml && session.txn.is_none() {
+                let snap = storage.current_ts();
+                storage.register_snapshot(snap);
+                session.txn = Some(Txn::with_snapshot(snap));
+            }
+            // DDL implicitly commits in MySQL, so it never runs inside a txn
+            let is_ddl = matches!(
+                other,
+                Stmt::CreateTable { .. }
+                    | Stmt::AlterTable { .. }
+                    | Stmt::CreateIndex { .. }
+                    | Stmt::DropIndex { .. }
+                    | Stmt::DropTable { .. }
+                    | Stmt::Truncate { .. }
+                    | Stmt::CreateView { .. }
+                    | Stmt::DropView { .. }
+                    | Stmt::CreateTrigger { .. }
+                    | Stmt::DropTrigger { .. }
+                    | Stmt::CreateRoutine { .. }
+                    | Stmt::DropRoutine { .. }
+                    | Stmt::CreateDatabase { .. }
+                    | Stmt::DropDatabase { .. }
+                    | Stmt::CreateUser { .. }
+                    | Stmt::DropUser { .. }
+                    | Stmt::Grant { .. }
+                    | Stmt::Revoke { .. }
+            );
+            if is_ddl && session.txn.is_some() {
+                commit_open(storage, session)?;
+            }
+
+            // Autocommit DML on a table with triggers runs in an implicit
+            // transaction so a failing trigger rolls back the whole statement.
+            if session.txn.is_none() && session.autocommit {
+                if let Some(tbl) = dml_table_name(other) {
+                    let qual = if tbl.contains('.') {
+                        tbl.to_string()
+                    } else {
+                        format!("{}.{}", session.db_name(), tbl)
+                    };
+                    if storage.needs_implicit_txn(&qual) {
+                        let snap = storage.current_ts();
+                        storage.register_snapshot(snap);
+                        let mut txn = Txn::with_snapshot(snap);
+                        let result = {
+                            let mut access = TxnAccess {
+                                txn: &mut txn,
+                                storage,
+                                db: session.db_name().to_string(),
+                            };
+                            execute_with(&mut access, session, other)
+                        };
+                        let final_result = match result {
+                            Ok(outcome) => {
+                                let committed = txn.commits().and_then(|commits| {
+                                    if commits.is_empty() {
+                                        Ok(())
+                                    } else {
+                                        storage.commit_txn(&commits, snap)
+                                    }
+                                });
+                                match committed {
+                                    Ok(()) => Ok(outcome),
+                                    Err(e) => Err(e),
+                                }
+                            }
+                            Err(e) => Err(e),
+                        };
+                        storage.unregister_snapshot(snap);
+                        storage.clear_uncommitted(session.conn_id);
+                        storage.release_locks(session.conn_id);
+                        return final_result;
+                    }
+                }
+            }
+
+            if let Some(mut txn) = session.txn.take() {
+                // READ COMMITTED / READ UNCOMMITTED get a fresh read view for
+                // every statement while preserving local uncommitted writes.
+                let locking_read = match other {
+                    Stmt::Select(sel) => {
+                        sel.lock.is_some()
+                            || session.isolation == IsolationLevel::Serializable
+                    }
+                    _ => false,
+                };
+                if locking_read
+                    || matches!(
+                        session.isolation,
+                        IsolationLevel::ReadCommitted | IsolationLevel::ReadUncommitted
+                    )
+                {
+                    let new_ts = storage.current_ts();
+                    if new_ts > txn.snapshot_ts() {
+                        let old = txn.snapshot_ts();
+                        storage.register_snapshot(new_ts);
+                        let saved_dirty = crate::storage::dirty_view_conn();
+                        crate::storage::set_dirty_view_conn(None);
+                        let rebase_result = txn.rebase_read_committed(storage, new_ts);
+                        crate::storage::set_dirty_view_conn(saved_dirty);
+                        if let Err(e) = rebase_result {
+                            storage.unregister_snapshot(new_ts);
+                            session.txn = Some(txn);
+                            return Err(e);
+                        }
+                        storage.unregister_snapshot(old);
+                    }
+                }
+                let trigger_dml = dml_table_name(other)
+                    .map(|tbl| {
+                        let qual = if tbl.contains('.') {
+                            tbl.to_string()
+                        } else {
+                            format!("{}.{}", session.db_name(), tbl)
+                        };
+                        storage.needs_implicit_txn(&qual)
+                    })
+                    .unwrap_or(false);
+                let backup = if trigger_dml { Some(txn.clone()) } else { None };
+                let result = {
+                    let mut access = TxnAccess {
+                        txn: &mut txn,
+                        storage,
+                        db: session.db_name().to_string(),
+                    };
+                    execute_with(&mut access, session, other)
+                };
+                if let Err(ref e) = result {
+                    if e.code == 1213 {
+                        let conn = session.conn_id;
+                        txn.rollback();
+                        storage.clear_uncommitted(conn);
+                        storage.release_locks(conn);
+                        return result;
+                    }
+                    if let Some(b) = backup {
+                        txn = b;
+                    }
+                }
+                if session.txn.is_none() {
+                    if let Ok(commits) = txn.commits() {
+                        storage.set_uncommitted(session.conn_id, &commits);
+                    }
+                    session.txn = Some(txn);
+                }
+                result
+            } else {
+                let mut access = StoreAccess {
+                    storage,
+                    db: session.db_name().to_string(),
+                };
+                let result = execute_with(&mut access, session, other);
+                let may_hold_locks = match other {
+                    Stmt::Insert { .. } | Stmt::Update { .. } | Stmt::Delete { .. } => true,
+                    Stmt::Select(sel) => {
+                        sel.lock.is_some()
+                            || session.isolation == IsolationLevel::Serializable
+                    }
+                    _ => false,
+                };
+                if may_hold_locks {
+                    storage.release_locks(session.conn_id);
+                }
+                result
+            }
+        }
+    }
+}
+
+pub(crate) fn expr_has_subquery(e: &Expr) -> bool {
+    match e {
+        Expr::Subquery(_) | Expr::InSubquery { .. } => true,
+        Expr::Lit(_) | Expr::Col(_) | Expr::Star | Expr::Param(_) | Expr::UserVar(_) => false,
+        Expr::Bin(l, _, r) => expr_has_subquery(l) || expr_has_subquery(r),
+        Expr::Not(x) | Expr::Neg(x) | Expr::IsNull(x, _) | Expr::Cast(x, _) => {
+            expr_has_subquery(x)
+        }
+        Expr::Window {
+            func,
+            partition_by,
+            order_by,
+            ..
+        } => {
+            expr_has_subquery(func)
+                || partition_by.iter().any(expr_has_subquery)
+                || order_by.iter().any(|(e, _)| expr_has_subquery(e))
+        }
+        Expr::Like(a, b, _) => expr_has_subquery(a) || expr_has_subquery(b),
+        Expr::In(a, list, _) => expr_has_subquery(a) || list.iter().any(expr_has_subquery),
+        Expr::Between(a, b, c, _) => {
+            expr_has_subquery(a) || expr_has_subquery(b) || expr_has_subquery(c)
+        }
+        Expr::Func(_, args) => args.iter().any(expr_has_subquery),
+        Expr::Case {
+            operand,
+            whens,
+            default,
+        } => {
+            operand.as_ref().map(|x| expr_has_subquery(x)).unwrap_or(false)
+                || whens
+                    .iter()
+                    .any(|(c, v)| expr_has_subquery(c) || expr_has_subquery(v))
+                || default.as_ref().map(|x| expr_has_subquery(x)).unwrap_or(false)
+        }
+    }
+}
+
+pub(crate) fn select_has_subquery(sel: &SelectStmt) -> bool {
+    sel.items.iter().any(|it| match it {
+        SelectItem::Expr(e, _) => expr_has_subquery(e),
+        _ => false,
+    }) || sel.group_by.iter().any(expr_has_subquery)
+        || sel.having.as_ref().map(expr_has_subquery).unwrap_or(false)
+        || sel.filter.as_ref().map(expr_has_subquery).unwrap_or(false)
+        || sel
+            .joins
+            .iter()
+            .any(|j| j.on.as_ref().map(expr_has_subquery).unwrap_or(false))
+        || sel.ctes.iter().any(|c| select_has_subquery(&c.query))
+        || sel.left_branch.as_deref().map(select_has_subquery).unwrap_or(false)
+        || sel.set_ops.iter().any(|b| select_has_subquery(&b.stmt))
+}
+
+pub(crate) fn stmt_has_subquery(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Select(sel) => select_has_subquery(sel),
+        Stmt::Insert { rows, .. } => {
+            rows.iter().any(|r| r.iter().any(expr_has_subquery))
+        }
+        Stmt::Update { sets, filter, .. } => {
+            sets.iter().any(|(_, e)| expr_has_subquery(e))
+                || filter.as_ref().map(expr_has_subquery).unwrap_or(false)
+        }
+        Stmt::Delete { filter, .. } => {
+            filter.as_ref().map(expr_has_subquery).unwrap_or(false)
+        }
+        _ => false,
+    }
+}
+
+/// Fold every subquery in the statement into the values it produces.
+pub(crate) fn resolve_statement(
+    access: &mut dyn TableAccess,
+    session: &mut Session,
+    stmt: &Stmt,
+) -> SqlResult<Stmt> {
+    let empty: VirtualMap = HashMap::new();
+    Ok(match stmt {
+        Stmt::Select(sel) => Stmt::Select(resolve_select(access, session, sel, &empty)?),
+        Stmt::Insert {
+            table,
+            columns,
+            rows,
+        } => {
+            let mut out = Vec::with_capacity(rows.len());
+            for row in rows {
+                let mut r = Vec::with_capacity(row.len());
+                for e in row {
+                    r.push(resolve_expr(access, session, e, &empty)?);
+                }
+                out.push(r);
+            }
+            Stmt::Insert {
+                table: table.clone(),
+                columns: columns.clone(),
+                rows: out,
+            }
+        }
+        Stmt::Update {
+            table,
+            sets,
+            filter,
+        } => {
+            let mut out = Vec::with_capacity(sets.len());
+            for (name, e) in sets {
+                out.push((name.clone(), resolve_expr(access, session, e, &empty)?));
+            }
+            let filter = match filter {
+                Some(f) => Some(resolve_expr(access, session, f, &empty)?),
+                None => None,
+            };
+            Stmt::Update {
+                table: table.clone(),
+                sets: out,
+                filter,
+            }
+        }
+        Stmt::Delete {
+            table,
+            filter,
+            order_by,
+            limit,
+        } => Stmt::Delete {
+            table: table.clone(),
+            filter: match filter {
+                Some(f) => Some(resolve_expr(access, session, f, &empty)?),
+                None => None,
+            },
+            order_by: order_by.clone(),
+            limit: *limit,
+        },
+        other => other.clone(),
+    })
+}
+
+pub(crate) fn resolve_select(
+    access: &mut dyn TableAccess,
+    session: &mut Session,
+    sel: &SelectStmt,
+    outer: &VirtualMap,
+) -> SqlResult<SelectStmt> {
+    let mut virtuals = outer.clone();
+    let mut ctes = Vec::with_capacity(sel.ctes.len());
+    for cte in &sel.ctes {
+        let q = resolve_select(access, session, &cte.query, &virtuals)?;
+        let resolved_cte = Cte {
+            name: cte.name.clone(),
+            columns: cte.columns.clone(),
+            query: q,
+            recursive: cte.recursive,
+        };
+        // Materialise so CTE names are visible to later CTEs and to
+        // subqueries resolved while folding the main query.
+        let vt = if resolved_cte.recursive {
+            eval_recursive_cte(access, session, &resolved_cte, &virtuals)?
+        } else {
+            let out = exec_select_query(access, session, &resolved_cte.query, &virtuals)?;
+            outcome_to_virtual(out, &cte.columns)?
+        };
+        virtuals.insert(cte.name.to_ascii_lowercase(), vt);
+        ctes.push(resolved_cte);
+    }
+    let mut items = Vec::with_capacity(sel.items.len());
+    for item in &sel.items {
+        items.push(match item {
+            SelectItem::Expr(e, alias) => {
+                SelectItem::Expr(resolve_expr(access, session, e, &virtuals)?, alias.clone())
+            }
+            other => other.clone(),
+        });
+    }
+    let mut group_by = Vec::with_capacity(sel.group_by.len());
+    for g in &sel.group_by {
+        group_by.push(resolve_expr(access, session, g, &virtuals)?);
+    }
+    let having = match &sel.having {
+        Some(h) => Some(resolve_expr(access, session, h, &virtuals)?),
+        None => None,
+    };
+    let filter = match &sel.filter {
+        Some(f) => Some(resolve_expr(access, session, f, &virtuals)?),
+        None => None,
+    };
+    let mut joins = Vec::with_capacity(sel.joins.len());
+    for join in &sel.joins {
+        joins.push(crate::sql::ast::JoinClause {
+            kind: join.kind,
+            natural: join.natural,
+            table: join.table.clone(),
+            alias: join.alias.clone(),
+            on: match &join.on {
+                Some(e) => Some(resolve_expr(access, session, e, &virtuals)?),
+                None => None,
+            },
+            using: join.using.clone(),
+        });
+    }
+    let mut set_ops = Vec::with_capacity(sel.set_ops.len());
+    for branch in &sel.set_ops {
+        set_ops.push(SetBranch {
+            op: branch.op,
+            all: branch.all,
+            stmt: resolve_select(access, session, &branch.stmt, &virtuals)?,
+        });
+    }
+    let left_branch = match &sel.left_branch {
+        Some(lb) => Some(Box::new(resolve_select(access, session, lb, &virtuals)?)),
+        None => None,
+    };
+    Ok(SelectStmt {
+        ctes,
+        set_ops,
+        left_branch,
+        items,
+        distinct: sel.distinct,
+        table: sel.table.clone(),
+        table_alias: sel.table_alias.clone(),
+        joins,
+        filter,
+        order: sel.order.clone(),
+        limit: sel.limit,
+        offset: sel.offset,
+        group_by,
+        having,
+        into: sel.into.clone(),
+        lock: sel.lock,
+    })
+}
+
+thread_local! {
+    static OUTER_SCOPES: std::cell::RefCell<Vec<(Vec<Column>, Vec<Value>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+pub(crate) struct OuterScopeGuard;
+
+impl OuterScopeGuard {
+    fn push(cols: &[Column], row: &[Value]) -> OuterScopeGuard {
+        OUTER_SCOPES.with(|scopes| {
+            scopes.borrow_mut().push((cols.to_vec(), row.to_vec()));
+        });
+        OuterScopeGuard
+    }
+}
+
+impl Drop for OuterScopeGuard {
+    fn drop(&mut self) {
+        OUTER_SCOPES.with(|scopes| {
+            scopes.borrow_mut().pop();
+        });
+    }
+}
+
+pub(crate) fn find_outer_column_def(name: &str) -> SqlResult<Option<Column>> {
+    OUTER_SCOPES.with(|scopes| {
+        let scopes = scopes.borrow();
+        for (cols, _rows) in scopes.iter().rev() {
+            match resolve_column(cols, name) {
+                Ok(idx) => return Ok(Some(cols[idx].clone())),
+                Err(e) if e.code == 1052 => return Err(e),
+                _ => {}
+            }
+        }
+        Ok(None)
+    })
+}
+
+pub(crate) fn lookup_outer_value(name: &str) -> SqlResult<Option<Value>> {
+    OUTER_SCOPES.with(|scopes| {
+        let scopes = scopes.borrow();
+        for (cols, rows) in scopes.iter().rev() {
+            match resolve_column(cols, name) {
+                Ok(idx) => return Ok(Some(rows.get(idx).cloned().unwrap_or(Value::Null))),
+                Err(e) if e.code == 1052 => return Err(e),
+                _ => {}
+            }
+        }
+        Ok(None)
+    })
+}
+
+pub(crate) fn resolve_expr(
+    access: &mut dyn TableAccess,
+    session: &mut Session,
+    e: &Expr,
+    virtuals: &VirtualMap,
+) -> SqlResult<Expr> {
+    match e {
+        Expr::Subquery(sel) => {
+            match run_subquery_outcome(access, session, sel, virtuals) {
+                Ok((cols, rows)) => {
+                    if cols.len() != 1 {
+                        return Err(MysqlError::new(
+                            1241,
+                            "21000",
+                            "Operand should contain 1 column(s)",
+                        ));
+                    }
+                    if rows.len() > 1 {
+                        return Err(MysqlError::new(
+                            1242,
+                            "21000",
+                            "Subquery returns more than 1 row",
+                        ));
+                    }
+                    let v = rows
+                        .into_iter()
+                        .next()
+                        .and_then(|mut r| {
+                            if r.is_empty() {
+                                None
+                            } else {
+                                Some(r.remove(0))
+                            }
+                        })
+                        .unwrap_or(Value::Null);
+                    Ok(Expr::Lit(v))
+                }
+                // Missing column may be an outer reference: keep the subquery
+                // in the AST and evaluate it per row at runtime.
+                Err(e) if e.code == 1054 => Ok(Expr::Subquery(sel.clone())),
+                Err(e) => Err(e),
+            }
+        }
+        Expr::InSubquery { lhs, sub, negated } => {
+            let lhs = Box::new(resolve_expr(access, session, lhs, virtuals)?);
+            match run_subquery(access, session, sub, virtuals) {
+                Ok(values) => Ok(Expr::In(
+                    lhs,
+                    values.into_iter().map(Expr::Lit).collect(),
+                    *negated,
+                )),
+                Err(e) if e.code == 1054 => Ok(Expr::InSubquery {
+                    lhs,
+                    sub: sub.clone(),
+                    negated: *negated,
+                }),
+                Err(e) => Err(e),
+            }
+        }
+        Expr::Func(name, args) if name.eq_ignore_ascii_case("EXISTS") => {
+            if let Some(Expr::Subquery(sel)) = args.first() {
+                match run_subquery_outcome(access, session, sel, virtuals) {
+                    Ok((_cols, rows)) => {
+                        return Ok(Expr::Lit(Value::Int(if rows.is_empty() { 0 } else { 1 })));
+                    }
+                    Err(e) if e.code == 1054 => {
+                        return Ok(Expr::Func(
+                            name.clone(),
+                            vec![Expr::Subquery(sel.clone())],
+                        ));
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            let args = args
+                .iter()
+                .map(|a| resolve_expr(access, session, a, virtuals))
+                .collect::<SqlResult<Vec<_>>>()?;
+            Ok(Expr::Func(name.clone(), args))
+        }
+        Expr::Func(name, args) => {
+            let args = args
+                .iter()
+                .map(|a| resolve_expr(access, session, a, virtuals))
+                .collect::<SqlResult<Vec<_>>>()?;
+            Ok(Expr::Func(name.clone(), args))
+        }
+        Expr::Bin(l, op, r) => Ok(Expr::Bin(
+            Box::new(resolve_expr(access, session, l, virtuals)?),
+            *op,
+            Box::new(resolve_expr(access, session, r, virtuals)?),
+        )),
+        Expr::Not(x) => Ok(Expr::Not(Box::new(resolve_expr(access, session, x, virtuals)?))),
+        Expr::Neg(x) => Ok(Expr::Neg(Box::new(resolve_expr(access, session, x, virtuals)?))),
+        Expr::IsNull(x, n) => Ok(Expr::IsNull(
+            Box::new(resolve_expr(access, session, x, virtuals)?),
+            *n,
+        )),
+        Expr::Like(a, b, n) => Ok(Expr::Like(
+            Box::new(resolve_expr(access, session, a, virtuals)?),
+            Box::new(resolve_expr(access, session, b, virtuals)?),
+            *n,
+        )),
+        Expr::In(a, list, n) => {
+            let mut out = Vec::with_capacity(list.len());
+            for item in list {
+                out.push(resolve_expr(access, session, item, virtuals)?);
+            }
+            Ok(Expr::In(
+                Box::new(resolve_expr(access, session, a, virtuals)?),
+                out,
+                *n,
+            ))
+        }
+        Expr::Between(a, b, c, n) => Ok(Expr::Between(
+            Box::new(resolve_expr(access, session, a, virtuals)?),
+            Box::new(resolve_expr(access, session, b, virtuals)?),
+            Box::new(resolve_expr(access, session, c, virtuals)?),
+            *n,
+        )),
+        Expr::Case {
+            operand,
+            whens,
+            default,
+        } => {
+            let operand = match operand {
+                Some(o) => Some(Box::new(resolve_expr(access, session, o, virtuals)?)),
+                None => None,
+            };
+            let mut out = Vec::with_capacity(whens.len());
+            for (c, v) in whens {
+                out.push((
+                    resolve_expr(access, session, c, virtuals)?,
+                    resolve_expr(access, session, v, virtuals)?,
+                ));
+            }
+            let default = match default {
+                Some(d) => Some(Box::new(resolve_expr(access, session, d, virtuals)?)),
+                None => None,
+            };
+            Ok(Expr::Case {
+                operand,
+                whens: out,
+                default,
+            })
+        }
+        Expr::Cast(x, ty) => Ok(Expr::Cast(
+            Box::new(resolve_expr(access, session, x, virtuals)?),
+            *ty,
+        )),
+        Expr::Window {
+            func,
+            partition_by,
+            order_by,
+            frame,
+        } => {
+            let func = Box::new(resolve_expr(access, session, func, virtuals)?);
+            let partition_by = partition_by
+                .iter()
+                .map(|e| resolve_expr(access, session, e, virtuals))
+                .collect::<SqlResult<Vec<_>>>()?;
+            let order_by = order_by
+                .iter()
+                .map(|(e, a)| Ok((resolve_expr(access, session, e, virtuals)?, *a)))
+                .collect::<SqlResult<Vec<_>>>()?;
+            Ok(Expr::Window {
+                func,
+                partition_by,
+                order_by,
+                frame: frame.clone(),
+            })
+        }
+        other => Ok(other.clone()),
+    }
+}
+
+/// Execute a subquery and return its full result set (columns + rows).
+pub(crate) fn run_subquery_outcome(
+    access: &mut dyn TableAccess,
+    session: &mut Session,
+    sel: &SelectStmt,
+    virtuals: &VirtualMap,
+) -> SqlResult<(Vec<Column>, Vec<Vec<Value>>)> {
+    let sel = resolve_select(access, session, sel, virtuals)?;
+    match exec_select_query(access, session, &sel, virtuals)? {
+        Outcome::Rows { columns, rows } => Ok((columns, rows)),
+        _ => Ok((Vec::new(), Vec::new())),
+    }
+}
+
+/// Run a subquery and return its first column (requires exactly 1 column).
+pub(crate) fn run_subquery(
+    access: &mut dyn TableAccess,
+    session: &mut Session,
+    sel: &SelectStmt,
+    virtuals: &VirtualMap,
+) -> SqlResult<Vec<Value>> {
+    let (cols, rows) = run_subquery_outcome(access, session, sel, virtuals)?;
+    if cols.len() != 1 {
+        return Err(MysqlError::new(
+            1241,
+            "21000",
+            "Operand should contain 1 column(s)",
+        ));
+    }
+    Ok(rows
+        .into_iter()
+        .map(|mut r| {
+            if r.is_empty() {
+                Value::Null
+            } else {
+                r.remove(0)
+            }
+        })
+        .collect())
+}
+
+pub(crate) fn eval_scalar_subquery(
+    access: &mut dyn TableAccess,
+    session: &mut Session,
+    sel: &SelectStmt,
+    outer_cols: &[Column],
+    outer_row: &[Value],
+) -> SqlResult<Value> {
+    let _guard = OuterScopeGuard::push(outer_cols, outer_row);
+    let (cols, rows) = run_subquery_outcome(access, session, sel, &HashMap::new())?;
+    if cols.len() != 1 {
+        return Err(MysqlError::new(
+            1241,
+            "21000",
+            "Operand should contain 1 column(s)",
+        ));
+    }
+    if rows.len() > 1 {
+        return Err(MysqlError::new(
+            1242,
+            "21000",
+            "Subquery returns more than 1 row",
+        ));
+    }
+    Ok(rows
+        .into_iter()
+        .next()
+        .and_then(|mut r| if r.is_empty() { None } else { Some(r.remove(0)) })
+        .unwrap_or(Value::Null))
+}
+
+pub(crate) fn eval_in_subquery(
+    access: &mut dyn TableAccess,
+    session: &mut Session,
+    lhs: &Expr,
+    sub: &SelectStmt,
+    negated: bool,
+    outer_cols: &[Column],
+    outer_row: &[Value],
+) -> SqlResult<Value> {
+    let lv = eval_expr(access, lhs, outer_cols, outer_row, session)?;
+    let _guard = OuterScopeGuard::push(outer_cols, outer_row);
+    let (cols, rows) = run_subquery_outcome(access, session, sub, &HashMap::new())?;
+    if cols.len() != 1 {
+        return Err(MysqlError::new(
+            1241,
+            "21000",
+            "Operand should contain 1 column(s)",
+        ));
+    }
+    if lv.is_null() {
+        return Ok(Value::Null);
+    }
+    let mut saw_null = false;
+    let mut found = false;
+    for row in rows {
+        let v = row.into_iter().next().unwrap_or(Value::Null);
+        if v.is_null() {
+            saw_null = true;
+            continue;
+        }
+        if cmp_values(&lv, &v) == Some(Ordering::Equal) {
+            found = true;
+            break;
+        }
+    }
+    let result = if found {
+        !negated
+    } else if saw_null {
+        return Ok(Value::Null);
+    } else {
+        negated
+    };
+    Ok(Value::Int(result as i64))
+}
+
+pub(crate) fn eval_exists_subquery(
+    access: &mut dyn TableAccess,
+    session: &mut Session,
+    sel: &SelectStmt,
+    outer_cols: &[Column],
+    outer_row: &[Value],
+) -> SqlResult<Value> {
+    let _guard = OuterScopeGuard::push(outer_cols, outer_row);
+    let (_cols, rows) = run_subquery_outcome(access, session, sel, &HashMap::new())?;
+    Ok(Value::Int(if rows.is_empty() { 0 } else { 1 }))
+}
+
+/// Commit whatever transaction is open, if any.
+pub(crate) fn commit_open(storage: &dyn Storage, session: &mut Session) -> SqlResult<()> {
+    if let Some(txn) = session.txn.take() {
+        let snap = txn.snapshot_ts();
+        let conn = session.conn_id;
+        let result = (|| -> SqlResult<()> {
+            let commits = txn.commits()?;
+            if !commits.is_empty() {
+                storage.commit_txn(&commits, snap)?;
+            }
+            Ok(())
+        })();
+        storage.unregister_snapshot(snap);
+        storage.clear_uncommitted(conn);
+        storage.release_locks(conn);
+        result?;
+    }
+    Ok(())
+}
+
+pub(crate) struct DirtyViewGuard;
+
+impl DirtyViewGuard {
+    fn install(conn: u32) -> DirtyViewGuard {
+        crate::storage::set_dirty_view_conn(Some(conn));
+        DirtyViewGuard
+    }
+}
+
+impl Drop for DirtyViewGuard {
+    fn drop(&mut self) {
+        crate::storage::set_dirty_view_conn(None);
+    }
+}
+
+pub(crate) fn lock_wait_ms(session: &Session) -> u64 {
+    session.lock_wait_timeout_secs.saturating_mul(1000)
+}
+
+pub(crate) fn lock_table_for(
+    access: &dyn TableAccess,
+    session: &Session,
+    table: &str,
+    mode: DbLockMode,
+) -> SqlResult<()> {
+    access.lock_table(session.conn_id, table, mode, lock_wait_ms(session))
+}
+
+pub(crate) fn lock_row_for(
+    access: &dyn TableAccess,
+    session: &Session,
+    table: &str,
+    row: RowId,
+    mode: DbLockMode,
+) -> SqlResult<()> {
+    access.lock_row(session.conn_id, table, row, mode, lock_wait_ms(session))
+}
+
+pub(crate) fn execute_with(
+    access: &mut dyn TableAccess,
+    session: &mut Session,
+    stmt: &Stmt,
+) -> SqlResult<Outcome> {
+    // Uncorrelated subqueries are evaluated up-front and folded into literals,
+    // so the rest of the executor never sees them. Statements without any
+    // subquery skip the AST copy entirely.
+    let resolved;
+    let stmt = if stmt_has_subquery(stmt) {
+        resolved = resolve_statement(access, session, stmt)?;
+        &resolved
+    } else {
+        stmt
+    };
+
+    match stmt {
+        Stmt::CreateTable {
+            name,
+            if_not_exists,
+            columns,
+            uniques,
+            foreign_keys,
+        } => exec_create_table(
+            access,
+            session,
+            name,
+            *if_not_exists,
+            columns,
+            uniques,
+            foreign_keys,
+        ),
+        Stmt::AlterTable {
+            table,
+            add_foreign_keys,
+            drop_foreign_keys,
+        } => exec_alter_table(
+            access,
+            session,
+            table,
+            add_foreign_keys,
+            drop_foreign_keys,
+        ),
+        Stmt::CreateIndex {
+            name,
+            table,
+            columns,
+            unique,
+        } => exec_create_index(access, session, name, table, columns, *unique),
+        Stmt::DropIndex { name, table } => exec_drop_index(access, session, name, table),
+        Stmt::CreateDatabase {
+            name,
+            if_not_exists,
+        } => {
+            access.create_database(name, *if_not_exists)?;
+            Ok(Outcome::ok_empty())
+        }
+        Stmt::DropDatabase { name, if_exists } => {
+            access.drop_database(name, *if_exists)?;
+            Ok(Outcome::ok_empty())
+        }
+        Stmt::CreateUser {
+            name,
+            host,
+            password,
+            if_not_exists,
+        } => exec_create_user(access, name, host, password, *if_not_exists),
+        Stmt::DropUser { users, if_exists } => exec_drop_user(access, users, *if_exists),
+        Stmt::Grant {
+            privileges,
+            db,
+            table,
+            user,
+            host,
+            grant_option,
+            identified_by,
+        } => exec_grant(
+            access,
+            privileges,
+            db,
+            table,
+            user,
+            host,
+            *grant_option,
+            identified_by,
+        ),
+        Stmt::Revoke {
+            privileges,
+            db,
+            table,
+            user,
+            host,
+        } => exec_revoke(access, privileges, db, table, user, host),
+        Stmt::ShowGrants { user, host } => {
+            exec_show_grants(access, session, user.as_deref(), host.as_deref())
+        }
+        Stmt::DropTable { names, if_exists } => {
+            for name in names {
+                exec_drop_table(access, session, name, *if_exists, names)?;
+            }
+            Ok(Outcome::ok_empty())
+        }
+        Stmt::TableMaintenance { op, tables } => {
+            let mut rows = Vec::new();
+            for t in tables {
+                let schema = require_schema(&*access, t, session)?;
+                let display = format!("{}.{}", session.db_name(), schema.name);
+                if op == "optimize" {
+                    rows.push(vec![
+                        Value::Str(display.clone()),
+                        Value::Str(op.clone()),
+                        Value::Str("note".to_string()),
+                        Value::Str(
+                            "Table does not support optimize, doing recreate + analyze instead"
+                                .to_string(),
+                        ),
+                    ]);
+                }
+                rows.push(vec![
+                    Value::Str(display),
+                    Value::Str(op.clone()),
+                    Value::Str("status".to_string()),
+                    Value::Str("OK".to_string()),
+                ]);
+            }
+            Ok(Outcome::Rows {
+                columns: vec![
+                    Column::new("Table", DataType::VarChar(64)),
+                    Column::new("Op", DataType::VarChar(16)),
+                    Column::new("Msg_type", DataType::VarChar(16)),
+                    Column::new("Msg_text", DataType::Text),
+                ],
+                rows,
+            })
+        }
+        Stmt::Truncate { name } => {
+            access.touch(name)?;
+            let target_q = qualify_table_name(session, name);
+            for t in access.all_tables() {
+                for fk in &t.foreign_keys {
+                    if fk.ref_table.eq_ignore_ascii_case(&target_q) {
+                        return Err(MysqlError::new(
+                            1701,
+                            "42000",
+                            format!(
+                                "Cannot truncate a table referenced in a foreign key constraint (`{}`, CONSTRAINT `{}` FOREIGN KEY ({}) REFERENCES `{}` ({}))",
+                                t.name,
+                                fk.name,
+                                fk_cols_sql(&fk.columns),
+                                split_table(&fk.ref_table).1,
+                                fk_cols_sql(&fk.ref_columns)
+                            ),
+                        ));
+                    }
+                }
+            }
+            access.truncate(name)?;
+            Ok(Outcome::ok_empty())
+        }
+        Stmt::Insert {
+            table,
+            columns,
+            rows,
+        } => exec_insert(access, session, table, columns, rows),
+        Stmt::Select(sel) => exec_select(access, session, sel),
+        Stmt::Update {
+            table,
+            sets,
+            filter,
+        } => exec_update(access, session, table, sets, filter),
+        Stmt::Delete {
+            table,
+            filter,
+            order_by,
+            limit,
+        } => exec_delete(access, session, table, filter, order_by, *limit),
+        Stmt::ShowTables { db, like, full } => {
+            exec_show_tables(access, session, db.as_deref(), like.as_deref(), *full)
+        }
+        Stmt::ShowDatabases => {
+            let mut dbs = access.list_databases();
+            dbs.push("information_schema".to_string());
+            dbs.sort();
+            dbs.dedup();
+            let viewer = if is_superuser(session) {
+                None
+            } else {
+                current_user_def(&*access, session)
+            };
+            let rows = dbs
+                .into_iter()
+                .filter(|db| {
+                    is_superuser(session)
+                        || db.eq_ignore_ascii_case("information_schema")
+                        || viewer
+                            .as_ref()
+                            .map(|u| user_can_see_db(u, db))
+                            .unwrap_or(false)
+                })
+                .map(|db| vec![Value::Str(db)])
+                .collect();
+            Ok(Outcome::Rows {
+                columns: vec![Column::new("Database", DataType::VarChar(64))],
+                rows,
+            })
+        }
+        Stmt::ShowWarnings => Ok(Outcome::Rows {
+            columns: show_warnings_columns(),
+            rows: Vec::new(),
+        }),
+        Stmt::ShowVariables { like } => exec_show_variables(like.as_deref(), &session.sql_mode, session.isolation, session.lock_wait_timeout_secs),
+        Stmt::ShowCreateTable { name } => {
+            let schema = require_schema(&*access, name, session)?;
+            Ok(Outcome::Rows {
+                columns: vec![
+                    Column::new("Table", DataType::VarChar(64)),
+                    Column::new("Create Table", DataType::Text),
+                ],
+                rows: vec![vec![
+                    Value::Str(schema.name.clone()),
+                    Value::Str(render_create_table(&schema)),
+                ]],
+            })
+        }
+        Stmt::Describe { name } => {
+            access.touch(name)?;
+            let schema = require_schema(&*access, name, session)?;
+            Ok(describe_outcome(&schema))
+        }
+        Stmt::ShowIndex { name } => {
+            let schema = require_schema(&*access, name, session)?;
+            Ok(show_index_outcome(&schema))
+        }
+        Stmt::ShowStatus { like } => {
+            let mut rows = Vec::new();
+            for (name, value) in access.stats() {
+                if let Some(pat) = like.as_deref() {
+                    if !like_match(&name, pat) {
+                        continue;
+                    }
+                }
+                rows.push(vec![
+                    Value::Str(name),
+                    Value::Str(value.to_string()),
+                ]);
+            }
+            Ok(Outcome::Rows {
+                columns: vec![
+                    Column::new("Variable_name", DataType::VarChar(64)),
+                    Column::new("Value", DataType::VarChar(1024)),
+                ],
+                rows,
+            })
+        }
+        Stmt::Use { db } => {
+            if !access.database_exists(db) {
+                return Err(MysqlError::new(
+                    1049,
+                    "42000",
+                    format!("Unknown database '{}'", db),
+                ));
+            }
+            if !is_superuser(session) {
+                let allowed = current_user_def(&*access, session)
+                    .map(|u| user_can_see_db(&u, db))
+                    .unwrap_or(false);
+                if !allowed {
+                    return Err(db_denied(&session.user, db));
+                }
+            }
+            session.db = db.clone();
+            Ok(Outcome::ok_empty())
+        }
+        Stmt::CreateView {
+            name,
+            or_replace,
+            columns,
+            query: _,
+            query_sql,
+        } => exec_create_view(access, session, name, *or_replace, columns, query_sql),
+        Stmt::DropView { names, if_exists } => {
+            for name in names {
+                let exists = access.view(name).is_some();
+                if !exists {
+                    if *if_exists {
+                        continue;
+                    }
+                    return Err(MysqlError::new(
+                        1051,
+                        "42S02",
+                        format!("Unknown table '{}'", name),
+                    ));
+                }
+                access.drop_view(name)?;
+            }
+            Ok(Outcome::ok_empty())
+        }
+        Stmt::ShowCreateView { name } => exec_show_create_view(access, session, name),
+        Stmt::CreateTrigger {
+            name,
+            table,
+            timing,
+            event,
+            body_sql,
+        } => exec_create_trigger(access, session, name, table, timing, event, body_sql),
+        Stmt::DropTrigger { name, if_exists } => match access.drop_trigger(name) {
+            Ok(()) => Ok(Outcome::ok_empty()),
+            Err(e) if *if_exists && (e.code == 1360 || e.code == 1051) => Ok(Outcome::ok_empty()),
+            Err(e) => Err(e),
+        },
+        Stmt::CreateRoutine {
+            name,
+            kind,
+            params_sql,
+            returns_sql,
+            body_sql,
+        } => exec_create_routine(access, session, name, kind, params_sql, returns_sql, body_sql),
+        Stmt::DropRoutine {
+            name,
+            kind,
+            if_exists,
+        } => match access.drop_routine(name, kind) {
+            Ok(()) => Ok(Outcome::ok_empty()),
+            Err(e) if *if_exists && e.code == 1305 => Ok(Outcome::ok_empty()),
+            Err(e) => Err(e),
+        },
+        Stmt::Call { name, args } => exec_call(access, session, name, args),
+        Stmt::SetUserVar { name, expr } => {
+            let v = eval_expr(access, expr, &[], &[], session)?;
+            session.user_vars.insert(name.clone(), v);
+            Ok(Outcome::ok_empty())
+        }
+        Stmt::SetIsolation { global, level } => {
+            let lvl = IsolationLevel::from_mysql(level).ok_or_else(|| {
+                MysqlError::new(
+                    1231,
+                    "42000",
+                    format!(
+                        "Variable 'transaction_isolation' can't be set to the value of '{}'",
+                        level
+                    ),
+                )
+            })?;
+            if *global {
+                access.set_global_isolation(lvl)?;
+            } else {
+                session.isolation = lvl;
+            }
+            Ok(Outcome::ok_empty())
+        }
+        Stmt::SetSystemVar { name, value } => {
+            let v = eval_expr(access, value, &[], &[], session)?;
+            if name.eq_ignore_ascii_case("sql_mode") {
+                session.sql_mode = v.to_text().unwrap_or_default();
+            } else if name.eq_ignore_ascii_case("innodb_lock_wait_timeout") {
+                let secs = v.as_i64().unwrap_or(50).max(0) as u64;
+                session.lock_wait_timeout_secs = secs;
+            }
+            Ok(Outcome::ok_empty())
+        }
+        Stmt::SetLocal { .. } => Ok(Outcome::ok_empty()),
+        Stmt::SetNew { .. }
+        | Stmt::Block { .. }
+        | Stmt::Declare { .. }
+        | Stmt::If { .. }
+        | Stmt::While { .. }
+        | Stmt::Leave(_)
+        | Stmt::Iterate(_)
+        | Stmt::Return(_) => Err(MysqlError::new(
+            1064,
+            "42000",
+            "routine statement is only allowed inside a stored routine or trigger",
+        )),
+        Stmt::Noop { .. }
+        | Stmt::Begin
+        | Stmt::Commit
+        | Stmt::Rollback
+        | Stmt::SetAutocommit(_) => Ok(Outcome::ok_empty()),
+    }
+}

@@ -40,7 +40,10 @@ src/
     ast.rs       AST
     parser.rs    递归下降语法分析
     bind.rs      预处理参数在 AST 层绑定（Param → Lit），无字面量拼接
-    engine.rs    执行器：TableAccess 抽象、表达式求值/类型转换/排序/投影/聚合/JOIN/子查询
+    engine/      执行器（按职责拆分，避免单文件上帝模块）：
+                   mod.rs(Session/Outcome/入口)、executor.rs、plan.rs、query.rs、
+                   select.rs、join.rs、expr.rs、aggregates.rs、ddl.rs、dml.rs、
+                   routines.rs、auth.rs、info.rs、tests.rs
     txn.rs       会话事务：快照时间戳 + 表副本 + 差异提交 + TableAccess 适配
   storage/
     mod.rs       trait Storage（含 MVCC 快照读与 insert_auto）+ 引擎选择

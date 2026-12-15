@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### 架构整理：拆分 SQL 执行器上帝文件
+- 将原 14.6k 行单体 `src/sql/engine.rs` 拆分为 `src/sql/engine/` 子模块：
+  `mod.rs`（Session/Outcome/入口）、`executor.rs`（语句分派/语句解析/事务辅助）、
+  `plan.rs`（代价优化器/EXPLAIN）、`query.rs`（集合运算/CTE/窗口/投影校验）、
+  `select.rs`（SELECT 执行与分组校验）、`join.rs`（JOIN 加载/内表索引路径）、
+  `expr.rs`（表达式/类型/函数/日期）、`aggregates.rs`、`ddl.rs`、`dml.rs`、
+  `routines.rs`（触发器/存储程序/用户函数）、`auth.rs`（权限与用户/GRANT）、
+  `info.rs`（information_schema/SHOW 元数据）、`tests.rs`（引擎单测）。
+- 行为与公开 API 完全不变；`cargo test` 172 项与 clippy `-D warnings` 全绿。
+
 ### 审计复核修正：SQL 语义、优化器/EXPLAIN、多写者提交与文档
 - `SHOW TABLES [FULL] [FROM|IN db]`：解析保留库名，执行按目标库返回表/视图
   （列名 `Tables_in_<db>`，`FULL` 带类型），校验未知库 1049/库权限 1044，授权与
