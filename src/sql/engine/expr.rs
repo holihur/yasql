@@ -936,37 +936,409 @@ pub(crate) fn eval_scalar_fn(
             }
             Ok(Some(Value::Int(0)))
         }
+        "IF" => {
+            let cond = arg_value(access, args, 0, cols, row, session)?;
+            if cond.truthy() {
+                Ok(Some(arg_value(access, args, 1, cols, row, session)?))
+            } else {
+                Ok(Some(arg_value(access, args, 2, cols, row, session)?))
+            }
+        }
+        "ANY_VALUE" => Ok(Some(arg_value(access, args, 0, cols, row, session)?)),
+        "DATE" => {
+            let v = arg_value(access, args, 0, cols, row, session)?;
+            if v.is_null() { return Ok(Some(Value::Null)); }
+            let text = v.to_text().unwrap_or_default();
+            Ok(Some(match crate::types::normalize_date(&text) {
+                Some(d) => Value::Str(d),
+                None => Value::Null,
+            }))
+        }
+        "TIME" => {
+            let v = arg_value(access, args, 0, cols, row, session)?;
+            if v.is_null() { return Ok(Some(Value::Null)); }
+            let text = v.to_text().unwrap_or_default();
+            let t = if let Some(p) = parse_datetime(&text) {
+                format!("{:02}:{:02}:{:02}", p.3, p.4, p.5)
+            } else {
+                crate::types::normalize_time(&text).unwrap_or_default()
+            };
+            Ok(Some(if t.is_empty() { Value::Null } else { Value::Str(t) }))
+        }
+        "STR_TO_DATE" => {
+            let input = match text_arg_val(access, args, 0, cols, row, session)? { Some(s) => s, None => return Ok(Some(Value::Null)) };
+            let fmt = match text_arg_val(access, args, 1, cols, row, session)? { Some(s) => s, None => return Ok(Some(Value::Null)) };
+            Ok(Some(match helpers_str_to_date(&input, &fmt) {
+                Some((_, _, out)) => Value::Str(out),
+                None => Value::Null,
+            }))
+        }
+        "UNIX_TIMESTAMP" => {
+            if args.is_empty() {
+                let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+                return Ok(Some(Value::Int(secs)));
+            }
+            let v = arg_value(access, args, 0, cols, row, session)?;
+            if v.is_null() { return Ok(Some(Value::Null)); }
+            let text = v.to_text().unwrap_or_default();
+            Ok(Some(match parse_datetime(&text) {
+                Some(p) => {
+                    let days = days_from_civil(p.0, p.1, p.2);
+                    Value::Int(days * 86400 + p.3 as i64 * 3600 + p.4 as i64 * 60 + p.5 as i64)
+                }
+                None => Value::Int(0),
+            }))
+        }
+        "FROM_UNIXTIME" => {
+            let v = arg_value(access, args, 0, cols, row, session)?;
+            if v.is_null() { return Ok(Some(Value::Null)); }
+            let secs = v.as_i64().unwrap_or_else(|| v.as_f64().unwrap_or(0.0) as i64);
+            let days = secs.div_euclid(86400);
+            let rem = secs.rem_euclid(86400);
+            let (y, m, d) = civil_from_days(days);
+            let parts = (y, m, d, (rem / 3600) as u32, ((rem % 3600) / 60) as u32, (rem % 60) as u32);
+            let fmt = if args.len() > 1 {
+                text_arg_val(access, args, 1, cols, row, session)?
+            } else { None };
+            let out = match fmt {
+                Some(f) => format_datetime(parts, &f),
+                None => format_parts(parts),
+            };
+            Ok(Some(Value::Str(out)))
+        }
+        "UTC_TIMESTAMP" => Ok(Some(Value::Str(now_string()))),
+        "GREATEST" | "LEAST" => {
+            if args.is_empty() { return Ok(Some(Value::Null)); }
+            let mut best: Option<Value> = None;
+            for i in 0..args.len() {
+                let v = arg_value(access, args, i, cols, row, session)?;
+                if v.is_null() { return Ok(Some(Value::Null)); }
+                best = Some(match best {
+                    None => v,
+                    Some(b) => {
+                        let ord = cmp_values(&v, &b).unwrap_or(Ordering::Equal);
+                        if (upper == "GREATEST" && ord == Ordering::Greater)
+                            || (upper == "LEAST" && ord == Ordering::Less)
+                        { v } else { b }
+                    }
+                });
+            }
+            Ok(best)
+        }
+        "LOCATE" | "POSITION" | "INSTR" => {
+            let (needle, hay, pos) = if upper == "INSTR" {
+                let h = text_arg_val(access, args, 0, cols, row, session)?;
+                let n = text_arg_val(access, args, 1, cols, row, session)?;
+                (n, h, 1i64)
+            } else {
+                let n = text_arg_val(access, args, 0, cols, row, session)?;
+                let h = text_arg_val(access, args, 1, cols, row, session)?;
+                let p = if args.len() > 2 { arg_value(access, args, 2, cols, row, session)?.as_i64().unwrap_or(1) } else { 1 };
+                (n, h, p)
+            };
+            match (needle, hay) {
+                (Some(n), Some(h)) => {
+                    let start = pos.max(1) as usize;
+                    let hc: Vec<char> = h.chars().collect();
+                    let nc: Vec<char> = n.chars().collect();
+                    if start > hc.len() + 1 { return Ok(Some(Value::Int(0))); }
+                    let mut found = 0i64;
+                    if nc.is_empty() { found = start as i64; }
+                    else {
+                        for i in (start - 1)..hc.len() {
+                            if i + nc.len() <= hc.len() && hc[i..i + nc.len()] == nc[..] {
+                                found = i as i64 + 1;
+                                break;
+                            }
+                        }
+                    }
+                    Ok(Some(Value::Int(found)))
+                }
+                _ => Ok(Some(Value::Null)),
+            }
+        }
+        "INSERT" => {
+            let s = match text_arg_val(access, args, 0, cols, row, session)? { Some(s) => s, None => return Ok(Some(Value::Null)) };
+            let pos = arg_value(access, args, 1, cols, row, session)?.as_i64().unwrap_or(1);
+            let len = arg_value(access, args, 2, cols, row, session)?.as_i64().unwrap_or(0).max(0) as usize;
+            let ns = match text_arg_val(access, args, 3, cols, row, session)? { Some(s) => s, None => return Ok(Some(Value::Null)) };
+            let chars: Vec<char> = s.chars().collect();
+            if pos < 1 || pos as usize > chars.len() + 1 {
+                return Ok(Some(Value::Str(s)));
+            }
+            let start = (pos - 1) as usize;
+            let mut out: String = chars[..start].iter().collect();
+            out.push_str(&ns);
+            let end = (start + len).min(chars.len());
+            out.extend(chars[end..].iter());
+            Ok(Some(Value::Str(out)))
+        }
+        "TRUNCATE" => {
+            let x = arg_value(access, args, 0, cols, row, session)?;
+            if x.is_null() { return Ok(Some(Value::Null)); }
+            let d = arg_value(access, args, 1, cols, row, session)?.as_i64().unwrap_or(0);
+            let xf = x.as_f64().unwrap_or(0.0);
+            if d >= 0 {
+                let scale = d.min(30) as u8;
+                let factor = 10f64.powi(scale as i32);
+                let t = (xf * factor).trunc() / factor;
+                let digits = crate::types::parse_decimal(&Value::Double(t), scale).unwrap_or(0);
+                Ok(Some(Value::Decimal(digits, scale)))
+            } else {
+                let factor = 10f64.powi((-d).min(30) as i32);
+                let t = (xf / factor).trunc() * factor;
+                Ok(Some(Value::Int(t as i64)))
+            }
+        }
+        "HEX" => {
+            let v = arg_value(access, args, 0, cols, row, session)?;
+            Ok(Some(match v {
+                Value::Null => Value::Null,
+                Value::Int(i) => Value::Str(format!("{:X}", i as u64)),
+                Value::Bytes(b) => {
+                    let mut out = String::with_capacity(b.len() * 2);
+                    for x in b { out.push_str(&format!("{:02X}", x)); }
+                    Value::Str(out)
+                }
+                other => {
+                    let b = other.to_text().unwrap_or_default().into_bytes();
+                    let mut out = String::with_capacity(b.len() * 2);
+                    for x in b { out.push_str(&format!("{:02X}", x)); }
+                    Value::Str(out)
+                }
+            }))
+        }
+        "OCT" => {
+            let v = arg_value(access, args, 0, cols, row, session)?;
+            Ok(Some(match v {
+                Value::Null => Value::Null,
+                Value::Int(i) => Value::Str(format!("{:o}", i)),
+                other => Value::Str(format!("{:o}", other.as_i64().unwrap_or(0))),
+            }))
+        }
+        "SIGN" => {
+            let v = arg_value(access, args, 0, cols, row, session)?;
+            Ok(Some(if v.is_null() { Value::Null } else {
+                let f = v.as_f64().unwrap_or(0.0);
+                Value::Int(if f > 0.0 { 1 } else if f < 0.0 { -1 } else { 0 })
+            }))
+        }
+        "MAKE_SET" => {
+            let bits = arg_value(access, args, 0, cols, row, session)?.as_i64().unwrap_or(0);
+            let mut parts = Vec::new();
+            for i in 1..args.len() {
+                if (bits >> (i - 1)) & 1 == 1 {
+                    if let Some(s) = text_arg_val(access, args, i, cols, row, session)? {
+                        parts.push(s);
+                    }
+                }
+            }
+            Ok(Some(Value::Str(parts.join(","))))
+        }
+        "EXPORT_SET" => {
+            let bits = arg_value(access, args, 0, cols, row, session)?.as_i64().unwrap_or(0);
+            let on = text_arg_val(access, args, 1, cols, row, session)?.unwrap_or_default();
+            let off = text_arg_val(access, args, 2, cols, row, session)?.unwrap_or_default();
+            let sep = if args.len() > 3 { text_arg_val(access, args, 3, cols, row, session)?.unwrap_or_else(|| ",".to_string()) } else { ",".to_string() };
+            let nbits = if args.len() > 4 { arg_value(access, args, 4, cols, row, session)?.as_i64().unwrap_or(64).max(0) as usize } else { 64 };
+            let mut parts = Vec::new();
+            for i in 0..nbits {
+                let bit = if i < 64 { (bits >> i) & 1 } else { 0 };
+                parts.push(if bit == 1 { on.clone() } else { off.clone() });
+            }
+            Ok(Some(Value::Str(parts.join(&sep))))
+        }
+        "FROM_BASE64" => {
+            let s = match text_arg_val(access, args, 0, cols, row, session)? { Some(s) => s, None => return Ok(Some(Value::Null)) };
+            Ok(Some(match helpers_b64_decode(&s) {
+                Some(b) => Value::Bytes(b),
+                None => Value::Null,
+            }))
+        }
+        "TO_BASE64" => {
+            let v = arg_value(access, args, 0, cols, row, session)?;
+            if v.is_null() { return Ok(Some(Value::Null)); }
+            let b = match &v {
+                Value::Bytes(b) => b.clone(),
+                other => other.to_text().unwrap_or_default().into_bytes(),
+            };
+            Ok(Some(Value::Str(helpers_b64_encode(&b))))
+        }
         _ => Ok(None),
     }
 }
 
-/// (Y, M, D, h, m, s)
-pub(crate) fn parse_datetime(s: &str) -> Option<(i64, u32, u32, u32, u32, u32)> {
-    let s = s.trim();
-    let (date_part, time_part) = match s.split_once([' ', 'T']) {
-        Some((d, t)) => (d, Some(t)),
-        None => (s, None),
-    };
-    let mut dp = date_part.split('-');
-    let y: i64 = dp.next()?.parse().ok()?;
-    let m: u32 = dp.next().map(|v| v.parse()).transpose().ok()?.unwrap_or(1);
-    let d: u32 = dp.next().map(|v| v.parse()).transpose().ok()?.unwrap_or(1);
-    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+fn helpers_b64_encode(bytes: &[u8]) -> String {
+    const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        out.push(T[(b[0] >> 2) as usize] as char);
+        out.push(T[(((b[0] & 3) << 4) | (b[1] >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(T[(((b[1] & 15) << 2) | (b[2] >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(T[(b[2] & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn helpers_b64_val(c: u8) -> Option<u8> {
+    match c {
+        b'A'..=b'Z' => Some(c - b'A'),
+        b'a'..=b'z' => Some(c - b'a' + 26),
+        b'0'..=b'9' => Some(c - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+fn helpers_b64_decode(s: &str) -> Option<Vec<u8>> {
+    let mut vals = Vec::new();
+    for b in s.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            break;
+        }
+        vals.push(helpers_b64_val(b)?);
+    }
+    let mut out = Vec::new();
+    for chunk in vals.chunks(4) {
+        if chunk.len() == 1 {
+            return None;
+        }
+        out.push((chunk[0] << 2) | (chunk[1] >> 4));
+        if chunk.len() > 2 {
+            out.push((chunk[1] << 4) | (chunk[2] >> 2));
+        }
+        if chunk.len() > 3 {
+            out.push((chunk[2] << 6) | chunk[3]);
+        }
+    }
+    Some(out)
+}
+
+fn helpers_str_to_date(input: &str, fmt: &str) -> Option<(bool, bool, String)> {
+    // Returns (has_date, has_time, normalized). Supports the common MySQL
+    // STR_TO_DATE format specifiers used by upstream compatibility tests.
+    let ib: Vec<char> = input.trim().chars().collect();
+    let fb: Vec<char> = fmt.chars().collect();
+    let mut ii = 0usize;
+    let mut fi = 0usize;
+    let (mut y, mut mo, mut d, mut h, mut mi, mut s) = (1970i64, 1u32, 1u32, 0u32, 0u32, 0u32);
+    let mut has_date = false;
+    let mut has_time = false;
+    let mut pm: Option<bool> = None;
+    fn take_digits(ib: &[char], ii: &mut usize, min: usize, max: usize) -> Option<u32> {
+        let start = *ii;
+        let mut n = 0usize;
+        let mut v = 0u32;
+        while *ii < ib.len() && n < max && ib[*ii].is_ascii_digit() {
+            v = v * 10 + (ib[*ii] as u32 - '0' as u32);
+            *ii += 1;
+            n += 1;
+        }
+        if n < min {
+            *ii = start;
+            None
+        } else {
+            Some(v)
+        }
+    }
+    while fi < fb.len() {
+        let c = fb[fi];
+        if c == '%' {
+            fi += 1;
+            if fi >= fb.len() {
+                return None;
+            }
+            let spec = fb[fi];
+            fi += 1;
+            match spec {
+                'Y' => { y = take_digits(&ib, &mut ii, 1, 4)? as i64; has_date = true; }
+                'y' => {
+                    let v = take_digits(&ib, &mut ii, 1, 2)?;
+                    y = if v < 70 { 2000 + v as i64 } else { 1900 + v as i64 };
+                    has_date = true;
+                }
+                'm' | 'c' => {
+                    mo = take_digits(&ib, &mut ii, 1, 2)?;
+                    if !(1..=12).contains(&mo) { return None; }
+                    has_date = true;
+                }
+                'd' | 'e' => {
+                    d = take_digits(&ib, &mut ii, 1, 2)?;
+                    if !(1..=31).contains(&d) { return None; }
+                    has_date = true;
+                }
+                'H' | 'k' | 'h' | 'I' => { h = take_digits(&ib, &mut ii, 1, 2)?; has_time = true; }
+                'i' => { mi = take_digits(&ib, &mut ii, 1, 2)?; has_time = true; }
+                's' | 'S' => { s = take_digits(&ib, &mut ii, 1, 2)?; has_time = true; }
+                'p' => {
+                    if ii + 1 >= ib.len() { return None; }
+                    let a = ib[ii].to_ascii_uppercase();
+                    let b = ib[ii + 1].to_ascii_uppercase();
+                    pm = match (a, b) { ('A', 'M') => Some(false), ('P', 'M') => Some(true), _ => return None };
+                    ii += 2;
+                    has_time = true;
+                }
+                'T' => {
+                    h = take_digits(&ib, &mut ii, 1, 2)?;
+                    if ii < ib.len() && ib[ii] == ':' { ii += 1; }
+                    mi = take_digits(&ib, &mut ii, 1, 2)?;
+                    if ii < ib.len() && ib[ii] == ':' { ii += 1; }
+                    s = take_digits(&ib, &mut ii, 1, 2)?;
+                    has_time = true;
+                }
+                '%' => {
+                    if ii >= ib.len() || ib[ii] != '%' { return None; }
+                    ii += 1;
+                }
+                _ => {
+                    // Skip unsupported literal spec: consume one matching char.
+                    if ii < ib.len() { ii += 1; }
+                }
+            }
+        } else if c.is_whitespace() {
+            while ii < ib.len() && ib[ii].is_whitespace() { ii += 1; }
+            fi += 1;
+        } else {
+            if ii >= ib.len() || ib[ii] != c { return None; }
+            ii += 1;
+            fi += 1;
+        }
+    }
+    if ii != ib.len() {
         return None;
     }
-    let (mut hh, mut mi, mut ss) = (0u32, 0u32, 0u32);
-    if let Some(t) = time_part {
-        let mut tp = t.split(':');
-        hh = tp.next().map(|v| v.parse()).transpose().ok()?.unwrap_or(0);
-        mi = tp.next().map(|v| v.parse()).transpose().ok()?.unwrap_or(0);
-        ss = tp
-            .next()
-            .map(|v| v.split('.').next().unwrap_or("0").parse())
-            .transpose()
-            .ok()?
-            .unwrap_or(0);
+    if let Some(p) = pm {
+        if h == 12 { h = 0; }
+        if p { h += 12; }
     }
-    Some((y, m, d, hh, mi, ss))
+    let out = if has_date && has_time {
+        format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", y, mo, d, h, mi, s)
+    } else if has_date {
+        format!("{:04}-{:02}-{:02}", y, mo, d)
+    } else if has_time {
+        format!("{:02}:{:02}:{:02}", h, mi, s)
+    } else {
+        return None;
+    };
+    Some((has_date, has_time, out))
+}
+
+/// (Y, M, D, h, m, s)
+pub(crate) fn parse_datetime(s: &str) -> Option<(i64, u32, u32, u32, u32, u32)> {
+    crate::types::parse_datetime_parts(s)
 }
 
 pub(crate) fn days_of(p: (i64, u32, u32, u32, u32, u32)) -> i64 {
@@ -1270,23 +1642,46 @@ pub fn infer_type(e: &Expr, cols: &[Column]) -> DataType {
         Expr::Func(name, args) => {
             let upper = name.to_ascii_uppercase();
             match upper.as_str() {
-                "COUNT" => return DataType::BigInt,
+                "COUNT" | "ROW_NUMBER" | "RANK" | "DENSE_RANK" | "NTILE" => return DataType::BigInt,
                 "LENGTH" | "OCTET_LENGTH" | "CHAR_LENGTH" | "CHARACTER_LENGTH" | "ASCII"
                 | "ORD" | "YEAR" | "MONTH" | "DAY" | "DAYOFMONTH" | "HOUR" | "MINUTE"
-                | "SECOND" | "DATEDIFF" | "SLEEP" => return DataType::BigInt,
+                | "SECOND" | "DATEDIFF" | "SLEEP" | "SIGN" | "LOCATE" | "INSTR"
+                | "UNIX_TIMESTAMP" | "LAST_INSERT_ID" => return DataType::BigInt,
+                "CEIL" | "CEILING" | "FLOOR" => {
+                    return match args.first().map(|a| infer_type(a, cols)) {
+                        Some(DataType::Int) | Some(DataType::BigInt) => DataType::BigInt,
+                        _ => DataType::BigInt,
+                    }
+                }
+                "ABS" | "ROUND" | "TRUNCATE" => {
+                    return args.first().map(|a| infer_type(a, cols)).unwrap_or(DataType::Double)
+                }
                 "AVG" => return DataType::Double,
                 "SUM" => {
                     return match args.first().map(|a| infer_type(a, cols)) {
                         Some(DataType::Int) | Some(DataType::BigInt) => DataType::BigInt,
+                        Some(DataType::Decimal { scale, .. }) => DataType::Decimal { precision: 65, scale },
                         _ => DataType::Double,
                     }
                 }
-                "MIN" | "MAX" => {
+                "MIN" | "MAX" | "ANY_VALUE" => {
                     return args
                         .first()
                         .map(|a| infer_type(a, cols))
                         .unwrap_or(DataType::VarChar(255))
                 }
+                "LEAD" | "LAG" | "FIRST_VALUE" | "LAST_VALUE" | "NTH_VALUE" => {
+                    return args.first().map(|a| infer_type(a, cols)).unwrap_or(DataType::VarChar(255))
+                }
+                "IF" => {
+                    return args.get(1).map(|a| infer_type(a, cols)).unwrap_or(DataType::VarChar(255))
+                }
+                "IFNULL" | "NULLIF" | "COALESCE" | "GREATEST" | "LEAST" => {
+                    return args.first().map(|a| infer_type(a, cols)).unwrap_or(DataType::VarChar(255))
+                }
+                "DATE" => return DataType::Date,
+                "TIME" => return DataType::Time,
+                "FROM_UNIXTIME" | "STR_TO_DATE" => return DataType::VarChar(64),
                 _ => {}
             }
             if upper == "CONNECTION_ID" || upper.starts_with("@@") {

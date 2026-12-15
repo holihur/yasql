@@ -892,7 +892,28 @@ impl Parser {
             }
             self.expect_word("ON")?;
             let table = self.parse_column_name()?;
-            let columns = self.parse_ident_list()?;
+            self.expect_sym("(")?;
+            let mut columns = Vec::new();
+            loop {
+                columns.push(self.parse_column_name()?);
+                // Optional index key prefix length, e.g. col(10); accepted and
+                // treated as a full-column index (prefix lengths are advisory
+                // in yasql's storage layer).
+                if self.eat_sym("(") {
+                    let _ = self.parse_u64()?;
+                    self.expect_sym(")")?;
+                }
+                if self.eat_word("ASC") || self.eat_word("DESC") {
+                    // index direction parsed but stored as ascending key
+                }
+                if !self.eat_sym(",") {
+                    break;
+                }
+            }
+            self.expect_sym(")")?;
+            if self.eat_word("USING") {
+                self.advance();
+            }
             self.drain();
             Ok(Stmt::CreateIndex {
                 name,
@@ -1233,6 +1254,25 @@ impl Parser {
         self.parse_references_tail(name.unwrap_or_default(), columns)
     }
 
+    fn parse_index_ident_list(&mut self) -> SqlResult<Vec<String>> {
+        self.expect_sym("(")?;
+        let mut cols = Vec::new();
+        loop {
+            cols.push(self.parse_column_name()?);
+            if self.eat_sym("(") {
+                let _ = self.parse_u64()?;
+                self.expect_sym(")")?;
+            }
+            let _ = self.eat_any_word(&["ASC", "DESC"]);
+            if self.eat_sym(",") {
+                continue;
+            }
+            self.expect_sym(")")?;
+            break;
+        }
+        Ok(cols)
+    }
+
     fn parse_table_constraint(
         &mut self,
         columns: &mut Vec<Column>,
@@ -1243,7 +1283,7 @@ impl Parser {
             if !self.at_sym("(") && matches!(self.peek(), Some(Tok::Word(_))) {
                 self.ident()?; // optional index name, e.g. PRIMARY KEY pk (id)
             }
-            let cols = self.parse_ident_list()?;
+            let cols = self.parse_index_ident_list()?;
             for name in &cols {
                 let idx = columns
                     .iter()
@@ -1269,7 +1309,7 @@ impl Parser {
             {
                 self.ident()?; // optional index name
             }
-            return Ok(Some(self.parse_ident_list()?));
+            return Ok(Some(self.parse_index_ident_list()?));
         }
 
         if self.eat_word("CONSTRAINT") {
@@ -1302,7 +1342,7 @@ impl Parser {
             if !self.at_sym("(") && matches!(self.peek(), Some(Tok::Word(_))) {
                 self.ident()?; // index name
             }
-            let _ = self.parse_ident_list()?; // plain index: parsed, not enforced
+            let _ = self.parse_index_ident_list()?; // plain index: parsed, not enforced
             return Ok(None);
         }
 
@@ -1337,7 +1377,7 @@ impl Parser {
                         self.ident()?;
                     }
                     if self.at_sym("(") {
-                        let _ = self.parse_ident_list()?;
+                        let _ = self.parse_index_ident_list()?;
                     }
                     self.skip_until_top_level(&[","])?;
                 } else if self.eat_word("UNIQUE") {
@@ -1347,7 +1387,7 @@ impl Parser {
                         self.ident()?;
                     }
                     if self.at_sym("(") {
-                        let _ = self.parse_ident_list()?;
+                        let _ = self.parse_index_ident_list()?;
                     }
                     self.skip_until_top_level(&[","])?;
                 } else {
@@ -1530,7 +1570,7 @@ impl Parser {
             _ => return Err(self.syntax_near("a column type")),
         };
         let mut base = match word.as_str() {
-            "INT" | "INTEGER" | "MEDIUMINT" | "SMALLINT" | "TINYINT" | "INT4" | "INT2" => {
+            "INT" | "INTEGER" | "MEDIUMINT" | "SMALLINT" | "TINYINT" | "INT4" | "INT2" | "BOOL" | "BOOLEAN" => {
                 DataType::Int
             }
             "BIGINT" | "INT8" => DataType::BigInt,

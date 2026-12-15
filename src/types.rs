@@ -195,9 +195,37 @@ pub fn parse_datetime_parts(s: &str) -> Option<(i64, u32, u32, u32, u32, u32)> {
     if s.is_empty() {
         return None;
     }
+    // Compact numeric date/datetime literals: YYYYMMDD / YYYYMMDDHHMMSS.
+    if !s.contains('-') && !s.contains(':') && s.chars().all(|c| c.is_ascii_digit()) {
+        if s.len() == 8 {
+            let y: i64 = s[0..4].parse().ok()?;
+            let m: u32 = s[4..6].parse().ok()?;
+            let d: u32 = s[6..8].parse().ok()?;
+            if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+                return None;
+            }
+            return Some((y, m, d, 0, 0, 0));
+        }
+        if s.len() == 14 {
+            let y: i64 = s[0..4].parse().ok()?;
+            let m: u32 = s[4..6].parse().ok()?;
+            let d: u32 = s[6..8].parse().ok()?;
+            let hh: u32 = s[8..10].parse().ok()?;
+            let mi: u32 = s[10..12].parse().ok()?;
+            let ss: u32 = s[12..14].parse().ok()?;
+            if !(1..=12).contains(&m) || !(1..=31).contains(&d) || hh > 23 || mi > 59 || ss > 59 {
+                return None;
+            }
+            return Some((y, m, d, hh, mi, ss));
+        }
+    }
     // time-only literal
     if !s.contains('-') {
-        let mut tp = s.split(':');
+        let mut s_time = s;
+        if let Some(st) = s_time.strip_suffix(['Z', 'z']) {
+            s_time = st;
+        }
+        let mut tp = s_time.split(':');
         let hh: u32 = tp.next()?.parse().ok()?;
         let mi: u32 = tp.next().unwrap_or("0").parse().ok()?;
         let ss: u32 = tp
@@ -215,6 +243,7 @@ pub fn parse_datetime_parts(s: &str) -> Option<(i64, u32, u32, u32, u32, u32)> {
         Some((d, t)) => (d, Some(t)),
         None => (s, None),
     };
+    let date_part = date_part.trim_end_matches(['Z', 'z']);
     let mut dp = date_part.split('-');
     let y: i64 = dp.next()?.parse().ok()?;
     let m: u32 = dp.next().map(|v| v.parse()).transpose().ok()?.unwrap_or(1);
@@ -224,6 +253,26 @@ pub fn parse_datetime_parts(s: &str) -> Option<(i64, u32, u32, u32, u32, u32)> {
     }
     let (mut hh, mut mi, mut ss) = (0u32, 0u32, 0u32);
     if let Some(t) = time_part {
+        let mut t = t.trim();
+        // ISO-8601/RFC3339 date/datetime literals may carry a trailing zone
+        // designator (Z) or numeric offset. yasql stores wall-clock values, so
+        // accept and strip it like MySQL's string-to-datetime coercion.
+        if let Some(stripped) = t.strip_suffix(['Z', 'z']) {
+            t = stripped;
+        } else if let Some(pos) = t.rfind(['+', '-']) {
+            let tail = &t[pos + 1..];
+            let ok = if let Some((h, m)) = tail.split_once(':') {
+                !h.is_empty() && h.chars().all(|c| c.is_ascii_digit())
+                    && !m.is_empty() && m.chars().all(|c| c.is_ascii_digit())
+                    && h.len() <= 2 && m.len() == 2
+            } else {
+                (tail.len() == 2 || tail.len() == 4) && tail.chars().all(|c| c.is_ascii_digit())
+            };
+            if ok {
+                t = &t[..pos];
+            }
+        }
+        t = t.trim();
         let mut tp = t.split(':');
         hh = tp.next().map(|v| v.parse()).transpose().ok()?.unwrap_or(0);
         mi = tp.next().map(|v| v.parse()).transpose().ok()?.unwrap_or(0);

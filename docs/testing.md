@@ -2,13 +2,13 @@
 
 ## 测试清单
 
-`cargo test` 共 **172** 项：
+`cargo test` 共 **174** 项：
 
 | 测试 | 内容 |
 | --- | --- |
-| lib 单元测试（124） | 存储 conformance/恢复/撕裂尾部/幂等重放/自增、MVCC 快照与 GC、事务提交/冲突、SQL 解析与执行（聚合/JOIN/子查询/函数/类型/DECIMAL/DATE/TIME/BLOB/rows_scanned/日期）、RIGHT/NATURAL/USING JOIN 与相关子查询、视图/触发器/存储过程与函数/用户变量、外键约束与级联、显式索引/优化器/ONLY_FULL_GROUP_BY（覆盖索引、真实 ICP、索引序扫描、JOIN 逐表 EXPLAIN/内表索引嵌套循环、代价选择、LEFT/RIGHT JOIN WHERE 空值拒绝与反连接回归）、SHOW TABLES FROM 与集合运算公共类型/括号分支 LIMIT、数据库目录与用户/GRANT/REVOKE、四种隔离级别（RU 脏读/RC/RR/SERIALIZABLE）、行/表锁、1205 超时、等待图死锁 1213、并发 FOR UPDATE 递增无丢失更新、全局隔离级别 WAL 恢复、绑定参数、协议编解码等 |
+| lib 单元测试（125） | 存储 conformance/恢复/撕裂尾部/幂等重放/自增、MVCC 快照与 GC、事务提交/冲突、SQL 解析与执行（聚合/JOIN/子查询/函数/类型/DECIMAL/DATE/TIME/BLOB/rows_scanned/日期）、RIGHT/NATURAL/USING JOIN 与相关子查询、视图/触发器/存储过程与函数/用户变量、外键约束与级联、显式索引/优化器/ONLY_FULL_GROUP_BY（覆盖索引、真实 ICP、索引序扫描、JOIN 逐表 EXPLAIN/内表索引嵌套循环、代价选择、LEFT/RIGHT JOIN WHERE 空值拒绝与反连接回归）、SHOW TABLES FROM 与集合运算公共类型/括号分支 LIMIT、数据库目录与用户/GRANT/REVOKE、四种隔离级别（RU 脏读/RC/RR/SERIALIZABLE）、行/表锁、1205 超时、等待图死锁 1213、并发 FOR UPDATE 递增无丢失更新、全局隔离级别 WAL 恢复、绑定参数、协议编解码等 |
 | `src/main.rs`（6） | CLI 参数、配置文件默认值与 CLI 覆盖 |
-| `tests/wire_it.rs`（20） | 手写 std 客户端的协议级集成测试：握手、查询、错误、预处理、`autocommit=0` 回滚、多语句、集合运算/CTE/窗口、视图/触发器/存储过程、RIGHT/NATURAL/USING JOIN 与相关子查询、外键约束/级联/ALTER/元数据、显式索引/优化器/EXPLAIN/ONLY_FULL_GROUP_BY、多库/用户认证/GRANT/REVOKE/SHOW GRANTS、SHOW TABLES FROM、集合运算类型提升与括号分支 ORDER/LIMIT、隔离级别/行锁/超时/死锁/并发 FOR UPDATE 递增、未配置 TLS 时 SSLRequest 拒绝路径等 |
+| `tests/wire_it.rs`（21） | 手写 std 客户端的协议级集成测试：握手、查询、错误、预处理、`autocommit=0` 回滚、多语句、集合运算/CTE/窗口、视图/触发器/存储过程、RIGHT/NATURAL/USING JOIN 与相关子查询、外键约束/级联/ALTER/元数据、显式索引/优化器/EXPLAIN/ONLY_FULL_GROUP_BY、多库/用户认证/GRANT/REVOKE/SHOW GRANTS、SHOW TABLES FROM、集合运算类型提升与括号分支 ORDER/LIMIT、隔离级别/行锁/超时/死锁/并发 FOR UPDATE 递增、未配置 TLS 时 SSLRequest 拒绝路径等 |
 | `tests/concurrency_it.rs`（5） | 并发不变量：唯一键唯一赢家、自增唯一、读一致、并发 UPDATE 无丢失更新（内存 + WAL）、WAL 多写者 leader 组提交（4 表并发 160 提交共享 fsync、`wal_batches` 计数、恢复完整） |
 | `tests/fuzz_it.rs`（17） | 确定性 fuzz 目标（解析/绑定/二进制参数/协议/WAL 解码等，种子可复现） |
 
@@ -27,6 +27,7 @@
 | `tests/multidb_permissions_test.sh 3389` | 真实 mysql-connector + SQLAlchemy 验证 CREATE/DROP DATABASE（含非空库清理与 IF 规则）、库隔离、`SHOW TABLES FROM/IN db`（列名、库不存在 1049、按库过滤）、information_schema 元数据、CREATE USER/GRANT/REVOKE/SHOW GRANTS、1045/1044/1142/1227/1396 等错误码；WAL `kill -9` 重启后数据库/用户/授权恢复 | 53 + 20 checks |
 | `tests/isolation_locks_test.sh 3390` | 真实 mysql-connector 多连接/多线程：四种隔离级别可观察差异（RU 脏读/RC 不可重复读/RR 快照/SERIALIZABLE 阻写）、FOR UPDATE/FOR SHARE、1205 超时、1213/40001 死锁牺牲者回滚、并发 FOR UPDATE 递增与并行不同行更新、全局隔离级别 WAL `kill -9` 重启恢复 | 34 + 2 checks |
 | `tests/mtr_subset.sh 3340` | 自撰 mtr 形态套件（34 例）+ **官方 MySQL mysql-test 子集**（33 例，diff 官方 `.result`） | 34/34；官方 30/30 通过 + 3 skip（9%） |
+| `tests/go_mysql_server_test.sh 3391` | vendor 自 dolthub/go-mysql-server 固定 commit 的 `enginetest/queries` 6201 条候选（真实 mysql-connector 严格比较；结构化 manifest 逐条 skip/xfail 原因；enabled 用例 0 失败） | 2096 enabled 全过，4105 逐条分类 skip/xfail |
 | `tests/shutdown_test.sh 3331` | `SHUTDOWN` / SIGTERM 优雅关闭、退出码 0、checkpoint 后重启一致 | 13/13 |
 | `tests/dump_roundtrip.sh 3350 3351` | mysqldump 导出 → 新实例导入 → 逐行比对 | 5/5 |
 | `tests/load.sh 3360` | 8 写 16 读 × 1000（写者混入 10% UPDATE 共享计数器）：0 错误、无丢失更新、QPS ≥ 2000、p99 ≤ 60ms | PASS（~2100–2250 / ~28–34ms，verify updates=800 counter=800 ok） |
@@ -76,6 +77,39 @@ cargo llvm-cov --lib --tests            # 覆盖率（需 cargo-llvm-cov）
   （0 失败）、总数 ≥30、skip ≤20%。CI 的 `mysql-test format subset` 步骤执行同一
   脚本。
 
+## go-mysql-server `enginetest/queries` 移植套件
+
+- 来源：`dolthub/go-mysql-server` 固定 commit `d483d117d2d7e7624c86f3d21afd2b1657d21221`，
+  Apache-2.0；原始 93 个查询源文件与 48 个 setup fixture 原样 vendor 在
+  `tests/go_mysql_server/upstream/`（provenance 与使用见
+  `tests/go_mysql_server/README.md`）。
+- 抽取库存：`extract.py` 解析得到 **6201 条**候选（script 2006、query 3676、
+  write 265、query_error 208、generic_error 46；177 个可转换声明；24 个自定义
+  结构/非目标声明与 2 个含函数字面量声明列入库存未转换原因）。
+- 真实协议 runner：`runner.py` 通过 `mysql-connector-python` 连接 release 内存
+  实例，逐用例重置数据库并按声明 profile 加载上游 setup fixture；严格校验列名/列序、
+  行值类型与内容、NULL、BLOB、日期时间、影响行数/InsertID 与错误码（Go error kind
+  到 MySQL errno 映射表显式维护）；仅对 SQL 无顶层 ORDER BY 时的结果行做 multiset
+  比较、`bool ↔ 0/1`、Go time/Timespan/OkResult 字面量做明确文档化归一化。
+- 门禁与清单：`manifest.tsv` 记录 4105 条 skip/xfail（每行 `id<TAB>category<TAB>reason`），
+  不在 manifest 的 2096 条 enabled 用例门禁要求 **0 失败**；当前分类主要包括
+  `out-of-scope-feature` 610（GIS/JSON/全文/向量/事件/charset-collation 矩阵/
+  Load Data/生成列/表函数/时态表）、`unsupported-syntax` 761、`result-mismatch` 693、
+  `unexpected-error` 304、`expected-error-not-raised` 210、`setup-error` 251、
+  `missing-table-or-fixture` 99、`unsupported-function:*` 按函数名分类、
+  `unsupported-warning-assertions` 300、`upstream-plan-assertion` 58、
+  `go-unsupported-expr` 179、`upstream-write-info-assertion` 75、
+  `upstream-skip` 85、`unmapped-expected-error` 22 等；每条原因保留具体错误/差异/SQL 摘要。
+- 同步落地的产品修复：RFC3339/紧凑数字日期解析、BOOLEAN 别名、外键非唯一父索引、
+  索引前缀语法、DUAL、`IF/DATE/TIME/STR_TO_DATE/UNIX_TIMESTAMP/FROM_UNIXTIME/
+  UTC_TIMESTAMP/GREATEST/LEAST/LOCATE/INSTR/INSERT/TRUNCATE/HEX/OCT/SIGN/
+  MAKE_SET/EXPORT_SET/FROM_BASE64/TO_BASE64/ANY_VALUE` 等函数与数值/窗口列类型推断；
+  新增 lib 单测 `go_mysql_server_compat_fixes` 与 wire 单测
+  `go_mysql_server_compat_fixes_over_the_wire`。
+- 运行命令：`tests/go_mysql_server_test.sh 3391`（gate）；全量 baseline 报告可用
+  `python3 tests/go_mysql_server/runner.py <port> --mode baseline --report ...`；
+  CI `test` job 已接入 gate。
+
 ## CI
 
 `.github/workflows/ci.yml` 两个 job：
@@ -83,7 +117,7 @@ cargo llvm-cov --lib --tests            # 覆盖率（需 cargo-llvm-cov）
 - `test`：`cargo build --release`、`cargo test`、Clippy（阻断门禁：
   `cargo clippy --all-targets -- -D warnings`）、`recovery_drill.sh`、
   `kill9_load.sh`、`interop.sh`、`tls_test.sh`、`mtr_subset.sh`（自撰 + 官方 mysql-test 子集）、
-  `schema_objects_test.sh`、`joins_subquery_test.sh`、`foreign_keys_test.sh`、`indexes_test.sh`、`multidb_permissions_test.sh`、`isolation_locks_test.sh`、`shutdown_test.sh`、`dump_roundtrip.sh`、`load.sh`，以及真实驱动
+  `schema_objects_test.sh`、`joins_subquery_test.sh`、`foreign_keys_test.sh`、`indexes_test.sh`、`multidb_permissions_test.sh`、`isolation_locks_test.sh`、`go_mysql_server_test.sh`、`shutdown_test.sh`、`dump_roundtrip.sh`、`load.sh`，以及真实驱动
   `driver_interop.py` + `sqlalchemy_interop.py`；
 - `docker`：`docker build` → 带卷 `docker run` → kill/重启验证卷持久化。
 
@@ -100,7 +134,7 @@ cargo llvm-cov --lib --tests            # 覆盖率（需 cargo-llvm-cov）
 ## 原 143 项测试保留与断言迁移说明（t8 验收）
 
 新目标开始前（旧里程碑 HEAD `d856145`）的 **143 项测试用例全部保留**（测试函数名与
-覆盖点均在当前 `cargo test` 的 172 项中，未删除、未改名；新增 29 项）。仅因补齐
+覆盖点均在当前 `cargo test` 的 174 项中，未删除、未改名；新增 31 项）。仅因补齐
 此前"未支持/限制"能力而按 MySQL 语义更新了以下断言，并在对应里程碑的 CHANGELOG
 与新增回归中重复覆盖：
 

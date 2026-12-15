@@ -1,0 +1,98 @@
+# go-mysql-server `enginetest/queries` 移植套件
+
+本目录将上游 **dolthub/go-mysql-server** 的 SQL 查询测试集以产品级方式引入
+yasql，使用真实 MySQL 协议客户端（`mysql-connector-python`）验证结果，并维护
+逐条有分类与原因的 skip/xfail manifest。
+
+## 上游来源与许可
+
+- 仓库：<https://github.com/dolthub/go-mysql-server>
+- 固定 commit：`d483d117d2d7e7624c86f3d21afd2b1657d21221`（2026-12-15）
+- 许可：**Apache License 2.0**（原文见 `upstream/LICENSE`）
+- 按原样 vendor 的文件：
+  - `upstream/enginetest/queries/*.go`：93 个上游查询测试源文件（未修改）
+  - `upstream/enginetest/setup/data/*`：48 个上游标准表 fixture 数据文件（未修改）
+- `profiles.json`：按上游 `enginetest/enginetests.go` / `enginetest/setup/helper.go`
+  的 `harness.Setup(...)` 调用推导出的声明级 fixture 映射（生成 provenance 脚本
+  逻辑见本目录说明；`fixtures.py` 负责解析 setup data 原文件）。
+
+## 目录与工具
+
+| 文件 | 说明 |
+| --- | --- |
+| `extract.py` | 无第三方 Python 依赖的 Go 字面量解析器/抽取器；解析 `enginetest/queries/*.go` 中的 `[]ScriptTest`、`[]QueryTest`、`[]WriteQueryTest`、`[]QueryErrorTest`、`[]GenericErrorQueryTest` 声明，输出结构化用例与库存分类统计 |
+| `fixtures.py` | 解析上游 `enginetest/setup/data/*`（行格式 `exec` + SQL + `----`）并按上游 `helper.go` 的 profile 组合加载；`profiles.json` 中的声明级 profile 优先 |
+| `runner.py` | 真实 MySQL 协议 runner：严格结果比较、结构化 skip/xfail 分类、baseline 报告与 gate 模式 |
+| `manifest.tsv` | 已确认的 skip/xfail 清单，列：`id<TAB>category<TAB>reason`；不在清单中的用例即启用用例，门禁要求 100% 通过 |
+| `inventory.json` | 当前库存统计（6201 条抽取用例、声明/类型/转换失败等分类） |
+| `../go_mysql_server_test.sh` | 启动 release 内存实例并执行 gate（CI 使用） |
+
+## 当前库存与门禁结果
+
+- 抽取候选：**6201 条**（`script` 2006、`query` 3676、`write` 265、
+  `query_error` 208、`generic_error` 46；覆盖 177 个声明；24 个自定义结构/非目标
+  声明和 2 个含函数字面量的声明不转换为 QueryTest 形态，列入 inventory 统计）。
+- 产品级门禁（`tests/go_mysql_server_test.sh 3391`，`--mode gate`）：
+  - 启用用例 **2096 条全部通过，0 失败、0 unexpected error**；
+  - manifest 记录 **4105 条 skip/xfail**，逐条包含 category 与具体原因；
+  - 全量 baseline 复跑耗时约 2 分钟，gate 约 1 分钟（内存引擎、真实 socket）。
+- 主要显式边界类别（manifest 中逐条有原因）：
+  - `out-of-scope-feature`（610）：当前产品边界外的 GIS/JSON/全文/向量/事件/
+    charset-collation 矩阵/Load Data/生成列/表函数/时态表等；
+  - `unsupported-syntax`（761）、`result-mismatch`（693）、`unexpected-error`（304）、
+    `expected-error-not-raised`（210）、`setup-error`（251）、`missing-table-or-fixture`
+    （99）、`unsupported-function:<name>`（按函数名分类）等；
+  - `unsupported-warning-assertions`（300）、`upstream-plan-assertion`（58）、
+    `go-unsupported-expr`（179）、`upstream-write-info-assertion`（75）、
+    `upstream-skip`（85）、`unmapped-expected-error`（22）等上游专用断言。
+- 边界说明：yasql 不宣称通过全部上游用例；未启用的都是结构化 xfail/skip，
+  不允许静默丢弃，历史通过用例的 ID 不得回退。每条 manifest 原因保留复现所需
+  的错误码/差异/SQL 摘要。
+
+## 比较规则与归一化边界
+
+- 通过真实 `mysql.connector` 连接（`autocommit=True`，文本协议结果），每个用例
+  重置服务器数据库状态并加载对应上游 fixture；ScriptTest 每个脚本使用新的连接
+  和确定性 `mydb` 状态。
+- 严格比较：列顺序/列名（存在 `ExpectedColumns` 时）、行数、每个单元格的值类型
+  与内容、NULL、BLOB 字节、日期/时间表示、受影响行数/InsertID（OkResult）以及
+  MySQL 错误码（Go error kind 映射表在 `runner.py` 中显式维护，未映射的错误类型
+  直接列 skip 而非“任意错误即通过”）。
+- 明确且文档化的归一化：
+  - SQL 未指定顶层 `ORDER BY` 时结果行按 multiset 比较（SQL 不保证顺序）；有
+    顶层 `ORDER BY` 时严格按行序比较；
+  - MySQL 协议布尔表达式 `true/false` 与 `1/0` 等价；
+  - Go 预期日期/时间/Timespan/OkResult 结构化字面量转为对应协议值比较；
+  - 仅接受明确支持的类型/表达式，无法解析的 Go 预期表达式整条进入
+    `go-unsupported-expr` skip。
+
+## 已落地的产品修复（由本套件暴露并回归）
+
+- ISO-8601/RFC3339 日期时间字面量（`T`/尾随 `Z`/时区偏移）与紧凑数字日期
+  `YYYYMMDD`/`YYYYMMDDHHMMSS`；
+- `BOOLEAN/BOOL` 类型别名；
+- 外键允许引用父表非唯一索引的列前缀（InnoDB 语义）；
+- `CREATE [UNIQUE] INDEX` 与表约束索引前缀长度语法（按全列索引实现并记录边界）；
+- `DUAL` 虚拟表；
+- 常用函数补齐：`IF`、`DATE`、`TIME`、`STR_TO_DATE`、`UNIX_TIMESTAMP`、
+  `FROM_UNIXTIME`、`UTC_TIMESTAMP`、`GREATEST`、`LEAST`、`LOCATE`/`INSTR`、
+  `INSERT()`、`TRUNCATE`、`HEX`、`OCT`、`SIGN`、`MAKE_SET`、`EXPORT_SET`、
+  `FROM_BASE64`/`TO_BASE64`、`ANY_VALUE`；
+- 数值/窗口函数列类型推断补齐，减少协议层字符串/数值类型错配；
+- 引擎单测 `go_mysql_server_compat_fixes` 与 wire 测试
+  `go_mysql_server_compat_fixes_over_the_wire` 固化上述行为。
+
+## 本地使用
+
+```bash
+python3 tests/go_mysql_server/extract.py --stats \
+  --inventory-out tests/go_mysql_server/inventory.json
+# 仅看库存/抽取结果；生成 manifest（全量 baseline；非 pass 全部记录原因）
+tests/go_mysql_server_test.sh 3391
+# 可选：手动跑 baseline（服务器已启动时）
+python3 tests/go_mysql_server/runner.py 3391 --mode baseline \
+  --report /tmp/gms_report.json
+```
+
+CI 在 `test` job 中运行 `tests/go_mysql_server_test.sh 3391`；`docker` job 保持
+独立卷持久化验证。

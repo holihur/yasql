@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+### go-mysql-server `enginetest/queries` 移植（Phase 1→2→3）
+- 固定上游 `dolthub/go-mysql-server` commit `d483d117d2d7e7624c86f3d21afd2b1657d21221`
+  （Apache-2.0），vendor 原始 93 个 `enginetest/queries/*.go` 与 48 个
+  `enginetest/setup/data/*` fixture；生成 `profiles.json` 声明级 fixture 映射与
+  `inventory.json` 库存统计（177 个可转换声明，6201 条候选：script 2006、query 3676、
+  write 265、query_error 208、generic_error 46）。
+- 新增真实 MySQL 协议 runner（`tests/go_mysql_server/extract.py`/`fixtures.py`/
+  `runner.py`）与仓库门禁 `tests/go_mysql_server_test.sh 3391`：逐用例重置数据库并
+  加载上游 fixture，严格比较列序/列名、行值类型与内容、NULL/BLOB/日期时间、影响
+  行数/InsertID/错误码，显式维护 Go error kind→MySQL errno 映射；仅对无顶层 ORDER BY
+  结果做 multiset 比较及 bool↔0/1、Go time/Timespan/OkResult 等明确归一化。
+- 产品修复（由移植套件暴露并固化引擎/wire 测试 `go_mysql_server_compat_fixes`、
+  `go_mysql_server_compat_fixes_over_the_wire`）：RFC3339/时区日期时间与紧凑数字日期
+  字面量、BOOLEAN/BOOL 别名、外键引用非唯一父索引、CREATE INDEX/表约束索引前缀语法、
+  DUAL 虚拟表、IF/DATE/TIME/STR_TO_DATE/UNIX_TIMESTAMP/FROM_UNIXTIME/UTC_TIMESTAMP/
+  GREATEST/LEAST/LOCATE/INSTR/INSERT/TRUNCATE/HEX/OCT/SIGN/MAKE_SET/EXPORT_SET/
+  FROM_BASE64/TO_BASE64/ANY_VALUE 等函数及数值/窗口列类型推断。
+- 结构化 manifest `tests/go_mysql_server/manifest.tsv` 记录 4105 条 skip/xfail，每条
+  含 category 与具体原因（主要边界类别：out-of-scope-feature 610、unsupported-syntax
+  761、result-mismatch 693、unexpected-error 304、expected-error-not-raised 210、
+  setup-error 251、unsupported-warning-assertions 300、upstream plan/go-expr/write-info
+  专用断言等）；enabled 用例 2096 条门禁全部通过（0 失败、0 unexpected error）。
+- 同步中文文档（README/docs/testing.md/本 CHANGELOG 与 `tests/go_mysql_server/README.md`）；
+  测试总数 172→174（lib 125、wire 21）；CI `test` job 接入 go-mysql-server gate，
+  保持既有全部门禁与 Docker 卷持久化验证。
+
 ### 架构整理：拆分 SQL 执行器上帝文件
 - 将原 14.6k 行单体 `src/sql/engine.rs` 拆分为 `src/sql/engine/` 子模块：
   `mod.rs`（Session/Outcome/入口）、`executor.rs`（语句分派/语句解析/事务辅助）、

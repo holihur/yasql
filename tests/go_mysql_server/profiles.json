@@ -1,0 +1,877 @@
+{
+ "AlterTableScripts": {
+  "files": [
+   "mydb",
+   "pk_tables"
+  ],
+  "sql": []
+ },
+ "RenameTableScripts": {
+  "files": [
+   "mydb",
+   "mytable",
+   "othertable",
+   "niltable",
+   "emptytable"
+  ],
+  "sql": []
+ },
+ "AddColumnScripts": {
+  "files": [
+   "mydb",
+   "mytable"
+  ],
+  "sql": []
+ },
+ "RenameColumnScripts": {
+  "files": [
+   "mydb",
+   "mytable",
+   "tabletest"
+  ],
+  "sql": []
+ },
+ "ModifyColumnScripts": {
+  "files": [
+   "mydb",
+   "mytable",
+   "mytable_del_idx"
+  ],
+  "sql": []
+ },
+ "DropColumnScripts": {
+  "files": [
+   "mydb",
+   "mytable",
+   "tabletest"
+  ],
+  "sql": []
+ },
+ "DropColumnKeylessTablesScripts": {
+  "files": [
+   "mydb",
+   "tabletest"
+  ],
+  "sql": []
+ },
+ "CreateTableAutoIncrementTests": {
+  "files": [
+   "mydb",
+   "mytable",
+   "foo"
+  ],
+  "sql": []
+ },
+ "InsertAutoIncrementScripts": {
+  "files": [
+   "mydb"
+  ],
+  "sql": []
+ },
+ "InsertAutoIncrementErrorScripts": {
+  "files": [
+   "mydb"
+  ],
+  "sql": []
+ },
+ "CreateCheckConstraintsScripts": {
+  "files": [
+   "mydb",
+   "check_constraint"
+  ],
+  "sql": []
+ },
+ "DropCheckConstraintsScripts": {
+  "files": [
+   "mydb"
+  ],
+  "sql": []
+ },
+ "ChecksOnInsertScripts": {
+  "files": [
+   "mydb"
+  ],
+  "sql": []
+ },
+ "ChecksOnUpdateScriptTests": {
+  "files": [
+   "mydb"
+  ],
+  "sql": []
+ },
+ "DisallowedCheckConstraintsScripts": {
+  "files": [
+   "mydb"
+  ],
+  "sql": []
+ },
+ "ColumnDefaultTests": {
+  "files": [
+   "mydb"
+  ],
+  "sql": []
+ },
+ "ComplexIndexQueries": {
+  "files": [
+   "mydb",
+   "pk_tables",
+   "comp_index_tables",
+   "views"
+  ],
+  "sql": []
+ },
+ "CreateDatabaseScriptTests": {
+  "files": [],
+  "sql": []
+ },
+ "CreateTableQueries": {
+  "files": [
+   "mydb",
+   "mytable",
+   "foo"
+  ],
+  "sql": []
+ },
+ "CreateTableScriptTests": {
+  "files": [
+   "mydb",
+   "mytable",
+   "foo"
+  ],
+  "sql": []
+ },
+ "CreateTableInSubroutineTests": {
+  "files": [
+   "mydb",
+   "mytable",
+   "foo"
+  ],
+  "sql": []
+ },
+ "BrokenCreateTableQueries": {
+  "files": [
+   "mydb",
+   "mytable"
+  ],
+  "sql": []
+ },
+ "DeleteTests": {
+  "files": [
+   "mydb",
+   "mytable",
+   "autoincrement",
+   "bigtable",
+   "datetimetable",
+   "emptytable",
+   "fk_tbl",
+   "floattable",
+   "newlinetable",
+   "niltable",
+   "othertable",
+   "invert_pk",
+   "specialtable",
+   "stringandtable",
+   "tabletest",
+   "typestable",
+   "people",
+   "reserved_keywords",
+   "pk_tables",
+   "ordinals_ddl",
+   "jsontable",
+   "myhistorytable",
+   "keyless",
+   "foo",
+   "graph_tables",
+   "xy"
+  ],
+  "sql": []
+ },
+ "DeleteJoinTests": {
+  "files": [
+   "mydb",
+   "mytable",
+   "tabletest"
+  ],
+  "sql": []
+ },
+ "SpatialDeleteTests": {
+  "files": [
+   "mydb",
+   "spatial"
+  ],
+  "sql": []
+ },
+ "DeleteErrorTests": {
+  "files": [
+   "mydb",
+   "mytable",
+   "tabletest",
+   "testdb"
+  ],
+  "sql": [
+   "create table test.other (pk int primary key);"
+  ]
+ },
+ "DropDatabaseScriptTests": {
+  "files": [
+   "mydb"
+  ],
+  "sql": []
+ },
+ "ForeignKeyTests": {
+  "files": [
+   "mydb",
+   "parent_child"
+  ],
+  "sql": []
+ },
+ "CreateForeignKeyTests": {
+  "files": [
+   "mydb",
+   "mytable"
+  ],
+  "sql": []
+ },
+ "DropForeignKeyTests": {
+  "files": [
+   "mydb",
+   "mytable"
+  ],
+  "sql": []
+ },
+ "ForeignKeyResolutionTests": {
+  "files": [
+   "mydb"
+  ],
+  "sql": []
+ },
+ "ForeignKeyTypeTests": {
+  "files": [
+   "mydb"
+  ],
+  "sql": []
+ },
+ "FulltextTests": {
+  "files": [
+   "mydb"
+  ],
+  "sql": []
+ },
+ "FunctionQueryTests": {
+  "files": [
+   "mydb",
+   "mytable",
+   "autoincrement",
+   "bigtable",
+   "datetimetable",
+   "emptytable",
+   "fk_tbl",
+   "floattable",
+   "newlinetable",
+   "niltable",
+   "othertable",
+   "invert_pk",
+   "specialtable",
+   "stringandtable",
+   "tabletest",
+   "typestable",
+   "people",
+   "reserved_keywords",
+   "pk_tables",
+   "ordinals_ddl",
+   "jsontable",
+   "myhistorytable",
+   "keyless",
+   "foo",
+   "graph_tables",
+   "xy"
+  ],
+  "sql": []
+ },
+ "GeneratedColumnTests": {
+  "files": [
+   "mydb"
+  ],
+  "sql": []
+ },
+ "BrokenGeneratedColumnTests": {
+  "files": [
+   "mydb"
+  ],
+  "sql": []
+ },
+ "InfoSchemaQueries": {
+  "files": [
+   "mydb",
+   "mytable",
+   "fk_tbl",
+   "foo"
+  ],
+  "sql": []
+ },
+ "InfoSchemaScripts": {
+  "files": [
+   "mydb",
+   "mytable",
+   "fk_tbl",
+   "foo"
+  ],
+  "sql": []
+ },
+ "InsertIgnoreScripts": {
+  "files": [
+   "mydb"
+  ],
+  "sql": []
+ },
+ "IgnoreWithDuplicateUniqueKeyKeylessScripts": {
+  "files": [
+   "mydb"
+  ],
+  "sql": []
+ },
+ "InsertQueries": {
+  "files": [
+   "mydb",
+   "mytable",
+   "autoincrement",
+   "bigtable",
+   "datetimetable",
+   "emptytable",
+   "fk_tbl",
+   "floattable",
+   "newlinetable",
+   "niltable",
+   "othertable",
+   "invert_pk",
+   "specialtable",
+   "stringandtable",
+   "tabletest",
+   "typestable",
+   "people",
+   "reserved_keywords",
+   "pk_tables",
+   "ordinals_ddl",
+   "jsontable",
+   "myhistorytable",
+   "keyless",
+   "foo",
+   "graph_tables",
+   "xy"
+  ],
+  "sql": []
+ },
+ "SpatialInsertQueries": {
+  "files": [
+   "mydb",
+   "spatial"
+  ],
+  "sql": []
+ },
+ "InsertScripts": {
+  "files": [
+   "mydb"
+  ],
+  "sql": []
+ },
+ "InsertDuplicateKeyKeyless": {
+  "files": [
+   "mydb"
+  ],
+  "sql": []
+ },
+ "InsertErrorTests": {
+  "files": [
+   "mydb",
+   "mytable"
+  ],
+  "sql": []
+ },
+ "InsertErrorScripts": {
+  "files": [
+   "mydb"
+  ],
+  "sql": []
+ },
+ "JoinQueryTests": {
+  "files": [
+   "mydb",
+   "mytable",
+   "pk_tables",
+   "othertable",
+   "niltable",
+   "xy",
+   "foo",
+   "comp_index_tables",
+   "emptytable"
+  ],
+  "sql": []
+ },
+ "JoinScriptTests": {
+  "files": [
+   "mydb",
+   "mytable",
+   "pk_tables",
+   "othertable",
+   "niltable",
+   "xy",
+   "foo",
+   "comp_index_tables",
+   "emptytable"
+  ],
+  "sql": []
+ },
+ "JsonScripts": {
+  "files": [
+   "mydb",
+   "blob"
+  ],
+  "sql": []
+ },
+ "JSONTableQueryTests": {
+  "files": [
+   "mydb",
+   "pk_tables"
+  ],
+  "sql": []
+ },
+ "LargeGeometryScriptTests": {
+  "files": [
+   "mydb"
+  ],
+  "sql": []
+ },
+ "LoadDataScripts": {
+  "files": [
+   "mydb"
+  ],
+  "sql": []
+ },
+ "MySqlDbTests": {
+  "files": [
+   "mydb"
+  ],
+  "sql": []
+ },
+ "ColumnAliasQueries": {
+  "files": [
+   "mydb",
+   "mytable"
+  ],
+  "sql": []
+ },
+ "NullRangeTests": {
+  "files": [
+   "mydb",
+   "null_ranges"
+  ],
+  "sql": []
+ },
+ "NumericErrorQueries": {
+  "files": [
+   "mydb"
+  ],
+  "sql": []
+ },
+ "OrdinalDDLQueries": {
+  "files": [
+   "mydb",
+   "invert_pk",
+   "ordinals_ddl"
+  ],
+  "sql": []
+ },
+ "OrdinalDDLWriteQueries": {
+  "files": [
+   "mydb",
+   "invert_pk",
+   "ordinals_ddl"
+  ],
+  "sql": []
+ },
+ "SpatialQueryTests": {
+  "files": [
+   "mydb",
+   "spatial"
+  ],
+  "sql": []
+ },
+ "QueryTests": {
+  "files": [
+   "mydb",
+   "mytable",
+   "autoincrement",
+   "bigtable",
+   "datetimetable",
+   "emptytable",
+   "fk_tbl",
+   "floattable",
+   "newlinetable",
+   "niltable",
+   "othertable",
+   "invert_pk",
+   "specialtable",
+   "stringandtable",
+   "tabletest",
+   "typestable",
+   "people",
+   "reserved_keywords",
+   "pk_tables",
+   "ordinals_ddl",
+   "jsontable",
+   "myhistorytable",
+   "keyless",
+   "foo",
+   "graph_tables",
+   "xy"
+  ],
+  "sql": []
+ },
+ "KeylessQueries": {
+  "files": [
+   "mydb",
+   "mytable",
+   "autoincrement",
+   "bigtable",
+   "datetimetable",
+   "emptytable",
+   "fk_tbl",
+   "floattable",
+   "newlinetable",
+   "niltable",
+   "othertable",
+   "invert_pk",
+   "specialtable",
+   "stringandtable",
+   "tabletest",
+   "typestable",
+   "people",
+   "reserved_keywords",
+   "pk_tables",
+   "ordinals_ddl",
+   "jsontable",
+   "myhistorytable",
+   "keyless",
+   "foo",
+   "graph_tables",
+   "xy"
+  ],
+  "sql": []
+ },
+ "BrokenQueries": {
+  "files": [
+   "mydb",
+   "mytable",
+   "pk_tables",
+   "fk_tbl",
+   "othertable"
+  ],
+  "sql": []
+ },
+ "DateParseQueries": {
+  "files": [
+   "mydb"
+  ],
+  "sql": []
+ },
+ "ErrorQueries": {
+  "files": [
+   "mydb",
+   "mytable",
+   "pk_tables",
+   "myhistorytable",
+   "othertable",
+   "specialtable",
+   "datetimetable",
+   "niltable",
+   "foo"
+  ],
+  "sql": []
+ },
+ "ViewTests": {
+  "files": [
+   "mydb",
+   "mytable"
+  ],
+  "sql": []
+ },
+ "QueryPlanScriptTests": {
+  "files": [
+   "mydb"
+  ],
+  "sql": []
+ },
+ "ReplaceQueries": {
+  "files": [
+   "mydb",
+   "mytable",
+   "autoincrement",
+   "bigtable",
+   "datetimetable",
+   "emptytable",
+   "fk_tbl",
+   "floattable",
+   "newlinetable",
+   "niltable",
+   "othertable",
+   "invert_pk",
+   "specialtable",
+   "stringandtable",
+   "tabletest",
+   "typestable",
+   "people",
+   "reserved_keywords",
+   "pk_tables",
+   "ordinals_ddl",
+   "jsontable",
+   "myhistorytable",
+   "keyless",
+   "foo",
+   "graph_tables",
+   "xy"
+  ],
+  "sql": []
+ },
+ "ReplaceErrorTests": {
+  "files": [
+   "mydb",
+   "mytable"
+  ],
+  "sql": []
+ },
+ "ReplaceErrorScriptTests": {
+  "files": [
+   "mydb",
+   "mytable"
+  ],
+  "sql": []
+ },
+ "RowLimitTests": {
+  "files": [
+   "mydb"
+  ],
+  "sql": []
+ },
+ "ShowTableStatusQueries": {
+  "files": [
+   "mydb",
+   "mytable",
+   "othertable"
+  ],
+  "sql": []
+ },
+ "ShowTableStatusScripts": {
+  "files": [
+   "mydb",
+   "mytable",
+   "othertable"
+  ],
+  "sql": []
+ },
+ "SpatialScriptTests": {
+  "files": [
+   "mydb"
+  ],
+  "sql": []
+ },
+ "SpatialIndexScriptTests": {
+  "files": [
+   "mydb"
+  ],
+  "sql": []
+ },
+ "SQLLogicSubqueryTests": {
+  "files": [
+   "mydb"
+  ],
+  "sql": []
+ },
+ "TriggerTests": {
+  "files": [
+   "mydb",
+   "foo"
+  ],
+  "sql": []
+ },
+ "TriggerCreateInSubroutineTests": {
+  "files": [
+   "mydb",
+   "foo"
+  ],
+  "sql": []
+ },
+ "RollbackTriggerTests": {
+  "files": [],
+  "sql": []
+ },
+ "UpdateJoinScriptTests": {
+  "files": [
+   "mydb",
+   "mytable",
+   "mytable_del_idx",
+   "floattable",
+   "niltable",
+   "typestable",
+   "pk_tables",
+   "othertable",
+   "tabletest"
+  ],
+  "sql": []
+ },
+ "UpdateWriteQueryTests": {
+  "files": [
+   "mydb",
+   "mytable",
+   "autoincrement",
+   "bigtable",
+   "datetimetable",
+   "emptytable",
+   "fk_tbl",
+   "floattable",
+   "newlinetable",
+   "niltable",
+   "othertable",
+   "invert_pk",
+   "specialtable",
+   "stringandtable",
+   "tabletest",
+   "typestable",
+   "people",
+   "reserved_keywords",
+   "pk_tables",
+   "ordinals_ddl",
+   "jsontable",
+   "myhistorytable",
+   "keyless",
+   "foo",
+   "graph_tables",
+   "xy"
+  ],
+  "sql": []
+ },
+ "UpdateScriptTests": {
+  "files": [
+   "mydb",
+   "mytable",
+   "mytable_del_idx",
+   "floattable",
+   "niltable",
+   "typestable",
+   "pk_tables",
+   "othertable",
+   "tabletest"
+  ],
+  "sql": []
+ },
+ "SpatialUpdateTests": {
+  "files": [
+   "mydb",
+   "spatial"
+  ],
+  "sql": []
+ },
+ "GenericUpdateErrorTests": {
+  "files": [
+   "mydb",
+   "mytable",
+   "floattable",
+   "typestable"
+  ],
+  "sql": []
+ },
+ "UpdateIgnoreTests": {
+  "files": [
+   "mydb",
+   "mytable",
+   "mytable_del_idx",
+   "floattable",
+   "niltable",
+   "typestable",
+   "pk_tables",
+   "othertable",
+   "tabletest"
+  ],
+  "sql": []
+ },
+ "UpdateIgnoreScripts": {
+  "files": [
+   "mydb",
+   "mytable",
+   "mytable_del_idx",
+   "floattable",
+   "niltable",
+   "typestable",
+   "pk_tables",
+   "othertable",
+   "tabletest"
+  ],
+  "sql": []
+ },
+ "UpdateErrorTests": {
+  "files": [
+   "mydb",
+   "keyless",
+   "keyless_idx",
+   "people",
+   "pk_tables"
+  ],
+  "sql": []
+ },
+ "UpdateErrorScripts": {
+  "files": [
+   "mydb",
+   "keyless",
+   "keyless_idx",
+   "people",
+   "pk_tables"
+  ],
+  "sql": []
+ },
+ "OnUpdateExprScripts": {
+  "files": [
+   "mydb"
+  ],
+  "sql": []
+ },
+ "VariableErrorTests": {
+  "files": [],
+  "sql": []
+ },
+ "ViewScripts": {
+  "files": [
+   "mydb"
+  ],
+  "sql": []
+ },
+ "ViewCreateInSubroutineTests": {
+  "files": [
+   "mydb"
+  ],
+  "sql": []
+ },
+ "WindowFunctionsScriptTests": {
+  "files": [
+   "mydb"
+  ],
+  "sql": []
+ },
+ "WindowRowFramesScriptTests": {
+  "files": [
+   "mydb"
+  ],
+  "sql": []
+ },
+ "WindowRangeFramesScriptTests": {
+  "files": [
+   "mydb",
+   "mytable"
+  ],
+  "sql": []
+ },
+ "NamedWindowsScriptTests": {
+  "files": [
+   "mydb"
+  ],
+  "sql": []
+ }
+}

@@ -3,7 +3,7 @@ use super::*;
 pub(crate) fn is_aggregate_name(name: &str) -> bool {
     matches!(
         name.to_ascii_uppercase().as_str(),
-        "COUNT" | "SUM" | "AVG" | "MIN" | "MAX"
+        "COUNT" | "SUM" | "AVG" | "MIN" | "MAX" | "ANY_VALUE"
     )
 }
 
@@ -306,6 +306,14 @@ pub(crate) fn compute_aggregate(
                     Ok(Value::Double(sum / values.len() as f64))
                 }
             }
+        }
+        "ANY_VALUE" => {
+            if let Some(i) = idxs.first() {
+                if let Some(e) = args.first() {
+                    return eval_expr(access, e, cols, &rows[*i].values, session);
+                }
+            }
+            Ok(Value::Null)
         }
         _ => Ok(Value::Null),
     }

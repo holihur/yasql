@@ -2734,3 +2734,62 @@
         assert_eq!(rows, vec![vec![Value::Int(1), Value::Int(10)]]);
     }
 
+    #[test]
+    fn go_mysql_server_compat_fixes() {
+        let mut db = Db::new();
+        // BOOLEAN alias and ISO datetime literal with trailing Z.
+        db.run("CREATE TABLE gm (id INT PRIMARY KEY, b BOOLEAN, d DATE, dt DATETIME)");
+        db.run("INSERT INTO gm VALUES (1, TRUE, '2019-12-31T12:00:00Z', '2020-01-01T12:00:00Z')");
+        let (_, rows) = db.rows("SELECT b, d, dt FROM gm");
+        assert_eq!(rows[0][0], Value::Int(1));
+        assert_eq!(rows[0][1], s("2019-12-31"));
+        assert_eq!(rows[0][2], s("2020-01-01 12:00:00"));
+
+        // DUAL virtual table and basic compatibility functions.
+        let (_, rows) = db.rows("SELECT 7 FROM DUAL");
+        assert_eq!(rows, vec![vec![Value::Int(7)]]);
+        let (_, rows) = db.rows("SELECT CAST(20200101 AS DATE), DATE(20010000 + 0200 + 03)");
+        assert_eq!(rows[0][0], s("2020-01-01"));
+        assert_eq!(rows[0][1], s("2001-02-03"));
+        let (_, rows) = db.rows(
+            "SELECT IF(1 < 2, 'yes', 'no'), SIGN(-5), GREATEST(1, 5, 3), LEAST(4, 2, 9), \
+             LOCATE('bc', 'abcd'), TRUNCATE(1.239, 2), OCT(8), HEX(255), \
+             MAKE_SET(5, 'a', 'b', 'c'), EXPORT_SET(5, 'Y', 'N', '', 3), \
+             TO_BASE64('abc'), FROM_BASE64('YWJj'), \
+             STR_TO_DATE('2001-02-03', '%Y-%m-%d'), \
+             UNIX_TIMESTAMP('1970-01-02 00:00:00'), FROM_UNIXTIME(86400)",
+        );
+        assert_eq!(rows[0][0], s("yes"));
+        assert_eq!(rows[0][1], Value::Int(-1));
+        assert_eq!(rows[0][2], Value::Int(5));
+        assert_eq!(rows[0][3], Value::Int(2));
+        assert_eq!(rows[0][4], Value::Int(2));
+        assert_eq!(rows[0][5], Value::Decimal(123, 2));
+        assert_eq!(rows[0][6], s("10"));
+        assert_eq!(rows[0][7], s("FF"));
+        assert_eq!(rows[0][8], s("a,c"));
+        assert_eq!(rows[0][9], s("YNY"));
+        assert_eq!(rows[0][10], s("YWJj"));
+        assert_eq!(rows[0][11], Value::Bytes(b"abc".to_vec()));
+        assert_eq!(rows[0][12], s("2001-02-03"));
+        assert_eq!(rows[0][13], Value::Int(86400));
+        assert_eq!(rows[0][14], s("1970-01-02 00:00:00"));
+        let (_, rows) = db.rows("SELECT ANY_VALUE(d) FROM gm GROUP BY id");
+        assert_eq!(rows[0][0], s("2019-12-31"));
+
+        // FK may reference the leading columns of a non-unique parent index.
+        db.run("CREATE TABLE gmp (id INT PRIMARY KEY, a INT, b INT)");
+        db.run("CREATE INDEX idx_ab ON gmp (a, b)");
+        db.run("CREATE TABLE gmc (id INT PRIMARY KEY, a INT, b INT, CONSTRAINT fk_gmc FOREIGN KEY (a,b) REFERENCES gmp(a,b))");
+        db.run("INSERT INTO gmp VALUES (1, 10, 20)");
+        db.run("INSERT INTO gmc VALUES (1, 10, 20)");
+        assert_eq!(db.err("INSERT INTO gmc VALUES (2, 10, 99)").code, 1452);
+
+        // Index key prefix lengths parse and behave as a full-column index.
+        db.run("CREATE TABLE gmi (id INT PRIMARY KEY, name VARCHAR(16))");
+        db.run("CREATE INDEX idx_gmi_name ON gmi (name(4))");
+        db.run("INSERT INTO gmi VALUES (1, 'abcdef')");
+        let (_, rows) = db.rows("SELECT id FROM gmi WHERE name = 'abcdef'");
+        assert_eq!(rows, vec![vec![Value::Int(1)]]);
+    }
+

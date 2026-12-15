@@ -1,0 +1,1644 @@
+{
+ "upstream": {
+  "repo": "https://github.com/dolthub/go-mysql-server",
+  "commit": "d483d117d2d7e7624c86f3d21afd2b1657d21221",
+  "file": "enginetest/queries"
+ },
+ "files": 93,
+ "declarations": [
+  {
+   "file": "convert_queries.go",
+   "var": "ConvertTests",
+   "type": null,
+   "entries": 0,
+   "converted": false,
+   "error": "expected comma in composite at line 1 token ('ident', 'string', 1)"
+  },
+  {
+   "file": "priv_auth_queries.go",
+   "var": "ServerAuthTests",
+   "type": null,
+   "entries": 0,
+   "converted": false,
+   "error": "func literal"
+  },
+  {
+   "file": "aggregation_queries.go",
+   "var": "AggregationScriptTests",
+   "type": "[]ScriptTest",
+   "entries": 27,
+   "converted": true
+  },
+  {
+   "file": "aggregation_queries.go",
+   "var": "GroupByScriptTests",
+   "type": "[]ScriptTest",
+   "entries": 19,
+   "converted": true
+  },
+  {
+   "file": "alter_table_queries.go",
+   "var": "AlterTableScripts",
+   "type": "[]ScriptTest",
+   "entries": 52,
+   "converted": true
+  },
+  {
+   "file": "alter_table_queries.go",
+   "var": "RenameTableScripts",
+   "type": "[]ScriptTest",
+   "entries": 3,
+   "converted": true
+  },
+  {
+   "file": "alter_table_queries.go",
+   "var": "AddColumnScripts",
+   "type": "[]ScriptTest",
+   "entries": 7,
+   "converted": true
+  },
+  {
+   "file": "alter_table_queries.go",
+   "var": "RenameColumnScripts",
+   "type": "[]ScriptTest",
+   "entries": 3,
+   "converted": true
+  },
+  {
+   "file": "alter_table_queries.go",
+   "var": "ModifyColumnScripts",
+   "type": "[]ScriptTest",
+   "entries": 5,
+   "converted": true
+  },
+  {
+   "file": "alter_table_queries.go",
+   "var": "DropColumnScripts",
+   "type": "[]ScriptTest",
+   "entries": 9,
+   "converted": true
+  },
+  {
+   "file": "alter_table_queries.go",
+   "var": "DropColumnKeylessTablesScripts",
+   "type": "[]ScriptTest",
+   "entries": 4,
+   "converted": true
+  },
+  {
+   "file": "ansi_quotes_queries.go",
+   "var": "AnsiQuotesTests",
+   "type": "[]ScriptTest",
+   "entries": 8,
+   "converted": true
+  },
+  {
+   "file": "auto_increment_queries.go",
+   "var": "AutoIncrementScriptTests",
+   "type": "[]ScriptTest",
+   "entries": 24,
+   "converted": true
+  },
+  {
+   "file": "auto_increment_queries.go",
+   "var": "AlterTableAddAutoIncrementScripts",
+   "type": "[]ScriptTest",
+   "entries": 7,
+   "converted": true
+  },
+  {
+   "file": "auto_increment_queries.go",
+   "var": "CreateTableAutoIncrementTests",
+   "type": "[]ScriptTest",
+   "entries": 4,
+   "converted": true
+  },
+  {
+   "file": "auto_increment_queries.go",
+   "var": "InsertAutoIncrementScripts",
+   "type": "[]ScriptTest",
+   "entries": 21,
+   "converted": true
+  },
+  {
+   "file": "auto_increment_queries.go",
+   "var": "InsertAutoIncrementErrorScripts",
+   "type": "[]ScriptTest",
+   "entries": 3,
+   "converted": true
+  },
+  {
+   "file": "blob_queries.go",
+   "var": "BlobQueries",
+   "type": "[]QueryTest",
+   "entries": 8,
+   "converted": true
+  },
+  {
+   "file": "blob_queries.go",
+   "var": "BlobWriteQueries",
+   "type": "[]WriteQueryTest",
+   "entries": 10,
+   "converted": true
+  },
+  {
+   "file": "blob_queries.go",
+   "var": "BlobErrors",
+   "type": "[]QueryErrorTest",
+   "entries": 19,
+   "converted": true
+  },
+  {
+   "file": "blob_queries.go",
+   "var": "BlobUnsupported",
+   "type": "[]QueryTest",
+   "entries": 1,
+   "converted": true
+  },
+  {
+   "file": "charset_collation_engine.go",
+   "var": "CharsetCollationEngineTests",
+   "type": "[]ScriptTest",
+   "entries": 60,
+   "converted": true
+  },
+  {
+   "file": "charset_collation_wire.go",
+   "var": "CharsetCollationWireTests",
+   "type": "[]CharsetCollationWireTest",
+   "entries": 32,
+   "converted": false
+  },
+  {
+   "file": "charset_collation_wire.go",
+   "var": "DatabaseCollationWireTests",
+   "type": "[]CharsetCollationWireTest",
+   "entries": 11,
+   "converted": false
+  },
+  {
+   "file": "check_scripts.go",
+   "var": "CreateCheckConstraintsScripts",
+   "type": "[]ScriptTest",
+   "entries": 10,
+   "converted": true
+  },
+  {
+   "file": "check_scripts.go",
+   "var": "DropCheckConstraintsScripts",
+   "type": "[]ScriptTest",
+   "entries": 2,
+   "converted": true
+  },
+  {
+   "file": "check_scripts.go",
+   "var": "ChecksOnInsertScripts",
+   "type": "[]ScriptTest",
+   "entries": 3,
+   "converted": true
+  },
+  {
+   "file": "check_scripts.go",
+   "var": "ChecksOnUpdateScriptTests",
+   "type": "[]ScriptTest",
+   "entries": 3,
+   "converted": true
+  },
+  {
+   "file": "check_scripts.go",
+   "var": "DisallowedCheckConstraintsScripts",
+   "type": "[]ScriptTest",
+   "entries": 1,
+   "converted": true
+  },
+  {
+   "file": "collation_coercion.go",
+   "var": "CollationCoercionSetup",
+   "type": "[]string",
+   "entries": 5,
+   "converted": false
+  },
+  {
+   "file": "collation_coercion.go",
+   "var": "CollationCoercionTests",
+   "type": "[]CollationCoercionTest",
+   "entries": 78,
+   "converted": false
+  },
+  {
+   "file": "column_default_queries.go",
+   "var": "ColumnDefaultTests",
+   "type": "[]ScriptTest",
+   "entries": 73,
+   "converted": true
+  },
+  {
+   "file": "complex_index_queries.go",
+   "var": "ComplexIndexQueries",
+   "type": "[]QueryTest",
+   "entries": 703,
+   "converted": true
+  },
+  {
+   "file": "conversions_queries.go",
+   "var": "ConversionsScriptTests",
+   "type": "[]ScriptTest",
+   "entries": 9,
+   "converted": true
+  },
+  {
+   "file": "create_database_queries.go",
+   "var": "CreateDatabaseScriptTests",
+   "type": "[]ScriptTest",
+   "entries": 5,
+   "converted": true
+  },
+  {
+   "file": "create_database_queries.go",
+   "var": "DatabaseDefinitionsScriptTests",
+   "type": "[]ScriptTest",
+   "entries": 2,
+   "converted": true
+  },
+  {
+   "file": "create_table_queries.go",
+   "var": "CreateTableQueries",
+   "type": "[]WriteQueryTest",
+   "entries": 53,
+   "converted": true
+  },
+  {
+   "file": "create_table_queries.go",
+   "var": "CreateTableScriptTests",
+   "type": "[]ScriptTest",
+   "entries": 19,
+   "converted": true
+  },
+  {
+   "file": "create_table_queries.go",
+   "var": "CreateTableInSubroutineTests",
+   "type": "[]ScriptTest",
+   "entries": 3,
+   "converted": true
+  },
+  {
+   "file": "create_table_queries.go",
+   "var": "BrokenCreateTableQueries",
+   "type": "[]WriteQueryTest",
+   "entries": 3,
+   "converted": true
+  },
+  {
+   "file": "create_table_queries.go",
+   "var": "CreateTableScripts",
+   "type": "[]ScriptTest",
+   "entries": 6,
+   "converted": true
+  },
+  {
+   "file": "delete_queries.go",
+   "var": "DeleteTests",
+   "type": "[]WriteQueryTest",
+   "entries": 19,
+   "converted": true
+  },
+  {
+   "file": "delete_queries.go",
+   "var": "DeleteJoinTests",
+   "type": "[]WriteQueryTest",
+   "entries": 19,
+   "converted": true
+  },
+  {
+   "file": "delete_queries.go",
+   "var": "SpatialDeleteTests",
+   "type": "[]WriteQueryTest",
+   "entries": 3,
+   "converted": true
+  },
+  {
+   "file": "delete_queries.go",
+   "var": "DeleteErrorTests",
+   "type": "[]ScriptTest",
+   "entries": 2,
+   "converted": true
+  },
+  {
+   "file": "delete_queries.go",
+   "var": "DeleteScriptTests",
+   "type": "[]ScriptTest",
+   "entries": 7,
+   "converted": true
+  },
+  {
+   "file": "derived_table_outer_scope_visibility_queries.go",
+   "var": "DerivedTableOuterScopeVisibilityQueries",
+   "type": "[]ScriptTest",
+   "entries": 4,
+   "converted": true
+  },
+  {
+   "file": "descending_indexes_queries.go",
+   "var": "DescendingIndexesScriptTests",
+   "type": "[]ScriptTest",
+   "entries": 7,
+   "converted": true
+  },
+  {
+   "file": "drop_queries.go",
+   "var": "DropDatabaseScriptTests",
+   "type": "[]ScriptTest",
+   "entries": 5,
+   "converted": true
+  },
+  {
+   "file": "enums_queries.go",
+   "var": "EnumsScriptTests",
+   "type": "[]ScriptTest",
+   "entries": 21,
+   "converted": true
+  },
+  {
+   "file": "event_queries.go",
+   "var": "EventTests",
+   "type": "[]ScriptTest",
+   "entries": 11,
+   "converted": true
+  },
+  {
+   "file": "event_queries.go",
+   "var": "EventCreateInSubroutineTests",
+   "type": "[]ScriptTest",
+   "entries": 3,
+   "converted": true
+  },
+  {
+   "file": "expressions_queries.go",
+   "var": "ExpressionsScriptTests",
+   "type": "[]ScriptTest",
+   "entries": 11,
+   "converted": true
+  },
+  {
+   "file": "external_procedure_queries.go",
+   "var": "ExternalProcedureTests",
+   "type": "[]ScriptTest",
+   "entries": 13,
+   "converted": true
+  },
+  {
+   "file": "foreign_key_queries.go",
+   "var": "ForeignKeyTests",
+   "type": "[]ScriptTest",
+   "entries": 87,
+   "converted": true
+  },
+  {
+   "file": "foreign_key_queries.go",
+   "var": "CreateForeignKeyTests",
+   "type": "[]ScriptTest",
+   "entries": 7,
+   "converted": true
+  },
+  {
+   "file": "foreign_key_queries.go",
+   "var": "DropForeignKeyTests",
+   "type": "[]ScriptTest",
+   "entries": 1,
+   "converted": true
+  },
+  {
+   "file": "foreign_key_resolution_queries.go",
+   "var": "ForeignKeyResolutionTests",
+   "type": "[]ScriptTest",
+   "entries": 7,
+   "converted": true
+  },
+  {
+   "file": "foreign_key_types_queries.go",
+   "var": "ForeignKeyTypeTests",
+   "type": "[]ScriptTest",
+   "entries": 20,
+   "converted": true
+  },
+  {
+   "file": "fulltext_queries.go",
+   "var": "FulltextTests",
+   "type": "[]ScriptTest",
+   "entries": 42,
+   "converted": true
+  },
+  {
+   "file": "function_queries.go",
+   "var": "FunctionQueryTests",
+   "type": "[]QueryTest",
+   "entries": 1023,
+   "converted": true
+  },
+  {
+   "file": "generated_column_plans.go",
+   "var": "GeneratedColumnPlanTests",
+   "type": "[]QueryPlanTest",
+   "entries": 10,
+   "converted": false
+  },
+  {
+   "file": "generated_columns.go",
+   "var": "GeneratedColumnTests",
+   "type": "[]ScriptTest",
+   "entries": 73,
+   "converted": true
+  },
+  {
+   "file": "generated_columns.go",
+   "var": "BrokenGeneratedColumnTests",
+   "type": "[]ScriptTest",
+   "entries": 1,
+   "converted": true
+  },
+  {
+   "file": "imdb_plans.go",
+   "var": "ImdbPlanTests",
+   "type": "[]QueryPlanTest",
+   "entries": 113,
+   "converted": false
+  },
+  {
+   "file": "index_key_types_queries.go",
+   "var": "IndexKeyTypesScriptTests",
+   "type": "[]ScriptTest",
+   "entries": 9,
+   "converted": true
+  },
+  {
+   "file": "index_prefix_queries.go",
+   "var": "IndexPrefixQueries",
+   "type": "[]ScriptTest",
+   "entries": 36,
+   "converted": true
+  },
+  {
+   "file": "index_queries.go",
+   "var": "IndexQueries",
+   "type": "[]ScriptTest",
+   "entries": 28,
+   "converted": true
+  },
+  {
+   "file": "index_query_plans.go",
+   "var": "IndexPlanTests",
+   "type": "[]QueryPlanTest",
+   "entries": 743,
+   "converted": false
+  },
+  {
+   "file": "indexed_expressions_queries.go",
+   "var": "IndexedExpressionsScriptTests",
+   "type": "[]ScriptTest",
+   "entries": 56,
+   "converted": true
+  },
+  {
+   "file": "information_schema_queries.go",
+   "var": "InfoSchemaQueries",
+   "type": "[]QueryTest",
+   "entries": 109,
+   "converted": true
+  },
+  {
+   "file": "information_schema_queries.go",
+   "var": "SkippedInfoSchemaQueries",
+   "type": "[]QueryTest",
+   "entries": 1,
+   "converted": true
+  },
+  {
+   "file": "information_schema_queries.go",
+   "var": "InfoSchemaScripts",
+   "type": "[]ScriptTest",
+   "entries": 36,
+   "converted": true
+  },
+  {
+   "file": "information_schema_queries.go",
+   "var": "SkippedInfoSchemaScripts",
+   "type": "[]ScriptTest",
+   "entries": 1,
+   "converted": true
+  },
+  {
+   "file": "insert_ignore_queries.go",
+   "var": "InsertIgnoreScripts",
+   "type": "[]ScriptTest",
+   "entries": 15,
+   "converted": true
+  },
+  {
+   "file": "insert_ignore_queries.go",
+   "var": "IgnoreWithDuplicateUniqueKeyKeylessScripts",
+   "type": "[]ScriptTest",
+   "entries": 4,
+   "converted": true
+  },
+  {
+   "file": "insert_ignore_queries.go",
+   "var": "InsertIgnoreRegressionScriptTests",
+   "type": "[]ScriptTest",
+   "entries": 2,
+   "converted": true
+  },
+  {
+   "file": "insert_queries.go",
+   "var": "sqlCtx",
+   "type": null,
+   "entries": 0,
+   "converted": false
+  },
+  {
+   "file": "insert_queries.go",
+   "var": "InsertQueries",
+   "type": "[]WriteQueryTest",
+   "entries": 65,
+   "converted": true
+  },
+  {
+   "file": "insert_queries.go",
+   "var": "SpatialInsertQueries",
+   "type": "[]WriteQueryTest",
+   "entries": 12,
+   "converted": true
+  },
+  {
+   "file": "insert_queries.go",
+   "var": "InsertScripts",
+   "type": "[]ScriptTest",
+   "entries": 44,
+   "converted": true
+  },
+  {
+   "file": "insert_queries.go",
+   "var": "InsertDuplicateKeyKeyless",
+   "type": "[]ScriptTest",
+   "entries": 14,
+   "converted": true
+  },
+  {
+   "file": "insert_queries.go",
+   "var": "InsertErrorTests",
+   "type": "[]GenericErrorQueryTest",
+   "entries": 20,
+   "converted": true
+  },
+  {
+   "file": "insert_queries.go",
+   "var": "InsertErrorScripts",
+   "type": "[]ScriptTest",
+   "entries": 5,
+   "converted": true
+  },
+  {
+   "file": "insert_queries.go",
+   "var": "InsertBrokenScripts",
+   "type": "[]ScriptTest",
+   "entries": 2,
+   "converted": true
+  },
+  {
+   "file": "integration_plans.go",
+   "var": "IntegrationPlanTests",
+   "type": "[]QueryPlanTest",
+   "entries": 90,
+   "converted": false
+  },
+  {
+   "file": "invalid_generated_expression_queries.go",
+   "var": "InvalidGeneratedExpressionScripts",
+   "type": "[]ScriptTest",
+   "entries": 11,
+   "converted": true
+  },
+  {
+   "file": "join_queries.go",
+   "var": "JoinQueryTests",
+   "type": "[]QueryTest",
+   "entries": 98,
+   "converted": true
+  },
+  {
+   "file": "join_queries.go",
+   "var": "JoinScriptTests",
+   "type": "[]ScriptTest",
+   "entries": 20,
+   "converted": true
+  },
+  {
+   "file": "join_queries.go",
+   "var": "LateralJoinScriptTests",
+   "type": "[]ScriptTest",
+   "entries": 7,
+   "converted": true
+  },
+  {
+   "file": "join_queries.go",
+   "var": "JoinsScriptTests",
+   "type": "[]ScriptTest",
+   "entries": 22,
+   "converted": true
+  },
+  {
+   "file": "json_scripts.go",
+   "var": "JsonScripts",
+   "type": "[]ScriptTest",
+   "entries": 52,
+   "converted": true
+  },
+  {
+   "file": "json_table_queries.go",
+   "var": "JSONTableQueryTests",
+   "type": "[]QueryTest",
+   "entries": 19,
+   "converted": true
+  },
+  {
+   "file": "json_table_queries.go",
+   "var": "JSONTableScriptTests",
+   "type": "[]ScriptTest",
+   "entries": 22,
+   "converted": true
+  },
+  {
+   "file": "json_table_queries.go",
+   "var": "BrokenJSONTableScriptTests",
+   "type": "[]ScriptTest",
+   "entries": 2,
+   "converted": true
+  },
+  {
+   "file": "large_geometry_queries.go",
+   "var": "LargeGeometryScriptTests",
+   "type": "[]ScriptTest",
+   "entries": 22,
+   "converted": true
+  },
+  {
+   "file": "load_queries.go",
+   "var": "LoadDataScripts",
+   "type": "[]ScriptTest",
+   "entries": 25,
+   "converted": true
+  },
+  {
+   "file": "load_queries.go",
+   "var": "LoadDataErrorScripts",
+   "type": "[]ScriptTest",
+   "entries": 6,
+   "converted": true
+  },
+  {
+   "file": "load_queries.go",
+   "var": "LoadDataFailingScripts",
+   "type": "[]ScriptTest",
+   "entries": 5,
+   "converted": true
+  },
+  {
+   "file": "mysql_db_queries.go",
+   "var": "MySqlDbTests",
+   "type": "[]ScriptTest",
+   "entries": 2,
+   "converted": true
+  },
+  {
+   "file": "name_resolution_queries.go",
+   "var": "NameResolutionScriptTests",
+   "type": "[]ScriptTest",
+   "entries": 7,
+   "converted": true
+  },
+  {
+   "file": "name_resolution_queries.go",
+   "var": "ColumnAliasQueries",
+   "type": "[]ScriptTest",
+   "entries": 5,
+   "converted": true
+  },
+  {
+   "file": "null_range_tests.go",
+   "var": "NullRangeTests",
+   "type": "[]QueryTest",
+   "entries": 15,
+   "converted": true
+  },
+  {
+   "file": "numeric_queries.go",
+   "var": "NumericScriptTests",
+   "type": "[]ScriptTest",
+   "entries": 33,
+   "converted": true
+  },
+  {
+   "file": "numeric_queries.go",
+   "var": "NumericErrorQueries",
+   "type": "[]ScriptTest",
+   "entries": 2,
+   "converted": true
+  },
+  {
+   "file": "ordering_queries.go",
+   "var": "OrderingScriptTests",
+   "type": "[]ScriptTest",
+   "entries": 13,
+   "converted": true
+  },
+  {
+   "file": "ordinal_ddl_queries.go",
+   "var": "OrdinalDDLQueries",
+   "type": "[]QueryTest",
+   "entries": 10,
+   "converted": true
+  },
+  {
+   "file": "ordinal_ddl_queries.go",
+   "var": "OrdinalDDLWriteQueries",
+   "type": "[]WriteQueryTest",
+   "entries": 15,
+   "converted": true
+  },
+  {
+   "file": "parallelism.go",
+   "var": "ParallelismTests",
+   "type": "[]ParallelismTest",
+   "entries": 2,
+   "converted": false
+  },
+  {
+   "file": "prepared_statement_queries.go",
+   "var": "PreparedScriptTests",
+   "type": "[]ScriptTest",
+   "entries": 29,
+   "converted": true
+  },
+  {
+   "file": "primary_keys_queries.go",
+   "var": "PrimaryKeysScriptTests",
+   "type": "[]ScriptTest",
+   "entries": 3,
+   "converted": true
+  },
+  {
+   "file": "primary_keys_queries.go",
+   "var": "AddDropPrimaryKeyScripts",
+   "type": "[]ScriptTest",
+   "entries": 8,
+   "converted": true
+  },
+  {
+   "file": "primary_keys_queries.go",
+   "var": "BrokenPrimaryKeyScriptTests",
+   "type": "[]ScriptTest",
+   "entries": 1,
+   "converted": true
+  },
+  {
+   "file": "priv_auth_queries.go",
+   "var": "UserPrivTests",
+   "type": "[]UserPrivilegeTest",
+   "entries": 56,
+   "converted": false
+  },
+  {
+   "file": "priv_auth_queries.go",
+   "var": "QuickPrivTests",
+   "type": "[]QuickPrivilegeTest",
+   "entries": 109,
+   "converted": false
+  },
+  {
+   "file": "procedure_ddl_queries.go",
+   "var": "ProcedureDropTests",
+   "type": "[]ScriptTest",
+   "entries": 1,
+   "converted": true
+  },
+  {
+   "file": "procedure_ddl_queries.go",
+   "var": "ProcedureShowStatus",
+   "type": "[]ScriptTest",
+   "entries": 1,
+   "converted": true
+  },
+  {
+   "file": "procedure_ddl_queries.go",
+   "var": "ProcedureShowCreate",
+   "type": "[]ScriptTest",
+   "entries": 2,
+   "converted": true
+  },
+  {
+   "file": "procedure_ddl_queries.go",
+   "var": "ProcedureCreateInSubroutineTests",
+   "type": "[]ScriptTest",
+   "entries": 7,
+   "converted": true
+  },
+  {
+   "file": "procedure_queries.go",
+   "var": "ProcedureLogicTests",
+   "type": "[]ScriptTest",
+   "entries": 83,
+   "converted": true
+  },
+  {
+   "file": "procedure_queries.go",
+   "var": "ProcedureCallTests",
+   "type": "[]ScriptTest",
+   "entries": 20,
+   "converted": true
+  },
+  {
+   "file": "procedure_queries.go",
+   "var": "NoDbProcedureTests",
+   "type": "[]ScriptTestAssertion",
+   "entries": 6,
+   "converted": false
+  },
+  {
+   "file": "procedure_queries.go",
+   "var": "CallAsofScripts",
+   "type": "[]ScriptTest",
+   "entries": 1,
+   "converted": true
+  },
+  {
+   "file": "queries.go",
+   "var": "QueryPlanTODOs",
+   "type": "[]QueryPlanTest",
+   "entries": 1,
+   "converted": false
+  },
+  {
+   "file": "queries.go",
+   "var": "SpatialQueryTests",
+   "type": "[]QueryTest",
+   "entries": 87,
+   "converted": true
+  },
+  {
+   "file": "queries.go",
+   "var": "QueryTests",
+   "type": "[]QueryTest",
+   "entries": 1484,
+   "converted": true
+  },
+  {
+   "file": "queries.go",
+   "var": "KeylessQueries",
+   "type": "[]QueryTest",
+   "entries": 11,
+   "converted": true
+  },
+  {
+   "file": "queries.go",
+   "var": "BrokenQueries",
+   "type": "[]QueryTest",
+   "entries": 25,
+   "converted": true
+  },
+  {
+   "file": "queries.go",
+   "var": "VersionedQueries",
+   "type": "[]QueryTest",
+   "entries": 8,
+   "converted": true
+  },
+  {
+   "file": "queries.go",
+   "var": "VersionedScripts",
+   "type": "[]ScriptTest",
+   "entries": 1,
+   "converted": true
+  },
+  {
+   "file": "queries.go",
+   "var": "DateParseQueries",
+   "type": "[]QueryTest",
+   "entries": 33,
+   "converted": true
+  },
+  {
+   "file": "queries.go",
+   "var": "ErrorQueries",
+   "type": "[]QueryErrorTest",
+   "entries": 139,
+   "converted": true
+  },
+  {
+   "file": "queries.go",
+   "var": "BrokenErrorQueries",
+   "type": "[]QueryErrorTest",
+   "entries": 20,
+   "converted": true
+  },
+  {
+   "file": "queries.go",
+   "var": "ViewTests",
+   "type": "[]QueryTest",
+   "entries": 13,
+   "converted": true
+  },
+  {
+   "file": "queries.go",
+   "var": "VersionedViewTests",
+   "type": "[]QueryTest",
+   "entries": 22,
+   "converted": true
+  },
+  {
+   "file": "query_plan_script_tests.go",
+   "var": "QueryPlanScriptTests",
+   "type": "[]ScriptTest",
+   "entries": 4,
+   "converted": true
+  },
+  {
+   "file": "query_plans.go",
+   "var": "PlanTests",
+   "type": "[]QueryPlanTest",
+   "entries": 461,
+   "converted": false
+  },
+  {
+   "file": "regex_queries.go",
+   "var": "RegexTests",
+   "type": "[]RegexTest",
+   "entries": 527,
+   "converted": false
+  },
+  {
+   "file": "regex_queries.go",
+   "var": "RegexScriptTests",
+   "type": "[]ScriptTest",
+   "entries": 1,
+   "converted": true
+  },
+  {
+   "file": "replace_queries.go",
+   "var": "ReplaceQueries",
+   "type": "[]WriteQueryTest",
+   "entries": 14,
+   "converted": true
+  },
+  {
+   "file": "replace_queries.go",
+   "var": "ReplaceErrorTests",
+   "type": "[]GenericErrorQueryTest",
+   "entries": 11,
+   "converted": true
+  },
+  {
+   "file": "replace_queries.go",
+   "var": "ReplaceErrorScriptTests",
+   "type": "[]ScriptTest",
+   "entries": 1,
+   "converted": true
+  },
+  {
+   "file": "row_limit_queries.go",
+   "var": "longChar",
+   "type": null,
+   "entries": 0,
+   "converted": false
+  },
+  {
+   "file": "row_limit_queries.go",
+   "var": "RowLimitTests",
+   "type": "[]ScriptTest",
+   "entries": 2,
+   "converted": true
+  },
+  {
+   "file": "session_results_queries.go",
+   "var": "SessionResultsScriptTests",
+   "type": "[]ScriptTest",
+   "entries": 6,
+   "converted": true
+  },
+  {
+   "file": "set_operations_queries.go",
+   "var": "SetOperationsScriptTests",
+   "type": "[]ScriptTest",
+   "entries": 13,
+   "converted": true
+  },
+  {
+   "file": "sets_queries.go",
+   "var": "SetsScriptTests",
+   "type": "[]ScriptTest",
+   "entries": 9,
+   "converted": true
+  },
+  {
+   "file": "show_table_status_queries.go",
+   "var": "ShowTableStatusQueries",
+   "type": "[]QueryTest",
+   "entries": 6,
+   "converted": true
+  },
+  {
+   "file": "show_table_status_queries.go",
+   "var": "ShowTableStatusScripts",
+   "type": "[]ScriptTest",
+   "entries": 1,
+   "converted": true
+  },
+  {
+   "file": "spatial_queries.go",
+   "var": "SpatialScriptTests",
+   "type": "[]ScriptTest",
+   "entries": 36,
+   "converted": true
+  },
+  {
+   "file": "spatial_queries.go",
+   "var": "SpatialIndexScriptTests",
+   "type": "[]ScriptTest",
+   "entries": 7,
+   "converted": true
+  },
+  {
+   "file": "stats_queries.go",
+   "var": "StatisticsQueries",
+   "type": "[]ScriptTest",
+   "entries": 7,
+   "converted": true
+  },
+  {
+   "file": "stats_queries.go",
+   "var": "StatsIndexTests",
+   "type": "[]ScriptTest",
+   "entries": 1,
+   "converted": true
+  },
+  {
+   "file": "stats_queries.go",
+   "var": "StatisticsScriptTests",
+   "type": "[]ScriptTest",
+   "entries": 1,
+   "converted": true
+  },
+  {
+   "file": "string_functions_queries.go",
+   "var": "StringFunctionsScriptTests",
+   "type": "[]ScriptTest",
+   "entries": 11,
+   "converted": true
+  },
+  {
+   "file": "string_functions_queries.go",
+   "var": "BrokenRegexScriptTests",
+   "type": "[]ScriptTest",
+   "entries": 1,
+   "converted": true
+  },
+  {
+   "file": "subqueries_queries.go",
+   "var": "SubqueriesScriptTests",
+   "type": "[]ScriptTest",
+   "entries": 23,
+   "converted": true
+  },
+  {
+   "file": "subqueries_queries.go",
+   "var": "SQLLogicSubqueryTests",
+   "type": "[]ScriptTest",
+   "entries": 4,
+   "converted": true
+  },
+  {
+   "file": "subqueries_queries.go",
+   "var": "BrokenSubqueryScriptTests",
+   "type": "[]ScriptTest",
+   "entries": 1,
+   "converted": true
+  },
+  {
+   "file": "sysbench_plans.go",
+   "var": "SysbenchPlanTests",
+   "type": "[]QueryPlanTest",
+   "entries": 5,
+   "converted": false
+  },
+  {
+   "file": "table_func_scripts.go",
+   "var": "TableFunctionScriptTests",
+   "type": "[]ScriptTest",
+   "entries": 49,
+   "converted": true
+  },
+  {
+   "file": "time_queries.go",
+   "var": "TimeQueryTests",
+   "type": "[]ScriptTest",
+   "entries": 4,
+   "converted": true
+  },
+  {
+   "file": "time_queries.go",
+   "var": "TemporalScriptTests",
+   "type": "[]ScriptTest",
+   "entries": 21,
+   "converted": true
+  },
+  {
+   "file": "time_queries.go",
+   "var": "BrokenTemporalScriptTests",
+   "type": "[]ScriptTest",
+   "entries": 1,
+   "converted": true
+  },
+  {
+   "file": "tpc_ds_plans.go",
+   "var": "TpcdsPlanTests",
+   "type": "[]QueryPlanTest",
+   "entries": 99,
+   "converted": false
+  },
+  {
+   "file": "tpcc_plans.go",
+   "var": "TpccPlanTests",
+   "type": "[]QueryPlanTest",
+   "entries": 30,
+   "converted": false
+  },
+  {
+   "file": "tpch_plans.go",
+   "var": "TpchPlanTests",
+   "type": "[]QueryPlanTest",
+   "entries": 22,
+   "converted": false
+  },
+  {
+   "file": "transaction_queries.go",
+   "var": "TransactionTests",
+   "type": "[]TransactionTest",
+   "entries": 33,
+   "converted": false
+  },
+  {
+   "file": "transactions_queries.go",
+   "var": "TransactionsScriptTests",
+   "type": "[]ScriptTest",
+   "entries": 3,
+   "converted": true
+  },
+  {
+   "file": "trigger_queries.go",
+   "var": "TriggerTests",
+   "type": "[]ScriptTest",
+   "entries": 123,
+   "converted": true
+  },
+  {
+   "file": "trigger_queries.go",
+   "var": "TriggerCreateInSubroutineTests",
+   "type": "[]ScriptTest",
+   "entries": 1,
+   "converted": true
+  },
+  {
+   "file": "trigger_queries.go",
+   "var": "RollbackTriggerTests",
+   "type": "[]ScriptTest",
+   "entries": 19,
+   "converted": true
+  },
+  {
+   "file": "trigger_queries.go",
+   "var": "BrokenTriggerQueries",
+   "type": "[]ScriptTest",
+   "entries": 5,
+   "converted": true
+  },
+  {
+   "file": "trigger_queries.go",
+   "var": "TriggerErrorTests",
+   "type": "[]ScriptTest",
+   "entries": 19,
+   "converted": true
+  },
+  {
+   "file": "tuple_queries.go",
+   "var": "tupleEqualityTests",
+   "type": "[]tupleEqualityTest",
+   "entries": 3,
+   "converted": false
+  },
+  {
+   "file": "tuple_queries.go",
+   "var": "TupleScriptTests",
+   "type": "[]ScriptTest",
+   "entries": 1,
+   "converted": true
+  },
+  {
+   "file": "tuple_queries.go",
+   "var": "TupleComparisonsScriptTests",
+   "type": "[]ScriptTest",
+   "entries": 8,
+   "converted": true
+  },
+  {
+   "file": "type_wire_queries.go",
+   "var": "TypeWireTests",
+   "type": "[]TypeWireTest",
+   "entries": 41,
+   "converted": false
+  },
+  {
+   "file": "update_joins_queries.go",
+   "var": "UpdateJoinsScriptTests",
+   "type": "[]ScriptTest",
+   "entries": 8,
+   "converted": true
+  },
+  {
+   "file": "update_joins_queries.go",
+   "var": "UpdateJoinScriptTests",
+   "type": "[]ScriptTest",
+   "entries": 14,
+   "converted": true
+  },
+  {
+   "file": "update_queries.go",
+   "var": "UpdateWriteQueryTests",
+   "type": "[]WriteQueryTest",
+   "entries": 45,
+   "converted": true
+  },
+  {
+   "file": "update_queries.go",
+   "var": "UpdateScriptTests",
+   "type": "[]ScriptTest",
+   "entries": 18,
+   "converted": true
+  },
+  {
+   "file": "update_queries.go",
+   "var": "SpatialUpdateTests",
+   "type": "[]WriteQueryTest",
+   "entries": 3,
+   "converted": true
+  },
+  {
+   "file": "update_queries.go",
+   "var": "SkippedUpdateTests",
+   "type": "[]WriteQueryTest",
+   "entries": 2,
+   "converted": true
+  },
+  {
+   "file": "update_queries.go",
+   "var": "GenericUpdateErrorTests",
+   "type": "[]GenericErrorQueryTest",
+   "entries": 15,
+   "converted": true
+  },
+  {
+   "file": "update_queries.go",
+   "var": "UpdateIgnoreTests",
+   "type": "[]WriteQueryTest",
+   "entries": 2,
+   "converted": true
+  },
+  {
+   "file": "update_queries.go",
+   "var": "UpdateIgnoreScripts",
+   "type": "[]ScriptTest",
+   "entries": 6,
+   "converted": true
+  },
+  {
+   "file": "update_queries.go",
+   "var": "UpdateErrorTests",
+   "type": "[]QueryErrorTest",
+   "entries": 5,
+   "converted": true
+  },
+  {
+   "file": "update_queries.go",
+   "var": "UpdateErrorScripts",
+   "type": "[]ScriptTest",
+   "entries": 3,
+   "converted": true
+  },
+  {
+   "file": "update_queries.go",
+   "var": "ZeroTime",
+   "type": null,
+   "entries": 0,
+   "converted": false
+  },
+  {
+   "file": "update_queries.go",
+   "var": "Jan1Noon",
+   "type": null,
+   "entries": 0,
+   "converted": false
+  },
+  {
+   "file": "update_queries.go",
+   "var": "Dec15_1_30",
+   "type": null,
+   "entries": 0,
+   "converted": false
+  },
+  {
+   "file": "update_queries.go",
+   "var": "Oct2Midnight",
+   "type": null,
+   "entries": 0,
+   "converted": false
+  },
+  {
+   "file": "update_queries.go",
+   "var": "OnUpdateExprScripts",
+   "type": "[]ScriptTest",
+   "entries": 17,
+   "converted": true
+  },
+  {
+   "file": "variable_queries.go",
+   "var": "VariableQueries",
+   "type": "[]ScriptTest",
+   "entries": 45,
+   "converted": true
+  },
+  {
+   "file": "variable_queries.go",
+   "var": "VariableScopeTests",
+   "type": "[]TransactionTest",
+   "entries": 2,
+   "converted": false
+  },
+  {
+   "file": "variable_queries.go",
+   "var": "VariableErrorTests",
+   "type": "[]QueryErrorTest",
+   "entries": 25,
+   "converted": true
+  },
+  {
+   "file": "variable_queries.go",
+   "var": "VariablesScriptTests",
+   "type": "[]ScriptTest",
+   "entries": 7,
+   "converted": true
+  },
+  {
+   "file": "vector_ddl_queries.go",
+   "var": "VectorDDLQueries",
+   "type": "[]ScriptTest",
+   "entries": 3,
+   "converted": true
+  },
+  {
+   "file": "vector_function_queries.go",
+   "var": "VectorFunctionTestCases",
+   "type": "[]VectorFunctionTestCase",
+   "entries": 2,
+   "converted": false
+  },
+  {
+   "file": "vector_function_queries.go",
+   "var": "VectorFunctionQueries",
+   "type": "[]ScriptTest",
+   "entries": 2,
+   "converted": true
+  },
+  {
+   "file": "vector_index_queries.go",
+   "var": "VectorIndexQueries",
+   "type": "[]ScriptTest",
+   "entries": 9,
+   "converted": true
+  },
+  {
+   "file": "view_queries.go",
+   "var": "ViewScripts",
+   "type": "[]ScriptTest",
+   "entries": 23,
+   "converted": true
+  },
+  {
+   "file": "view_queries.go",
+   "var": "ViewCreateInSubroutineTests",
+   "type": "[]ScriptTest",
+   "entries": 4,
+   "converted": true
+  },
+  {
+   "file": "view_queries.go",
+   "var": "BrokenViewScriptTests",
+   "type": "[]ScriptTest",
+   "entries": 1,
+   "converted": true
+  },
+  {
+   "file": "window_functions_queries.go",
+   "var": "WindowFunctionsScriptTests",
+   "type": "[]ScriptTest",
+   "entries": 72,
+   "converted": true
+  },
+  {
+   "file": "window_functions_queries.go",
+   "var": "WindowRowFramesScriptTests",
+   "type": "[]ScriptTest",
+   "entries": 1,
+   "converted": true
+  },
+  {
+   "file": "window_functions_queries.go",
+   "var": "WindowRangeFramesScriptTests",
+   "type": "[]ScriptTest",
+   "entries": 7,
+   "converted": true
+  },
+  {
+   "file": "window_functions_queries.go",
+   "var": "NamedWindowsScriptTests",
+   "type": "[]ScriptTest",
+   "entries": 4,
+   "converted": true
+  }
+ ],
+ "unconverted_declarations": [
+  {
+   "file": "charset_collation_wire.go",
+   "var": "CharsetCollationWireTests",
+   "type": "[]CharsetCollationWireTest",
+   "entries": 32
+  },
+  {
+   "file": "charset_collation_wire.go",
+   "var": "DatabaseCollationWireTests",
+   "type": "[]CharsetCollationWireTest",
+   "entries": 11
+  },
+  {
+   "file": "collation_coercion.go",
+   "var": "CollationCoercionSetup",
+   "type": "[]string",
+   "entries": 5
+  },
+  {
+   "file": "collation_coercion.go",
+   "var": "CollationCoercionTests",
+   "type": "[]CollationCoercionTest",
+   "entries": 78
+  },
+  {
+   "file": "generated_column_plans.go",
+   "var": "GeneratedColumnPlanTests",
+   "type": "[]QueryPlanTest",
+   "entries": 10
+  },
+  {
+   "file": "imdb_plans.go",
+   "var": "ImdbPlanTests",
+   "type": "[]QueryPlanTest",
+   "entries": 113
+  },
+  {
+   "file": "index_query_plans.go",
+   "var": "IndexPlanTests",
+   "type": "[]QueryPlanTest",
+   "entries": 743
+  },
+  {
+   "file": "integration_plans.go",
+   "var": "IntegrationPlanTests",
+   "type": "[]QueryPlanTest",
+   "entries": 90
+  },
+  {
+   "file": "parallelism.go",
+   "var": "ParallelismTests",
+   "type": "[]ParallelismTest",
+   "entries": 2
+  },
+  {
+   "file": "priv_auth_queries.go",
+   "var": "UserPrivTests",
+   "type": "[]UserPrivilegeTest",
+   "entries": 56
+  },
+  {
+   "file": "priv_auth_queries.go",
+   "var": "QuickPrivTests",
+   "type": "[]QuickPrivilegeTest",
+   "entries": 109
+  },
+  {
+   "file": "procedure_queries.go",
+   "var": "NoDbProcedureTests",
+   "type": "[]ScriptTestAssertion",
+   "entries": 6
+  },
+  {
+   "file": "queries.go",
+   "var": "QueryPlanTODOs",
+   "type": "[]QueryPlanTest",
+   "entries": 1
+  },
+  {
+   "file": "query_plans.go",
+   "var": "PlanTests",
+   "type": "[]QueryPlanTest",
+   "entries": 461
+  },
+  {
+   "file": "regex_queries.go",
+   "var": "RegexTests",
+   "type": "[]RegexTest",
+   "entries": 527
+  },
+  {
+   "file": "sysbench_plans.go",
+   "var": "SysbenchPlanTests",
+   "type": "[]QueryPlanTest",
+   "entries": 5
+  },
+  {
+   "file": "tpc_ds_plans.go",
+   "var": "TpcdsPlanTests",
+   "type": "[]QueryPlanTest",
+   "entries": 99
+  },
+  {
+   "file": "tpcc_plans.go",
+   "var": "TpccPlanTests",
+   "type": "[]QueryPlanTest",
+   "entries": 30
+  },
+  {
+   "file": "tpch_plans.go",
+   "var": "TpchPlanTests",
+   "type": "[]QueryPlanTest",
+   "entries": 22
+  },
+  {
+   "file": "transaction_queries.go",
+   "var": "TransactionTests",
+   "type": "[]TransactionTest",
+   "entries": 33
+  },
+  {
+   "file": "tuple_queries.go",
+   "var": "tupleEqualityTests",
+   "type": "[]tupleEqualityTest",
+   "entries": 3
+  },
+  {
+   "file": "type_wire_queries.go",
+   "var": "TypeWireTests",
+   "type": "[]TypeWireTest",
+   "entries": 41
+  },
+  {
+   "file": "variable_queries.go",
+   "var": "VariableScopeTests",
+   "type": "[]TransactionTest",
+   "entries": 2
+  },
+  {
+   "file": "vector_function_queries.go",
+   "var": "VectorFunctionTestCases",
+   "type": "[]VectorFunctionTestCase",
+   "entries": 2
+  }
+ ],
+ "parse_failures": [
+  {
+   "file": "convert_queries.go",
+   "var": "ConvertTests",
+   "error": "ParseError: expected comma in composite at line 1 token ('ident', 'string', 1)"
+  },
+  {
+   "file": "priv_auth_queries.go",
+   "var": "ServerAuthTests",
+   "error": "ParseError: func literal"
+  }
+ ],
+ "counts": {
+  "cases": 6201,
+  "by_kind": {
+   "generic_error": 46,
+   "query": 3676,
+   "query_error": 208,
+   "script": 2006,
+   "write": 265
+  },
+  "with_unsupported_markers": 214
+ }
+}

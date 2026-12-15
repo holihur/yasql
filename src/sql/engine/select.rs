@@ -230,7 +230,9 @@ pub(crate) fn exec_select_single(
     let virtual_source: Option<(Vec<Column>, Vec<StoredRow>)> = match &sel.table {
         Some(name) => {
             let (schema, table) = split_table(name);
-            if is_information_schema(schema) {
+            if table.eq_ignore_ascii_case("dual") && sel.joins.is_empty() {
+                Some((Vec::new(), vec![StoredRow::new(0, Vec::new())]))
+            } else if is_information_schema(schema) {
                 let (columns, rows) = information_schema_rows(access, table, session).ok_or_else(|| {
                     MysqlError::new(1146, "42S02", format!("Unknown table '{}'", name))
                 })?;

@@ -2005,3 +2005,35 @@ fn set_operation_types_and_show_tables_from_over_the_wire() {
     let r = c.query("SELECT 1 AS x UNION SELECT 2 AS x ORDER BY x LIMIT 1");
     assert_eq!(r.rows(), &vec![vec![Some("1".to_string())]]);
 }
+
+
+#[test]
+fn go_mysql_server_compat_fixes_over_the_wire() {
+    let addr = boot();
+    let mut c = Client::connect(addr, "root", "");
+    c.query("CREATE TABLE compat (id INT PRIMARY KEY, flag BOOLEAN, day DATE, ts DATETIME)");
+    c.query("INSERT INTO compat VALUES (1, TRUE, '2020-01-02T03:04:05Z', '2020-01-02T03:04:05Z')");
+    let r = c.query("SELECT flag, day, ts FROM compat");
+    assert_eq!(r.rows()[0][0].as_deref(), Some("1"));
+    assert_eq!(r.rows()[0][1].as_deref(), Some("2020-01-02"));
+    assert_eq!(r.rows()[0][2].as_deref(), Some("2020-01-02 03:04:05"));
+    let r = c.query("SELECT 9 FROM DUAL");
+    assert_eq!(r.rows(), &vec![vec![Some("9".to_string())]]);
+    let r = c.query("SELECT IF(1, 'a', 'b'), LOCATE('b','abc'), TO_BASE64('abc'), CAST(20200101 AS DATE)");
+    assert_eq!(
+        r.rows(),
+        &vec![vec![
+            Some("a".to_string()),
+            Some("2".to_string()),
+            Some("YWJj".to_string()),
+            Some("2020-01-01".to_string()),
+        ]]
+    );
+    c.query("CREATE TABLE fkp (id INT PRIMARY KEY, a INT, b INT)");
+    c.query("CREATE INDEX idx_ab ON fkp (a,b)");
+    c.query("CREATE TABLE fkc (id INT PRIMARY KEY, a INT, b INT, FOREIGN KEY (a,b) REFERENCES fkp(a,b))");
+    c.query("INSERT INTO fkp VALUES (1, 2, 3)");
+    c.query("INSERT INTO fkc VALUES (1, 2, 3)");
+    let (code, _) = c.query("INSERT INTO fkc VALUES (2, 2, 9)").err();
+    assert_eq!(code, 1452);
+}

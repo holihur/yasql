@@ -156,16 +156,19 @@ pub(crate) fn prepare_foreign_keys(
                 ));
             }
         }
-        let key_match = parent_schema.unique_groups().iter().any(|(_, group)| {
-            group.len() == ref_columns.len()
-                && group.iter().enumerate().all(|(i, ci)| {
-                    parent_schema
-                        .columns
-                        .get(*ci)
-                        .map(|c| c.name.eq_ignore_ascii_case(&ref_columns[i]))
-                        .unwrap_or(false)
-                })
-        });
+        // InnoDB allows a foreign key to reference any index whose leading
+        // columns are the referenced columns in order (uniqueness is not
+        // required for parent indexes). Check declared PK/UNIQUE constraints
+        // and explicit CREATE INDEX definitions.
+        let ref_indices: Vec<usize> = ref_columns
+            .iter()
+            .filter_map(|c| parent_schema.find_column(c))
+            .collect();
+        let key_match = ref_indices.len() == ref_columns.len()
+            && parent_schema.lookup_indexes().iter().any(|(_, cols, _)| {
+                cols.len() >= ref_indices.len()
+                    && cols.iter().take(ref_indices.len()).eq(ref_indices.iter())
+            });
         if !key_match {
             return Err(MysqlError::new(
                 1822,
