@@ -1682,6 +1682,7 @@ pub fn infer_type(e: &Expr, cols: &[Column]) -> DataType {
                 "DATE" => return DataType::Date,
                 "TIME" => return DataType::Time,
                 "FROM_UNIXTIME" | "STR_TO_DATE" => return DataType::VarChar(64),
+                "FROM_BASE64" => return DataType::Blob,
                 _ => {}
             }
             if upper == "CONNECTION_ID" || upper.starts_with("@@") {
