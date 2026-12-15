@@ -44,7 +44,7 @@ start() {
     "$BIN" --host "$HOST" --port "$PORT" --storage wal --data-dir "$DATA" >>"$OUT" 2>&1 &
     SRV=$!
     for _ in $(seq 1 100); do
-        if "$CLIENT" -h "$HOST" -P "$PORT" -u root --batch -e "SELECT 1" >/dev/null 2>&1; then
+        if "$CLIENT" -h "$HOST" -P "$PORT" -u root --skip-ssl --batch -e "SELECT 1" >/dev/null 2>&1; then
             return 0
         fi
         sleep 0.1
@@ -52,7 +52,7 @@ start() {
     echo "server did not start:"; tail -20 "$OUT"; return 1
 }
 
-M() { timeout 30 "$CLIENT" -h "$HOST" -P "$PORT" -u root --batch -N "$@"; }
+M() { timeout 30 "$CLIENT" -h "$HOST" -P "$PORT" -u root --skip-ssl --batch -N "$@"; }
 
 echo "== start =="
 start || exit 1

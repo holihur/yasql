@@ -15,7 +15,7 @@ BIN="$ROOT/target/release/yasql"
 LOG="$(mktemp -t yasql-interop.XXXXXX.log)"
 
 CLIENT="${MYSQL_CLIENT:-mysql}"
-M() { timeout 20 "$CLIENT" -h "$HOST" -P "$PORT" -u root --batch "$@"; }
+M() { timeout 20 "$CLIENT" -h "$HOST" -P "$PORT" -u root --skip-ssl --batch "$@"; }
 
 PASS=0
 FAIL=0
@@ -127,7 +127,7 @@ assert_contains "unknown column is 1054" "ERROR 1054 (42S22)" "$err_out"
 err_out=$(M -e "SELEC 1" 2>&1)
 assert_contains "bad syntax is 1064" "ERROR 1064 (42000)" "$err_out"
 
-out=$(printf 'SELECT * FROM missing;\nSELECT nope FROM t;\nSELECT id FROM t ORDER BY id;\n' | timeout 20 "$CLIENT" -h "$HOST" -P "$PORT" -u root --batch --force 2>&1)
+out=$(printf 'SELECT * FROM missing;\nSELECT nope FROM t;\nSELECT id FROM t ORDER BY id;\n' | timeout 20 "$CLIENT" -h "$HOST" -P "$PORT" -u root --skip-ssl --batch --force 2>&1)
 assert_contains "session survives 1146" "ERROR 1146" "$out"
 assert_contains "session survives 1054" "ERROR 1054" "$out"
 assert_contains "session still answers afterwards" "1

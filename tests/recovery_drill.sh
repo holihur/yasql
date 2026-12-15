@@ -26,7 +26,7 @@ fail() { FAIL=$((FAIL + 1)); printf '  FAIL %s\n       %s\n' "$1" "${2:-}"; }
 
 eq() { if [ "$2" = "$3" ]; then pass "$1"; else fail "$1" "expected [$2] got [$3]"; fi; }
 
-M() { timeout 30 "$CLIENT" -h "$HOST" -P "$PORT" -u root --batch -N "$@"; }
+M() { timeout 30 "$CLIENT" -h "$HOST" -P "$PORT" -u root --skip-ssl --batch -N "$@"; }
 
 SRV=""
 cleanup() {

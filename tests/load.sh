@@ -12,7 +12,7 @@ echo "== build =="
 ( cd "$ROOT" && cargo build --release && cargo build --release --example loadgen ) || exit 1
 "$BIN" --host "$HOST" --port "$PORT" --storage wal --data-dir "$DATA" >>"$LOG" 2>&1 & SRV=$!
 for _ in $(seq 1 100); do
-    mysql -h "$HOST" -P "$PORT" -u root --batch -e "SELECT 1" >/dev/null 2>&1 && break
+    mysql -h "$HOST" -P "$PORT" -u root --skip-ssl --batch -e "SELECT 1" >/dev/null 2>&1 && break
     sleep 0.1
 done
 if ! kill -0 "$SRV" 2>/dev/null; then echo "server failed:"; cat "$LOG"; exit 1; fi
@@ -32,7 +32,7 @@ fail=0
 awk -v q="$qps" -v m="$MIN_QPS" 'BEGIN{exit !(q+0 >= m+0)}' && echo "  ok   qps $qps >= $MIN_QPS" || { echo "  FAIL qps $qps < $MIN_QPS"; fail=1; }
 [ "$p99" -le "$MAX_P99_US" ] && echo "  ok   p99 ${p99}us <= ${MAX_P99_US}us" || { echo "  FAIL p99 ${p99}us > ${MAX_P99_US}us"; fail=1; }
 
-mysql -h "$HOST" -P "$PORT" -u root --batch -e "SHUTDOWN" >/dev/null 2>&1 || true
+mysql -h "$HOST" -P "$PORT" -u root --skip-ssl --batch -e "SHUTDOWN" >/dev/null 2>&1 || true
 wait "$SRV" 2>/dev/null; SRV=""
 [ "$fail" -eq 0 ] && echo "PASS: load gate" || echo "FAIL: load gate"
 exit "$fail"

@@ -17,18 +17,18 @@ echo "== build =="
 ( cd "$ROOT" && cargo build --release ) || exit 1
 
 start(){ "$BIN" --host "$H" --port "$PORT" --storage wal --data-dir "$DATA" >>"$LOG" 2>&1 & SRV=$!
-  for _ in $(seq 1 100); do mysql -h "$H" -P "$PORT" -u root --batch -e "SELECT 1" >/dev/null 2>&1 && return 0; sleep 0.1; done
+  for _ in $(seq 1 100); do mysql -h "$H" -P "$PORT" -u root --skip-ssl --batch -e "SELECT 1" >/dev/null 2>&1 && return 0; sleep 0.1; done
   echo "server failed:"; cat "$LOG"; return 1; }
 
 start || exit 1
-mysql -h "$H" -P "$PORT" -u root --batch \
+mysql -h "$H" -P "$PORT" -u root --skip-ssl --batch \
   -e "CREATE TABLE t (id INT PRIMARY KEY AUTO_INCREMENT, w INT, v INT)" >/dev/null
 
 # four writers, each records the ids it was ACKed for
 for w in 0 1 2 3; do
   ( id=$((w * 100000 + 1))
     while :; do
-      if timeout 10 mysql -h "$H" -P "$PORT" -u root --batch \
+      if timeout 10 mysql -h "$H" -P "$PORT" -u root --skip-ssl --batch \
            -e "INSERT INTO t (id, w, v) VALUES ($id, $w, $id)" >/dev/null 2>&1; then
         echo "$id" >> "$ACK/w$w"
         id=$((id + 1))
@@ -51,19 +51,19 @@ for f in "$ACK"/w*; do
   missing=0
   while read -r id; do
     [ -z "$id" ] && continue
-    n=$(mysql -h "$H" -P "$PORT" -u root --batch -N -e "SELECT id FROM t WHERE id = $id" | wc -l | tr -d ' ')
+    n=$(mysql -h "$H" -P "$PORT" -u root --skip-ssl --batch -N -e "SELECT id FROM t WHERE id = $id" | wc -l | tr -d ' ')
     [ "$n" = "1" ] || missing=$((missing+1))
   done < "$f"
   [ "$missing" -eq 0 ] && pass "all acknowledged ids present ($(basename "$f"))" \
     || fail "acknowledged ids missing ($(basename "$f"))" "$missing missing"
 done
 
-rows=$(mysql -h "$H" -P "$PORT" -u root --batch -N -e "SELECT id FROM t" | wc -l | tr -d ' ')
+rows=$(mysql -h "$H" -P "$PORT" -u root --skip-ssl --batch -N -e "SELECT id FROM t" | wc -l | tr -d ' ')
 [ "$rows" -ge "$acked" ] && pass "table has $rows rows (>= $acked acknowledged)" \
   || fail "row count" "rows=$rows acked=$acked"
-bad=$(mysql -h "$H" -P "$PORT" -u root --batch -N -e "SELECT id FROM t WHERE w IS NULL OR v IS NULL" | wc -l | tr -d ' ')
+bad=$(mysql -h "$H" -P "$PORT" -u root --skip-ssl --batch -N -e "SELECT id FROM t WHERE w IS NULL OR v IS NULL" | wc -l | tr -d ' ')
 eq "no partial rows" "0" "$bad"
-mysql -h "$H" -P "$PORT" -u root --batch -e "SHUTDOWN" >/dev/null 2>&1 || true
+mysql -h "$H" -P "$PORT" -u root --skip-ssl --batch -e "SHUTDOWN" >/dev/null 2>&1 || true
 for _ in $(seq 1 100); do kill -0 "$SRV" 2>/dev/null || break; sleep 0.05; done
 wait "$SRV" 2>/dev/null; SRV=""
 
