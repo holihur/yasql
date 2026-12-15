@@ -118,14 +118,17 @@ pub enum SelectItem {
 pub enum JoinKind {
     Inner,
     Left,
+    Right,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct JoinClause {
     pub kind: JoinKind,
+    pub natural: bool,
     pub table: String,
     pub alias: Option<String>,
     pub on: Option<Expr>,
+    pub using: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

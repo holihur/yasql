@@ -178,7 +178,7 @@ pub fn parse_routine_params(sql: &str) -> SqlResult<Vec<RoutineParam>> {
 const CLAUSE_WORDS: &[&str] = &[
     "FROM", "WHERE", "ORDER", "LIMIT", "GROUP", "HAVING", "UNION", "AS", "AND", "OR", "OFFSET",
     "INTO", "VALUES", "SET", "JOIN", "ON", "USING", "ASC", "DESC", "LEFT", "RIGHT", "INNER",
-    "OUTER", "CROSS", "NATURAL", "STRAIGHT_JOIN", "FOR", "LOCK",
+    "OUTER", "CROSS", "NATURAL", "STRAIGHT_JOIN", "LATERAL", "FULL", "FOR", "LOCK",
     "UNION", "INTERSECT", "EXCEPT", "WINDOW", "OVER", "PARTITION", "ROWS", "RANGE",
 ];
 
@@ -1503,10 +1503,12 @@ impl Parser {
         })
     }
 
-    /// `[INNER|CROSS] JOIN t [alias] [ON expr]` / `LEFT [OUTER] JOIN ...`
+    /// `[INNER|CROSS] JOIN t [alias] [ON expr | USING (cols)]`,
+    /// `LEFT|RIGHT [OUTER] JOIN ...`, `NATURAL [LEFT|RIGHT] [OUTER] JOIN ...`.
     fn parse_joins(&mut self) -> SqlResult<Vec<JoinClause>> {
         let mut joins = Vec::new();
         loop {
+            let natural = self.eat_word("NATURAL");
             let kind = if self.eat_word("JOIN") {
                 JoinKind::Inner
             } else if self.eat_word("INNER") || self.eat_word("CROSS") {
@@ -1516,34 +1518,52 @@ impl Parser {
                 self.eat_word("OUTER");
                 self.expect_word("JOIN")?;
                 JoinKind::Left
-            } else if self.is_any_word(&["RIGHT", "NATURAL", "STRAIGHT_JOIN", "LATERAL"]) {
+            } else if self.eat_word("RIGHT") {
+                self.eat_word("OUTER");
+                self.expect_word("JOIN")?;
+                JoinKind::Right
+            } else if self.is_any_word(&["STRAIGHT_JOIN", "LATERAL", "FULL"]) {
                 return Err(MysqlError::new(
                     1235,
                     "42000",
-                    "RIGHT/NATURAL/JOIN variants are not supported by yasql",
+                    "STRAIGHT_JOIN/LATERAL/FULL JOIN variants are not supported by yasql",
                 ));
+            } else if natural {
+                return Err(self.syntax_near("LEFT, RIGHT or JOIN after NATURAL"));
             } else {
                 break;
             };
 
             let table = self.ident()?;
             let alias = self.parse_alias()?;
-            let on = if self.eat_word("ON") {
-                Some(self.parse_expr()?)
+            let mut on = None;
+            let mut using = None;
+            if natural {
+                if self.is_word("ON") || self.is_word("USING") {
+                    return Err(self.syntax_near("NATURAL JOIN does not accept ON/USING"));
+                }
+            } else if self.eat_word("ON") {
+                on = Some(self.parse_expr()?);
             } else if self.eat_word("USING") {
-                return Err(MysqlError::new(
-                    1235,
-                    "42000",
-                    "JOIN ... USING is not supported by yasql; use ON",
-                ));
-            } else {
-                None
-            };
+                self.expect_sym("(")?;
+                let mut cols = Vec::new();
+                loop {
+                    cols.push(self.ident()?);
+                    if self.eat_sym(",") {
+                        continue;
+                    }
+                    break;
+                }
+                self.expect_sym(")")?;
+                using = Some(cols);
+            }
             joins.push(JoinClause {
                 kind,
+                natural,
                 table,
                 alias,
                 on,
+                using,
             });
         }
         Ok(joins)

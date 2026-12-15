@@ -72,12 +72,14 @@ fn bind_select(sel: &SelectStmt, params: &[Value]) -> SqlResult<SelectStmt> {
     for join in &sel.joins {
         joins.push(JoinClause {
             kind: join.kind,
+            natural: join.natural,
             table: join.table.clone(),
             alias: join.alias.clone(),
             on: match &join.on {
                 Some(e) => Some(bind_expr(e, params)?),
                 None => None,
             },
+            using: join.using.clone(),
         });
     }
     let mut group_by = Vec::with_capacity(sel.group_by.len());

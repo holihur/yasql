@@ -785,9 +785,136 @@ fn aggregates_joins_and_subqueries_over_the_wire() {
     let r = c.query("SELECT (SELECT MAX(amount) FROM o) AS m");
     assert_eq!(r.rows(), &vec![vec![Some("7".to_string())]]);
 
-    // dialect errors stay explicit
-    let (code, _) = c.query("SELECT name FROM u WHERE EXISTS (SELECT 1 FROM o WHERE o.uid = u.id)").err();
-    assert_eq!(code, 1235);
+    // correlated subqueries: scalar, EXISTS, IN/NOT IN with exact 3VL
+    let r = c.query(
+        "SELECT u.id, (SELECT SUM(o.amount) FROM o WHERE o.uid = u.id) AS total \
+         FROM u ORDER BY u.id",
+    );
+    assert_eq!(r.cols()[1].1, MYSQL_TYPE_LONGLONG);
+    assert_eq!(
+        r.rows(),
+        &vec![
+            vec![Some("1".to_string()), Some("12".to_string())],
+            vec![Some("2".to_string()), Some("3".to_string())],
+            vec![Some("3".to_string()), None],
+        ]
+    );
+    let r = c.query("SELECT name FROM u WHERE EXISTS (SELECT 1 FROM o WHERE o.uid = u.id) ORDER BY id");
+    assert_eq!(
+        r.rows(),
+        &vec![
+            vec![Some("a".to_string())],
+            vec![Some("b".to_string())],
+        ]
+    );
+    let r = c.query("SELECT name FROM u WHERE NOT EXISTS (SELECT 1 FROM o WHERE o.uid = u.id)");
+    assert_eq!(r.rows(), &vec![vec![Some("c".to_string())]]);
+    let r = c.query("SELECT name FROM u WHERE id NOT IN (SELECT uid FROM o) ORDER BY id");
+    assert_eq!(r.rows(), &vec![vec![Some("c".to_string())]]);
+
+    // errors from correlated scalar / column-count mismatch
+    assert_eq!(
+        c.query("SELECT (SELECT uid FROM o) AS x").err().0,
+        1242
+    );
+    assert_eq!(
+        c.query("SELECT (SELECT uid, amount FROM o LIMIT 1)").err().0,
+        1241
+    );
+}
+
+#[test]
+fn joined_tables_right_natural_using_over_the_wire() {
+    let addr = boot();
+    let mut c = Client::connect(addr, "root", "");
+    c.query("CREATE TABLE ra (id INT PRIMARY KEY, av VARCHAR(8))");
+    c.query("CREATE TABLE rb (id INT PRIMARY KEY, bv VARCHAR(8))");
+    c.query("INSERT INTO ra VALUES (1,'a1'),(2,'a2'),(4,'a4')");
+    c.query("INSERT INTO rb VALUES (2,'b2'),(3,'b3'),(4,'b4')");
+
+    let r = c.query("SELECT ra.id, rb.id FROM ra RIGHT JOIN rb ON ra.id = rb.id ORDER BY rb.id");
+    assert_eq!(
+        r.rows(),
+        &vec![
+            vec![Some("2".to_string()), Some("2".to_string())],
+            vec![None, Some("3".to_string())],
+            vec![Some("4".to_string()), Some("4".to_string())],
+        ]
+    );
+
+    let r = c.query("SELECT * FROM ra NATURAL JOIN rb ORDER BY id");
+    assert_eq!(
+        r.cols().iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
+        vec!["id", "av", "bv"]
+    );
+    assert_eq!(
+        r.rows(),
+        &vec![
+            vec![Some("2".to_string()), Some("a2".to_string()), Some("b2".to_string())],
+            vec![Some("4".to_string()), Some("a4".to_string()), Some("b4".to_string())],
+        ]
+    );
+
+    let r = c.query("SELECT * FROM ra RIGHT JOIN rb USING (id) ORDER BY id");
+    assert_eq!(
+        r.cols().iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
+        vec!["id", "av", "bv"]
+    );
+    assert_eq!(
+        r.rows(),
+        &vec![
+            vec![Some("2".to_string()), Some("a2".to_string()), Some("b2".to_string())],
+            vec![Some("3".to_string()), None, Some("b3".to_string())],
+            vec![Some("4".to_string()), Some("a4".to_string()), Some("b4".to_string())],
+        ]
+    );
+
+    let r = c.query(
+        "SELECT ra.id, rb.id, id FROM ra AS x RIGHT JOIN rb USING (id) ORDER BY id",
+    );
+    // alias x is needed for the qualified left reference
+    assert_eq!(r.err().0, 1054);
+
+    let r = c.query(
+        "SELECT x.id AS lid, y.id AS rid, id AS merged_id FROM ra AS x RIGHT JOIN rb AS y USING (id) ORDER BY merged_id",
+    );
+    assert_eq!(
+        r.rows(),
+        &vec![
+            vec![Some("2".to_string()), Some("2".to_string()), Some("2".to_string())],
+            vec![None, Some("3".to_string()), Some("3".to_string())],
+            vec![Some("4".to_string()), Some("4".to_string()), Some("4".to_string())],
+        ]
+    );
+
+    // correlated subquery over a LEFT JOIN using outer alias
+    c.query("CREATE TABLE rc (aid INT, note VARCHAR(8))");
+    c.query("INSERT INTO rc VALUES (1,'one'),(2,'two')");
+    let r = c.query(
+        "SELECT ra.id, (SELECT note FROM rc WHERE rc.aid = ra.id) AS note \
+         FROM ra LEFT JOIN rb USING (id) ORDER BY ra.id",
+    );
+    assert_eq!(
+        r.rows(),
+        &vec![
+            vec![Some("1".to_string()), Some("one".to_string())],
+            vec![Some("2".to_string()), Some("two".to_string())],
+            vec![Some("4".to_string()), None],
+        ]
+    );
+
+    assert_eq!(
+        c.query("SELECT id FROM ra JOIN rb ON ra.id = rb.id").err().0,
+        1052
+    );
+    assert_eq!(
+        c.query("SELECT * FROM ra JOIN rb USING (nope)").err().0,
+        1054
+    );
+    assert_eq!(
+        c.query("SELECT * FROM ra FULL JOIN rb ON ra.id = rb.id").err().0,
+        1235
+    );
 }
 
 #[test]

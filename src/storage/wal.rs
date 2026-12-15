@@ -694,6 +694,7 @@ impl<'a> Reader<'a> {
             primary_key: flags & 0b100 != 0,
             unique: flags & 0b1000 != 0,
             default,
+            merged_away: false,
         })
     }
 

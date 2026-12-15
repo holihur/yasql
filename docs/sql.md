@@ -17,8 +17,8 @@
 | `WITH [RECURSIVE] name [(cols)] AS (...)` | 多 CTE、列别名、普通/递归 CTE（`UNION [ALL]` 递归项；`UNION ALL` 超过 1000 轮返回 `ERROR 3636`）；CTE 可用于 FROM/JOIN 与子查询，列数不一致返回 `ERROR 1353` |
 | 窗口函数 `func(...) OVER ([PARTITION BY ...] [ORDER BY ...] [ROWS|RANGE ...])` | `ROW_NUMBER`、`RANK`、`DENSE_RANK`、`LEAD`、`LAG`、`FIRST_VALUE`、`LAST_VALUE`、`NTH_VALUE` 及窗口聚合 `SUM/AVG/COUNT/MIN/MAX`（含 DISTINCT）；支持 `ROWS`/`RANGE` 帧与 `UNBOUNDED/CURRENT ROW/n PRECEDING/FOLLOWING`；可与 `GROUP BY` 组合（窗口参数/排序中嵌套聚合）；窗口函数出现在 WHERE/HAVING/GROUP BY 返回 `ERROR 3593` |
 | 聚合 `COUNT/SUM/AVG/MIN/MAX`、`COUNT(DISTINCT x)` | 无 `GROUP BY` 时整表一组；与 `GROUP BY`/`HAVING` 配合 |
-| `[INNER] JOIN t [AS a] ON ...` / `LEFT [OUTER] JOIN t [AS a] ON ...` | 表别名、`ON` 条件、`t.col` 限定列；`USING`/`RIGHT`/`NATURAL` 返回 `ERROR 1235` |
-| `expr [NOT] IN (SELECT ...)`、`EXISTS (SELECT ...)`、标量 `(SELECT ...)` | 非相关子查询；相关子查询返回 `ERROR 1235` |
+| `[INNER\|CROSS] JOIN t [AS a] [ON ... \| USING (cols)]` / `LEFT\|RIGHT [OUTER] JOIN` / `NATURAL [LEFT\|RIGHT] [OUTER] JOIN` | 表别名、`ON`、`USING (col, ...)` 列合并（公共列只输出一次、裸列名唯一、`t.col` 限定仍指向原表列、外连接合并列取 `COALESCE`）、`NATURAL` 自动取同名公共列；歧义 `1052`、USING 列不存在 `1054`、NATURAL 带 ON/USING `1064`；`FULL`/`STRAIGHT_JOIN`/`LATERAL` 返回 `1235` |
+| `expr [NOT] IN (SELECT ...)`、`[NOT] EXISTS (SELECT ...)`、标量 `(SELECT ...)` | 非相关与相关子查询：支持引用外层列（可多层嵌套、限定/非限定、别名、内外层同名时内层优先），可用于 SELECT/WHERE/HAVING/聚合/JOIN ON 与 DML 的 WHERE/SET；标量子查询 0 行→`NULL`、多行→`1242`、多列→`1241`；`IN`/`NOT IN` 遵循 NULL/空集的 SQL 三值逻辑；未知列 `1054`、外层歧义 `1052` |
 | `CASE [expr] WHEN ... THEN ... [ELSE ...] END`、`CAST(x AS SIGNED/CHAR/DECIMAL/...)` | |
 | `UPDATE t SET c = expr, ... [WHERE ...]` | 表达式可引用旧值 |
 | `DELETE FROM t [WHERE ...]` | |
@@ -144,12 +144,15 @@ ROLLBACK;                                -- 丢弃；或者 COMMIT 落库
 
 ## 不支持项（明确边界）
 
-- **SQL 方言边界**：外键、`RIGHT`/`NATURAL` JOIN、`JOIN ... USING`、相关子查询、
-  `CREATE INDEX`、命名 `WINDOW` 子句返回 `ERROR 1235`（未知函数为 `ERROR 1305`）；
-  窗口函数只能出现在 SELECT 列表（WHERE/HAVING/GROUP BY 返回 `ERROR 3593`），
-  `ORDER BY` 仅支持列名/别名/序号。
-- **JOIN 限制**：只支持 `INNER`/`LEFT` + `ON`，没有优化器（嵌套循环执行），
-  也没有索引下推；`GROUP BY` 未开启 `ONLY_FULL_GROUP_BY`，非分组列取组内第一行。
+- **SQL 方言边界**：外键、`CREATE INDEX`、命名 `WINDOW` 子句、`FULL`/`STRAIGHT_JOIN`/
+  `LATERAL` JOIN 返回 `ERROR 1235`（未知函数为 `ERROR 1305`）；窗口函数只能出现
+  在 SELECT 列表（WHERE/HAVING/GROUP BY 返回 `ERROR 3593`），`ORDER BY` 仅支持
+  列名/别名/序号。
+- **JOIN 限制**：支持 `INNER`/`LEFT`/`RIGHT`/`NATURAL`/`USING`，没有优化器
+  （嵌套循环执行），也没有索引下推；`GROUP BY` 未开启 `ONLY_FULL_GROUP_BY`，
+  非分组列取组内第一行。
+- **相关子查询**：逐外层行执行（不做去关联/物化优化），结果正确但大表上可能较慢；
+  相关子查询引用的外层列在运行时解析。
 - **索引**：只有主键/单列唯一键有索引（哈希等值 + 有序范围）；复合唯一键只做唯一
   性校验，不能用于查询加速；普通列没有索引（`CREATE INDEX` 未实现），
   `WHERE` 里的非唯一谓词仍是全表扫描，也没有优化器/代价模型。`SHOW STATUS` 的

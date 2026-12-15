@@ -56,6 +56,9 @@ jobs:
       - name: Views, triggers, routines + WAL restart drill
         run: tests/schema_objects_test.sh 3385
 
+      - name: RIGHT/NATURAL/USING joins + correlated subqueries
+        run: tests/joins_subquery_test.sh 3386
+
       - name: mysql-test format subset
         run: tests/mtr_subset.sh 3340
 

@@ -46,8 +46,8 @@ cargo build --release
   （`ERROR 1213` / 40001）、唯一键复检（1062）、整笔事务单条 `Txn` 记录原子落盘；
   旧版本按最老活跃快照 GC。
 - **SQL**：手写 lexer/parser/executor；聚合 + `GROUP BY`/`HAVING`、`DISTINCT`、
-  `CASE`/`CAST`、字符串/数值/日期函数、`INNER/LEFT JOIN`、`IN`/`EXISTS`/标量
-  子查询、`UNION`/`INTERSECT`/`EXCEPT`（含 ALL）、`WITH [RECURSIVE]` CTE、
+  `CASE`/`CAST`、字符串/数值/日期函数、`INNER/LEFT/RIGHT/NATURAL/USING JOIN`、
+  非相关与相关（标量/`EXISTS`/`IN`/`NOT IN`）子查询、`UNION`/`INTERSECT`/`EXCEPT`（含 ALL）、`WITH [RECURSIVE]` CTE、
   窗口函数（`ROW_NUMBER`/`RANK`/`DENSE_RANK`/`LEAD`/`LAG`/`FIRST_VALUE`/
   `LAST_VALUE`/`NTH_VALUE` 与窗口聚合，`ROWS`/`RANGE` 帧）、真正的
   `DECIMAL`/`DATE`/`DATETIME`/`TIME` 类型。
@@ -79,7 +79,7 @@ cargo build --release
 | [`docs/protocol.md`](docs/protocol.md) | 协议支持矩阵、认证、TLS、预处理参数绑定、多库与 `information_schema`、错误码 |
 | [`docs/operations.md`](docs/operations.md) | CLI 选项、配置文件、日志、优雅关闭/信号、备份恢复、Docker 部署、压测基线 |
 | [`docs/concurrency.md`](docs/concurrency.md) | 并发模型、组提交/MVCC、压测历史与本机 10k QPS 不可达的硬件推导、后续路线 |
-| [`docs/testing.md`](docs/testing.md) | 152 项测试清单、门禁脚本（含 TLS、视图/触发器/存储程序 WAL 重启、Docker 卷持久化）、自撰 mtr 套件与 MySQL 官方 mysql-test 子集、CI |
+| [`docs/testing.md`](docs/testing.md) | 155 项测试清单、门禁脚本（含 TLS、视图/触发器/存储程序 WAL 重启、JOIN/相关子查询、Docker 卷持久化）、自撰 mtr 套件与 MySQL 官方 mysql-test 子集、CI |
 | [`CHANGELOG.md`](CHANGELOG.md) | 版本变更记录 |
 
 ## 状态与限制
@@ -101,7 +101,7 @@ cargo build --release
 ## 测试
 
 ```bash
-cargo test                           # 152 项单元/集成/并发/协议/fuzz 测试
+cargo test                           # 155 项单元/集成/并发/协议/fuzz 测试
 tests/recovery_drill.sh 3307         # WAL 崩溃恢复演练（3 轮，12/12）
 tests/kill9_load.sh 3370             # 并发 kill -9 持久性（7/7）
 tests/interop.sh 3306                # 真实 mysql/mariadb 客户端（23/23）
@@ -109,6 +109,7 @@ tests/mtr_subset.sh 3340             # 自撰 34 例 + 官方 mysql-test 子集 
 tests/shutdown_test.sh 3331          # 优雅关闭（13/13）
 tests/tls_test.sh 3332               # TLS 握手（mysql 客户端 + rustls）
 tests/schema_objects_test.sh 3385    # 视图/触发器/存储程序 + WAL kill -9 重启
+tests/joins_subquery_test.sh 3386    # RIGHT/NATURAL/USING JOIN + 相关子查询真实客户端
 tests/dump_roundtrip.sh 3350 3351    # mysqldump 往返（5/5）
 tests/load.sh 3360                   # 8 写 16 读压测门禁
 python3 tests/driver_interop.py 3306        # mysql-connector

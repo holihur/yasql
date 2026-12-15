@@ -368,6 +368,9 @@ pub struct Column {
     /// is created).
     pub unique: bool,
     pub default: Option<Value>,
+    /// Runtime-only: column is an original USING/NATURAL column kept for
+    /// qualified references; hidden from SELECT * and unqualified lookup.
+    pub merged_away: bool,
 }
 
 impl Column {
@@ -381,6 +384,7 @@ impl Column {
             primary_key: false,
             unique: false,
             default: None,
+            merged_away: false,
         }
     }
 
@@ -394,6 +398,7 @@ impl Column {
             primary_key: false,
             unique: false,
             default: None,
+            merged_away: false,
         }
     }
 }

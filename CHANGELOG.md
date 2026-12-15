@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### JOIN 与相关子查询
+- JOIN：支持 `RIGHT [OUTER] JOIN`、`NATURAL [LEFT|RIGHT] [OUTER] JOIN`、
+  `JOIN ... USING (col, ...)`；USING/NATURAL 合并公共列（`SELECT *` 公共列只输出一次、
+  裸列名唯一、限定 `t.col` 仍指向原表列、外连接合并列取 COALESCE 语义，多级
+  USING 保持所有限定引用可用）；歧义 `1052`、USING 未知列 `1054`、NATURAL 带
+  ON/USING `1064`、FULL/STRAIGHT_JOIN/LATERAL 仍 `1235`。新增 `Column.merged_away`
+  运行时隐藏列实现列合并。
+- 相关子查询：移除 `ERROR 1235`；通过线程局部外层作用域栈支持标量/`EXISTS`/`NOT EXISTS`/
+  `IN`/`NOT IN` 引用外层列（限定/非限定/别名，多层嵌套，内层同名优先），可用于
+  SELECT/WHERE/GROUP/HAVING/聚合/JOIN ON 及 UPDATE/DELETE 的 WHERE/SET；空集/无匹配
+  NULL、IN/NOT IN 三值逻辑、标量多行 `1242`、多列 `1241`、未知列 `1054`、外层歧义
+  `1052`；DML 列补上表限定符以支持相关引用；动态结果列类型按值修正。
+- 新增引擎单测 `right_natural_and_using_joins`、`correlated_subqueries`、wire 协议测试
+  与 `tests/joins_interop.py` + `tests/joins_subquery_test.sh`（36 项真实 mysql-connector
+  检查），接入 CI；测试总数 155。
+
 ### 视图、触发器、存储过程/函数与用户变量
 - 视图：`CREATE [OR REPLACE] VIEW [(cols)] AS SELECT ...`、`DROP VIEW [IF EXISTS]`、
   `SHOW CREATE VIEW`；查询时展开（支持嵌套视图、列别名、JOIN/聚合/CTE/集合运算），
