@@ -175,6 +175,13 @@ pub struct SelectStmt {
     pub lock: Option<SelectLock>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub enum AlterColumnOp {
+    Add(Column),
+    Drop(String),
+    Modify(Column),
+}
+
 #[derive(Debug, Clone)]
 #[allow(clippy::large_enum_variant)]
 pub enum Stmt {
@@ -184,12 +191,20 @@ pub enum Stmt {
         columns: Vec<Column>,
         /// Table-level unique constraints, by column name.
         uniques: Vec<Vec<String>>,
+        /// Inline plain KEY/INDEX definitions: (name, column names).
+        indexes: Vec<(String, Vec<String>)>,
         foreign_keys: Vec<ForeignKey>,
+    },
+    CreateTableLike {
+        name: String,
+        if_not_exists: bool,
+        like: String,
     },
     AlterTable {
         table: String,
         add_foreign_keys: Vec<ForeignKey>,
         drop_foreign_keys: Vec<String>,
+        column_ops: Vec<AlterColumnOp>,
     },
     CreateIndex {
         name: String,

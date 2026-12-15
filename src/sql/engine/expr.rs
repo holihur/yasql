@@ -401,7 +401,8 @@ pub(crate) fn cast_value(v: Value, ty: &DataType) -> Value {
         DataType::Time => Value::Str(
             crate::types::normalize_time(&v.to_text().unwrap_or_default()).unwrap_or_default(),
         ),
-        DataType::VarChar(_) | DataType::Text => Value::Str(v.to_text().unwrap_or_default()),
+        DataType::VarChar(_) => Value::Str(v.to_text().unwrap_or_default().trim_end_matches(' ').to_string()),
+        DataType::Text => Value::Str(v.to_text().unwrap_or_default()),
         DataType::Blob => Value::Bytes(match v {
             Value::Bytes(b) => b,
             Value::Str(s) => crate::types::encode_blob_string(&s),
@@ -444,6 +445,16 @@ where
     let rv = eval_expr(access, r, cols, row, session)?;
     if lv.is_null() || rv.is_null() {
         return Ok(Value::Null);
+    }
+    let lty = infer_type(l, cols);
+    let rty = infer_type(r, cols);
+    let temporal = |t: &DataType| matches!(t, DataType::Date | DataType::DateTime | DataType::Time);
+    if temporal(&lty) || temporal(&rty) {
+        if let (Some(ls), Some(rs)) = (lv.to_text(), rv.to_text()) {
+            if let (Some(a), Some(b)) = (parse_datetime(&ls), parse_datetime(&rs)) {
+                return Ok(Value::Int(pred(a.cmp(&b)) as i64));
+            }
+        }
     }
     match cmp_values(&lv, &rv) {
         Some(o) => Ok(Value::Int(pred(o) as i64)),
@@ -1124,7 +1135,7 @@ pub(crate) fn eval_scalar_fn(
             }))
         }
         "MAKE_SET" => {
-            let bits = arg_value(access, args, 0, cols, row, session)?.as_i64().unwrap_or(0);
+            let bits = numeric_round_i64(&arg_value(access, args, 0, cols, row, session)?);
             let mut parts = Vec::new();
             for i in 1..args.len() {
                 if (bits >> (i - 1)) & 1 == 1 {
@@ -1136,7 +1147,7 @@ pub(crate) fn eval_scalar_fn(
             Ok(Some(Value::Str(parts.join(","))))
         }
         "EXPORT_SET" => {
-            let bits = arg_value(access, args, 0, cols, row, session)?.as_i64().unwrap_or(0);
+            let bits = numeric_round_i64(&arg_value(access, args, 0, cols, row, session)?);
             let on = text_arg_val(access, args, 1, cols, row, session)?.unwrap_or_default();
             let off = text_arg_val(access, args, 2, cols, row, session)?.unwrap_or_default();
             let sep = if args.len() > 3 { text_arg_val(access, args, 3, cols, row, session)?.unwrap_or_else(|| ",".to_string()) } else { ",".to_string() };
@@ -1165,6 +1176,17 @@ pub(crate) fn eval_scalar_fn(
             Ok(Some(Value::Str(helpers_b64_encode(&b))))
         }
         _ => Ok(None),
+    }
+}
+
+fn numeric_round_i64(v: &Value) -> i64 {
+    match v {
+        Value::Null => 0,
+        Value::Int(i) => *i,
+        Value::Double(d) => d.round() as i64,
+        Value::Decimal(d, s) => (*d as f64 / 10f64.powi(*s as i32)).round() as i64,
+        Value::Str(s) => s.trim().parse::<f64>().map(|f| f.round() as i64).unwrap_or(0),
+        Value::Bytes(b) => String::from_utf8_lossy(b).trim().parse::<f64>().map(|f| f.round() as i64).unwrap_or(0),
     }
 }
 
@@ -1594,7 +1616,8 @@ pub(crate) fn coerce_value(v: Value, col: &Column) -> SqlResult<Value> {
         }
         DataType::VarChar(n) => {
             let s = v.to_text().unwrap_or_default();
-            Value::Str(truncate_chars(&s, n as usize))
+            let trimmed = s.trim_end_matches(' ');
+            Value::Str(truncate_chars(trimmed, n as usize))
         }
         DataType::Text => Value::Str(v.to_text().unwrap_or_default()),
         DataType::Blob => Value::Bytes(match v {

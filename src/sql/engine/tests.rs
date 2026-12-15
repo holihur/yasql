@@ -2693,12 +2693,12 @@
         let mut ids: Vec<i64> = rows.iter().map(|r| r[0].as_i64().unwrap()).collect();
         ids.sort();
         assert_eq!(ids, vec![1, 5]);
+        // MySQL moves ORDER BY/LIMIT from a parenthesized compound branch to
+        // the enclosing set operation (matches go-mysql-server QueryTests:1169).
         let (_, rows) = db.rows(
             "(SELECT 1 AS x UNION SELECT 2 AS x ORDER BY x LIMIT 1) UNION SELECT 3 AS x",
         );
-        let mut xs: Vec<i64> = rows.iter().map(|r| r[0].as_i64().unwrap()).collect();
-        xs.sort();
-        assert_eq!(xs, vec![1, 3]);
+        assert_eq!(rows, vec![vec![Value::Int(1)]]);
         let (_, rows) = db.rows("SELECT 1 AS x UNION SELECT 2 AS x ORDER BY x LIMIT 1");
         assert_eq!(rows, vec![vec![Value::Int(1)]]);
     }
@@ -2792,4 +2792,41 @@
         let (_, rows) = db.rows("SELECT id FROM gmi WHERE name = 'abcdef'");
         assert_eq!(rows, vec![vec![Value::Int(1)]]);
     }
+
+    #[test]
+    fn gms_audit_fixes_dates_like_join_alter_indexes() {
+        let mut db = Db::new();
+        db.run("CREATE TABLE dt (i INT PRIMARY KEY, d DATE, ts DATETIME)");
+        db.run("INSERT INTO dt VALUES (1,'2019-12-31','2020-01-02 12:00:00')");
+        let (_, rows) = db.rows("SELECT i FROM dt WHERE d = '2019/12/31'");
+        assert_eq!(rows, vec![vec![Value::Int(1)]]);
+        let (_, rows) = db.rows("SELECT i FROM dt WHERE ts = '2020-01-02T12:00:00'");
+        assert_eq!(rows, vec![vec![Value::Int(1)]]);
+        let (_, rows) = db.rows("SELECT LENGTH('a\\_b'), 'a\\_b', 'axb' LIKE 'a\\_b', 'axyb' LIKE 'a\\%b'");
+        assert_eq!(rows[0][0], Value::Int(4));
+        assert_eq!(rows[0][1], Value::Str("a\\_b".into()));
+        assert_eq!(rows[0][2], Value::Int(0));
+        assert_eq!(rows[0][3], Value::Int(0));
+        db.run("CREATE TABLE test (pk INT PRIMARY KEY, mk INT, INDEX (mk))");
+        db.run("ALTER TABLE test MODIFY COLUMN mk INT AUTO_INCREMENT");
+        let (_, rows) = db.rows("DESCRIBE test");
+        assert_eq!(rows[1][2], Value::Str("NO".into()));
+        assert_eq!(rows[1][3], Value::Str("MUL".into()));
+        assert_eq!(rows[1][5], Value::Str("auto_increment".into()));
+        db.run("CREATE TABLE auto (id INT PRIMARY KEY AUTO_INCREMENT, v INT)");
+        db.run("INSERT INTO auto (id,v) VALUES (2,20)");
+        db.run("INSERT INTO auto (v) VALUES (30)");
+        let (_, rows) = db.rows("SELECT id FROM auto ORDER BY id");
+        assert_eq!(rows, vec![vec![Value::Int(2)], vec![Value::Int(3)]]);
+        db.run("CREATE TABLE u (id INT PRIMARY KEY, x INT)");
+        db.run("INSERT INTO u VALUES (1,1)");
+        db.run("UPDATE u SET x = x + 1, x = x * 2");
+        let (_, rows) = db.rows("SELECT x FROM u");
+        assert_eq!(rows, vec![vec![Value::Int(4)]]);
+        db.run("CREATE TABLE c (id INT PRIMARY KEY, v CHAR(3))");
+        db.run("INSERT INTO c VALUES (1,'a'),(2,'a ')");
+        let (_, rows) = db.rows("SELECT DISTINCT v FROM c ORDER BY v");
+        assert_eq!(rows, vec![vec![Value::Str("a".into())]]);
+    }
+
 

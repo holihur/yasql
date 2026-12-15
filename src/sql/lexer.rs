@@ -84,15 +84,20 @@ pub fn tokenize(sql: &str) -> Vec<Tok> {
                     let ch = bytes[i];
                     if ch == '\\' && i + 1 < bytes.len() {
                         let esc = bytes[i + 1];
-                        s.push(match esc {
-                            'n' => '\n',
-                            't' => '\t',
-                            'r' => '\r',
-                            '0' => '\0',
-                            'b' => '\u{8}',
-                            'Z' => '\u{1a}',
-                            other => other,
-                        });
+                        if esc == '%' || esc == '_' {
+                            s.push('\\');
+                            s.push(esc);
+                        } else {
+                            s.push(match esc {
+                                'n' => '\n',
+                                't' => '\t',
+                                'r' => '\r',
+                                '0' => '\0',
+                                'b' => '\u{8}',
+                                'Z' => '\u{1a}',
+                                other => other,
+                            });
+                        }
                         i += 2;
                         continue;
                     }

@@ -307,8 +307,11 @@ pub(crate) fn load_joined_sources(
     let mut rows: Vec<Vec<Value>> = base_rows.into_iter().map(|r| r.values).collect();
 
     for join in &sel.joins {
-        let join_table = split_table(&join.table).1.to_string();
-        let qualifier = join.alias.clone().unwrap_or_else(|| join.table.clone());
+        let join_table = join.table.clone();
+        let qualifier = join
+            .alias
+            .clone()
+            .unwrap_or_else(|| split_table(&join.table).1.to_string());
         let mut rvt_opt = lookup_virtual(virtuals, &join.table).cloned();
         if rvt_opt.is_none() {
             rvt_opt = materialize_view(access, session, &join.table, virtuals)?;

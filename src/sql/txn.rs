@@ -430,35 +430,22 @@ pub trait TableAccess {
         rows: Vec<Vec<Value>>,
         auto_col: usize,
     ) -> SqlResult<InsertOutcome> {
-        let needs = rows
-            .iter()
-            .filter(|r| crate::storage::needs_auto_value(r.get(auto_col)))
-            .count();
-        let ids = if needs > 0 {
-            self.allocate_auto_ids(table, needs)?
-        } else {
-            Vec::new()
-        };
-        let mut it = ids.into_iter();
         let mut rows = rows;
         let mut auto_ids = Vec::with_capacity(rows.len());
-        for r in rows.iter_mut() {
+        let mut row_ids = Vec::new();
+        for mut r in rows.drain(..) {
             if crate::storage::needs_auto_value(r.get(auto_col)) {
-                if let Some(id) = it.next() {
-                    if let Some(slot) = r.get_mut(auto_col) {
-                        *slot = Value::Int(id);
-                    }
+                let id = self.allocate_auto_ids(table, 1)?.into_iter().next().unwrap_or(1);
+                if let Some(slot) = r.get_mut(auto_col) {
+                    *slot = Value::Int(id);
                 }
             }
-            if let Some(slot) = r.get(auto_col) {
-                auto_ids.push(crate::storage::value_i64(slot).unwrap_or(0));
-            } else {
-                auto_ids.push(0);
-            }
+            let val = r.get(auto_col).and_then(crate::storage::value_i64).unwrap_or(0);
+            auto_ids.push(val);
+            let mut out = self.insert(table, vec![r])?;
+            row_ids.append(&mut out.row_ids);
         }
-        let mut out = self.insert(table, rows)?;
-        out.auto_ids = auto_ids;
-        Ok(out)
+        Ok(InsertOutcome { row_ids, auto_ids })
     }
     fn update(&mut self, table: &str, changes: &[(RowId, Vec<(usize, Value)>)]) -> SqlResult<u64>;
     fn delete(&mut self, table: &str, ids: &[RowId]) -> SqlResult<u64>;

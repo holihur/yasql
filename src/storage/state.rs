@@ -485,14 +485,20 @@ impl State {
 
     pub fn alter_table_schema(&mut self, schema: TableSchema) -> SqlResult<()> {
         let k = key_dir(&schema.name);
-        let (index_changed, rows, ts, new_unique_cols) = {
+        let (index_changed, columns_changed, rows, ts, new_unique_cols) = {
             let t = self
                 .tables
                 .get(&k)
                 .ok_or_else(|| table_not_found("yasql", &schema.name))?;
+            let columns_changed = t.schema.columns.len() != schema.columns.len()
+                || t.schema
+                    .columns
+                    .iter()
+                    .zip(schema.columns.iter())
+                    .any(|(a, b)| a.name != b.name || a.ty != b.ty);
             let index_changed = t.schema.indexes != schema.indexes
                 || t.schema.uniques != schema.uniques
-                || t.schema.columns.len() != schema.columns.len();
+                || columns_changed;
             let ts = self.commit_ts;
             let rows: Vec<(RowId, Vec<Value>)> = if index_changed {
                 t.rows
@@ -507,12 +513,38 @@ impl State {
                 .into_iter()
                 .map(|(_, cols)| cols)
                 .collect::<Vec<_>>();
-            (index_changed, rows, ts, new_unique_cols)
+            (index_changed, columns_changed, rows, ts, new_unique_cols)
         };
         if index_changed {
             let (u, ti) = build_table_index(&schema, &rows, ts);
             self.indexes.insert(k.clone(), ti);
             let t = self.tables.get_mut(&k).unwrap();
+            if columns_changed {
+                let old_names: Vec<String> =
+                    t.schema.columns.iter().map(|c| c.name.clone()).collect();
+                let new_cols = schema.columns.clone();
+                for hist in t.rows.values_mut() {
+                    for vals in hist.values_mut().flatten() {
+                        let mapped: Vec<(String, Value)> = old_names
+                            .iter()
+                            .cloned()
+                            .zip(vals.iter().cloned())
+                            .collect();
+                        let next: Vec<Value> = new_cols
+                            .iter()
+                            .map(|c| {
+                                mapped
+                                    .iter()
+                                    .find(|(n, _)| n.eq_ignore_ascii_case(&c.name))
+                                    .map(|(_, v)| v.clone())
+                                    .or_else(|| c.default.clone())
+                                    .unwrap_or(Value::Null)
+                            })
+                            .collect();
+                        *vals = next;
+                    }
+                }
+            }
             t.unique_cols = u;
             t.schema = schema;
         } else {

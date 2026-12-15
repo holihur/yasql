@@ -220,7 +220,7 @@ pub fn parse_datetime_parts(s: &str) -> Option<(i64, u32, u32, u32, u32, u32)> {
         }
     }
     // time-only literal
-    if !s.contains('-') {
+    if !s.contains('-') && !s.contains('/') {
         let mut s_time = s;
         if let Some(st) = s_time.strip_suffix(['Z', 'z']) {
             s_time = st;
@@ -244,7 +244,7 @@ pub fn parse_datetime_parts(s: &str) -> Option<(i64, u32, u32, u32, u32, u32)> {
         None => (s, None),
     };
     let date_part = date_part.trim_end_matches(['Z', 'z']);
-    let mut dp = date_part.split('-');
+    let mut dp = date_part.split(['-', '/']);
     let y: i64 = dp.next()?.parse().ok()?;
     let m: u32 = dp.next().map(|v| v.parse()).transpose().ok()?.unwrap_or(1);
     let d: u32 = dp.next().map(|v| v.parse()).transpose().ok()?.unwrap_or(1);

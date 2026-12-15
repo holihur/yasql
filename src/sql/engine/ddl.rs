@@ -518,6 +518,7 @@ pub(crate) fn fk_after_update(
 
 // -- DDL --------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn exec_create_table(
     access: &mut dyn TableAccess,
     session: &Session,
@@ -525,6 +526,7 @@ pub(crate) fn exec_create_table(
     if_not_exists: bool,
     columns: &[Column],
     unique_names: &[Vec<String>],
+    inline_indexes: &[(String, Vec<String>)],
     foreign_keys: &[ForeignKey],
 ) -> SqlResult<Outcome> {
     if let Some((db, _)) = name.split_once('.') {
@@ -576,6 +578,27 @@ pub(crate) fn exec_create_table(
         }
     }
 
+    let mut index_defs: Vec<IndexDef> = Vec::new();
+    for (iname, cols) in inline_indexes {
+        let mut idx_cols = Vec::new();
+        for c in cols {
+            let pos = find_column(columns, c).ok_or_else(|| {
+                MysqlError::new(
+                    1072,
+                    "42000",
+                    format!("Key column '{}' doesn't exist in table", c),
+                )
+            })?;
+            idx_cols.push(pos);
+        }
+        if !idx_cols.is_empty() {
+            index_defs.push(IndexDef {
+                name: iname.clone(),
+                columns: idx_cols,
+                unique: false,
+            });
+        }
+    }
     let child_qualified = qualify_table_name(session, name);
     let base_schema = TableSchema::new(name, columns.to_vec()).with_uniques(groups.clone());
     let fks = prepare_foreign_keys(
@@ -589,8 +612,53 @@ pub(crate) fn exec_create_table(
     access.create_table(
         TableSchema::new(name, columns.to_vec())
             .with_uniques(groups)
+            .with_indexes(index_defs)
             .with_foreign_keys(fks),
     )?;
+    Ok(Outcome::ok_empty())
+}
+
+pub(crate) fn exec_create_table_like(
+    access: &mut dyn TableAccess,
+    session: &Session,
+    name: &str,
+    if_not_exists: bool,
+    like: &str,
+) -> SqlResult<Outcome> {
+    if let Some((db, _)) = name.split_once('.') {
+        if !db.contains('#')
+            && !db.eq_ignore_ascii_case("information_schema")
+            && !access.database_exists(db)
+        {
+            return Err(MysqlError::new(
+                1049,
+                "42000",
+                format!("Unknown database '{}'", db),
+            ));
+        }
+    }
+    if access.schema(name).is_some() {
+        if if_not_exists {
+            return Ok(Outcome::ok_empty());
+        }
+        return Err(MysqlError::new(
+            1050,
+            "42S01",
+            format!("Table '{}' already exists", name),
+        ));
+    }
+    let src_name = qualify_table_name(session, like);
+    let src = access.schema(&src_name).ok_or_else(|| {
+        MysqlError::new(
+            1146,
+            "42S02",
+            format!("Table '{}' doesn't exist", like),
+        )
+    })?;
+    let schema = TableSchema::new(name, src.columns.clone())
+        .with_uniques(src.uniques.clone())
+        .with_indexes(src.indexes.clone());
+    access.create_table(schema)?;
     Ok(Outcome::ok_empty())
 }
 
@@ -647,9 +715,73 @@ pub(crate) fn exec_alter_table(
     table: &str,
     add_foreign_keys: &[ForeignKey],
     drop_foreign_keys: &[String],
+    column_ops: &[AlterColumnOp],
 ) -> SqlResult<Outcome> {
     access.touch(table)?;
-    let schema = require_schema(&*access, table, session)?;
+    let mut schema = require_schema(&*access, table, session)?;
+    for op in column_ops {
+        match op {
+            AlterColumnOp::Add(c) => {
+                if find_column(&schema.columns, &c.name).is_some() {
+                    return Err(MysqlError::new(
+                        1060,
+                        "42S21",
+                        format!("Duplicate column name '{}'", c.name),
+                    ));
+                }
+                schema.columns.push(c.clone());
+            }
+            AlterColumnOp::Drop(name) => {
+                let pos = find_column(&schema.columns, name).ok_or_else(|| {
+                    MysqlError::new(
+                        1091,
+                        "42000",
+                        format!("Can't DROP '{}'; check that column/key exists", name),
+                    )
+                })?;
+                schema.columns.remove(pos);
+                schema.uniques.retain_mut(|g| {
+                    if g.contains(&pos) {
+                        return false;
+                    }
+                    for x in g.iter_mut() {
+                        if *x > pos {
+                            *x -= 1;
+                        }
+                    }
+                    true
+                });
+                schema.indexes.retain_mut(|idx| {
+                    if idx.columns.contains(&pos) {
+                        return false;
+                    }
+                    for x in idx.columns.iter_mut() {
+                        if *x > pos {
+                            *x -= 1;
+                        }
+                    }
+                    true
+                });
+            }
+            AlterColumnOp::Modify(c) => {
+                let pos = find_column(&schema.columns, &c.name).ok_or_else(|| {
+                    MysqlError::new(
+                        1054,
+                        "42S22",
+                        format!("Unknown column '{}' in '{}'", c.name, table),
+                    )
+                })?;
+                let old = &schema.columns[pos];
+                let mut nc = c.clone();
+                nc.primary_key = old.primary_key;
+                nc.unique = old.unique;
+                if nc.auto_increment {
+                    nc.nullable = false;
+                }
+                schema.columns[pos] = nc;
+            }
+        }
+    }
     let child_q = qualify_table_name(session, table);
     let mut fks = schema.foreign_keys.clone();
     for name in drop_foreign_keys {
@@ -683,10 +815,9 @@ pub(crate) fn exec_alter_table(
         validate_rows_for_fk(access, session, &schema, &child_q, &rows, &new_fks)?;
         fks.extend(new_fks);
     }
-    let mut new_schema = schema;
-    new_schema.foreign_keys = fks;
-    new_schema.name = table.to_string();
-    access.alter_table(new_schema)?;
+    schema.foreign_keys = fks;
+    schema.name = table.to_string();
+    access.alter_table(schema)?;
     Ok(Outcome::ok_empty())
 }
 

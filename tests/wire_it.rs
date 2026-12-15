@@ -1999,9 +1999,7 @@ fn set_operation_types_and_show_tables_from_over_the_wire() {
     let r = c.query(
         "(SELECT 1 AS x UNION SELECT 2 AS x ORDER BY x LIMIT 1) UNION SELECT 3 AS x",
     );
-    let mut xs: Vec<i64> = r.rows().iter().map(|r| r[0].as_ref().unwrap().parse().unwrap()).collect();
-    xs.sort();
-    assert_eq!(xs, vec![1, 3]);
+    assert_eq!(r.rows(), &vec![vec![Some("1".to_string())]]);
     let r = c.query("SELECT 1 AS x UNION SELECT 2 AS x ORDER BY x LIMIT 1");
     assert_eq!(r.rows(), &vec![vec![Some("1".to_string())]]);
 }

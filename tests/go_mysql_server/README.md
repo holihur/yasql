@@ -33,8 +33,8 @@ yasql，使用真实 MySQL 协议客户端（`mysql-connector-python`）验证�
   `query_error` 208、`generic_error` 46；覆盖 177 个声明；24 个自定义结构/非目标
   声明和 2 个含函数字面量的声明不转换为 QueryTest 形态，列入 inventory 统计）。
 - 产品级门禁（`tests/go_mysql_server_test.sh 3391`，`--mode gate`）：
-  - 启用用例 **2096 条全部通过，0 失败、0 unexpected error**；
-  - manifest 记录 **4105 条 skip/xfail**，逐条包含 category 与具体原因；
+  - 启用用例 **2150 条全部通过，0 失败、0 unexpected error**；
+  - manifest 记录 **4051 条 skip/xfail**，逐条包含 category 与具体原因；
   - 全量 baseline 复跑耗时约 2 分钟，gate 约 1 分钟（内存引擎、真实 socket）。
 - 主要显式边界类别（manifest 中逐条有原因）：
   - `out-of-scope-feature`（610）：当前产品边界外的 GIS/JSON/全文/向量/事件/
@@ -96,3 +96,14 @@ python3 tests/go_mysql_server/runner.py 3391 --mode baseline \
 
 CI 在 `test` job 中运行 `tests/go_mysql_server_test.sh 3391`；`docker` job 保持
 独立卷持久化验证。
+
+## 审计返工修复（2026-12-15）
+
+- CTE/括号复合分支 ORDER BY/LIMIT 作用域遵循 MySQL 行为；
+- 日期字面量支持 `/` 分隔与 `T`/时区后缀，日期/时间列比较按时间语义规范化；
+- 字符串字面量保留 `\_`/`\%`，LIKE 反斜杠转义匹配符合 MySQL；
+- JOIN 支持带库名表（`foo.othertable`），修复跨库同名表列解析与数据加载；
+- CREATE TABLE 支持内联 KEY/INDEX 与 `CREATE TABLE ... LIKE`；
+- ALTER TABLE 支持 ADD/DROP/MODIFY COLUMN，自增列隐含 NOT NULL、DESCRIBE 正确显示 MUL/自动递增与列顺序；
+- 多行 INSERT 自增分配按顺序推进（显式 id 已推进计数器）、UPDATE 多赋值按顺序生效、MAKE_SET/EXPORT_SET 数值四舍五入取整、CHAR/VARCHAR 尾随空格处理；
+- 以上修复均有引擎单测 + 真实协议回归；manifest 更新为 4051 条 skip/xfail，enabled 2150 条全部通过。

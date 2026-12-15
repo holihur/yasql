@@ -916,6 +916,7 @@ pub(crate) fn execute_with(
             if_not_exists,
             columns,
             uniques,
+            indexes,
             foreign_keys,
         } => exec_create_table(
             access,
@@ -924,18 +925,26 @@ pub(crate) fn execute_with(
             *if_not_exists,
             columns,
             uniques,
+            indexes,
             foreign_keys,
         ),
+        Stmt::CreateTableLike {
+            name,
+            if_not_exists,
+            like,
+        } => exec_create_table_like(access, session, name, *if_not_exists, like),
         Stmt::AlterTable {
             table,
             add_foreign_keys,
             drop_foreign_keys,
+            column_ops,
         } => exec_alter_table(
             access,
             session,
             table,
             add_foreign_keys,
             drop_foreign_keys,
+            column_ops,
         ),
         Stmt::CreateIndex {
             name,

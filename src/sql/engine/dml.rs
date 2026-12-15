@@ -233,7 +233,7 @@ pub(crate) fn exec_update(
                 }
                 let mut new_row = stored.values.clone();
                 for (idx, expr) in &targets {
-                    let v = eval_expr(access, expr, cols, &stored.values, session)?;
+                    let v = eval_expr(access, expr, cols, &new_row, session)?;
                     new_row[*idx] = coerce_value(v, &cols[*idx])?;
                 }
                 for (i, c) in cols.iter().enumerate() {

@@ -818,9 +818,19 @@ impl Parser {
         if self.eat_word("TABLE") {
             let if_not_exists = self.parse_if_not_exists()?;
             let name = self.parse_column_name()?;
+            if self.eat_word("LIKE") {
+                let like = self.parse_column_name()?;
+                self.drain();
+                return Ok(Stmt::CreateTableLike {
+                    name,
+                    if_not_exists,
+                    like,
+                });
+            }
             self.expect_sym("(")?;
             let mut columns: Vec<Column> = Vec::new();
             let mut uniques: Vec<Vec<String>> = Vec::new();
+            let mut indexes: Vec<(String, Vec<String>)> = Vec::new();
             let mut foreign_keys: Vec<ForeignKey> = Vec::new();
             loop {
                 if self.eat_sym(")") {
@@ -838,7 +848,7 @@ impl Parser {
                     "CHECK",
                 ]) {
                     if let Some(group) =
-                        self.parse_table_constraint(&mut columns, &mut foreign_keys)?
+                        self.parse_table_constraint(&mut columns, &mut foreign_keys, &mut indexes)?
                     {
                         uniques.push(group);
                     }
@@ -867,6 +877,7 @@ impl Parser {
                 if_not_exists,
                 columns,
                 uniques,
+                indexes,
                 foreign_keys,
             })
         } else if self.eat_any_word(&["DATABASE", "SCHEMA"]) {
@@ -1277,6 +1288,7 @@ impl Parser {
         &mut self,
         columns: &mut Vec<Column>,
         foreign_keys: &mut Vec<ForeignKey>,
+        indexes: &mut Vec<(String, Vec<String>)>,
     ) -> SqlResult<Option<Vec<String>>> {
         if self.eat_word("PRIMARY") {
             self.eat_word("KEY");
@@ -1320,7 +1332,7 @@ impl Parser {
                 cname = Some(self.ident()?);
             }
             if self.is_word("UNIQUE") || self.is_word("PRIMARY") {
-                return self.parse_table_constraint(columns, foreign_keys);
+                return self.parse_table_constraint(columns, foreign_keys, indexes);
             }
             if self.eat_word("FOREIGN") {
                 let fk = self.parse_fk_constraint_tail(cname)?;
@@ -1339,10 +1351,15 @@ impl Parser {
         }
 
         if self.eat_word("KEY") || self.eat_word("INDEX") {
-            if !self.at_sym("(") && matches!(self.peek(), Some(Tok::Word(_))) {
-                self.ident()?; // index name
+            let mut idx_name = None;
+            if !self.at_sym("(")
+                && matches!(self.peek(), Some(Tok::Word(_)) | Some(Tok::QuotedIdent(_)))
+            {
+                idx_name = Some(self.ident()?);
             }
-            let _ = self.parse_index_ident_list()?; // plain index: parsed, not enforced
+            let cols = self.parse_index_ident_list()?;
+            let name = idx_name.unwrap_or_else(|| cols.first().cloned().unwrap_or_default());
+            indexes.push((name, cols));
             return Ok(None);
         }
 
@@ -1361,6 +1378,7 @@ impl Parser {
         let table = self.parse_column_name()?;
         let mut add_foreign_keys = Vec::new();
         let mut drop_foreign_keys = Vec::new();
+        let mut column_ops = Vec::new();
         loop {
             if self.eat_word("ADD") {
                 let mut cname: Option<String> = None;
@@ -1391,8 +1409,14 @@ impl Parser {
                     }
                     self.skip_until_top_level(&[","])?;
                 } else {
-                    self.skip_until_top_level(&[","])?;
+                    self.eat_word("COLUMN");
+                    let (col, _) = self.parse_column_def()?;
+                    column_ops.push(AlterColumnOp::Add(col));
                 }
+            } else if self.eat_word("MODIFY") {
+                self.eat_word("COLUMN");
+                let (col, _) = self.parse_column_def()?;
+                column_ops.push(AlterColumnOp::Modify(col));
             } else if self.eat_word("DROP") {
                 if self.eat_word("FOREIGN") {
                     self.expect_word("KEY")?;
@@ -1401,8 +1425,12 @@ impl Parser {
                     drop_foreign_keys.push(self.ident()?);
                 } else if self.eat_word("INDEX") || self.eat_word("KEY") {
                     self.ident()?;
+                } else if self.eat_word("PRIMARY") {
+                    self.expect_word("KEY")?;
                 } else {
-                    self.skip_until_top_level(&[","])?;
+                    self.eat_word("COLUMN");
+                    let name = self.ident()?;
+                    column_ops.push(AlterColumnOp::Drop(name));
                 }
             } else {
                 self.skip_until_top_level(&[","])?;
@@ -1413,7 +1441,7 @@ impl Parser {
             self.drain();
             break;
         }
-        if add_foreign_keys.is_empty() && drop_foreign_keys.is_empty() {
+        if add_foreign_keys.is_empty() && drop_foreign_keys.is_empty() && column_ops.is_empty() {
             return Ok(Stmt::Noop {
                 kind: "ALTER".to_string(),
             });
@@ -1422,6 +1450,7 @@ impl Parser {
             table,
             add_foreign_keys,
             drop_foreign_keys,
+            column_ops,
         })
     }
 
@@ -1787,10 +1816,14 @@ impl Parser {
             }
             break;
         }
-        sel.order = order;
-        sel.limit = limit;
-        sel.offset = offset;
-        sel.lock = lock;
+        if !order.is_empty() || limit.is_some() || offset != 0 {
+            sel.order = order;
+            sel.limit = limit;
+            sel.offset = offset;
+        }
+        if lock.is_some() {
+            sel.lock = lock;
+        }
         Ok(sel)
     }
 
@@ -1811,6 +1844,18 @@ impl Parser {
             left.set_ops.push(branch);
             left
         } else {
+            let mut left = left;
+            let (order, limit, offset) = if !left.set_ops.is_empty()
+                && (!left.order.is_empty() || left.limit.is_some() || left.offset != 0)
+            {
+                (
+                    std::mem::take(&mut left.order),
+                    left.limit.take(),
+                    std::mem::replace(&mut left.offset, 0),
+                )
+            } else {
+                (Vec::new(), None, 0)
+            };
             SelectStmt {
                 ctes: Vec::new(),
                 set_ops: vec![branch],
@@ -1821,9 +1866,9 @@ impl Parser {
                 table_alias: None,
                 joins: Vec::new(),
                 filter: None,
-                order: Vec::new(),
-                limit: None,
-                offset: 0,
+                order,
+                limit,
+                offset,
                 group_by: Vec::new(),
                 having: None,
                 into: None,
@@ -2044,7 +2089,7 @@ impl Parser {
                 break;
             };
 
-            let table = self.ident()?;
+            let table = self.parse_column_name()?;
             let alias = self.parse_alias()?;
             let mut on = None;
             let mut using = None;

@@ -244,7 +244,10 @@ pub(crate) fn fast_pred_supported(e: &Expr, cols: &[Column]) -> bool {
         Expr::Lit(_) => true,
         Expr::Bin(l, op @ (BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge), r) => {
             let _ = op;
-            compile_fast_val(l, cols).is_some() && compile_fast_val(r, cols).is_some()
+            compile_fast_val(l, cols).is_some()
+                && compile_fast_val(r, cols).is_some()
+                && !fast_val_temporal(l, cols)
+                && !fast_val_temporal(r, cols)
         }
         Expr::Bin(l, BinOp::And, r) | Expr::Bin(l, BinOp::Or, r) => {
             fast_pred_supported(l, cols) && fast_pred_supported(r, cols)
@@ -254,6 +257,15 @@ pub(crate) fn fast_pred_supported(e: &Expr, cols: &[Column]) -> bool {
         Expr::Window { .. } => false,
         _ => false,
     }
+}
+
+fn fast_val_temporal(e: &Expr, cols: &[Column]) -> bool {
+    if let Expr::Col(name) = e {
+        if let Ok(idx) = resolve_column(cols, name) {
+            return matches!(cols[idx].ty, DataType::Date | DataType::DateTime | DataType::Time);
+        }
+    }
+    false
 }
 
 pub(crate) fn compile_fast_val<'a>(e: &'a Expr, cols: &[Column]) -> Option<FastVal<'a>> {
