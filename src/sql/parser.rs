@@ -418,6 +418,7 @@ impl Parser {
                 Ok(Stmt::Describe {
                     name: self.parse_column_name()?,
                     full: false,
+                    db: None,
                 })
             }
             "USE" => {
@@ -1367,18 +1368,23 @@ impl Parser {
         if self.eat_word("UNIQUE") {
             self.eat_word("KEY");
             self.eat_word("INDEX");
+            let mut idx_name = None;
             if !self.at_sym("(")
                 && matches!(self.peek(), Some(Tok::Word(_)) | Some(Tok::QuotedIdent(_)))
             {
-                self.ident()?; // optional index name
+                idx_name = Some(self.ident()?);
             }
             let specs = self.parse_index_specs()?;
             for (name, prefix) in &specs {
                 if let Some(idx) = columns.iter().position(|c| c.name.eq_ignore_ascii_case(name)) {
                     validate_prefix(&columns[idx], *prefix, false)?;
+                } else {
+                    return Err(MysqlError::new(1072, "42000", format!("Key column '{}' doesn't exist in table", name)));
                 }
             }
-            return Ok(Some(specs.iter().map(|(n, _)| n.clone()).collect()));
+            let name = idx_name.unwrap_or_else(|| specs.first().map(|(n, _)| n.clone()).unwrap_or_default());
+            indexes.push((name, specs, true));
+            return Ok(None);
         }
 
         if self.eat_word("CONSTRAINT") {
@@ -1388,7 +1394,22 @@ impl Parser {
             {
                 cname = Some(self.ident()?);
             }
-            if self.is_word("UNIQUE") || self.is_word("PRIMARY") {
+            if self.eat_word("UNIQUE") {
+                self.eat_word("KEY");
+                self.eat_word("INDEX");
+                let specs = self.parse_index_specs()?;
+                for (name, prefix) in &specs {
+                    if let Some(idx) = columns.iter().position(|c| c.name.eq_ignore_ascii_case(name)) {
+                        validate_prefix(&columns[idx], *prefix, false)?;
+                    } else {
+                        return Err(MysqlError::new(1072, "42000", format!("Key column '{}' doesn't exist in table", name)));
+                    }
+                }
+                let name = cname.unwrap_or_else(|| specs.first().map(|(n, _)| n.clone()).unwrap_or_default());
+                indexes.push((name, specs, true));
+                return Ok(None);
+            }
+            if self.is_word("PRIMARY") {
                 return self.parse_table_constraint(columns, foreign_keys, indexes);
             }
             if self.eat_word("FOREIGN") {
@@ -1416,7 +1437,7 @@ impl Parser {
             }
             let cols = self.parse_index_specs()?;
             let name = idx_name.unwrap_or_else(|| cols.first().map(|c| c.0.clone()).unwrap_or_default());
-            indexes.push((name, cols));
+            indexes.push((name, cols, false));
             return Ok(None);
         }
 
@@ -2870,6 +2891,13 @@ impl Parser {
                         kind: "SET".to_string(),
                     });
                 }
+                if self.is_word("DEFAULT") {
+                    return Err(MysqlError::new(
+                        1067,
+                        "42000",
+                        "User variables cannot be set to DEFAULT",
+                    ));
+                }
                 let expr = self.parse_expr()?;
                 self.drain();
                 return Ok(Stmt::SetUserVar { name, expr });
@@ -2878,6 +2906,13 @@ impl Parser {
 
         let global_scope = self.eat_word("GLOBAL");
         let scoped = global_scope || self.eat_any_word(&["SESSION", "LOCAL"]);
+        if scoped {
+            if let Some(Tok::Word(w)) = self.peek().cloned() {
+                if w.starts_with('@') {
+                    return Err(self.syntax_near("a system variable name"));
+                }
+            }
+        }
 
         let mut name: Option<String> = None;
         let mut is_system = scoped;
@@ -2900,6 +2935,9 @@ impl Parser {
                         _ => break,
                     }
                 }
+                if scoped || full.trim_start_matches("@@").contains('@') {
+                    return Err(self.syntax_near("a system variable name"));
+                }
                 let mut trimmed = full.trim_start_matches("@@").to_string();
                 for prefix in ["session.", "global.", "local."] {
                     if let Some(rest) = trimmed.strip_prefix(prefix) {
@@ -2916,6 +2954,12 @@ impl Parser {
             _ => {}
         }
 
+        if global_scope && name.as_deref() == Some("require_row_format") {
+            return Err(MysqlError::new(1228, "HY000", "Variable 'require_row_format' is a SESSION variable"));
+        }
+        if !global_scope && name.as_deref() == Some("default_password_lifetime") {
+            return Err(MysqlError::new(1229, "HY000", "Variable 'default_password_lifetime' is a GLOBAL variable"));
+        }
         if name.as_deref() == Some("autocommit") {
             if !self.eat_sym("=") {
                 self.eat_sym(":=");
@@ -3092,6 +3136,26 @@ impl Parser {
         if self.eat_word("PLUGINS") {
             return Ok(Stmt::ShowPlugins);
         }
+        if (self.is_word("FUNCTION") || self.is_word("PROCEDURE"))
+            && matches!(self.peek_at(1), Some(Tok::Word(w)) if w.eq_ignore_ascii_case("STATUS"))
+        {
+            let kind = match self.advance() {
+                Some(Tok::Word(w)) => w.to_ascii_uppercase(),
+                _ => "FUNCTION".to_string(),
+            };
+            self.advance();
+            let like = if self.eat_word("LIKE") {
+                Some(self.parse_string_literal()?)
+            } else {
+                None
+            };
+            let filter = if self.eat_word("WHERE") {
+                Some(self.parse_expr()?)
+            } else {
+                None
+            };
+            return Ok(Stmt::ShowRoutineStatus { kind, like, filter });
+        }
         if self.eat_word("TABLES") {
             let db = if self.eat_word("FROM") || self.eat_word("IN") {
                 Some(self.parse_column_name()?)
@@ -3123,7 +3187,12 @@ impl Parser {
             } else {
                 None
             };
-            Ok(Stmt::ShowStatus { like })
+            let filter = if self.eat_word("WHERE") {
+                Some(self.parse_expr()?)
+            } else {
+                None
+            };
+            Ok(Stmt::ShowStatus { like, filter })
         } else if self.eat_word("INDEX") || self.eat_word("INDEXES") || self.eat_word("KEYS") {
             if !self.eat_word("FROM") && !self.eat_word("IN") {
                 return Err(self.syntax_near("FROM"));
@@ -3133,10 +3202,12 @@ impl Parser {
             if self.eat_word("FROM") || self.eat_word("IN") {
                 db = Some(self.ident()?);
             }
-            if self.eat_word("WHERE") {
-                self.parse_expr()?;
-            }
-            Ok(Stmt::ShowIndex { name, db })
+            let filter = if self.eat_word("WHERE") {
+                Some(self.parse_expr()?)
+            } else {
+                None
+            };
+            Ok(Stmt::ShowIndex { name, db, filter })
         } else if self.eat_word("VARIABLES") {
             let like = if self.eat_word("LIKE") {
                 Some(self.parse_string_literal()?)
@@ -3154,15 +3225,16 @@ impl Parser {
                 return Err(self.syntax_near("FROM"));
             }
             let name = self.parse_column_name()?;
+            let mut db = None;
             if self.eat_word("FROM") || self.eat_word("IN") {
-                self.ident()?;
+                db = Some(self.ident()?);
             }
             if self.eat_word("LIKE") {
                 self.parse_string_literal()?;
             } else if self.eat_word("WHERE") {
                 self.parse_expr()?;
             }
-            Ok(Stmt::Describe { name, full })
+            Ok(Stmt::Describe { name, full, db })
         } else if self.eat_word("CREATE") {
             if self.eat_word("VIEW") {
                 Ok(Stmt::ShowCreateView {
@@ -4165,9 +4237,10 @@ mod tests {
     #[test]
     fn create_with_table_constraints() {
         match p("CREATE TABLE t (a INT, b INT, PRIMARY KEY (a), UNIQUE KEY uk_b (b))") {
-            Stmt::CreateTable { columns, uniques, .. } => {
+            Stmt::CreateTable { columns, indexes, .. } => {
                 assert_eq!(columns.len(), 2);
-                assert_eq!(uniques.len(), 1);
+                assert_eq!(indexes.len(), 1);
+                assert!(indexes[0].2);
             }
             other => panic!("wrong stmt {:?}", other),
         }

@@ -18,7 +18,7 @@ State (storage/state.rs)：MVCC 行/索引版本、唯一键校验、GC
 ```
 
 - **零核心依赖**：存储引擎、WAL、MVCC、索引、SQL 解析与执行、MySQL 协议、
-  SHA-1 全部自研。第三方 crate 只有白名单里的 `rustls` + `rustls-pemfile`（TLS）；
+  SHA-1 全部自研。第三方 crate 只有白名单里的 `rustls` + `rustls-pemfile`（TLS）与 `serde_json`（JSON 函数）；
   `Cargo.lock` 共 28 个包（含 ring/getrandom 等传递依赖）。
 - **Rust 代码无 `unsafe`**：`SIGTERM/SIGINT/SIGHUP` 由 `build.rs` 调用系统 `cc`
   编译 `src/signal_helper.c` 并链接进二进制；C handler 只创建

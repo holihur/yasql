@@ -105,6 +105,7 @@ pub fn prepare_stmt(
         }
         Stmt::ShowDatabases => vec![Column::new("Database", DataType::VarChar(64))],
         Stmt::ShowPlugins => vec![Column::new("Name", DataType::VarChar(64))],
+        Stmt::ShowRoutineStatus { .. } => vec![Column::new("Name", DataType::VarChar(64))],
         Stmt::ShowCreateDatabase { .. } => vec![
             Column::new("Database", DataType::VarChar(64)),
             Column::new("Create Database", DataType::Text),
@@ -142,9 +143,12 @@ pub fn prepare_stmt(
 // -- expression evaluation --------------------------------------------------
 
 pub fn find_column(cols: &[Column], name: &str) -> Option<usize> {
-    if let Some((qualifier, column)) = name.split_once('.') {
+    if let Some((qualifier, column)) = name.rsplit_once('.') {
+        let table = qualifier.rsplit('.').next().unwrap_or(qualifier);
         return cols.iter().position(|c| {
-            c.qualifier.eq_ignore_ascii_case(qualifier) && c.name.eq_ignore_ascii_case(column)
+            (c.qualifier.eq_ignore_ascii_case(table)
+                || c.qualifier.eq_ignore_ascii_case(qualifier))
+                && c.name.eq_ignore_ascii_case(column)
         });
     }
     cols.iter()
@@ -599,15 +603,37 @@ pub(crate) fn cast_value(v: Value, ty: &DataType) -> Value {
                 }
                 return Value::Null;
             }
-            if !txt.is_empty() && txt.chars().all(|c| c.is_ascii_digit()) && txt.len() <= 6 {
-                let padded = format!("{:0>6}", txt);
+            let body = txt_trim.trim_start_matches(['-', '+']);
+            let neg = txt_trim.starts_with('-');
+            if !body.is_empty()
+                && body.chars().all(|c| c.is_ascii_digit() || c == '.')
+                && body.matches('.').count() <= 1
+                && body.split('.').next().map(|s| !s.is_empty() && s.len() <= 6).unwrap_or(false)
+            {
+                let mut sp = body.split('.');
+                let intp = sp.next().unwrap_or("");
+                let fracp = sp.next().unwrap_or("");
+                let padded = format!("{:0>6}", intp);
                 let hh: u32 = padded[0..2].parse().unwrap_or(0);
                 let mm: u32 = padded[2..4].parse().unwrap_or(0);
                 let ss: u32 = padded[4..6].parse().unwrap_or(0);
-                if mm <= 59 && ss <= 59 && hh <= 838 {
-                    return Value::Str(format!("{:02}:{:02}:{:02}", hh, mm, ss));
+                if mm > 59 || ss > 59 || hh > 838 {
+                    return Value::Null;
                 }
-                return Value::Null;
+                let frac_digits: String = fracp.chars().take(6).collect();
+                let frac = if frac_digits.is_empty() {
+                    String::new()
+                } else {
+                    let pad = format!("{:0<6}", frac_digits);
+                    let t = pad.trim_end_matches('0');
+                    if t.is_empty() { String::new() } else { format!(".{}", t) }
+                };
+                let frac = if hh == 838 && mm == 59 && ss == 59 { String::new() } else { frac };
+                return Value::Str(format!(
+                    "{}{:02}:{:02}:{:02}{}",
+                    if neg { "-" } else { "" },
+                    hh, mm, ss, frac
+                ));
             }
             match crate::types::normalize_time(&txt) {
                 Some(x) => Value::Str(x),
@@ -1707,7 +1733,14 @@ pub(crate) fn eval_scalar_fn(
                 Some(v) => v,
                 None => return Ok(Some(Value::Null)),
             };
-            let sep = if args.len() > 3 { text_arg_val(access, args, 3, cols, row, session)?.unwrap_or_else(|| ",".to_string()) } else { ",".to_string() };
+            let sep = if args.len() > 3 {
+                match text_arg_val(access, args, 3, cols, row, session)? {
+                    Some(v) => v,
+                    None => return Ok(Some(Value::Null)),
+                }
+            } else {
+                ",".to_string()
+            };
             let nbits = if args.len() > 4 { arg_value(access, args, 4, cols, row, session)?.as_i64().unwrap_or(64).max(0) as usize } else { 64 };
             let mut parts = Vec::new();
             for i in 0..nbits {
@@ -2104,6 +2137,219 @@ fn eval_extra_scalar_fn(
                 zero10 && b[10] == 0 && b[11] == 0
             };
             Ok(Some(Value::Int(prefix as i64)))
+        }
+        "JSON_UNQUOTE" => {
+            let v = av!(0)?;
+            if v.is_null() {
+                return Ok(Some(Value::Null));
+            }
+            let txt = v.to_text().unwrap_or_default();
+            let trimmed = txt.trim();
+            if trimmed.starts_with('"') {
+                if let Ok(s) = serde_json::from_str::<String>(trimmed) {
+                    return Ok(Some(Value::Str(s)));
+                }
+            }
+            Ok(Some(Value::Str(txt)))
+        }
+        "JSON_QUOTE" => {
+            let v = av!(0)?;
+            if v.is_null() {
+                return Ok(Some(Value::Null));
+            }
+            let txt = v.to_text().unwrap_or_default();
+            Ok(Some(Value::Str(
+                serde_json::to_string(&serde_json::Value::String(txt)).unwrap_or_else(|_| "\"\"".to_string()),
+            )))
+        }
+        "JSON_VALID" => {
+            let v = av!(0)?;
+            if v.is_null() {
+                return Ok(Some(Value::Null));
+            }
+            let txt = v.to_text().unwrap_or_default();
+            Ok(Some(Value::Int(serde_json::from_str::<serde_json::Value>(&txt).is_ok() as i64)))
+        }
+        "JSON_TYPE" => {
+            let v = av!(0)?;
+            if v.is_null() {
+                return Ok(Some(Value::Null));
+            }
+            let txt = v.to_text().unwrap_or_default();
+            let parsed: serde_json::Value = match serde_json::from_str(&txt) {
+                Ok(p) => p,
+                Err(_) => return Ok(Some(Value::Null)),
+            };
+            let t = match parsed {
+                serde_json::Value::Null => "NULL",
+                serde_json::Value::Bool(_) => "BOOLEAN",
+                serde_json::Value::Number(n) => {
+                    if n.is_f64() && !n.is_i64() && !n.is_u64() { "DOUBLE" } else { "INTEGER" }
+                }
+                serde_json::Value::String(_) => "STRING",
+                serde_json::Value::Array(_) => "ARRAY",
+                serde_json::Value::Object(_) => "OBJECT",
+            };
+            Ok(Some(Value::Str(t.to_string())))
+        }
+        "JSON_EXTRACT" => {
+            let base = av!(0)?;
+            if base.is_null() {
+                return Ok(Some(Value::Null));
+            }
+            let base_txt = base.to_text().unwrap_or_default();
+            let root: serde_json::Value = match serde_json::from_str(&base_txt) {
+                Ok(v) => v,
+                Err(_) => return Ok(Some(Value::Null)),
+            };
+            if args.len() < 2 {
+                return Ok(Some(Value::Str(serde_json::to_string(&root).unwrap_or_default())));
+            }
+            let mut got: Vec<serde_json::Value> = Vec::new();
+            for i in 1..args.len() {
+                let p = tv!(i)?.unwrap_or_default();
+                let Some(v) = json_path_get(&root, &p) else {
+                    continue;
+                };
+                got.push(v.clone());
+            }
+            if got.is_empty() {
+                return Ok(Some(Value::Null));
+            }
+            if args.len() == 2 {
+                let v = &got[0];
+                let out = serde_json::to_string(v).unwrap_or_default();
+                Ok(Some(Value::Str(out)))
+            } else {
+                let arr = serde_json::Value::Array(got);
+                Ok(Some(Value::Str(serde_json::to_string(&arr).unwrap_or_default())))
+            }
+        }
+        "JSON_CONTAINS" => {
+            let target = av!(0)?;
+            let cand = av!(1)?;
+            if target.is_null() || cand.is_null() {
+                return Ok(Some(Value::Null));
+            }
+            let root: serde_json::Value = match serde_json::from_str(&target.to_text().unwrap_or_default()) {
+                Ok(v) => v,
+                Err(_) => return Ok(Some(Value::Null)),
+            };
+            let c: serde_json::Value = match serde_json::from_str(&cand.to_text().unwrap_or_default()) {
+                Ok(v) => v,
+                Err(_) => return Ok(Some(Value::Null)),
+            };
+            let path = if args.len() > 2 { tv!(2)?.unwrap_or_else(|| "$".to_string()) } else { "$".to_string() };
+            let sub = json_path_get(&root, &path).unwrap_or(&root);
+            Ok(Some(Value::Int(json_contains(sub, &c) as i64)))
+        }
+        "JSON_OVERLAPS" => {
+            let a = av!(0)?;
+            let b = av!(1)?;
+            if a.is_null() || b.is_null() {
+                return Ok(Some(Value::Null));
+            }
+            let avj: serde_json::Value = match serde_json::from_str(&a.to_text().unwrap_or_default()) {
+                Ok(v) => v,
+                Err(_) => return Ok(Some(Value::Null)),
+            };
+            let bvj: serde_json::Value = match serde_json::from_str(&b.to_text().unwrap_or_default()) {
+                Ok(v) => v,
+                Err(_) => return Ok(Some(Value::Null)),
+            };
+            Ok(Some(Value::Int(json_overlaps(&avj, &bvj) as i64)))
+        }
+        "JSON_LENGTH" => {
+            let v = av!(0)?;
+            if v.is_null() {
+                return Ok(Some(Value::Null));
+            }
+            let root: serde_json::Value = match serde_json::from_str(&v.to_text().unwrap_or_default()) {
+                Ok(v) => v,
+                Err(_) => return Ok(Some(Value::Null)),
+            };
+            let target = if args.len() > 1 {
+                let p = tv!(1)?.unwrap_or_default();
+                match json_path_get(&root, &p) {
+                    Some(v) => v.clone(),
+                    None => return Ok(Some(Value::Null)),
+                }
+            } else {
+                root
+            };
+            let len = match target {
+                serde_json::Value::Array(a) => a.len(),
+                serde_json::Value::Object(o) => o.len(),
+                _ => 1,
+            };
+            Ok(Some(Value::Int(len as i64)))
+        }
+        "JSON_DEPTH" => {
+            let v = av!(0)?;
+            if v.is_null() {
+                return Ok(Some(Value::Null));
+            }
+            let root: serde_json::Value = match serde_json::from_str(&v.to_text().unwrap_or_default()) {
+                Ok(v) => v,
+                Err(_) => return Ok(Some(Value::Null)),
+            };
+            fn depth(v: &serde_json::Value) -> i64 {
+                match v {
+                    serde_json::Value::Array(a) => {
+                        if a.is_empty() { 1 } else { 1 + a.iter().map(depth).max().unwrap_or(0) }
+                    }
+                    serde_json::Value::Object(o) => {
+                        if o.is_empty() { 1 } else { 1 + o.values().map(depth).max().unwrap_or(0) }
+                    }
+                    _ => 1,
+                }
+            }
+            Ok(Some(Value::Int(depth(&root))))
+        }
+        "JSON_KEYS" => {
+            let v = av!(0)?;
+            if v.is_null() {
+                return Ok(Some(Value::Null));
+            }
+            let root: serde_json::Value = match serde_json::from_str(&v.to_text().unwrap_or_default()) {
+                Ok(v) => v,
+                Err(_) => return Ok(Some(Value::Null)),
+            };
+            let target = if args.len() > 1 {
+                let p = tv!(1)?.unwrap_or_default();
+                match json_path_get(&root, &p) {
+                    Some(v) => v.clone(),
+                    None => return Ok(Some(Value::Null)),
+                }
+            } else {
+                root
+            };
+            if let serde_json::Value::Object(o) = target {
+                let keys: Vec<serde_json::Value> = o.keys().map(|k| serde_json::Value::String(k.clone())).collect();
+                Ok(Some(Value::Str(serde_json::to_string(&keys).unwrap_or_default())))
+            } else {
+                Ok(Some(Value::Null))
+            }
+        }
+        "JSON_OBJECT" => {
+            let mut map = serde_json::Map::new();
+            let mut i = 0;
+            while i + 1 < args.len() {
+                let k = tv!(i)?.unwrap_or_default();
+                let v = av!(i + 1)?;
+                let jv = json_value_from_operand(&v);
+                map.insert(k, jv);
+                i += 2;
+            }
+            Ok(Some(Value::Str(serde_json::to_string(&serde_json::Value::Object(map)).unwrap_or_default())))
+        }
+        "JSON_ARRAY" => {
+            let mut arr = Vec::new();
+            for i in 0..args.len() {
+                let v = av!(i)?;
+                arr.push(json_value_from_operand(&v));
+            }
+            Ok(Some(Value::Str(serde_json::to_string(&serde_json::Value::Array(arr)).unwrap_or_default())))
         }
         "__CAST_TIME_FSP" => {
             let v = av!(0)?;
@@ -2639,6 +2885,87 @@ fn like_match_escape(text: &str, pattern: &str, escape: Option<char>) -> bool {
         dp = next;
     }
     dp[toks.len()]
+}
+
+fn json_value_from_operand(v: &Value) -> serde_json::Value {
+    match v {
+        Value::Null => serde_json::Value::Null,
+        Value::Int(i) => serde_json::Value::Number((*i).into()),
+        Value::Double(d) => serde_json::Number::from_f64(*d)
+            .map(serde_json::Value::Number)
+            .unwrap_or(serde_json::Value::Null),
+        Value::Decimal(d, s) => serde_json::Number::from_f64(crate::types::decimal_f64(*d, *s))
+            .map(serde_json::Value::Number)
+            .unwrap_or(serde_json::Value::Null),
+        Value::Str(s) => serde_json::from_str::<serde_json::Value>(s)
+            .unwrap_or_else(|_| serde_json::Value::String(s.clone())),
+        Value::Bytes(b) => serde_json::Value::String(String::from_utf8_lossy(b).into_owned()),
+    }
+}
+
+fn json_path_get<'a>(root: &'a serde_json::Value, path: &str) -> Option<&'a serde_json::Value> {
+    let p = path.trim();
+    if p == "$" {
+        return Some(root);
+    }
+    let mut rest = p.strip_prefix('$')?;
+    let mut cur = root;
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix('.') {
+            let end = after
+                .find(['.', '['])
+                .unwrap_or(after.len());
+            let mut key = &after[..end];
+            if key.starts_with('"') && key.ends_with('"') && key.len() >= 2 {
+                key = &key[1..key.len() - 1];
+            }
+            cur = match cur {
+                serde_json::Value::Object(o) => o.get(key)?,
+                _ => return None,
+            };
+            rest = &after[end..];
+        } else {
+            let after = rest.strip_prefix('[')?;
+            let end = after.find(']')?;
+            let idx_s = after[..end].trim().trim_matches('"').trim_matches('\'');
+            let idx: usize = idx_s.parse().ok()?;
+            cur = match cur {
+                serde_json::Value::Array(a) => a.get(idx)?,
+                serde_json::Value::Object(o) => {
+                    let key = idx_s.to_string();
+                    o.get(&key)?
+                }
+                _ => return None,
+            };
+            rest = &after[end + 1..];
+        }
+    }
+    Some(cur)
+}
+
+fn json_contains(container: &serde_json::Value, cand: &serde_json::Value) -> bool {
+    match (container, cand) {
+        (serde_json::Value::Array(a), serde_json::Value::Array(c)) => {
+            c.iter().all(|cv| a.iter().any(|av| json_contains(av, cv) || av == cv))
+        }
+        (serde_json::Value::Array(a), _) => a.iter().any(|av| av == cand),
+        (serde_json::Value::Object(o), serde_json::Value::Object(c)) => c.iter().all(|(k, cv)| {
+            o.get(k).map(|ov| json_contains(ov, cv) || ov == cv).unwrap_or(false)
+        }),
+        _ => container == cand,
+    }
+}
+
+fn json_overlaps(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+    match (a, b) {
+        (serde_json::Value::Array(aa), serde_json::Value::Array(bb)) => {
+            aa.iter().any(|x| bb.iter().any(|y| x == y))
+        }
+        (serde_json::Value::Object(ao), serde_json::Value::Object(bo)) => ao
+            .iter()
+            .any(|(k, v)| bo.get(k).map(|bv| bv == v).unwrap_or(false)),
+        _ => a == b,
+    }
 }
 
 fn date_parts_of(v: &Value) -> Option<(i64, u32, u32, u32, u32, u32)> {
@@ -3235,6 +3562,15 @@ pub fn infer_type(e: &Expr, cols: &[Column]) -> DataType {
                     if tys.iter().any(|t| matches!(t, DataType::VarChar(_) | DataType::Text)) {
                         return DataType::VarChar(255);
                     }
+                    if tys.iter().any(|t| matches!(t, DataType::DateTime)) {
+                        return DataType::DateTime;
+                    }
+                    if tys.iter().any(|t| matches!(t, DataType::Date)) {
+                        return DataType::Date;
+                    }
+                    if tys.iter().any(|t| matches!(t, DataType::Time)) {
+                        return DataType::Time;
+                    }
                     if tys.iter().any(|t| matches!(t, DataType::Double)) {
                         return DataType::Double;
                     }
@@ -3253,6 +3589,10 @@ pub fn infer_type(e: &Expr, cols: &[Column]) -> DataType {
                 }
                 "DATE" => return DataType::Date,
                 "__CAST_TIME_FSP" => return DataType::Time,
+                "JSON_TYPE" | "JSON_EXTRACT" | "JSON_UNQUOTE" | "JSON_QUOTE" | "JSON_OBJECT"
+                | "JSON_ARRAY" | "JSON_KEYS" | "JSON_PRETTY" => return DataType::VarChar(1024),
+                "JSON_VALID" | "JSON_CONTAINS" | "JSON_OVERLAPS" | "JSON_LENGTH"
+                | "JSON_DEPTH" => return DataType::BigInt,
                 "TIME" => return DataType::Time,
                 "FROM_UNIXTIME" | "STR_TO_DATE" => return DataType::VarChar(64),
                 "FROM_BASE64" => return DataType::Blob,

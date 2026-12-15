@@ -148,7 +148,7 @@ pub enum SelectLock {
 
 pub type IndexColumnSpec = (String, Option<u32>);
 pub type IndexSpecList = Vec<IndexColumnSpec>;
-pub type InlineIndexDef = (String, IndexSpecList);
+pub type InlineIndexDef = (String, IndexSpecList, bool);
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SelectStmt {
@@ -360,6 +360,11 @@ pub enum Stmt {
         filter: Option<Expr>,
     },
     ShowPlugins,
+    ShowRoutineStatus {
+        kind: String,
+        like: Option<String>,
+        filter: Option<Expr>,
+    },
     ShowWarnings,
     ShowVariables {
         like: Option<String>,
@@ -371,13 +376,16 @@ pub enum Stmt {
     ShowIndex {
         name: String,
         db: Option<String>,
+        filter: Option<Expr>,
     },
     ShowStatus {
         like: Option<String>,
+        filter: Option<Expr>,
     },
     Describe {
         name: String,
         full: bool,
+        db: Option<String>,
     },
     Use {
         db: String,

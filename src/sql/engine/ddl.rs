@@ -633,7 +633,7 @@ pub(crate) fn exec_create_table(
     }
 
     let mut index_defs: Vec<IndexDef> = Vec::new();
-    for (iname, cols) in inline_indexes {
+    for (iname, cols, idx_unique) in inline_indexes {
         let mut idx_cols = Vec::new();
         let mut idx_prefixes = Vec::new();
         for (c, prefix) in cols {
@@ -652,7 +652,7 @@ pub(crate) fn exec_create_table(
             index_defs.push(IndexDef {
                 name: iname.clone(),
                 columns: idx_cols,
-                unique: false,
+                unique: *idx_unique,
                 prefixes: idx_prefixes,
             });
         }
@@ -1483,15 +1483,11 @@ pub(crate) fn render_create_table(schema: &TableSchema) -> String {
         if dup {
             continue;
         }
-        let name = if group.len() == 1 {
-            schema
-                .columns
-                .get(group[0])
-                .map(|c| c.name.clone())
-                .unwrap_or_else(|| format!("uk_{}", gi + 1))
-        } else {
-            format!("uk_{}", gi + 1)
-        };
+        let name = schema
+            .columns
+            .get(group[0])
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| format!("uk_{}", gi + 1));
         secondary.push((name, true, cols.join(",")));
     }
     secondary.sort_by_key(|x| x.0.to_ascii_lowercase());

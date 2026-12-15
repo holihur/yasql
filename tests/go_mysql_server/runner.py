@@ -1082,6 +1082,8 @@ def main():
     for idx, case in enumerate(selected):
         cid = case["id"]
         kind = case["kind"]
+        if os.environ.get("GMS_PROGRESS") and idx % 100 == 0:
+            print(f"PROGRESS {idx} {cid}", flush=True)
         reason = static_skip(case)
         if reason is not None:
             cat, why = reason

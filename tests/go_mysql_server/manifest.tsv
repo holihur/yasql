@@ -293,10 +293,8 @@ create_table_queries.go:CreateTableQueries:17	unexpected-error	write unexpected 
 create_table_queries.go:CreateTableQueries:19	unexpected-error	write unexpected error 1064: unsupported DEFAULT value: Some(Sym("(")) | WriteQuery=CREATE TABLE t1 (  pk bigint primary key,  v1 bigint default (2) comment 'hi there',  index idx_v1 (v1) comment 'index here'  )
 create_table_queries.go:CreateTableQueries:2	result-mismatch	select row[0][1] expected "CREATE TABLE `tableWithComment` (\n  `id` int NOT NULL,\n  `r` varchar(8) NOT NULL,\n  PRIMARY KEY (`r`,`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin COMMENT='c'", got "CREATE TABLE `tableWithComment` (\n  `id` int NOT NULL,\n  `r` varchar(8) NOT 
 create_table_queries.go:CreateTableQueries:23	result-or-error-mismatch	write expected affected rows 3, got 0 | WriteQuery=CREATE TABLE t1 SELECT * from mytable
-create_table_queries.go:CreateTableQueries:27	result-mismatch	select row[0][1] expected 'CREATE TABLE `t1` (\n  `i` int NOT NULL,\n  `j` int NOT NULL AUTO_INCREMENT,\n  `k` int,\n  PRIMARY KEY (`i`),\n  UNIQUE KEY `j` (`j`,`k`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin', got 'CREATE TABLE `t1` (\n  `i` int NOT NULL,\n  `j` int NOT NULL 
 create_table_queries.go:CreateTableQueries:29	unexpected-error	write unexpected error 1064: unsupported DEFAULT value: Some(Sym("(")) | WriteQuery=CREATE TABLE t1 (    pk int NOT NULL,    col1 blob DEFAULT (_utf8mb4'abc'),    col2 json DEFAULT (json_object(_utf8mb4'a',1)),    col3 text DEFAULT (_utf8mb
 create_table_queries.go:CreateTableQueries:30	unexpected-error	write unexpected error 1064: unsupported DEFAULT value: Some(Sym("(")) | WriteQuery=CREATE TABLE td (    pk int PRIMARY KEY,    col2 int NOT NULL DEFAULT 2,     col3 double NOT NULL DEFAULT (round(-(1.58),0)),    col4 varchar(10) DEFAULT 'n
-create_table_queries.go:CreateTableQueries:32	result-mismatch	select row[0][1] expected 'CREATE TABLE `t1` (\n  `i` int NOT NULL,\n  `b1` blob,\n  `b2` blob,\n  PRIMARY KEY (`i`),\n  UNIQUE KEY `b1` (`b1`(123),`b2`(456))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin', got 'CREATE TABLE `t1` (\n  `i` int NOT NULL,\n  `b1` blob,\n  `b2` blob,
 create_table_queries.go:CreateTableQueries:33	result-mismatch	select row[0][1] expected 'CREATE TABLE `t1` (\n  `i` int NOT NULL,\n  `b1` blob,\n  `b2` blob,\n  PRIMARY KEY (`i`),\n  KEY `b1` (`b1`(10)),\n  KEY `b1_2` (`b1`(123),`b2`(456)),\n  KEY `b2` (`b2`(20))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin', got 'CREATE TABLE `t1` (\n  `i
 create_table_queries.go:CreateTableQueries:34	result-or-error-mismatch	write expected affected rows 3, got 0 | WriteQuery=CREATE TABLE t1 as select * from mytable
 create_table_queries.go:CreateTableQueries:35	result-or-error-mismatch	write expected affected rows 3, got 0 | WriteQuery=CREATE TABLE t1 as select * from mytable
@@ -641,12 +639,11 @@ function_queries.go:FunctionQueryTests:332	go-unsupported-expr	expected_expr:[0]
 function_queries.go:FunctionQueryTests:333	go-unsupported-expr	expected_expr:[0][0]; expected_expr:[1][0]; expected_expr:[2][0]; expected_expr:[3][0]
 function_queries.go:FunctionQueryTests:334	go-unsupported-expr	expected_expr:[0][0]; expected_expr:[1][0]; expected_expr:[2][0]; expected_expr:[3][0]
 function_queries.go:FunctionQueryTests:335	go-unsupported-expr	expected_expr:[0][0]; expected_expr:[1][0]; expected_expr:[2][0]; expected_expr:[3][0]
-function_queries.go:FunctionQueryTests:336	unsupported-function:json_overlaps	unexpected error 1305: FUNCTION JSON_OVERLAPS does not exist in yasql
 function_queries.go:FunctionQueryTests:337	go-unsupported-expr	expected_expr:[0][0]; expected_expr:[1][0]; expected_expr:[2][0]; expected_expr:[3][0]
 function_queries.go:FunctionQueryTests:338	go-unsupported-expr	expected_expr:[0][0]; expected_expr:[1][0]; expected_expr:[2][0]; expected_expr:[3][0]
 function_queries.go:FunctionQueryTests:339	go-unsupported-expr	expected_expr:[0][0]; expected_expr:[1][0]; expected_expr:[2][0]; expected_expr:[3][0]
-function_queries.go:FunctionQueryTests:340	unsupported-function:json_object	unexpected error 1305: FUNCTION JSON_OBJECT does not exist in yasql
-function_queries.go:FunctionQueryTests:341	unsupported-function:json_array	unexpected error 1305: FUNCTION JSON_ARRAY does not exist in yasql
+function_queries.go:FunctionQueryTests:340	result-mismatch	row[0][0] expected '{"z": {"x": 654, "cc": 321}, "aa": {"y": 456, "bb": 123}}', got '{"aa":{"bb":123,"y":456},"z":{"cc":321,"x":654}}' (canonical ('str', '{"aa":{"bb":123,"y":456},"z":{"cc":321,"x":654}}'))
+function_queries.go:FunctionQueryTests:341	result-mismatch	row[0][0] expected '[{"z": 456, "aa": 123}, {"Y": 654, "BB": 321}]', got '[{"aa":123,"z":456},{"BB":321,"Y":654}]' (canonical ('str', '[{"aa":123,"z":456},{"BB":321,"Y":654}]'))
 function_queries.go:FunctionQueryTests:342	result-mismatch	row[0][0] expected 18446744073709551613, got -3 (canonical ('num', Decimal('-3')))
 function_queries.go:FunctionQueryTests:349	unsupported-warning-assertions	warning expectation
 function_queries.go:FunctionQueryTests:354	result-mismatch	row[0][0] expected {'$bytes': '61626364656600000000'}, got b'abcdef' (canonical ('bytes', b'abcdef'))
@@ -768,11 +765,9 @@ function_queries.go:FunctionQueryTests:538	unsupported-warning-assertions	warnin
 function_queries.go:FunctionQueryTests:539	unsupported-warning-assertions	warning expectation
 function_queries.go:FunctionQueryTests:540	unsupported-warning-assertions	warning expectation
 function_queries.go:FunctionQueryTests:541	result-mismatch	row[0][0] expected {'$timespan': '59:59:59.9'}, got datetime.timedelta(days=2, seconds=43199, microseconds=899999) (canonical ('temporal', '59:59:59.899999'))
-function_queries.go:FunctionQueryTests:542	result-mismatch	row[0][0] expected {'$timespan': '59:59:59.899999'}, got None (canonical ('null', None))
 function_queries.go:FunctionQueryTests:544	result-mismatch	row[0][0] expected {'$timespan': '60:00:00'}, got datetime.timedelta(days=2, seconds=43199, microseconds=999999) (canonical ('temporal', '59:59:59.999999'))
-function_queries.go:FunctionQueryTests:545	result-mismatch	row[0][0] expected {'$timespan': '59:59:59.999999'}, got None (canonical ('null', None))
 function_queries.go:FunctionQueryTests:547	result-mismatch	row[0][0] expected {'$timespan': '60:00:00'}, got datetime.timedelta(days=2, seconds=43199, microseconds=999999) (canonical ('temporal', '59:59:59.999999'))
-function_queries.go:FunctionQueryTests:548	result-mismatch	row[0][0] expected {'$timespan': '60:00:00'}, got None (canonical ('null', None))
+function_queries.go:FunctionQueryTests:548	result-mismatch	row[0][0] expected {'$timespan': '60:00:00'}, got datetime.timedelta(days=2, seconds=43199, microseconds=999999) (canonical ('temporal', '59:59:59.999999'))
 function_queries.go:FunctionQueryTests:549	result-mismatch	row[0][0] expected {'$timespan': '60:00:00'}, got datetime.timedelta(days=2, seconds=43199, microseconds=999999) (canonical ('temporal', '59:59:59.999999'))
 function_queries.go:FunctionQueryTests:553	unsupported-warning-assertions	warning expectation
 function_queries.go:FunctionQueryTests:555	unsupported-warning-assertions	warning expectation
@@ -789,7 +784,6 @@ function_queries.go:FunctionQueryTests:572	unsupported-warning-assertions	warnin
 function_queries.go:FunctionQueryTests:573	result-mismatch	row[0][0] expected {'$timespan': '00:00:00'}, got None (canonical ('null', None))
 function_queries.go:FunctionQueryTests:574	unsupported-warning-assertions	warning expectation
 function_queries.go:FunctionQueryTests:575	unsupported-warning-assertions	warning expectation
-function_queries.go:FunctionQueryTests:576	result-mismatch	row[0][0] expected {'$timespan': '00:00:12.123456'}, got None (canonical ('null', None))
 function_queries.go:FunctionQueryTests:577	unsupported-warning-assertions	warning expectation
 function_queries.go:FunctionQueryTests:578	result-mismatch	row[0][0] expected {'$timespan': '12:34:00.123456'}, got None (canonical ('null', None))
 function_queries.go:FunctionQueryTests:579	unsupported-warning-assertions	warning expectation
@@ -812,22 +806,12 @@ function_queries.go:FunctionQueryTests:599	unsupported-warning-assertions	warnin
 function_queries.go:FunctionQueryTests:6	unsupported-warning-assertions	warning expectation
 function_queries.go:FunctionQueryTests:600	result-mismatch	row[0][0] expected {'$timespan': '10:20:30.123456'}, got datetime.timedelta(days=12, seconds=80430, microseconds=123456) (canonical ('temporal', '310:20:30.123456'))
 function_queries.go:FunctionQueryTests:601	result-mismatch	row[0][0] expected {'$timespan': '10:20:30.123456'}, got datetime.timedelta(seconds=37230) (canonical ('temporal', '10:20:30'))
-function_queries.go:FunctionQueryTests:602	unsupported-function:json_unquote	unexpected error 1305: FUNCTION JSON_UNQUOTE does not exist in yasql
-function_queries.go:FunctionQueryTests:603	unsupported-function:json_unquote	unexpected error 1305: FUNCTION JSON_UNQUOTE does not exist in yasql
-function_queries.go:FunctionQueryTests:604	unsupported-function:json_unquote	unexpected error 1305: FUNCTION JSON_UNQUOTE does not exist in yasql
-function_queries.go:FunctionQueryTests:605	unsupported-function:json_unquote	unexpected error 1305: FUNCTION JSON_UNQUOTE does not exist in yasql
-function_queries.go:FunctionQueryTests:606	unsupported-function:json_unquote	unexpected error 1305: FUNCTION JSON_UNQUOTE does not exist in yasql
-function_queries.go:FunctionQueryTests:607	unsupported-function:json_quote	unexpected error 1305: FUNCTION JSON_QUOTE does not exist in yasql
-function_queries.go:FunctionQueryTests:608	unsupported-function:json_quote	unexpected error 1305: FUNCTION JSON_QUOTE does not exist in yasql
-function_queries.go:FunctionQueryTests:609	unsupported-function:json_quote	unexpected error 1305: FUNCTION JSON_QUOTE does not exist in yasql
-function_queries.go:FunctionQueryTests:610	unsupported-function:json_quote	unexpected error 1305: FUNCTION JSON_QUOTE does not exist in yasql
-function_queries.go:FunctionQueryTests:611	unsupported-function:json_extract	unexpected error 1305: FUNCTION JSON_EXTRACT does not exist in yasql
-function_queries.go:FunctionQueryTests:612	unsupported-function:json_extract	unexpected error 1305: FUNCTION JSON_EXTRACT does not exist in yasql
-function_queries.go:FunctionQueryTests:613	unsupported-function:json_extract	unexpected error 1305: FUNCTION JSON_EXTRACT does not exist in yasql
-function_queries.go:FunctionQueryTests:614	unsupported-function:json_extract	unexpected error 1305: FUNCTION JSON_EXTRACT does not exist in yasql
-function_queries.go:FunctionQueryTests:615	unsupported-function:json_extract	unexpected error 1305: FUNCTION JSON_EXTRACT does not exist in yasql
-function_queries.go:FunctionQueryTests:616	unsupported-function:json_extract	unexpected error 1305: FUNCTION JSON_EXTRACT does not exist in yasql
-function_queries.go:FunctionQueryTests:617	unsupported-function:json_unquote	unexpected error 1305: FUNCTION JSON_UNQUOTE does not exist in yasql
+function_queries.go:FunctionQueryTests:605	result-mismatch	row[0][0] expected '\t2', got '"\t\\u0032"' (canonical ('str', '"\t\\u0032"'))
+function_queries.go:FunctionQueryTests:611	result-mismatch	row[0][0] expected True, got 0 (canonical ('num', Decimal('0')))
+function_queries.go:FunctionQueryTests:612	result-mismatch	row[0][0] expected False, got 1 (canonical ('num', Decimal('1')))
+function_queries.go:FunctionQueryTests:613	result-mismatch	row[0][0] expected 'null', got None (canonical ('null', None))
+function_queries.go:FunctionQueryTests:615	result-mismatch	row[0][0] expected 'null', got None (canonical ('null', None))
+function_queries.go:FunctionQueryTests:616	result-mismatch	row[0][0] expected 'null', got None (canonical ('null', None))
 function_queries.go:FunctionQueryTests:621	result-mismatch	column[0] expected 'CURRENT_USER', got 'CURRENT_USER()'
 function_queries.go:FunctionQueryTests:626	result-mismatch	row[0][0] expected None, got b'a' (canonical ('bytes', b'a'))
 function_queries.go:FunctionQueryTests:627	result-mismatch	row[0][0] expected None, got b'a' (canonical ('bytes', b'a'))
@@ -837,15 +821,12 @@ function_queries.go:FunctionQueryTests:635	result-mismatch	row[0][0] expected No
 function_queries.go:FunctionQueryTests:636	unsupported-syntax	unexpected error 1064: You have an error in your SQL syntax; expected ) near 'x 'a059513d3d' )'
 function_queries.go:FunctionQueryTests:638	result-mismatch	row[0][0] expected {'$bytes': '61'}, got None (canonical ('null', None))
 function_queries.go:FunctionQueryTests:639	result-mismatch	row[0][0] expected {'$bytes': '61'}, got None (canonical ('null', None))
-function_queries.go:FunctionQueryTests:645	unexpected-error	unexpected error: invalid literal for int() with base 10: b'1980-06-22 14:32:56'
 function_queries.go:FunctionQueryTests:648	result-mismatch	row[0][0] expected '2022-06-01 00:00:00', got '2022-06-01' (canonical ('str', '2022-06-01'))
 function_queries.go:FunctionQueryTests:649	result-mismatch	row[0][0] expected '2002-01-01', got 'invalid date' (canonical ('str', 'invalid date'))
-function_queries.go:FunctionQueryTests:650	unexpected-error	unexpected error: invalid literal for int() with base 10: b'12:00:00.123456'
 function_queries.go:FunctionQueryTests:651	unsupported-warning-assertions	warning expectation
 function_queries.go:FunctionQueryTests:652	result-mismatch	row[0][0] expected '2002-01-01 00:00:00.000000', got '2002-01-01 00:00:00' (canonical ('str', '2002-01-01 00:00:00'))
 function_queries.go:FunctionQueryTests:653	unsupported-warning-assertions	warning expectation
-function_queries.go:FunctionQueryTests:654	result-mismatch	row[0][0] expected '2010-01-02 12:34:56.00', got 20100102123456 (canonical ('num', Decimal('20100102123456')))
-function_queries.go:FunctionQueryTests:660	unexpected-error	unexpected error: invalid literal for int() with base 10: b'1920-02-03 07:41:11'
+function_queries.go:FunctionQueryTests:654	unexpected-error	unexpected error: not enough values to unpack (expected 2, got 1)
 function_queries.go:FunctionQueryTests:663	result-mismatch	row[0][0] expected '2020-01-01 00:00:00.000', got '2020-01-01' (canonical ('str', '2020-01-01'))
 function_queries.go:FunctionQueryTests:664	unsupported-warning-assertions	warning expectation
 function_queries.go:FunctionQueryTests:668	result-mismatch	row[0][2] expected '2020-01-04', got '2020-01-04 10:00:00' (canonical ('str', '2020-01-04 10:00:00'))
@@ -1025,7 +1006,6 @@ function_queries.go:FunctionQueryTests:929	upstream-skip	upstream Skip=true
 function_queries.go:FunctionQueryTests:932	upstream-skip	upstream Skip=true
 function_queries.go:FunctionQueryTests:935	upstream-skip	upstream Skip=true
 function_queries.go:FunctionQueryTests:938	upstream-skip	upstream Skip=true
-function_queries.go:FunctionQueryTests:94	result-mismatch	row[0][0] expected None, got '1,0,1,0' (canonical ('str', '1,0,1,0'))
 function_queries.go:FunctionQueryTests:941	upstream-skip	upstream Skip=true
 function_queries.go:FunctionQueryTests:944	upstream-skip	upstream Skip=true
 function_queries.go:FunctionQueryTests:947	upstream-skip	upstream Skip=true
@@ -1136,7 +1116,7 @@ index_prefix_queries.go:IndexPrefixQueries:23	upstream-skip	assertion[2] Skip=tr
 index_prefix_queries.go:IndexPrefixQueries:24	upstream-write-info-assertion	assertion[9] OkResult.Info metadata
 index_prefix_queries.go:IndexPrefixQueries:25	upstream-plan-assertion	assertion[5] plan/index assertion
 index_prefix_queries.go:IndexPrefixQueries:26	upstream-plan-assertion	assertion[2] plan/index assertion
-index_prefix_queries.go:IndexPrefixQueries:27	expected-error-not-raised	assertion[0] expected error 'sql.ErrCollationNotSupportedOnUniqueTextIndex', query succeeded | Query=create table t1 (pk int primary key, col1 TEXT collate utf8mb3_general_ci, unique key k1(col1));
+index_prefix_queries.go:IndexPrefixQueries:27	result-or-error-mismatch	assertion[0] expected error sql.ErrCollationNotSupportedOnUniqueTextIndex (codes [1071, 1167]), got errno 1170: BLOB/TEXT column 'col1' used in key specification without a key length | Query=create table t1 (pk int primary key, col1 TEXT collate utf8mb3_general_ci, unique key k1(col1));
 index_prefix_queries.go:IndexPrefixQueries:28	result-or-error-mismatch	assertion[2] expected error message containing "blob/text column 'col1' used in key specification without a key length", got "BLOB/TEXT column 'col1' used in key specification without a key length" | Query=alter table t add unique key k1(col1);
 index_prefix_queries.go:IndexPrefixQueries:29	expected-error-not-raised	assertion[4] expected error 'sql.ErrKeyTooLong', query succeeded | Query=create table bad(c varchar(10000), index (c(769)))
 index_prefix_queries.go:IndexPrefixQueries:30	upstream-plan-assertion	assertion[0] plan/index assertion
@@ -1218,7 +1198,6 @@ information_schema_queries.go:InfoSchemaQueries:106	missing-table-or-fixture	une
 information_schema_queries.go:InfoSchemaQueries:108	unsupported-syntax	unexpected error 1064: You have an error in your SQL syntax near 'collate utf8_general_ci = 'information_schema' and table_name collate utf8_general_ci ...'
 information_schema_queries.go:InfoSchemaQueries:14	result-mismatch	row count expected 1, got 2; expected=[['i', 'bigint', 'NO', 'PRI', None, '']] actual=[('i', 'bigint', 'NO', 'PRI', None, ''), ('s', 'varchar(20)', 'NO', 'UNI', None, '')]
 information_schema_queries.go:InfoSchemaQueries:15	result-mismatch	row count expected 1, got 2; expected=[['i', 'bigint', 'NO', 'PRI', None, '']] actual=[('i', 'bigint', 'NO', 'PRI', None, ''), ('s', 'varchar(20)', 'NO', 'UNI', None, '')]
-information_schema_queries.go:InfoSchemaQueries:18	missing-table-or-fixture	unexpected error 1146: Table 'mydb.othertable' doesn't exist
 information_schema_queries.go:InfoSchemaQueries:19	result-mismatch	row count expected 1, got 3; expected=[['mytable']] actual=[('fk_tbl',), ('mytable',), ('myview',)]
 information_schema_queries.go:InfoSchemaQueries:2	result-mismatch	row[0][0] expected 'information_schema', got 'mydb' (canonical ('str', 'mydb'))
 information_schema_queries.go:InfoSchemaQueries:20	unexpected-error	unexpected error 1052: Column 'EXTRA' in field list is ambiguous
@@ -1227,14 +1206,12 @@ information_schema_queries.go:InfoSchemaQueries:28	result-mismatch	row[0][6] exp
 information_schema_queries.go:InfoSchemaQueries:29	result-mismatch	row[0][6] expected 0, got None (canonical ('null', None))
 information_schema_queries.go:InfoSchemaQueries:3	unexpected-error	unexpected error 1055: Expression is not in GROUP BY clause and contains nonaggregated column 'table_name' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
 information_schema_queries.go:InfoSchemaQueries:30	result-mismatch	row[0][6] expected 0, got None (canonical ('null', None))
-information_schema_queries.go:InfoSchemaQueries:31	result-mismatch	row count expected 1, got 6; expected=[['mytable', 0, 'mytable_s', 1, 's', 'A', 0, None, None, '', 'BTREE', '', '', 'YES', None]] actual=[('mytable', 0, 'PRIMARY', 1, 'i', 'A', None, None, None, '', 'BTREE', '', '', 'YES', None), ('mytable', 0, 'mytable_s', 1, 's', 'A', None, None, None, '', 'BTREE'
-information_schema_queries.go:InfoSchemaQueries:32	result-mismatch	row count expected 2, got 6; expected=[['mytable', 1, 'mytable_i_s', 1, 'i', 'A', 0, None, None, '', 'BTREE', '', '', 'YES', None], ['mytable', 1, 'mytable_i_s', 2, 's', 'A', 0, None, None, '', 'BTREE', '', '', 'YES', None]] actual=[('mytable', 0, 'PRIMARY', 1, 'i', 'A', None, None, None, '', 'BTREE
-information_schema_queries.go:InfoSchemaQueries:33	result-mismatch	row count expected 0, got 6; expected=[] actual=[('mytable', 0, 'PRIMARY', 1, 'i', 'A', None, None, None, '', 'BTREE', '', '', 'YES', None), ('mytable', 0, 'mytable_s', 1, 's', 'A', None, None, None, '', 'BTREE', '', '', 'YES', None), ('mytable', 1, 'mytable_i_s', 1, 'i', 'A', None, None, None, '', 
-information_schema_queries.go:InfoSchemaQueries:34	result-mismatch	row count expected 2, got 6; expected=[['mytable', 1, 'mytable_i_s', 2, 's', 'A', 0, None, None, '', 'BTREE', '', '', 'YES', None], ['mytable', 1, 'idx_si', 1, 's', 'A', 0, None, None, '', 'BTREE', '', '', 'YES', None]] actual=[('mytable', 0, 'PRIMARY', 1, 'i', 'A', None, None, None, '', 'BTREE', ''
+information_schema_queries.go:InfoSchemaQueries:31	result-mismatch	row[0][6] expected 0, got None (canonical ('null', None))
+information_schema_queries.go:InfoSchemaQueries:32	result-mismatch	row[0][6] expected 0, got None (canonical ('null', None))
+information_schema_queries.go:InfoSchemaQueries:34	result-mismatch	row[0][6] expected 0, got None (canonical ('null', None))
 information_schema_queries.go:InfoSchemaQueries:35	result-mismatch	row[0][6] expected 0, got None (canonical ('null', None))
-information_schema_queries.go:InfoSchemaQueries:36	result-mismatch	row count expected 0, got 1; expected=[] actual=[('othertable', 0, 'PRIMARY', 1, 'text', 'A', None, None, None, '', 'BTREE', '', '', 'YES', None)]
-information_schema_queries.go:InfoSchemaQueries:37	result-mismatch	row count expected 1, got 6; expected=[['mytable', 0, 'PRIMARY', 1, 'i', 'A', 0, None, None, '', 'BTREE', '', '', 'YES', None]] actual=[('mytable', 0, 'PRIMARY', 1, 'i', 'A', None, None, None, '', 'BTREE', '', '', 'YES', None), ('mytable', 0, 'mytable_s', 1, 's', 'A', None, None, None, '', 'BTREE', 
-information_schema_queries.go:InfoSchemaQueries:38	result-mismatch	row count expected 1, got 6; expected=[['mytable', 0, 'mytable_s', 1, 's', 'A', 0, None, None, '', 'BTREE', '', '', 'YES', None]] actual=[('mytable', 0, 'PRIMARY', 1, 'i', 'A', None, None, None, '', 'BTREE', '', '', 'YES', None), ('mytable', 0, 'mytable_s', 1, 's', 'A', None, None, None, '', 'BTREE'
+information_schema_queries.go:InfoSchemaQueries:37	result-mismatch	row count expected 1, got 0; expected=[['mytable', 0, 'PRIMARY', 1, 'i', 'A', 0, None, None, '', 'BTREE', '', '', 'YES', None]] actual=[]
+information_schema_queries.go:InfoSchemaQueries:38	result-mismatch	row count expected 1, got 0; expected=[['mytable', 0, 'mytable_s', 1, 's', 'A', 0, None, None, '', 'BTREE', '', '', 'YES', None]] actual=[]
 information_schema_queries.go:InfoSchemaQueries:4	result-mismatch	column[0] expected 'TABLE_NAME', got 'table_name'
 information_schema_queries.go:InfoSchemaQueries:40	result-mismatch	row[0][1] expected 'CREATE TABLE `fk_tbl` (\n  `pk` bigint NOT NULL,\n  `a` bigint,\n  `b` varchar(20),\n  PRIMARY KEY (`pk`),\n  KEY `fk1` (`a`,`b`),\n  CONSTRAINT `fk1` FOREIGN KEY (`a`,`b`) REFERENCES `mytable` (`i`,`s`) ON DELETE CASCADE\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0
 information_schema_queries.go:InfoSchemaQueries:42	unexpected-error	unexpected error 1235: this SHOW variant is not supported by yasql
@@ -1244,7 +1221,6 @@ information_schema_queries.go:InfoSchemaQueries:46	unexpected-error	unexpected e
 information_schema_queries.go:InfoSchemaQueries:48	result-mismatch	row[0][3] expected '', got 'Yes' (canonical ('str', 'Yes'))
 information_schema_queries.go:InfoSchemaQueries:5	result-mismatch	column[0] expected 'TABLE_CATALOG', got 'table_catalog'
 information_schema_queries.go:InfoSchemaQueries:6	result-mismatch	row count expected 79, got 0; expected=[['administrable_role_authorizations'], ['applicable_roles'], ['character_sets']] actual=[]
-information_schema_queries.go:InfoSchemaQueries:95	missing-table-or-fixture	unexpected error 1146: Unknown table 'information_schema.innodb_virtual'
 information_schema_queries.go:InfoSchemaQueries:97	result-mismatch	row count expected 1, got 0; expected=[['utf8mb4', 'utf8mb4_0900_ai_ci', 'UTF-8 Unicode', 4]] actual=[]
 information_schema_queries.go:InfoSchemaQueries:98	result-mismatch	row[1][3] expected '', got 'MUL' (canonical ('str', 'MUL'))
 information_schema_queries.go:InfoSchemaQueries:99	result-mismatch	row[0][5] expected None, got 'PRIMARY' (canonical ('str', 'PRIMARY'))
@@ -1306,7 +1282,7 @@ insert_queries.go:InsertBrokenScripts:0	unsupported-warning-assertions	assertion
 insert_queries.go:InsertBrokenScripts:1	unexpected-error	assertion[0] unexpected error 1364: Field 'v1' doesn't have a default value | Query=INSERT INTO test (pk) VALUES (1);
 insert_queries.go:InsertDuplicateKeyKeyless:10	unsupported-warning-assertions	assertion[2] SkipResultsCheck
 insert_queries.go:InsertDuplicateKeyKeyless:11	unsupported-syntax	assertion[4] unexpected error 1064: You have an error in your SQL syntax near 'INDEX ( a ) WHERE a >= 1 ...' | Query=SELECT * FROM t FORCE INDEX(a) WHERE a >= 1 ORDER BY a
-insert_queries.go:InsertDuplicateKeyKeyless:12	result-or-error-mismatch	assertion[0] expected affected rows 2, got 1 | Query=REPLACE INTO t VALUES (2,2,'aabb')
+insert_queries.go:InsertDuplicateKeyKeyless:12	unexpected-error	assertion[0] unexpected error 1062: Duplicate entry 'aabb' for key 't.c_prefix' | Query=REPLACE INTO t VALUES (2,2,'aabb')
 insert_queries.go:InsertDuplicateKeyKeyless:13	unsupported-warning-assertions	assertion[4] SkipResultsCheck
 insert_queries.go:InsertDuplicateKeyKeyless:5	unexpected-error	assertion[0] unexpected error 1054: Unknown column 'DEFAULT' in 'field list' | Query=INSERT INTO t(id) VALUES (1) ON DUPLICATE KEY UPDATE a = DEFAULT;
 insert_queries.go:InsertDuplicateKeyKeyless:6	unexpected-error	assertion[0] unexpected error 1062: Duplicate entry '1' for key 'mydb.r6.b' | Query=REPLACE INTO r6 VALUES (2,1,1)
@@ -1418,14 +1394,6 @@ join_queries.go:JoinQueryTests:68	unsupported-syntax	unexpected error 1064: You 
 join_queries.go:JoinQueryTests:69	unsupported-syntax	unexpected error 1064: You have an error in your SQL syntax; expected SELECT near 'ab JOIN pq ON ( a = 1 ...'
 join_queries.go:JoinQueryTests:70	unsupported-syntax	unexpected error 1064: You have an error in your SQL syntax; expected SELECT near 'ab JOIN pq ON ( a = 1 ...'
 join_queries.go:JoinQueryTests:71	unsupported-syntax	unexpected error 1064: You have an error in your SQL syntax; expected an identifier near ', '$[*]' COLUMNS ( x float path '$.a' ...'
-join_queries.go:JoinQueryTests:78	unexpected-error	unexpected error 1054: Unknown column 'mydb.othertable.s2' in 'field list'
-join_queries.go:JoinQueryTests:79	unexpected-error	unexpected error 1054: Unknown column 'foo.othertable.text' in 'field list'
-join_queries.go:JoinQueryTests:81	unexpected-error	unexpected error 1054: Unknown column 'mydb.othertable.s2' in 'field list'
-join_queries.go:JoinQueryTests:82	unexpected-error	unexpected error 1054: Unknown column 'foo.othertable.text' in 'field list'
-join_queries.go:JoinQueryTests:84	unexpected-error	unexpected error 1054: Unknown column 'mydb.othertable.s2' in 'field list'
-join_queries.go:JoinQueryTests:85	unexpected-error	unexpected error 1054: Unknown column 'foo.othertable.text' in 'field list'
-join_queries.go:JoinQueryTests:87	unexpected-error	unexpected error 1054: Unknown column 'mydb.othertable.s2' in 'field list'
-join_queries.go:JoinQueryTests:88	unexpected-error	unexpected error 1054: Unknown column 'foo.othertable.text' in 'field list'
 join_queries.go:JoinQueryTests:97	unexpected-error	unexpected error 1235: STRAIGHT_JOIN/LATERAL/FULL JOIN variants are not supported by yasql
 join_queries.go:JoinScriptTests:0	expected-error-not-raised	assertion[0] expected error 'sql.ErrColumnNotFound', query succeeded | Query=select x from xy, uv join ab on x = a and u = -1;
 join_queries.go:JoinScriptTests:1	unsupported-syntax	assertion[0] unexpected error 1064: You have an error in your SQL syntax near '. `username` , COUNT ( `t1` . `id` ...' | Query= SELECT `t1`.`username`, COUNT(`t1`.`id`) AS `ct` FROM ((SELECT `t2`.`id`, `t2`.`content`, `t3`.`username` FROM `tweet` AS `t2` INNER JOIN `users` AS `t3` ON (`t2`.`user_id`
@@ -1646,8 +1614,8 @@ numeric_queries.go:NumericScriptTests:7	result-mismatch	assertion[0] row[0][0] e
 numeric_queries.go:NumericScriptTests:9	result-mismatch	assertion[0] row[0][0] expected 0.550000011920929, got 0.55 (canonical ('num', Decimal('0.55'))) | Query=select f/2 from floats;
 ordering_queries.go:OrderingScriptTests:0	upstream-skip	upstream Skip=true
 ordering_queries.go:OrderingScriptTests:1	unexpected-error	assertion[5] unexpected error 1222: The used SELECT statements have a different number of columns | Query=with recursive cte as ((select * from xy order by y asc limit 1 offset 1) union (select * from xy order by y asc limit 1 offset 2)) select * from cte
-ordering_queries.go:OrderingScriptTests:10	unsupported-function:json_extract	assertion[0] unexpected error 1305: FUNCTION JSON_EXTRACT does not exist in yasql | Query=SELECT DISTINCT JSON_EXTRACT(j, '$.A') AS x, JSON_EXTRACT(j, '$.a') AS y FROM tj ORDER BY JSON_EXTRACT(j, '$.A') LIMIT 1;
-ordering_queries.go:OrderingScriptTests:11	unexpected-error	assertion[0] unexpected error 1054: Unknown column 'db1.t.id' in 'field list' | Query=SELECT DISTINCT ABS(db1.t.a) AS x, ABS(db2.t.a) AS y FROM db1.t JOIN db2.t ON db1.t.id = db2.t.id ORDER BY ABS(db2.t.a);
+ordering_queries.go:OrderingScriptTests:10	result-mismatch	assertion[0] row[0][0] expected {'$call': 'types.MustJSON', 'args': ['1']}, got '1' (canonical ('str', '1')) | Query=SELECT DISTINCT JSON_EXTRACT(j, '$.A') AS x, JSON_EXTRACT(j, '$.a') AS y FROM tj ORDER BY JSON_EXTRACT(j, '$.A') LIMIT 1;
+ordering_queries.go:OrderingScriptTests:11	result-mismatch	assertion[0] row[0][1] expected 1, got 2 (canonical ('num', Decimal('2'))) | Query=SELECT DISTINCT ABS(db1.t.a) AS x, ABS(db2.t.a) AS y FROM db1.t JOIN db2.t ON db1.t.id = db2.t.id ORDER BY ABS(db2.t.a);
 ordering_queries.go:OrderingScriptTests:12	unsupported-function:found_rows	assertion[1] unexpected error 1305: FUNCTION FOUND_ROWS does not exist in yasql | Query=SELECT FOUND_ROWS();
 ordering_queries.go:OrderingScriptTests:2	unsupported-syntax	assertion[0] unexpected error 1064: You have an error in your SQL syntax; expected an identifier near ', avg ( value ) AS 'value' FROM ...' | Query=SELECT UNIX_TIMESTAMP(time) DIV 60 * 60 AS "time", avg(value) AS "value"  FROM test GROUP BY 1 ORDER BY UNIX_TIMESTAMP(test.time) DIV 60 * 60
 ordering_queries.go:OrderingScriptTests:4	expected-error-not-raised	assertion[1] expected error 'column "100" could not be found in any table in scope', query succeeded | Query=select * from t order by 100
@@ -1808,19 +1776,19 @@ queries.go:BrokenErrorQueries:10	unsupported-function:json_schema_validation_rep
 queries.go:BrokenErrorQueries:11	unsupported-function:json_search	expected error sql.ErrInvalidArgumentNumber (codes [1064, 1210, 1582, 1583]), got errno 1305: FUNCTION JSON_SEARCH does not exist in yasql
 queries.go:BrokenErrorQueries:12	unsupported-function:json_storage_free	expected error sql.ErrInvalidArgumentNumber (codes [1064, 1210, 1582, 1583]), got errno 1305: FUNCTION JSON_STORAGE_FREE does not exist in yasql
 queries.go:BrokenErrorQueries:13	unsupported-function:json_storage_size	expected error sql.ErrInvalidArgumentNumber (codes [1064, 1210, 1582, 1583]), got errno 1305: FUNCTION JSON_STORAGE_SIZE does not exist in yasql
-queries.go:BrokenErrorQueries:14	unsupported-function:json_type	expected error sql.ErrInvalidArgumentNumber (codes [1064, 1210, 1582, 1583]), got errno 1305: FUNCTION JSON_TYPE does not exist in yasql
-queries.go:BrokenErrorQueries:15	unsupported-function:json_valid	expected error sql.ErrInvalidArgumentNumber (codes [1064, 1210, 1582, 1583]), got errno 1305: FUNCTION JSON_VALID does not exist in yasql
+queries.go:BrokenErrorQueries:14	expected-error-not-raised	expected error 'sql.ErrInvalidArgumentNumber', query succeeded
+queries.go:BrokenErrorQueries:15	expected-error-not-raised	expected error 'sql.ErrInvalidArgumentNumber', query succeeded
 queries.go:BrokenErrorQueries:16	expected-error-not-raised	expected error 'sql.ErrUnknownColumn', query succeeded
 queries.go:BrokenErrorQueries:17	expected-error-not-raised	expected error 'sql.ErrUnknownColumn', query succeeded
 queries.go:BrokenErrorQueries:18	expected-error-not-raised	expected error 'sql.ErrUnknownColumn', query succeeded
 queries.go:BrokenErrorQueries:19	expected-error-not-raised	expected error 'sql.ErrUnknownColumn', query succeeded
 queries.go:BrokenErrorQueries:2	result-or-error-mismatch	expected error sql.ErrTableNotFound (codes [1146]), got errno 1054: Unknown column 'n' in 'field list'
 queries.go:BrokenErrorQueries:3	expected-error-not-raised	expected error 'analyzererrors.ErrValidationGroupBy', query succeeded
-queries.go:BrokenErrorQueries:4	unsupported-function:json_depth	expected error sql.ErrInvalidArgumentNumber (codes [1064, 1210, 1582, 1583]), got errno 1305: FUNCTION JSON_DEPTH does not exist in yasql
+queries.go:BrokenErrorQueries:4	expected-error-not-raised	expected error 'sql.ErrInvalidArgumentNumber', query succeeded
 queries.go:BrokenErrorQueries:5	unsupported-function:json_merge_patch	expected error sql.ErrInvalidArgumentNumber (codes [1064, 1210, 1582, 1583]), got errno 1305: FUNCTION JSON_MERGE_PATCH does not exist in yasql
-queries.go:BrokenErrorQueries:6	unsupported-function:json_overlaps	expected error sql.ErrInvalidArgumentNumber (codes [1064, 1210, 1582, 1583]), got errno 1305: FUNCTION JSON_OVERLAPS does not exist in yasql
+queries.go:BrokenErrorQueries:6	expected-error-not-raised	expected error 'sql.ErrInvalidArgumentNumber', query succeeded
 queries.go:BrokenErrorQueries:7	unsupported-function:json_pretty	expected error sql.ErrInvalidArgumentNumber (codes [1064, 1210, 1582, 1583]), got errno 1305: FUNCTION JSON_PRETTY does not exist in yasql
-queries.go:BrokenErrorQueries:8	unsupported-function:json_quote	expected error sql.ErrInvalidArgumentNumber (codes [1064, 1210, 1582, 1583]), got errno 1305: FUNCTION JSON_QUOTE does not exist in yasql
+queries.go:BrokenErrorQueries:8	expected-error-not-raised	expected error 'sql.ErrInvalidArgumentNumber', query succeeded
 queries.go:BrokenErrorQueries:9	unsupported-function:json_schema_valid	expected error sql.ErrInvalidArgumentNumber (codes [1064, 1210, 1582, 1583]), got errno 1305: FUNCTION JSON_SCHEMA_VALID does not exist in yasql
 queries.go:BrokenQueries:0	unexpected-error	unexpected error 3636: Recursive query aborted after 1001 iterations. Try increasing @@cte_max_recursion_depth to a larger value.
 queries.go:BrokenQueries:1	result-mismatch	row[0][0] expected '55.0', got Decimal('55') (canonical ('num', Decimal('55')))
@@ -1830,14 +1798,11 @@ queries.go:BrokenQueries:12	result-mismatch	row[0][0] expected '2013-08-13', got
 queries.go:BrokenQueries:13	result-mismatch	row[0][0] expected 1, got 0.0 (canonical ('num', Decimal('0.0')))
 queries.go:BrokenQueries:14	unexpected-error	unexpected error 1353: In definition of view, derived table or common table expression, SELECT list and column names list have different column counts
 queries.go:BrokenQueries:15	result-mismatch	row count expected 5, got 1; expected=[['myview1', 'YES'], ['myview2', 'YES'], ['myview3', 'NO']] actual=[('myview', 'YES')]
-queries.go:BrokenQueries:16	unsupported-function:json_type	unexpected error 1305: FUNCTION JSON_TYPE does not exist in yasql
-queries.go:BrokenQueries:17	unsupported-function:json_type	unexpected error 1305: FUNCTION JSON_TYPE does not exist in yasql
-queries.go:BrokenQueries:18	unsupported-function:json_type	unexpected error 1305: FUNCTION JSON_TYPE does not exist in yasql
-queries.go:BrokenQueries:19	unsupported-function:json_type	unexpected error 1305: FUNCTION JSON_TYPE does not exist in yasql
+queries.go:BrokenQueries:16	result-mismatch	row[0][0] expected 'TIME', got None (canonical ('null', None))
+queries.go:BrokenQueries:17	result-mismatch	row[0][0] expected 'BLOB', got None (canonical ('null', None))
 queries.go:BrokenQueries:2	unexpected-error	unexpected error 1066: Not unique table/alias: 'mydb.mytable'
-queries.go:BrokenQueries:20	unsupported-function:json_type	unexpected error 1305: FUNCTION JSON_TYPE does not exist in yasql
-queries.go:BrokenQueries:21	unsupported-function:json_type	unexpected error 1305: FUNCTION JSON_TYPE does not exist in yasql
-queries.go:BrokenQueries:22	unsupported-function:json_type	unexpected error 1305: FUNCTION JSON_TYPE does not exist in yasql
+queries.go:BrokenQueries:20	result-mismatch	row[0][0] expected 'UNSIGNED INTEGER', got 'INTEGER' (canonical ('str', 'INTEGER'))
+queries.go:BrokenQueries:22	result-mismatch	row[0][0] expected 'DECIMAL', got 'DOUBLE' (canonical ('str', 'DOUBLE'))
 queries.go:BrokenQueries:3	unexpected-error	unexpected error 1066: Not unique table/alias: 'mydb.mytable'
 queries.go:BrokenQueries:5	unexpected-error	unexpected error 1054: Unknown column 'k' in 'field list'
 queries.go:BrokenQueries:6	unexpected-error	unexpected error 1353: In definition of view, derived table or common table expression, SELECT list and column names list have different column counts
@@ -1884,7 +1849,7 @@ queries.go:ErrorQueries:110	unsupported-function:st_geomfromtext	expected error 
 queries.go:ErrorQueries:111	unsupported-function:st_geomfromtext	expected error sql.ErrInvalidSRID (codes [1064, 3548]), got errno 1305: FUNCTION ST_GEOMFROMTEXT does not exist in yasql
 queries.go:ErrorQueries:114	unsupported-function:json_array_append	expected error sql.ErrInvalidArgumentNumber (codes [1064, 1210, 1582, 1583]), got errno 1305: FUNCTION JSON_ARRAY_APPEND does not exist in yasql
 queries.go:ErrorQueries:115	unsupported-function:json_array_insert	expected error sql.ErrInvalidArgumentNumber (codes [1064, 1210, 1582, 1583]), got errno 1305: FUNCTION JSON_ARRAY_INSERT does not exist in yasql
-queries.go:ErrorQueries:116	unsupported-function:json_contains	expected error sql.ErrInvalidArgumentNumber (codes [1064, 1210, 1582, 1583]), got errno 1305: FUNCTION JSON_CONTAINS does not exist in yasql
+queries.go:ErrorQueries:116	expected-error-not-raised	expected error 'sql.ErrInvalidArgumentNumber', query succeeded
 queries.go:ErrorQueries:117	unsupported-function:json_contains_path	expected error sql.ErrInvalidArgumentNumber (codes [1064, 1210, 1582, 1583]), got errno 1305: FUNCTION JSON_CONTAINS_PATH does not exist in yasql
 queries.go:ErrorQueries:118	unsupported-function:json_insert	expected error sql.ErrInvalidArgumentNumber (codes [1064, 1210, 1582, 1583]), got errno 1305: FUNCTION JSON_INSERT does not exist in yasql
 queries.go:ErrorQueries:119	unsupported-function:json_merge	expected error sql.ErrInvalidArgumentNumber (codes [1064, 1210, 1582, 1583]), got errno 1305: FUNCTION JSON_MERGE does not exist in yasql
@@ -1893,22 +1858,24 @@ queries.go:ErrorQueries:120	unsupported-function:json_merge_preserve	expected er
 queries.go:ErrorQueries:121	unsupported-function:json_remove	expected error sql.ErrInvalidArgumentNumber (codes [1064, 1210, 1582, 1583]), got errno 1305: FUNCTION JSON_REMOVE does not exist in yasql
 queries.go:ErrorQueries:122	unsupported-function:json_replace	expected error sql.ErrInvalidArgumentNumber (codes [1064, 1210, 1582, 1583]), got errno 1305: FUNCTION JSON_REPLACE does not exist in yasql
 queries.go:ErrorQueries:123	unsupported-function:json_set	expected error sql.ErrInvalidArgumentNumber (codes [1064, 1210, 1582, 1583]), got errno 1305: FUNCTION JSON_SET does not exist in yasql
-queries.go:ErrorQueries:124	unsupported-function:json_keys	expected error sql.ErrInvalidArgumentNumber (codes [1064, 1210, 1582, 1583]), got errno 1305: FUNCTION JSON_KEYS does not exist in yasql
-queries.go:ErrorQueries:125	unsupported-function:json_length	expected error sql.ErrInvalidArgumentNumber (codes [1064, 1210, 1582, 1583]), got errno 1305: FUNCTION JSON_LENGTH does not exist in yasql
-queries.go:ErrorQueries:126	unsupported-function:json_valid	expected error sql.ErrInvalidArgumentNumber (codes [1064, 1210, 1582, 1583]), got errno 1305: FUNCTION JSON_VALID does not exist in yasql
-queries.go:ErrorQueries:127	unsupported-function:json_valid	expected error sql.ErrInvalidArgumentNumber (codes [1064, 1210, 1582, 1583]), got errno 1305: FUNCTION JSON_VALID does not exist in yasql
+queries.go:ErrorQueries:124	expected-error-not-raised	expected error 'sql.ErrInvalidArgumentNumber', query succeeded
+queries.go:ErrorQueries:125	expected-error-not-raised	expected error 'sql.ErrInvalidArgumentNumber', query succeeded
+queries.go:ErrorQueries:126	expected-error-not-raised	expected error 'sql.ErrInvalidArgumentNumber', query succeeded
+queries.go:ErrorQueries:127	expected-error-not-raised	expected error 'sql.ErrInvalidArgumentNumber', query succeeded
 queries.go:ErrorQueries:128	expected-error-not-raised	expected error 'sql.ErrAmbiguousColumnOrAliasName', query succeeded
 queries.go:ErrorQueries:129	result-or-error-mismatch	expected error message containing 'column "999" could not be found in any table in scope', got "Unknown column '999' in 'order clause'"
 queries.go:ErrorQueries:13	unsupported-syntax	expected error sql.ErrAsOfNotSupported (codes [1235]), got errno 1064: You have an error in your SQL syntax near ''2023-08-31' WHERE table_schema = 'mydb''
 queries.go:ErrorQueries:130	expected-error-not-raised	expected error 'DOUBLE out of range for COT', query succeeded
 queries.go:ErrorQueries:136	expected-error-not-raised	expected error 'sql.ErrTooBigPrecision', query succeeded
-queries.go:ErrorQueries:138	unsupported-function:json_extract	expected error sql.ErrInvalidJSONText (codes [3140]), got errno 1305: FUNCTION JSON_EXTRACT does not exist in yasql
+queries.go:ErrorQueries:138	expected-error-not-raised	expected error 'sql.ErrInvalidJSONText', query succeeded
 queries.go:ErrorQueries:14	expected-error-not-raised	expected error 'sql.ErrConflictingExternalQuery', query succeeded
+queries.go:ErrorQueries:2	expected-error-not-raised	expected error 'sql.ErrTableColumnNotFound', query succeeded
 queries.go:ErrorQueries:21	result-or-error-mismatch	expected error sql.ErrTableNotFound (codes [1146]), got errno 1054: Unknown column 'foo.i' in 'field list'
 queries.go:ErrorQueries:22	result-or-error-mismatch	expected error sql.ErrTableNotFound (codes [1146]), got errno 1054: Unknown column 'foo.i' in 'field list'
 queries.go:ErrorQueries:23	expected-error-not-raised	expected error 'sql.ErrTableNotFound', query succeeded
 queries.go:ErrorQueries:24	expected-error-not-raised	expected error 'sql.ErrTableNotFound', query succeeded
 queries.go:ErrorQueries:29	result-or-error-mismatch	expected error sql.ErrTableNotFound (codes [1146]), got errno 1054: Unknown column 'myTable.i' in 'field list'
+queries.go:ErrorQueries:3	expected-error-not-raised	expected error 'sql.ErrTableColumnNotFound', query succeeded
 queries.go:ErrorQueries:30	expected-error-not-raised	expected error 'sql.ErrTableNotFound', query succeeded
 queries.go:ErrorQueries:31	result-or-error-mismatch	expected error sql.ErrTableNotFound (codes [1146]), got errno 1054: Unknown column 'one_pk.pk' in 'field list'
 queries.go:ErrorQueries:32	result-or-error-mismatch	expected error sql.ErrTableNotFound (codes [1146]), got errno 1054: Unknown column 'one_pk.pk' in 'field list'
@@ -1916,13 +1883,15 @@ queries.go:ErrorQueries:33	result-or-error-mismatch	expected error sql.ErrTableN
 queries.go:ErrorQueries:35	result-or-error-mismatch	expected error sql.ErrAmbiguousColumnName (codes [1052]), got errno 1066: Not unique table/alias: 'a'
 queries.go:ErrorQueries:37	expected-error-not-raised	expected error 'sql.ErrDuplicateAliasOrTable', query succeeded
 queries.go:ErrorQueries:38	unsupported-syntax	expected error message containing 'the given regular expression is invalid', got "You have an error in your SQL syntax near 'REGEXP ( '*main.go' )'"
+queries.go:ErrorQueries:4	expected-error-not-raised	expected error 'sql.ErrTableColumnNotFound', query succeeded
 queries.go:ErrorQueries:40	result-or-error-mismatch	expected error sql.ErrTableNotFound (codes [1146]), got errno 1054: Unknown column 'one_pk.pk' in 'field list'
 queries.go:ErrorQueries:41	result-or-error-mismatch	expected error sql.ErrTableNotFound (codes [1146]), got errno 1054: Unknown column 'b.pk' in 'field list'
 queries.go:ErrorQueries:42	result-or-error-mismatch	expected error sql.ErrTableNotFound (codes [1146]), got errno 1054: Unknown column 'b.pk' in 'field list'
+queries.go:ErrorQueries:5	expected-error-not-raised	expected error 'sql.ErrTableColumnNotFound', query succeeded
 queries.go:ErrorQueries:51	unsupported-syntax	expected error message containing 'invalid AS OF expression type', got "You have an error in your SQL syntax; expected ) near '1 )'"
 queries.go:ErrorQueries:55	result-or-error-mismatch	expected error sql.ErrUnboundPreparedStatementVariable (codes [1210]), got errno 1064: unexpected token in expression: :
 queries.go:ErrorQueries:58	result-or-error-mismatch	expected error sql.ErrColumnCountMismatch (codes [1136]), got errno 1353: In definition of view, derived table or common table expression, SELECT list and column names list have different column counts
-queries.go:ErrorQueries:68	unsupported-function:json_object	expected error sql.ErrInvalidArgumentNumber (codes [1064, 1210, 1582, 1583]), got errno 1305: FUNCTION JSON_OBJECT does not exist in yasql
+queries.go:ErrorQueries:68	expected-error-not-raised	expected error 'sql.ErrInvalidArgumentNumber', query succeeded
 queries.go:ErrorQueries:7	result-or-error-mismatch	expected error sql.ErrAmbiguousColumnName (codes [1052]), got errno 1066: Not unique table/alias: 'mydb.mytable'
 queries.go:ErrorQueries:77	expected-error-not-raised	expected error 'sql.ErrInvalidOperandColumns', query succeeded
 queries.go:ErrorQueries:78	expected-error-not-raised	expected error 'sql.ErrInvalidOperandColumns', query succeeded
@@ -1957,16 +1926,7 @@ queries.go:QueryTests:1040	result-mismatch	row[0][2] expected '1.00000', got 1.0
 queries.go:QueryTests:105	unexpected-error	unexpected error 1055: Expression is not in GROUP BY clause and contains nonaggregated column 'pk1' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
 queries.go:QueryTests:1050	result-mismatch	row[0][0] expected {'$bytes': '6869'}, got 'hi' (canonical ('str', 'hi'))
 queries.go:QueryTests:1051	result-mismatch	row[0][0] expected {'$bytes': '31'}, got '1' (canonical ('str', '1'))
-queries.go:QueryTests:1055	unsupported-function:json_contains	unexpected error 1305: FUNCTION JSON_CONTAINS does not exist in yasql
-queries.go:QueryTests:1056	unsupported-function:json_contains	unexpected error 1305: FUNCTION JSON_CONTAINS does not exist in yasql
-queries.go:QueryTests:1057	unsupported-function:json_contains	unexpected error 1305: FUNCTION JSON_CONTAINS does not exist in yasql
-queries.go:QueryTests:1058	unsupported-function:json_contains	unexpected error 1305: FUNCTION JSON_CONTAINS does not exist in yasql
-queries.go:QueryTests:1059	unsupported-function:json_contains	unexpected error 1305: FUNCTION JSON_CONTAINS does not exist in yasql
 queries.go:QueryTests:106	go-unsupported-expr	upstream-row-iter-assertion
-queries.go:QueryTests:1060	unsupported-function:json_contains	unexpected error 1305: FUNCTION JSON_CONTAINS does not exist in yasql
-queries.go:QueryTests:1061	unsupported-function:json_contains	unexpected error 1305: FUNCTION JSON_CONTAINS does not exist in yasql
-queries.go:QueryTests:1062	unsupported-function:json_contains	unexpected error 1305: FUNCTION JSON_CONTAINS does not exist in yasql
-queries.go:QueryTests:1063	unsupported-function:json_contains	unexpected error 1305: FUNCTION JSON_CONTAINS does not exist in yasql
 queries.go:QueryTests:1065	go-unsupported-expr	expected_expr:[0][0]
 queries.go:QueryTests:1066	go-unsupported-expr	expected_expr:[0][0]
 queries.go:QueryTests:1067	go-unsupported-expr	expected_expr:[0][0]
@@ -1977,23 +1937,19 @@ queries.go:QueryTests:1071	unsupported-function:convert_tz	unexpected error 1305
 queries.go:QueryTests:1072	unsupported-function:convert_tz	unexpected error 1305: FUNCTION CONVERT_TZ does not exist in yasql
 queries.go:QueryTests:1094	result-or-error-mismatch	expected result rows, got OK/no result set (expected=[])
 queries.go:QueryTests:1095	result-or-error-mismatch	expected result rows, got OK/no result set (expected=[])
-queries.go:QueryTests:1096	result-mismatch	row count expected 1, got 0; expected=[['Aborted_clients', 0]] actual=[]
-queries.go:QueryTests:1097	result-mismatch	row count expected 1, got 0; expected=[['Aborted_clients', 0]] actual=[]
-queries.go:QueryTests:1098	result-mismatch	row count expected 1, got 0; expected=[['Aborted_clients', 0]] actual=[]
-queries.go:QueryTests:1099	result-mismatch	row count expected 1, got 0; expected=[['Bytes_sent', 0]] actual=[]
-queries.go:QueryTests:1100	result-mismatch	row count expected 1, got 0; expected=[['Bytes_sent', 0]] actual=[]
-queries.go:QueryTests:1101	result-mismatch	row count expected 7, got 0; expected=[['Com_stmt_close', 0], ['Com_stmt_execute', 0], ['Com_stmt_fetch', 0]] actual=[]
-queries.go:QueryTests:1102	result-mismatch	row count expected 7, got 0; expected=[['Com_stmt_close', 0], ['Com_stmt_execute', 0], ['Com_stmt_fetch', 0]] actual=[]
-queries.go:QueryTests:1103	result-mismatch	row count expected 1, got 0; expected=[['Ssl_cipher', '']] actual=[]
-queries.go:QueryTests:1104	unsupported-syntax	unexpected error 1064: You have an error in your SQL syntax near 'WHERE Value < 0'
+queries.go:QueryTests:1096	result-mismatch	row[0][1] expected 0, got '0' (canonical ('str', '0'))
+queries.go:QueryTests:1097	result-mismatch	row[0][1] expected 0, got '0' (canonical ('str', '0'))
+queries.go:QueryTests:1098	result-mismatch	row[0][1] expected 0, got '0' (canonical ('str', '0'))
+queries.go:QueryTests:1099	result-mismatch	row[0][1] expected 0, got '0' (canonical ('str', '0'))
+queries.go:QueryTests:1100	result-mismatch	row[0][1] expected 0, got '0' (canonical ('str', '0'))
+queries.go:QueryTests:1101	result-mismatch	row[0][1] expected 0, got '0' (canonical ('str', '0'))
+queries.go:QueryTests:1102	result-mismatch	row[0][1] expected 0, got '0' (canonical ('str', '0'))
+queries.go:QueryTests:1104	result-mismatch	row count expected 0, got 1; expected=[] actual=[('Ssl_cipher', '')]
 queries.go:QueryTests:1105	result-mismatch	row[0] column count expected 3, got 6; expected=[0, 2, 2] actual=[0, 2, 2, 0, 2, 2]
 queries.go:QueryTests:1106	result-mismatch	row[0] column count expected 3, got 6; expected=[0, 2, 2] actual=[0, 2, 2, 0, 2, 2]
 queries.go:QueryTests:1107	go-unsupported-expr	upstream-row-iter-assertion
 queries.go:QueryTests:1108	go-unsupported-expr	upstream-row-iter-assertion
 queries.go:QueryTests:1109	go-unsupported-expr	upstream-row-iter-assertion
-queries.go:QueryTests:1113	unsupported-syntax	unexpected error 1064: You have an error in your SQL syntax; expected TABLES / DATABASES / VARIABLES / COLUMNS / CREATE TABLE near 'function status'
-queries.go:QueryTests:1114	unsupported-syntax	unexpected error 1064: You have an error in your SQL syntax; expected TABLES / DATABASES / VARIABLES / COLUMNS / CREATE TABLE near 'function status like 'foo''
-queries.go:QueryTests:1115	unsupported-syntax	unexpected error 1064: You have an error in your SQL syntax; expected TABLES / DATABASES / VARIABLES / COLUMNS / CREATE TABLE near 'function status where Db = 'mydb''
 queries.go:QueryTests:1117	go-unsupported-expr	upstream-row-iter-assertion
 queries.go:QueryTests:1119	unsupported-function:get_lock	unexpected error 1305: FUNCTION GET_LOCK does not exist in yasql
 queries.go:QueryTests:1120	unsupported-function:is_free_lock	unexpected error 1305: FUNCTION IS_FREE_LOCK does not exist in yasql
@@ -2037,11 +1993,9 @@ queries.go:QueryTests:1220	result-mismatch	row[0] column count expected 5, got 9
 queries.go:QueryTests:1221	missing-table-or-fixture	unexpected error 1146: Table 'mydb.c' doesn't exist
 queries.go:QueryTests:1225	go-unsupported-expr	expected_expr:[0][0]
 queries.go:QueryTests:1226	go-unsupported-expr	expected_expr:[0][0]
-queries.go:QueryTests:1227	unsupported-function:json_depth	unexpected error 1305: FUNCTION JSON_DEPTH does not exist in yasql
 queries.go:QueryTests:1228	go-unsupported-expr	upstream-row-iter-assertion
 queries.go:QueryTests:1229	go-unsupported-expr	upstream-row-iter-assertion
 queries.go:QueryTests:1230	go-unsupported-expr	upstream-row-iter-assertion
-queries.go:QueryTests:1231	unsupported-function:json_unquote	unexpected error 1305: FUNCTION JSON_UNQUOTE does not exist in yasql
 queries.go:QueryTests:1234	unexpected-error	unexpected error 1055: Expression is not in GROUP BY clause and contains nonaggregated column 'c' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
 queries.go:QueryTests:1235	result-mismatch	row[0][2] expected 1, got '1' (canonical ('str', '1'))
 queries.go:QueryTests:1237	go-unsupported-expr	upstream-row-iter-assertion
@@ -2110,23 +2064,14 @@ queries.go:QueryTests:1349	result-mismatch	row[0][0] expected True, got 0 (canon
 queries.go:QueryTests:135	unexpected-error	unexpected error: invalid literal for int() with base 10: b'1.00'
 queries.go:QueryTests:1350	result-mismatch	row[0][0] expected True, got 0 (canonical ('num', Decimal('0')))
 queries.go:QueryTests:1351	result-mismatch	row[0][0] expected False, got 1 (canonical ('num', Decimal('1')))
-queries.go:QueryTests:1352	unsupported-function:json_type	unexpected error 1305: FUNCTION JSON_TYPE does not exist in yasql
-queries.go:QueryTests:1353	unsupported-function:json_type	unexpected error 1305: FUNCTION JSON_TYPE does not exist in yasql
-queries.go:QueryTests:1354	unsupported-function:json_type	unexpected error 1305: FUNCTION JSON_TYPE does not exist in yasql
-queries.go:QueryTests:1355	unsupported-function:json_type	unexpected error 1305: FUNCTION JSON_TYPE does not exist in yasql
-queries.go:QueryTests:1356	unsupported-function:json_type	unexpected error 1305: FUNCTION JSON_TYPE does not exist in yasql
-queries.go:QueryTests:1357	unsupported-function:json_type	unexpected error 1305: FUNCTION JSON_TYPE does not exist in yasql
-queries.go:QueryTests:1358	unsupported-function:json_type	unexpected error 1305: FUNCTION JSON_TYPE does not exist in yasql
-queries.go:QueryTests:1359	unsupported-function:json_type	unexpected error 1305: FUNCTION JSON_TYPE does not exist in yasql
 queries.go:QueryTests:136	result-mismatch	row count expected 3, got 4; expected=[[None], ['1.00'], ['2']] actual=[(None,), ('1.00',), ('2',)]
-queries.go:QueryTests:1360	unsupported-function:json_type	unexpected error 1305: FUNCTION JSON_TYPE does not exist in yasql
-queries.go:QueryTests:1361	unsupported-function:json_type	unexpected error 1305: FUNCTION JSON_TYPE does not exist in yasql
-queries.go:QueryTests:1362	unsupported-function:json_type	unexpected error 1305: FUNCTION JSON_TYPE does not exist in yasql
-queries.go:QueryTests:1363	unsupported-function:json_type	unexpected error 1305: FUNCTION JSON_TYPE does not exist in yasql
-queries.go:QueryTests:1364	unsupported-function:json_type	unexpected error 1305: FUNCTION JSON_TYPE does not exist in yasql
-queries.go:QueryTests:1365	unsupported-function:json_type	unexpected error 1305: FUNCTION JSON_TYPE does not exist in yasql
-queries.go:QueryTests:1366	unsupported-function:json_type	unexpected error 1305: FUNCTION JSON_TYPE does not exist in yasql
-queries.go:QueryTests:1367	unsupported-function:json_type	unexpected error 1305: FUNCTION JSON_TYPE does not exist in yasql
+queries.go:QueryTests:1360	result-mismatch	row[0][0] expected None, got 'ARRAY' (canonical ('str', 'ARRAY'))
+queries.go:QueryTests:1361	result-mismatch	row[0][0] expected 'DATETIME', got None (canonical ('null', None))
+queries.go:QueryTests:1362	result-mismatch	row[0][0] expected 'DATE', got None (canonical ('null', None))
+queries.go:QueryTests:1363	result-mismatch	row[0][0] expected 'UNSIGNED INTEGER', got 'INTEGER' (canonical ('str', 'INTEGER'))
+queries.go:QueryTests:1365	result-mismatch	row[0][0] expected 'UNSIGNED INTEGER', got 'INTEGER' (canonical ('str', 'INTEGER'))
+queries.go:QueryTests:1366	result-mismatch	row[0][0] expected 'DECIMAL', got 'DOUBLE' (canonical ('str', 'DOUBLE'))
+queries.go:QueryTests:1367	result-mismatch	row[0][0] expected 'UNSIGNED INTEGER', got 'INTEGER' (canonical ('str', 'INTEGER'))
 queries.go:QueryTests:1368	unsupported-function:random_bytes	unexpected error 1305: FUNCTION RANDOM_BYTES does not exist in yasql
 queries.go:QueryTests:1369	unsupported-function:to_days	unexpected error 1305: FUNCTION TO_DAYS does not exist in yasql
 queries.go:QueryTests:1370	unsupported-function:from_days	unexpected error 1305: FUNCTION FROM_DAYS does not exist in yasql
@@ -2415,10 +2360,6 @@ queries.go:QueryTests:785	result-mismatch	row count expected 6, got 2; expected=
 queries.go:QueryTests:791	result-mismatch	row count expected 8, got 2; expected=[['block_encryption_mode', 'aes-128-ecb'], ['gtid_mode', 'OFF'], ['innodb_autoinc_lock_mode', 2]] actual=[('sql_mode', 'ONLY_FULL_GROUP_BY'), ('innodb_autoinc_lock_mode', '2')]
 queries.go:QueryTests:792	result-mismatch	row count expected 1, got 0; expected=[['version', '8.0.31']] actual=[]
 queries.go:QueryTests:793	go-unsupported-expr	expected_expr:[0][0]
-queries.go:QueryTests:794	unsupported-function:json_extract	unexpected error 1305: FUNCTION JSON_EXTRACT does not exist in yasql
-queries.go:QueryTests:795	unsupported-function:json_extract	unexpected error 1305: FUNCTION JSON_EXTRACT does not exist in yasql
-queries.go:QueryTests:796	unsupported-function:json_extract	unexpected error 1305: FUNCTION JSON_EXTRACT does not exist in yasql
-queries.go:QueryTests:797	unsupported-function:json_extract	unexpected error 1305: FUNCTION JSON_EXTRACT does not exist in yasql
 queries.go:QueryTests:798	result-mismatch	row[0][0] expected 1, got 4550 (canonical ('num', Decimal('4550')))
 queries.go:QueryTests:8	unsupported-syntax	unexpected error 1064: You have an error in your SQL syntax; expected a column name near 'select t2 . y from xy t2 where ...'
 queries.go:QueryTests:801	missing-table-or-fixture	unexpected error 1146: Table 'mydb.myview' doesn't exist
@@ -2645,13 +2586,13 @@ sets_queries.go:SetsScriptTests:5	upstream-write-info-assertion	assertion[1] OkR
 sets_queries.go:SetsScriptTests:6	upstream-skip	assertion[0] Skip=true
 sets_queries.go:SetsScriptTests:7	result-mismatch	assertion[0] row[0][1] expected "CREATE TABLE `t1` (\n  `s` set('a','b','c') COLLATE utf8mb4_0900_ai_ci\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin", got "CREATE TABLE `t1` (\n  `s` set('a','b','c')\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin" (canonical (
 sets_queries.go:SetsScriptTests:8	result-mismatch	assertion[0] row[0][1] expected "CREATE TABLE `s_esc` (\n  `s` set('a\\\\b','c''d','e\\\\''f','g''\\\\h','i\\\\\\\\j','k\\\\','m\\nn','o\\rp','q\\0r')\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin", got "CREATE TABLE `s_esc` (\n  `s` set('a\\b','c''d','e\\''f','g''\\h','i\\\\j','
-show_table_status_queries.go:ShowTableStatusQueries:0	result-mismatch	row[0][2] expected '10', got 10 (canonical ('num', Decimal('10')))
-show_table_status_queries.go:ShowTableStatusQueries:1	result-mismatch	row[0][2] expected '10', got 10 (canonical ('num', Decimal('10')))
-show_table_status_queries.go:ShowTableStatusQueries:2	result-mismatch	row[0][2] expected '10', got 10 (canonical ('num', Decimal('10')))
-show_table_status_queries.go:ShowTableStatusQueries:3	result-mismatch	row[0][2] expected '10', got 10 (canonical ('num', Decimal('10')))
-show_table_status_queries.go:ShowTableStatusQueries:4	result-mismatch	row[0][2] expected '10', got 10 (canonical ('num', Decimal('10')))
-show_table_status_queries.go:ShowTableStatusQueries:5	result-mismatch	row[0][2] expected '10', got 10 (canonical ('num', Decimal('10')))
-show_table_status_queries.go:ShowTableStatusScripts:0	result-mismatch	assertion[0] row[0][2] expected '10', got 10 (canonical ('num', Decimal('10'))) | Query=show table status where comment = 'table comment'
+show_table_status_queries.go:ShowTableStatusQueries:0	result-mismatch	row[0][3] expected 'Fixed', got 'Dynamic' (canonical ('str', 'Dynamic'))
+show_table_status_queries.go:ShowTableStatusQueries:1	result-mismatch	row[0][3] expected 'Fixed', got 'Dynamic' (canonical ('str', 'Dynamic'))
+show_table_status_queries.go:ShowTableStatusQueries:2	result-mismatch	row[0][3] expected 'Fixed', got 'Dynamic' (canonical ('str', 'Dynamic'))
+show_table_status_queries.go:ShowTableStatusQueries:3	result-mismatch	row[0][3] expected 'Fixed', got 'Dynamic' (canonical ('str', 'Dynamic'))
+show_table_status_queries.go:ShowTableStatusQueries:4	result-mismatch	row[0][3] expected 'Fixed', got 'Dynamic' (canonical ('str', 'Dynamic'))
+show_table_status_queries.go:ShowTableStatusQueries:5	result-mismatch	row[0][3] expected 'Fixed', got 'Dynamic' (canonical ('str', 'Dynamic'))
+show_table_status_queries.go:ShowTableStatusScripts:0	result-mismatch	assertion[0] row[0][3] expected 'Fixed', got 'Dynamic' (canonical ('str', 'Dynamic')) | Query=show table status where comment = 'table comment'
 spatial_queries.go:SpatialIndexScriptTests:0	out-of-scope-feature	out-of-scope:gis-spatial
 spatial_queries.go:SpatialIndexScriptTests:1	out-of-scope-feature	out-of-scope:gis-spatial
 spatial_queries.go:SpatialIndexScriptTests:2	out-of-scope-feature	out-of-scope:gis-spatial
@@ -2725,7 +2666,6 @@ subqueries_queries.go:SubqueriesScriptTests:15	unexpected-error	assertion[0] une
 subqueries_queries.go:SubqueriesScriptTests:18	upstream-plan-assertion	assertion[1] plan/index assertion
 subqueries_queries.go:SubqueriesScriptTests:3	result-mismatch	assertion[0] row[0][2] expected {'Val': {'$unsupported': 'unkeyed_map'}}, got '{}' (canonical ('str', '{}')) | Query=SELECT                               ((                                SELECT COUNT(*)                                FROM dcim_rack                                WHERE group_id  
 subqueries_queries.go:SubqueriesScriptTests:6	setup-error	setup[1] errno=1064: You have an error in your SQL syntax; expected ) near ''0' )' | SQL=insert into t0 values (1, 'first', 'abc', 'def', '2025-10-14 10:00:00', b'0')
-subqueries_queries.go:SubqueriesScriptTests:8	unexpected-error	assertion[15] unexpected error 1054: Unknown column 'mydb.a.id' in 'field list' | Query=SELECT a.id FROM a WHERE EXISTS (SELECT 1 FROM b AS a JOIN c ON c.id = a.c_id AND a.a_id = mydb.a.id) ORDER BY a.id
 subqueries_queries.go:SubqueriesScriptTests:9	unsupported-syntax	assertion[0] unexpected error 1064: You have an error in your SQL syntax; expected a column name near 'middle m JOIN right_rows r ON r . ...' | Query=SELECT o.id FROM outer_rows o WHERE EXISTS (SELECT 1 FROM left_rows l LEFT JOIN (middle m JOIN right_rows r ON r.middle_id = m.id AND m.id = o.id) ON 
 table_func_scripts.go:TableFunctionScriptTests:0	out-of-scope-feature	out-of-scope:table-functions
 table_func_scripts.go:TableFunctionScriptTests:1	out-of-scope-feature	out-of-scope:table-functions
@@ -2788,7 +2728,7 @@ time_queries.go:TemporalScriptTests:16	result-mismatch	assertion[0] row[0][0] ex
 time_queries.go:TemporalScriptTests:17	unexpected-error	assertion[0] unexpected error 1292: Incorrect datetime value: '0000-00-00 12:34:56' for column 'd' | Query=insert into t values (0, '0000-00-00 12:34:56');
 time_queries.go:TemporalScriptTests:18	result-mismatch	assertion[1] row[0][0] expected {'$timespan': '12:34:56'}, got datetime.timedelta(seconds=45296, microseconds=123456) (canonical ('temporal', '12:34:56.123456')) | Query=select * from tbl;
 time_queries.go:TemporalScriptTests:19	result-or-error-mismatch	assertion[1] expected affected rows 1, got 0 | Query=CREATE TABLE sec_to_time_prec AS SELECT SEC_TO_TIME(NULL) AS n, SEC_TO_TIME(y) AS y FROM sec_to_time_year
-time_queries.go:TemporalScriptTests:2	unexpected-error	assertion[0] unexpected error: [<class 'decimal.ConversionSyntax'>] | Query=SELECT GREATEST(CAST('2001-02-03 12:34:56.1' AS DATETIME), 20101213.123)
+time_queries.go:TemporalScriptTests:2	result-mismatch	assertion[0] row[0][0] expected '2010-12-13 12:03:00.000', got datetime.datetime(2001, 2, 3, 12, 34, 56, 100000) (canonical ('temporal', '2001-02-03 12:34:56.1')) | Query=SELECT GREATEST(CAST('2001-02-03 12:34:56.1' AS DATETIME), 20101213.123)
 time_queries.go:TemporalScriptTests:20	unsupported-warning-assertions	assertion[25] warning expectation
 time_queries.go:TemporalScriptTests:4	result-mismatch	assertion[1] row[0][0] expected None, got '1970-01-01 00:00:01' (canonical ('str', '1970-01-01 00:00:01')) | Query=select from_unixtime(1, null)
 time_queries.go:TemporalScriptTests:5	result-mismatch	assertion[0] row[0][0] expected '86400', got 86400 (canonical ('num', Decimal('86400'))) | Query=SELECT unix_timestamp(timestamp_col), unix_timestamp(datetime_col) from datetime_table
@@ -2797,7 +2737,7 @@ time_queries.go:TemporalScriptTests:7	result-mismatch	assertion[11] row[0][1] ex
 time_queries.go:TemporalScriptTests:8	upstream-skip	assertion[0] Skip=true
 time_queries.go:TemporalScriptTests:9	result-mismatch	assertion[0] row[0][0] expected 'SYSTEM', got 'UTC' (canonical ('str', 'UTC')) | Query=select @@time_zone, NOW() IS NOT NULL, UTC_TIMESTAMP() IS NOT NULL;
 time_queries.go:TimeQueryTests:0	unexpected-error	assertion[0] unexpected error: could not convert string to float: b'2026-01-02 12:34:56' | Query=SELECT CAST('2026-01-02 12:34:56.527248' AS DATETIME(6)) + INTERVAL 1 MICROSECOND AS plus_one, CAST('2026-01-02 12:34:56.527248' AS DATETIME(6)) - INTERVAL 12 HOUR AS minus_hours
-time_queries.go:TimeQueryTests:1	result-mismatch	assertion[1] row[0][0] expected '2025-07-23 16:43:21', got '2026-12-15 18:56:14' (canonical ('str', '2026-12-15 18:56:14')) | Query=select now()
+time_queries.go:TimeQueryTests:1	result-mismatch	assertion[1] row[0][0] expected '2025-07-23 16:43:21', got '2026-12-15 19:38:43' (canonical ('str', '2026-12-15 19:38:43')) | Query=select now()
 time_queries.go:TimeQueryTests:2	expected-error-not-raised	assertion[0] expected error 'sql.ErrInvalidTimeZone', query succeeded | Query=set time_zone=(select tz from timezones where pk = 1)
 time_queries.go:TimeQueryTests:3	result-mismatch	assertion[0] row[0][0] expected 'SYSTEM', got 'UTC' (canonical ('str', 'UTC')) | Query=select @@time_zone
 transactions_queries.go:TransactionsScriptTests:0	expected-error-not-raised	assertion[6] expected error 'sql.ErrUnresolvedTableLock', query succeeded | Query=SELECT * FROM t FOR UPDATE OF nonexistent_table
@@ -2976,28 +2916,9 @@ update_queries.go:UpdateWriteQueryTests:43	unsupported-syntax	write unexpected e
 update_queries.go:UpdateWriteQueryTests:44	unsupported-syntax	write unexpected error 1064: You have an error in your SQL syntax; expected SELECT near 'UPDATE mytable set s = concat ( 'updated ' ...' | WriteQuery=with recursive t (n) as (select (1) from dual union all select n + 1 from t where n < 2) UPDATE mytable set s = concat('updated ', i) where i in (sele
 update_queries.go:UpdateWriteQueryTests:9	unsupported-syntax	write unexpected error 1064: You have an error in your SQL syntax near 'ORDER BY i ASC LIMIT 2' | WriteQuery=UPDATE mytable SET s = 'updated' ORDER BY i ASC LIMIT 2;
 variable_queries.go:VariableErrorTests:1	expected-error-not-raised	expected error 'sql.ErrUnknownSystemVariable', query succeeded
-variable_queries.go:VariableErrorTests:10	result-or-error-mismatch	expected error sql.ErrUserVariableNoDefault (codes [1067]), got errno 1054: Unknown column 'default' in 'field list'
-variable_queries.go:VariableErrorTests:11	expected-error-not-raised	expected error 'sql.ErrSyntaxError', query succeeded
-variable_queries.go:VariableErrorTests:12	expected-error-not-raised	expected error 'sql.ErrSyntaxError', query succeeded
-variable_queries.go:VariableErrorTests:13	expected-error-not-raised	expected error 'sql.ErrSyntaxError', query succeeded
-variable_queries.go:VariableErrorTests:14	expected-error-not-raised	expected error 'sql.ErrSyntaxError', query succeeded
-variable_queries.go:VariableErrorTests:15	expected-error-not-raised	expected error 'sql.ErrSyntaxError', query succeeded
-variable_queries.go:VariableErrorTests:16	expected-error-not-raised	expected error 'sql.ErrSyntaxError', query succeeded
-variable_queries.go:VariableErrorTests:17	expected-error-not-raised	expected error 'sql.ErrSyntaxError', query succeeded
-variable_queries.go:VariableErrorTests:18	expected-error-not-raised	expected error 'sql.ErrSyntaxError', query succeeded
-variable_queries.go:VariableErrorTests:19	expected-error-not-raised	expected error 'sql.ErrSyntaxError', query succeeded
-variable_queries.go:VariableErrorTests:20	expected-error-not-raised	expected error 'sql.ErrSyntaxError', query succeeded
-variable_queries.go:VariableErrorTests:21	expected-error-not-raised	expected error 'sql.ErrSyntaxError', query succeeded
-variable_queries.go:VariableErrorTests:22	expected-error-not-raised	expected error 'sql.ErrSyntaxError', query succeeded
-variable_queries.go:VariableErrorTests:23	expected-error-not-raised	expected error 'sql.ErrSyntaxError', query succeeded
-variable_queries.go:VariableErrorTests:24	expected-error-not-raised	expected error 'sql.ErrSyntaxError', query succeeded
 variable_queries.go:VariableErrorTests:3	expected-error-not-raised	expected error 'sql.ErrInvalidSystemVariableValue', query succeeded
 variable_queries.go:VariableErrorTests:4	expected-error-not-raised	expected error 'sql.ErrInvalidSetValue', query succeeded
 variable_queries.go:VariableErrorTests:5	expected-error-not-raised	expected error 'sql.ErrSystemVariableReadOnly', query succeeded
-variable_queries.go:VariableErrorTests:6	expected-error-not-raised	expected error 'sql.ErrSystemVariableSessionOnly', query succeeded
-variable_queries.go:VariableErrorTests:7	expected-error-not-raised	expected error 'sql.ErrSystemVariableGlobalOnly', query succeeded
-variable_queries.go:VariableErrorTests:8	expected-error-not-raised	expected error 'sql.ErrSystemVariableGlobalOnly', query succeeded
-variable_queries.go:VariableErrorTests:9	expected-error-not-raised	expected error 'sql.ErrSystemVariableGlobalOnly', query succeeded
 variable_queries.go:VariableQueries:1	result-mismatch	assertion[0] row[0][0] expected 100, got 1 (canonical ('num', Decimal('1'))) | Query=SELECT @@auto_increment_increment, @@sql_select_limit
 variable_queries.go:VariableQueries:10	result-mismatch	assertion[0] row[0][1] expected '', got 'ONLY_FULL_GROUP_BY' (canonical ('str', 'ONLY_FULL_GROUP_BY')) | Query=SELECT @@autocommit, @@session.sql_mode
 variable_queries.go:VariableQueries:11	result-mismatch	assertion[0] row[0][1] expected '', got 'ONLY_FULL_GROUP_BY' (canonical ('str', 'ONLY_FULL_GROUP_BY')) | Query=SELECT @@autocommit, @@session.sql_mode
@@ -3058,7 +2979,6 @@ view_queries.go:ViewScripts:16	unmapped-expected-error	sql.ErrExpectedTableFound
 view_queries.go:ViewScripts:17	upstream-skip	assertion[1] Skip=true
 view_queries.go:ViewScripts:2	expected-error-not-raised	assertion[0] expected error 'sql.ErrTableAlreadyExists', query succeeded | Query=create table t (i int);
 view_queries.go:ViewScripts:21	missing-table-or-fixture	assertion[0] expected error message containing '`mydb`.`va` contains view recursion', got "Table 'mydb.bt' doesn't exist" | Query=SELECT * FROM va;
-view_queries.go:ViewScripts:3	setup-error	setup[4] errno=1054: Unknown column 'base.xy.x' in 'field list' | SQL=create view live.xy as select base.xy.x AS x, base.xy.y AS y from base.xy;
 view_queries.go:ViewScripts:4	result-or-error-mismatch	assertion[0] expected result rows, got OK/no result set (expected=[[[]]]) | Query=CREATE VIEW view_2_tab1_157 AS SELECT pk, col0 FROM tab1 WHERE NOT ((col0 IN (SELECT col3 FROM tab1 WHERE ((col0 IS NULL) OR col3 > 5 OR col3 <= 50 OR col1 < 83.11))) OR col0 > 75)
 view_queries.go:ViewScripts:5	result-mismatch	assertion[0] column[0] expected '2+2', got '2 + 2' | Query=SELECT * from v;
 view_queries.go:ViewScripts:6	result-or-error-mismatch	assertion[2] expected error sql.ErrInvalidColumnNumber (codes [1054]), got errno 1353: In definition of view, derived table or common table expression, SELECT list and column names list have different column counts | Query=CREATE VIEW xyv (u) AS SELECT * from xy;
@@ -3076,7 +2996,6 @@ window_functions_queries.go:WindowFunctionsScriptTests:18	result-mismatch	assert
 window_functions_queries.go:WindowFunctionsScriptTests:2	unsupported-function:regexp_like	assertion[0] unexpected error 1305: FUNCTION REGEXP_LIKE does not exist in yasql | Query=SELECT g, SUM(CASE WHEN REGEXP_LIKE(s, 'a') THEN v ELSE 0 END) OVER (PARTITION BY g) AS total FROM regexp_windows ORDER BY g
 window_functions_queries.go:WindowFunctionsScriptTests:3	unmapped-expected-error	sql.ErrWindowInvalidWindowFuncUse
 window_functions_queries.go:WindowFunctionsScriptTests:33	expected-error-not-raised	assertion[1] expected error "This version of MySQL doesn't yet support '<window function>(DISTINCT ..)' (errno 1235) (sqlstate 42000)", query succeeded | Query=SELECT COUNT(DISTINCT v) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM (SELECT 1 AS id, 1 AS v UNION ALL SELECT 2
-window_functions_queries.go:WindowFunctionsScriptTests:36	unsupported-function:json_length	assertion[0] unexpected error 1305: FUNCTION JSON_LENGTH does not exist in yasql | Query=SELECT  FIRST_VALUE(JSON_LENGTH('{"a":[1,2]}', '$.a')) OVER (),  FIRST_VALUE(JSON_LENGTH('{"a":[1,2]}', '$')) OVER ()
 window_functions_queries.go:WindowFunctionsScriptTests:37	unsupported-function:json_search	assertion[0] unexpected error 1305: FUNCTION JSON_SEARCH does not exist in yasql | Query=SELECT  JSON_UNQUOTE(FIRST_VALUE(JSON_SEARCH('["abc"]', 'one', 'abc')) OVER ()),  JSON_UNQUOTE(FIRST_VALUE(JSON_SEARCH('["abc"]', 'one', 'abc', NULL, NULL)) OVER ())
 window_functions_queries.go:WindowFunctionsScriptTests:38	unsupported-function:json_value	assertion[0] unexpected error 1305: FUNCTION JSON_VALUE does not exist in yasql | Query=SELECT  FIRST_VALUE(JSON_VALUE('{"a":"12"}', '$.a', 'signed')) OVER (),  FIRST_VALUE(JSON_VALUE('{"a":"12"}', '$.a', 'char')) OVER ()
 window_functions_queries.go:WindowFunctionsScriptTests:45	expected-error-not-raised	assertion[1] expected error 'sql.ErrInvalidArgument', query succeeded | Query=select i, ntile(0) over() from t;
@@ -3088,7 +3007,7 @@ window_functions_queries.go:WindowFunctionsScriptTests:58	unexpected-error	asser
 window_functions_queries.go:WindowFunctionsScriptTests:59	unexpected-error	assertion[0] unexpected error 1305: COUNT() expects one argument | Query=SELECT COUNT(DISTINCT a, b) FROM t;
 window_functions_queries.go:WindowFunctionsScriptTests:60	result-mismatch	assertion[0] row[0][0] expected 'a  ', got 'a' (canonical ('str', 'a')) | Query=SELECT TRIM(LEADING FROM FIRST_VALUE(s) OVER ()) AS actual FROM t;
 window_functions_queries.go:WindowFunctionsScriptTests:61	unsupported-syntax	assertion[0] unexpected error 1064: You have an error in your SQL syntax; expected ) near '. b ) OVER ( ) AS s2 ...' | Query=SELECT t.id, SUM(t.`a.b`) OVER () AS s1, SUM(`t.a`.b) OVER () AS s2 FROM t JOIN u AS `t.a` ON t.id = `t.a`.id ORDER BY t.id;
-window_functions_queries.go:WindowFunctionsScriptTests:64	result-mismatch	assertion[1] row[0][1] expected [], got 'c266021a-824c-48f1-8009-000000000009' (canonical ('str', 'c266021a-824c-48f1-8009-000000000009')) | Query=SELECT id, FIRST_VALUE(UUID()) OVER (ORDER BY id) AS f FROM t ORDER BY FIRST_VALUE(UUID()) OVER (ORDER BY id), id;
+window_functions_queries.go:WindowFunctionsScriptTests:64	result-mismatch	assertion[1] row[0][1] expected [], got '4502a0b4-849e-48f1-8009-000000000009' (canonical ('str', '4502a0b4-849e-48f1-8009-000000000009')) | Query=SELECT id, FIRST_VALUE(UUID()) OVER (ORDER BY id) AS f FROM t ORDER BY FIRST_VALUE(UUID()) OVER (ORDER BY id), id;
 window_functions_queries.go:WindowFunctionsScriptTests:66	expected-error-not-raised	assertion[0] expected error 'sql.ErrDuplicateColumn', query succeeded | Query=SELECT *, ROW_NUMBER() OVER () FROM (SELECT 1 AS a, 'x' AS a) t;
 window_functions_queries.go:WindowFunctionsScriptTests:69	result-mismatch	assertion[0] row[0][1] expected 20240101, got 0.0 (canonical ('num', Decimal('0.0'))) | Query=select i, first_value(d) over (order by i) + 0, first_value(dt) over (order by i) + 0 from t order by i;
 window_functions_queries.go:WindowFunctionsScriptTests:71	expected-error-not-raised	assertion[1] expected error 'sql.ErrSyntaxError', query succeeded | Query=SELECT ROW_NUMBER(*) OVER () FROM t

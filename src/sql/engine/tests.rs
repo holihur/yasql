@@ -1085,10 +1085,10 @@
             rows.iter().filter(|r| r[2].to_text().as_deref() == Some("code")).count() == 1,
             "column-level UNIQUE appears as its own index"
         );
-        // composite unique contributes two rows, named after its first column
+        // composite named unique index contributes two rows
         let uk_rows = rows
             .iter()
-            .filter(|r| r[2].to_text().as_deref() == Some("tag"))
+            .filter(|r| r[2].to_text().as_deref() == Some("uk"))
             .count();
         assert_eq!(uk_rows, 2);
 

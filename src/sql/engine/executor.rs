@@ -1216,6 +1216,25 @@ pub(crate) fn execute_with(
         Stmt::ShowTables { db, like, full } => {
             exec_show_tables(access, session, db.as_deref(), like.as_deref(), *full)
         }
+        Stmt::ShowRoutineStatus { kind, like, filter } => {
+            let _ = (kind, like, filter);
+            Ok(Outcome::Rows {
+                columns: vec![
+                    Column::new("Db", DataType::VarChar(64)),
+                    Column::new("Name", DataType::VarChar(64)),
+                    Column::new("Type", DataType::VarChar(16)),
+                    Column::new("Definer", DataType::VarChar(128)),
+                    Column::new("Modified", DataType::DateTime),
+                    Column::new("Created", DataType::DateTime),
+                    Column::new("Security_type", DataType::VarChar(16)),
+                    Column::new("Comment", DataType::VarChar(255)),
+                    Column::new("character_set_client", DataType::VarChar(32)),
+                    Column::new("collation_connection", DataType::VarChar(32)),
+                    Column::new("Database_Collation", DataType::VarChar(32)),
+                ],
+                rows: Vec::new(),
+            })
+        }
         Stmt::ShowPlugins => Ok(Outcome::Rows {
             columns: vec![
                 Column::new("Name", DataType::VarChar(64)),
@@ -1262,7 +1281,7 @@ pub(crate) fn execute_with(
             let columns = vec![
                 Column::new("Name", DataType::VarChar(64)),
                 Column::new("Engine", DataType::VarChar(32)),
-                Column::new("Version", DataType::BigInt),
+                Column::new("Version", DataType::VarChar(10)),
                 Column::new("Row_format", DataType::VarChar(16)),
                 Column::new("Rows", DataType::BigInt),
                 Column::new("Avg_row_length", DataType::BigInt),
@@ -1293,7 +1312,7 @@ pub(crate) fn execute_with(
                 let row = vec![
                     Value::Str(tname.to_string()),
                     Value::Str("InnoDB".to_string()),
-                    Value::Int(10),
+                    Value::Str("10".to_string()),
                     Value::Str("Dynamic".to_string()),
                     Value::Int(access.table_row_count(&t.name) as i64),
                     Value::Int(0),
@@ -1399,65 +1418,116 @@ pub(crate) fn execute_with(
                 ]],
             })
         }
-        Stmt::Describe { name, full } => {
-            access.touch(name)?;
-            let schema = require_schema(&*access, name, session)?;
+        Stmt::Describe { name, full, db } => {
+            let lookup_name = match db {
+                Some(d) => format!("{}.{}", d, name),
+                None => name.clone(),
+            };
+            access.touch(&lookup_name)?;
+            let mut schema = require_schema(&*access, &lookup_name, session)?;
+            schema.name = name.clone();
             if *full {
                 Ok(show_full_columns_outcome(&schema))
             } else {
                 Ok(describe_outcome(&schema))
             }
         }
-        Stmt::ShowIndex { name, db } => {
-            if let Some(d) = db.as_deref() {
-                if d.eq_ignore_ascii_case("information_schema") {
-                    let cols = vec![
-                        Column::new("Table", DataType::VarChar(64)),
-                        Column::new("Non_unique", DataType::Int),
-                        Column::new("Key_name", DataType::VarChar(64)),
-                        Column::new("Seq_in_index", DataType::Int),
-                        Column::new("Column_name", DataType::VarChar(64)),
-                        Column::new("Collation", DataType::VarChar(1)),
-                        Column::new("Cardinality", DataType::BigInt),
-                        Column::new("Sub_part", DataType::BigInt),
-                        Column::new("Packed", DataType::VarChar(10)),
-                        Column::new("Null", DataType::VarChar(3)),
-                        Column::new("Index_type", DataType::VarChar(16)),
-                        Column::new("Comment", DataType::VarChar(255)),
-                        Column::new("Index_comment", DataType::VarChar(255)),
-                        Column::new("Visible", DataType::VarChar(3)),
-                        Column::new("Expression", DataType::VarChar(255)),
-                    ];
-                    return Ok(Outcome::Rows { columns: cols, rows: Vec::new() });
-                }
+        Stmt::ShowIndex { name, db, filter } => {
+            let mut out = if db
+                .as_deref()
+                .map(|d| d.eq_ignore_ascii_case("information_schema"))
+                .unwrap_or(false)
+            {
+                let cols = vec![
+                    Column::new("Table", DataType::VarChar(64)),
+                    Column::new("Non_unique", DataType::Int),
+                    Column::new("Key_name", DataType::VarChar(64)),
+                    Column::new("Seq_in_index", DataType::Int),
+                    Column::new("Column_name", DataType::VarChar(64)),
+                    Column::new("Collation", DataType::VarChar(1)),
+                    Column::new("Cardinality", DataType::BigInt),
+                    Column::new("Sub_part", DataType::BigInt),
+                    Column::new("Packed", DataType::VarChar(10)),
+                    Column::new("Null", DataType::VarChar(3)),
+                    Column::new("Index_type", DataType::VarChar(16)),
+                    Column::new("Comment", DataType::VarChar(255)),
+                    Column::new("Index_comment", DataType::VarChar(255)),
+                    Column::new("Visible", DataType::VarChar(3)),
+                    Column::new("Expression", DataType::VarChar(255)),
+                ];
+                Outcome::Rows { columns: cols, rows: Vec::new() }
+            } else if let Some(d) = db.as_deref() {
                 let full = format!("{}.{}", d, name);
                 let mut schema = require_schema(&*access, &full, session)?;
                 schema.name = name.clone();
-                return Ok(show_index_outcome(&schema));
-            }
-            let schema = require_schema(&*access, name, session)?;
-            Ok(show_index_outcome(&schema))
-        }
-        Stmt::ShowStatus { like } => {
-            let mut rows = Vec::new();
-            for (name, value) in access.stats() {
-                if let Some(pat) = like.as_deref() {
-                    if !like_match(&name, pat) {
-                        continue;
+                show_index_outcome(&schema)
+            } else {
+                let schema = require_schema(&*access, name, session)?;
+                show_index_outcome(&schema)
+            };
+            if let (Some(f), Outcome::Rows { columns, rows }) = (filter, &mut out) {
+                let mut kept = Vec::with_capacity(rows.len());
+                for row in rows.drain(..) {
+                    if eval_bool(access, f, columns, &row, session)? {
+                        kept.push(row);
                     }
                 }
+                *rows = kept;
+            }
+            Ok(out)
+        }
+        Stmt::ShowStatus { like, filter } => {
+            let mut rows: Vec<Vec<Value>> = vec![
+                ("Aborted_clients", "0"),
+                ("Aborted_connects", "0"),
+                ("Bytes_received", "0"),
+                ("Bytes_sent", "0"),
+                ("Com_stmt_close", "0"),
+                ("Com_stmt_execute", "0"),
+                ("Com_stmt_fetch", "0"),
+                ("Com_stmt_prepare", "0"),
+                ("Com_stmt_reprepare", "0"),
+                ("Com_stmt_reset", "0"),
+                ("Com_stmt_send_long_data", "0"),
+                ("Ssl_cipher", ""),
+            ]
+            .into_iter()
+            .map(|(n, v)| vec![Value::Str(n.to_string()), Value::Str(v.to_string())])
+            .collect();
+            for (name, value) in access.stats() {
                 rows.push(vec![
                     Value::Str(name),
                     Value::Str(value.to_string()),
                 ]);
             }
-            Ok(Outcome::Rows {
-                columns: vec![
-                    Column::new("Variable_name", DataType::VarChar(64)),
-                    Column::new("Value", DataType::VarChar(1024)),
-                ],
-                rows,
-            })
+            let columns = vec![
+                Column::new("Variable_name", DataType::VarChar(64)),
+                Column::new("Value", DataType::VarChar(1024)),
+            ];
+            if let Some(pat) = like.as_deref() {
+                let pl = pat.to_ascii_lowercase();
+                rows.retain(|r| {
+                    r.first()
+                        .and_then(|v| v.to_text())
+                        .map(|n| like_match(&n.to_ascii_lowercase(), &pl))
+                        .unwrap_or(false)
+                });
+            }
+            if let Some(f) = filter {
+                let mut kept = Vec::with_capacity(rows.len());
+                for row in rows {
+                    if eval_bool(access, f, &columns, &row, session)? {
+                        kept.push(row);
+                    }
+                }
+                rows = kept;
+            }
+            rows.sort_by(|a, b| {
+                let an = a.first().and_then(|v| v.to_text()).unwrap_or_default();
+                let bn = b.first().and_then(|v| v.to_text()).unwrap_or_default();
+                an.to_ascii_lowercase().cmp(&bn.to_ascii_lowercase())
+            });
+            Ok(Outcome::Rows { columns, rows })
         }
         Stmt::Use { db } => {
             if !access.database_exists(db) {

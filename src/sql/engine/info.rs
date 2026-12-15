@@ -796,7 +796,9 @@ pub(crate) fn information_schema_rows(
         "innodb_buffer_pool_stats_reset", "innodb_tablespaces_extensions", "innodb_redo_log",
         "innodb_tablespace_files", "innodb_tablespaces_files", "innodb_temptable_info",
     ];
-    if KNOWN_EMPTY.iter().any(|n| schema.eq_ignore_ascii_case(n)) {
+    if KNOWN_EMPTY.iter().any(|n| schema.eq_ignore_ascii_case(n))
+        || schema.to_ascii_lowercase().starts_with("innodb_")
+    {
         let names = [
             "TABLE_CATALOG","TABLE_SCHEMA","TABLE_NAME","COLUMN_NAME","ORDINAL_POSITION",
             "COLUMN_DEFAULT","IS_NULLABLE","DATA_TYPE","COLUMN_TYPE","COLUMN_KEY","EXTRA",

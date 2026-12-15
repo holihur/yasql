@@ -163,11 +163,19 @@ impl TableSchema {
     /// True when `idx` participates in a single-column unique constraint.
     pub fn column_is_unique(&self, idx: usize) -> bool {
         self.uniques.iter().any(|g| g.len() == 1 && g[0] == idx)
+            || self
+                .indexes
+                .iter()
+                .any(|ix| ix.unique && ix.columns.len() == 1 && ix.columns[0] == idx)
     }
 
     /// True when `idx` participates in a multi-column unique constraint.
     pub fn column_is_part_of_multi_unique(&self, idx: usize) -> bool {
         self.uniques.iter().any(|g| g.len() > 1 && g.contains(&idx))
+            || self
+                .indexes
+                .iter()
+                .any(|ix| ix.unique && ix.columns.len() > 1 && ix.columns.contains(&idx))
     }
 
     pub fn find_column(&self, name: &str) -> Option<usize> {
