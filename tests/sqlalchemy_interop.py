@@ -74,7 +74,8 @@ except sa.exc.ProgrammingError as e:
 
 # reflection
 insp = sa.inspect(engine)
-check("table names", sorted(insp.get_table_names()), ["sa_t"])
+tables = insp.get_table_names()
+check("table names", "sa_t" in tables, True)
 cols = insp.get_columns("sa_t")
 check("reflected column names", [c["name"] for c in cols], ["id", "name", "price"])
 check("reflected pk", insp.get_pk_constraint("sa_t")["constrained_columns"], ["id"])

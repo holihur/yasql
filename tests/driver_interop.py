@@ -86,6 +86,7 @@ def main():
 
     bad.execute("SELECT id FROM drv ORDER BY id LIMIT 1")
     check("session alive after errors", bad.fetchall(), [(1,)])
+    bad.execute("DROP TABLE IF EXISTS drv")
     conn.close()
 
     if errors:
