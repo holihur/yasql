@@ -1,124 +1,115 @@
-# Concurrency: current state and the product-ready target
+# 并发：现状、路线与硬件上限
 
-## Today (v1.0.0 + MVCC + fused auto-insert + filter pushdown)
+## 现状（v1.0.0 + MVCC + 融合自增插入 + 过滤下推）
 
-* one thread per connection, `--max-connections` cap (ERR 1040 on overflow);
-* **MVCC storage**: rows and unique/range indexes are versioned by commit
-  timestamp. Transactions read at a snapshot taken at `BEGIN` (or the first
-  statement of an implicit `autocommit=0` transaction); autocommit statements
-  read the latest committed state. `COMMIT` does first-committer-wins
-  conflict detection (`ERROR 1213` / SQLSTATE 40001), re-checks unique keys
-  against the latest committed state (1062), and applies all ops at one
-  timestamp. Old versions are pruned by GC once no active snapshot needs them;
-* **single applier + group commit**: the applier thread batches queued commits
-  (with a ~250 us coalescing window), validates the batch (including unique
-  keys created earlier in the same batch), appends all records and `fsync`s
-  once, then applies and acknowledges. `fsync` never runs under the state lock;
-* **fused auto-increment insert**: `Storage::insert_auto` assigns auto IDs and
-  writes the row in one `Insert` WAL record / one client round trip (instead of
-  `AllocateIds` + `Insert` with two fsync-batches);
-* **transaction commit** is one atomic `WalRecord::Txn` frame;
-* **read path**: indexed equality/range lookups; full scans push simple
-  predicates into the storage layer (`scan_filtered_at`) and compile
-  column/literal comparisons once (`FastPred`); `ORDER BY ... LIMIT` uses
-  partial selection (top-K) and projects only the surviving rows.
+* 每连接一个线程，`--max-connections` 上限（超出返回 `ERROR 1040`）；
+* **MVCC 存储**：行与唯一/范围索引按提交时间戳版本化。事务在 `BEGIN`（或
+  `autocommit=0` 隐式事务的首条语句）记录快照时间戳并注册活跃快照，事务内所有读
+  都在该快照上；自动提交语句读最新已提交状态。`COMMIT` 做首次提交者胜冲突检测
+  （`ERROR 1213` / SQLSTATE 40001），在最新已提交状态上复检唯一键（1062），
+  所有操作共享一个提交时间戳原子应用。旧版本按最老活跃快照由 GC 裁剪；
+* **单 applier + 组提交**：applier 线程聚合排队提交（约 250µs 窗口），批内校验
+  （含同批内唯一键与建表 schema），整批追加记录后**一次 fdatasync**，再按日志顺序
+  应用并批量 ack。`fsync` 期间不持有状态锁；
+* **融合自增插入**：`Storage::insert_auto` 把自增分配与插入合并为一条 `Insert`
+  WAL 记录 / 一次客户端往返（不再是 `AllocateIds` + `Insert` 两轮 fsync 批）；
+* **事务提交**是一条原子 `WalRecord::Txn` 帧；
+* **读路径**：等值/范围命中主键或单列唯一键时走索引；全表扫描把简单谓词下推到
+  存储层（`scan_filtered_at`）并用编译式谓词（`FastPred`）一次解析列/字面量；
+  `ORDER BY ... LIMIT` 用部分选择（top-K），只投影最终保留的行；
+* 辅助读路径优化：无子查询的语句跳过 AST 拷贝；`MemTable` 缓存唯一键列组。
 
-### Measured (2 vCPU VM, ext4 on /dev/vda3, `fsync` ~= 2.25 ms)
+### 实测（2 vCPU 虚拟机、ext4 on /dev/vda3、`fsync` ≈ 2.25 ms）
 
-8 writers + 16 readers x 1000 statements, WAL engine:
+8 写 16 读 × 1000 条语句，WAL 引擎：
 
-| metric | value |
+| 指标 | 值 |
 | --- | --- |
 | QPS | ~2819 |
 | p50 | ~3.9 ms |
 | p95 | ~18.6 ms |
 | p99 | ~28.0 ms |
-| errors | 0 |
+| 错误 | 0 |
 | wal_records / wal_syncs | 8001 / ~1500 |
-| rows_scanned (matched rows returned) | ~0.9 M |
+| rows_scanned（返回的命中行） | ~0.9 M |
 
-Isolated runs on the same box:
+同机隔离场景：
 
-* writers only (8 x 1000): ~2100 QPS, ~180 us server CPU per insert, fsync-bound
-  (~1370 syncs x ~2.9 ms including the coalescing wait);
-* readers only on an empty/small table (16 x 1000): ~11k QPS;
-* readers only on the 8000-row table: ~460 QPS. 90 % of read statements are
-  `SELECT v FROM load WHERE w = ? ORDER BY id DESC LIMIT 5`; `w` is not
-  indexed, so each scans 8000 rows, filters ~1000 and keeps 5.
+* 只写（8 × 1000）：~2100 QPS，每次插入约 180µs 服务端 CPU，受 fsync 限制
+  （~1370 次 fsync × ~2.9 ms，含聚合等待）；
+* 只读、空/小表（16 × 1000）：~11k QPS；
+* 只读、8000 行表：~460 QPS。读语句中 90% 是
+  `SELECT v FROM load WHERE w = ? ORDER BY id DESC LIMIT 5`，`w` 无索引，
+  因此每次扫描 8000 行、过滤出 ~1000 行，最后只保留 5 行。
 
-History: initial (fsync inside the state lock) 303 QPS / p99 306 ms; P1a
-(fsync out of the lock) 455 / 97 ms; S2 group commit 1555 / 43.8 ms; MVCC +
-fused insert + scan pushdown ~2819 / 28 ms. `tests/load.sh` gates QPS >= 2000
-and p99 <= 60 ms.
+历史：初始（fsync 在状态锁内）303 QPS / p99 306ms；P1a（fsync 移出锁）455 / 97ms；
+S2 组提交 1555 / 43.8ms；MVCC + 融合插入 + 扫描下推 ~2819 / 28ms。
+`tests/load.sh` 门禁为 QPS ≥ 2000、p99 ≤ 60ms。
 
-### Why 10k QPS is not reachable on this test box
+### 为什么本机到不了 10k QPS
 
-* the VM has **2 vCPU**, shared by the server and the `loadgen` client
-  (~49 threads / ~24 connections in the mixed run);
-* measured `fsync` latency is **~2.25 ms**. With 8 synchronous writers the
-  write ceiling is `8 / 0.00225 s ~= 3555` inserts/s; the 8000 inserts alone
-  have an fsync floor of **2.25 s**;
-* 24000 statements at 10k QPS would need the whole run to finish in **2.4 s**
-  — essentially the I/O floor with zero CPU, scheduling and reader cost;
-* the benchmark's read workload is 90 % unindexed full scans: on the 8000-row
-  table the server burns ~3.7 ms CPU per read query (measured 59 s CPU for
-  16000 reads), so readers alone floor the CPU well before 10k QPS.
+* 这台虚拟机只有 **2 vCPU**，服务端与 `loadgen` 压测客户端共享（混合场景约
+  49 个线程 / 24 个连接）；
+* 实测 `fsync` 延迟 **~2.25 ms**。8 个同步写者的写入上限为
+  `8 / 0.00225 s ≈ 3555` 条/秒；8000 条插入光落盘下限就 **2.25 s**；
+* 24000 条语句达到 10k QPS 需要全程 **2.4 s**——基本等于 I/O 下限，且要求零
+  CPU、零调度与零读开销；
+* 基准的读负载 90% 是未索引列的全表扫描：在 8000 行表上服务端每条读查询约消耗
+  3.7 ms CPU（实测 16000 次读共 59 s CPU），仅读负载就把 CPU 下限推到 10k 以下。
 
-Reaching meaningfully more on this hardware requires structural engine work,
-not tuning: a streaming scan API (filter + top-K inside storage without
-cloning matched rows) and/or non-unique secondary indexes (`CREATE INDEX`).
+在这台机器上要有数量级提升，需要结构性引擎工作而非调参：流式扫描 API（过滤与
+top-K 在存储内完成，不克隆命中行）和/或非唯一二级索引（`CREATE INDEX`）。
 
-## Target
+## 目标路线
 
-### S1. Operation log instead of live mutation (done)
-Each statement produces an `Op` (`CreateTable`, `DropTable`, `Truncate`,
-`Insert{rows}`, `Update{changes}`, `Delete{ids}`, `AllocateIds`). Validation and
-application become separate functions over `State`, so they can run in
-different places.
+### S1. 操作日志代替直接改状态（已完成）
 
-### S2. Single applier + group commit (done)
-A dedicated applier thread owns the WAL file:
+每条语句产出一个 `Op`（`CreateTable`、`DropTable`、`Truncate`、`Insert{rows}`、
+`Update{changes}`、`Delete{ids}`、`AllocateIds`）。校验与应用成为 `State` 上的
+独立函数，可分开执行。
 
-1. drain a batch of queued commits (bounded, e.g. 256);
-2. validate the batch in log order against the live state **and** the keys
-   created earlier in the same batch (intra-batch unique checks);
-3. append every record of the batch, then **one** `fsync`;
-4. apply the batch to memory in the same order, publish a new snapshot,
-   acknowledge every waiting caller.
+### S2. 单 applier + 组提交（已完成）
 
-Invariants:
+专用 applier 线程独占 WAL 文件：
 
-* log order == apply order == ack order;
-* a caller is acknowledged only after its record is `fsync`ed;
-* intra-batch duplicates are rejected exactly like cross-batch ones;
-* crash mid-batch loses only unacknowledged transactions, and replay of the
-  durable prefix reproduces the acknowledged state.
+1. 聚合一批排队提交（上限例如 256）；
+2. 按日志顺序对当前状态**以及同批更早的写**做批内校验（含批内唯一键）；
+3. 追加整批记录后**一次** `fsync`；
+4. 按同样顺序应用到内存，发布新状态，ack 所有等待中的调用方。
 
-### S3. Snapshot reads (MVCC done; lock-free `Arc<State>` swap still future)
-`state: RwLock<Arc<State>>`; the applier mutates a private `State` and swaps the
-`Arc` per table (copy-on-write of the touched table only). Readers clone the
-`Arc` under a short lock and then read lock-free — never blocked by `fsync`.
+不变量：
 
-### S4. Finer-grained writes (future)
-Per-table write locks (independent tables commit in parallel); row-level locks
-and MVCC after that.
+* 日志顺序 == 应用顺序 == ack 顺序；
+* 调用方只在记录 `fsync` 成功后收到 ack；
+* 批内重复键与跨批重复键一样被拒绝；
+* 批中途崩溃只会丢掉未 ack 的事务，重放持久前缀可还原已 ack 的状态。
 
-### S5. Backpressure (partially: --max-connections; future: queue caps/timeouts)
-Bounded commit queue (reject/queue with ER 1203), connection timeouts,
-`SHUTDOWN` draining the queue before checkpoint.
+### S3. 快照读（MVCC 已完成；`Arc<State>` 无锁交换仍未做）
 
-## Admission tests (must all pass before "product ready")
+`state: RwLock<Arc<State>>`；applier 修改私有 `State`，按需交换被改动表的 `Arc`
+（仅对触及的表做写时复制）。读者在短锁内克隆 `Arc`，之后无锁读取，永不被 `fsync`
+阻塞。
 
-| test | target |
+### S4. 更细粒度写入（未来）
+
+表级写锁（不同表并行提交）；之后再做行级锁与 MVCC 锁定模式。
+
+### S5. 背压（部分完成：`--max-connections`；队列上限/超时尚未做）
+
+有界提交队列（满载时拒绝/排队，`ER 1203`）、连接超时、`SHUTDOWN` 先排空队列
+再 checkpoint。
+
+## 准入测试（全部通过才算"可交付"）
+
+| 测试 | 目标 |
 | --- | --- |
-| `tests/load.sh` 8w16r x 1000 | QPS >= 2000, p99 <= 60 ms, 0 errors (measured ~2819 / ~28 ms) |
-| same, with readers only | p99 a few ms, no writer starvation |
-| `tests/recovery_drill.sh` | 12/12 (kill -9 at random points during batches) |
-| concurrent unique-key hammer | no duplicates, `ERROR 1062` for every conflict, including intra-batch |
-| ordered commit test | ack order, log order and state order agree under contention |
+| `tests/load.sh` 8w16r × 1000 | QPS ≥ 2000、p99 ≤ 60ms、0 错误（实测 ~2819 / ~28ms） |
+| 同上，只读场景 | p99 数毫秒，不饿死写者 |
+| `tests/recovery_drill.sh` | 12/12（批处理过程中随机 `kill -9`） |
+| 并发唯一键锤测 | 无重复；每个冲突都返回 `ERROR 1062`（含批内冲突） |
+| 有序提交测试 | 竞争下 ack 顺序、日志顺序与状态顺序一致 |
 
-## Non-goals
+## 非目标
 
-Replication, distributed transactions, columnar execution, and matching MySQL's
-optimizer. "Product ready" here means: correct under crashes and concurrency,
-bounded resources, documented limits — not MySQL-level throughput.
+复制、分布式事务、列式执行、与 MySQL 优化器对标。这里的"可交付"指：在崩溃与
+并发下正确、资源有界、限制有文档说明——不是 MySQL 级别的吞吐。
