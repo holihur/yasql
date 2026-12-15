@@ -17,6 +17,17 @@ pub fn parse_with_params(sql: &str) -> SqlResult<(Stmt, u32)> {
         pos: 0,
         params: 0,
     };
+    // A query made only of comments/semicolons is a no-op (mysqldump sends
+    // versioned-comment probes such as `/*M!...*/` and expects OK).
+    p.skip_semis();
+    if p.at_end() {
+        return Ok((
+            Stmt::Noop {
+                kind: "empty".to_string(),
+            },
+            0,
+        ));
+    }
     let stmt = p.parse_stmt()?;
     p.skip_semis();
     if !p.at_end() {

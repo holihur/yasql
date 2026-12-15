@@ -37,20 +37,36 @@ pub fn tokenize(sql: &str) -> Vec<Tok> {
                 }
             }
             '/' if i + 1 < bytes.len() && bytes[i + 1] == '*' => {
-                if i + 2 < bytes.len() && bytes[i + 2] == '!' {
-                    // MySQL versioned comment: the contents are real SQL
-                    // (mysqldump relies on this for SET statements).
+                // Executable comments:
+                //   `/*!##### ... */`   MySQL / MariaDB: run contents when
+                //                       ##### <= server version (80000).
+                //   `/*M!##### ... */`  MariaDB-only: skip on this MySQL-
+                //                       compatible server (mysqldump emits
+                //                       sandbox/version guards this way).
+                let maria_ver = i + 3 < bytes.len()
+                    && bytes[i + 2] == 'M'
+                    && bytes[i + 3] == '!';
+                let mysql_ver = i + 2 < bytes.len() && bytes[i + 2] == '!';
+                if mysql_ver && !maria_ver {
                     i += 3;
+                    let ver_start = i;
                     while i < bytes.len() && bytes[i].is_ascii_digit() {
                         i += 1;
                     }
+                    let ver: u32 = bytes[ver_start..i]
+                        .iter()
+                        .collect::<String>()
+                        .parse()
+                        .unwrap_or(0);
                     let start = i;
                     let mut j = i;
                     while j + 1 < bytes.len() && !(bytes[j] == '*' && bytes[j + 1] == '/') {
                         j += 1;
                     }
-                    let inner: String = bytes[start..j].iter().collect();
-                    toks.extend(tokenize(&inner));
+                    if ver == 0 || ver <= 80000 {
+                        let inner: String = bytes[start..j].iter().collect();
+                        toks.extend(tokenize(&inner));
+                    }
                     i = (j + 2).min(bytes.len());
                 } else {
                     i += 2;
