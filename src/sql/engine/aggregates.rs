@@ -202,6 +202,17 @@ pub(crate) fn resolve_group_by(group_by: &[Expr], items: &[SelectItem]) -> SqlRe
                 continue;
             }
         }
+        if let Expr::Col(name) = e {
+            if let Some(expr) = items.iter().find_map(|it| match it {
+                SelectItem::Expr(ex, Some(alias)) if alias.eq_ignore_ascii_case(name) => {
+                    Some(ex.clone())
+                }
+                _ => None,
+            }) {
+                out.push(expr);
+                continue;
+            }
+        }
         out.push(e.clone());
     }
     Ok(out)

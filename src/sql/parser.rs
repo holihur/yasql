@@ -1820,6 +1820,17 @@ impl Parser {
                     _ => return Err(self.syntax_near("a type length")),
                 }
             }
+            if word == "BINARY" || word == "VARBINARY" {
+                if let Some(n) = nums.first() {
+                    if *n > 65535 {
+                        return Err(MysqlError::new(
+                            1074,
+                            "42000",
+                            format!("length is {} but max allowed is 65535", n),
+                        ));
+                    }
+                }
+            }
             if matches!(base, DataType::DateTime | DataType::Time) {
                 if let Some(n) = nums.first() {
                     if *n > 6 {
@@ -2441,6 +2452,13 @@ impl Parser {
                 if self.is_word("AS")
                     && matches!(self.peek_at(1), Some(Tok::Word(w)) if w.eq_ignore_ascii_case("OF"))
                 {
+                    if matches!(self.peek_at(2), Some(Tok::Sym(s)) if s == "(") {
+                        return Err(MysqlError::new(
+                            1235,
+                            "42000",
+                            "invalid AS OF expression type",
+                        ));
+                    }
                     return Err(MysqlError::new(
                         1235,
                         "42000",
@@ -3702,6 +3720,15 @@ impl Parser {
                 let index = self.params;
                 self.params += 1;
                 Ok(Expr::Param(index))
+            }
+            Some(Tok::Sym(s)) if s == ":" => {
+                if matches!(self.peek(), Some(Tok::Word(_)) | Some(Tok::QuotedIdent(_))) {
+                    self.advance();
+                    let index = self.params;
+                    self.params += 1;
+                    return Ok(Expr::Param(index));
+                }
+                Err(self.syntax_near("a bind variable name"))
             }
             Some(Tok::Sym(s)) if s == "(" => {
                 if self.is_word("SELECT") || self.is_word("WITH") {

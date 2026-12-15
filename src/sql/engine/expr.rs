@@ -769,6 +769,17 @@ where
                 "Operand should contain 1 column(s)",
             ));
         }
+        for (a, b) in lrow.iter().zip(rrow.iter()) {
+            let an = matches!(a, Value::Str(s) if s.starts_with("__row:"));
+            let bn = matches!(b, Value::Str(s) if s.starts_with("__row:"));
+            if an != bn {
+                return Err(MysqlError::new(
+                    1241,
+                    "21000",
+                    "Operand should contain 1 column(s)",
+                ));
+            }
+        }
         let mut saw_null = false;
         for (a, b) in lrow.iter().zip(rrow.iter()) {
             if a.is_null() || b.is_null() {

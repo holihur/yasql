@@ -158,9 +158,32 @@ pub(crate) fn validate_expr(e: &Expr, cols: &[Column]) -> SqlResult<()> {
             }
             Err(e) => Err(e),
         },
-        Expr::Bin(l, _, r) => {
+        Expr::Bin(l, op, r) => {
             validate_expr(l, cols)?;
-            validate_expr(r, cols)
+            validate_expr(r, cols)?;
+            if matches!(
+                op,
+                BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+            ) {
+                let check = |ty_side: &Expr, lit_side: &Expr| -> SqlResult<()> {
+                    let ty = infer_type(ty_side, cols);
+                    if matches!(ty, DataType::Date | DataType::DateTime | DataType::Time) {
+                        if let Expr::Lit(Value::Str(s)) = lit_side {
+                            if parse_datetime(s).is_none() {
+                                return Err(MysqlError::new(
+                                    1292,
+                                    "22007",
+                                    format!("Incorrect datetime value: '{}'", s),
+                                ));
+                            }
+                        }
+                    }
+                    Ok(())
+                };
+                check(l, r)?;
+                check(r, l)?;
+            }
+            Ok(())
         }
         Expr::Not(x) | Expr::Neg(x) | Expr::IsNull(x, _) => validate_expr(x, cols),
         Expr::Like(a, b, _) => {
