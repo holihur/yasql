@@ -19,11 +19,11 @@
   DUAL 虚拟表、IF/DATE/TIME/STR_TO_DATE/UNIX_TIMESTAMP/FROM_UNIXTIME/UTC_TIMESTAMP/
   GREATEST/LEAST/LOCATE/INSTR/INSERT/TRUNCATE/HEX/OCT/SIGN/MAKE_SET/EXPORT_SET/
   FROM_BASE64/TO_BASE64/ANY_VALUE 等函数及数值/窗口列类型推断。
-- 结构化 manifest `tests/go_mysql_server/manifest.tsv` 记录 3015 条 skip/xfail，每条
+- 结构化 manifest `tests/go_mysql_server/manifest.tsv` 记录 2990 条 skip/xfail，每条
   含 category 与具体原因（主要边界类别：out-of-scope-feature 610、unsupported-syntax
   761、result-mismatch 693、unexpected-error 304、expected-error-not-raised 210、
   setup-error 251、unsupported-warning-assertions 300、upstream plan/go-expr/write-info
-  专用断言等）；enabled 用例 3186 条门禁全部通过（0 失败、0 unexpected error）。
+  专用断言等）；enabled 用例 3211 条门禁全部通过（0 失败、0 unexpected error）。
 - 同步中文文档（README/docs/testing.md/本 CHANGELOG 与 `tests/go_mysql_server/README.md`）；
   测试总数 172→174（lib 126、wire 21）；CI `test` job 接入 go-mysql-server gate，
   保持既有全部门禁与 Docker 卷持久化验证。

@@ -253,6 +253,27 @@ pub(crate) fn load_joined_sources(
         .table_alias
         .clone()
         .unwrap_or_else(|| split_table(&base).1.to_string());
+    let info_base: Option<(Vec<Column>, Vec<StoredRow>)> = {
+        let (db, t) = split_table(&base);
+        if is_information_schema(db) {
+            if let Some((cols, rows)) = information_schema_rows(access, t, session) {
+                let stored = rows
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, v)| StoredRow::new(i as u64, v))
+                    .collect();
+                Some((cols, stored))
+            } else {
+                return Err(MysqlError::new(
+                    1146,
+                    "42S02",
+                    format!("Unknown table '{}'", base),
+                ));
+            }
+        } else {
+            None
+        }
+    };
     let (mut cols, base_rows): (Vec<Column>, Vec<StoredRow>) = if let Some(sub) = sel.derived.as_deref() {
         let resolved = resolve_select(access, session, sub, virtuals)?;
         let out = exec_select_query(access, session, &resolved, virtuals)?;
@@ -289,6 +310,26 @@ pub(crate) fn load_joined_sources(
         } else {
             (cols, stored)
         }
+    } else if let Some((mut cols, base_rows)) = info_base {
+        for c in &mut cols {
+            c.qualifier = base_qualifier.clone();
+        }
+        let base_where = if all_inner {
+            conjuncts_matching_cols(&sel.filter, &cols)
+        } else {
+            None
+        };
+        let mut kept = Vec::new();
+        if let Some(wf) = &base_where {
+            for r in base_rows {
+                if eval_bool(access, wf, &cols, &r.values, session)? {
+                    kept.push(r);
+                }
+            }
+        } else {
+            kept = base_rows;
+        }
+        (cols, kept)
     } else if let Some(vt) = vt_opt {
         let mut cols = vt.columns;
         for c in &mut cols {
@@ -353,12 +394,33 @@ pub(crate) fn load_joined_sources(
             rvt_opt = materialize_view(access, session, &join.table, virtuals)?;
         }
         let mut right_schema_opt: Option<TableSchema> = None;
+        let (jdb, _) = split_table(&join_table);
+        let join_is_info = is_information_schema(jdb);
         let (right_cols, mut right_rows): (Vec<Column>, Vec<StoredRow>) = if let Some(vt) = rvt_opt {
             let mut cols = vt.columns;
             for c in &mut cols {
                 c.qualifier = qualifier.clone();
             }
             (cols, vt.rows)
+        } else if join_is_info {
+            let (_, t) = split_table(&join_table);
+            let Some((mut cols, rows)) = information_schema_rows(access, t, session) else {
+                return Err(MysqlError::new(1146, "42S02", format!("Unknown table '{}'", join_table)));
+            };
+            if !sel.table_alias_cols.is_empty() && sel.table_alias_cols.len() == cols.len() {
+                for (c, n) in cols.iter_mut().zip(sel.table_alias_cols.iter()) {
+                    c.name = n.clone();
+                }
+            }
+            for c in &mut cols {
+                c.qualifier = qualifier.clone();
+            }
+            let stored = rows
+                .into_iter()
+                .enumerate()
+                .map(|(i, v)| StoredRow::new(i as u64, v))
+                .collect();
+            (cols, stored)
         } else {
             access.touch(&join_table)?;
             let schema = require_schema(&*access, &join_table, session)?;
@@ -681,7 +743,7 @@ pub(crate) fn load_joined_sources(
                                 continue;
                             }
                         }
-                        if next.len() >= 500_000 {
+                        if next.len() >= 50_000 {
                             return Err(MysqlError::new(
                                 1105,
                                 "HY000",
@@ -722,7 +784,7 @@ pub(crate) fn load_joined_sources(
                                 continue;
                             }
                         }
-                        if next.len() >= 500_000 {
+                        if next.len() >= 50_000 {
                             return Err(MysqlError::new(
                                 1105,
                                 "HY000",

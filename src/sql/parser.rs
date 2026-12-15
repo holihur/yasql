@@ -3662,6 +3662,21 @@ impl Parser {
                             vec![inner, Expr::Lit(Value::Int(fsp as i64))],
                         ));
                     }
+                    if self.is_word("BINARY") || self.is_word("VARBINARY") {
+                        self.advance();
+                        let n = if self.eat_sym("(") {
+                            let n = self.parse_u64()?;
+                            self.expect_sym(")")?;
+                            n
+                        } else {
+                            0
+                        };
+                        self.expect_sym(")")?;
+                        return Ok(Expr::Func(
+                            "__CAST_BINARY_LEN".to_string(),
+                            vec![inner, Expr::Lit(Value::Int(n as i64))],
+                        ));
+                    }
                     let ty = self.parse_cast_type()?;
                     self.expect_sym(")")?;
                     return Ok(Expr::Cast(Box::new(inner), ty));
@@ -3695,6 +3710,21 @@ impl Parser {
                         return Ok(Expr::Func(
                             "__CAST_TIME_FSP".to_string(),
                             vec![inner, Expr::Lit(Value::Int(fsp as i64))],
+                        ));
+                    }
+                    if self.is_word("BINARY") || self.is_word("VARBINARY") {
+                        self.advance();
+                        let n = if self.eat_sym("(") {
+                            let n = self.parse_u64()?;
+                            self.expect_sym(")")?;
+                            n
+                        } else {
+                            0
+                        };
+                        self.expect_sym(")")?;
+                        return Ok(Expr::Func(
+                            "__CAST_BINARY_LEN".to_string(),
+                            vec![inner, Expr::Lit(Value::Int(n as i64))],
                         ));
                     }
                     let ty = self.parse_cast_type()?;

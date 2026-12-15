@@ -1316,9 +1316,12 @@ pub(crate) fn eval_scalar_fn(
                 None => return Ok(Some(Value::Null)),
             };
             let had_time = base.contains(' ') || base.contains('T');
+            let time_only = base.contains(':') && !base.contains('-') && !base.contains('/');
             let shifted = add_interval(parts, sign * amount, &unit);
             // a DATE input stays a DATE unless the interval is sub-day
-            let out = if !had_time && !matches!(unit.as_str(), "HOUR" | "MINUTE" | "SECOND") {
+            let out = if time_only {
+                shifted.chars().skip(11).collect()
+            } else if !had_time && !matches!(unit.as_str(), "HOUR" | "MINUTE" | "SECOND") {
                 shifted.chars().take(10).collect()
             } else {
                 shifted
@@ -1363,34 +1366,42 @@ pub(crate) fn eval_scalar_fn(
         "TIME" => {
             let v = arg_value(access, args, 0, cols, row, session)?;
             if v.is_null() { return Ok(Some(Value::Null)); }
-            if let Some(n) = match &v {
-                Value::Int(i) => Some(*i),
-                Value::Double(d) => Some(*d as i64),
-                Value::Decimal(d, s) => Some(crate::types::decimal_f64(*d, *s) as i64),
-                _ => None,
-            } {
-                let neg = n < 0;
+            if let Value::Int(_) | Value::Double(_) | Value::Decimal(_, _) = &v {
+                let txt = v.to_text().unwrap_or_default();
+                let (int_part, frac_part) = match txt.split_once('.') {
+                    Some((a, b)) => (a.to_string(), b.to_string()),
+                    None => (txt.clone(), String::new()),
+                };
+                let n: i64 = int_part.parse().unwrap_or(0);
+                let neg = n < 0 || int_part.starts_with('-');
                 let a = n.abs();
                 let hh = (a / 10000) % 1000;
                 let mm = (a / 100) % 100;
                 let ss = a % 100;
                 if mm <= 59 && ss <= 59 && hh <= 838 {
+                    let frac = if frac_part.is_empty() {
+                        String::new()
+                    } else {
+                        let digs: String = frac_part.chars().take(6).collect();
+                        let pad = format!("{:0<6}", digs);
+                        let t = pad.trim_end_matches('0');
+                        if t.is_empty() { String::new() } else { format!(".{}", t) }
+                    };
                     return Ok(Some(Value::Str(format!(
-                        "{}{:02}:{:02}:{:02}",
+                        "{}{:02}:{:02}:{:02}{}",
                         if neg { "-" } else { "" },
-                        hh,
-                        mm,
-                        ss
+                        hh, mm, ss, frac
                     ))));
                 }
             }
             let text = v.to_text().unwrap_or_default();
-            let t = if let Some(p) = parse_datetime(&text) {
-                format!("{:02}:{:02}:{:02}", p.3, p.4, p.5)
-            } else {
-                crate::types::normalize_time(&text).unwrap_or_default()
-            };
-            Ok(Some(if t.is_empty() { Value::Null } else { Value::Str(t) }))
+            if let Some(t) = crate::types::normalize_time(&text) {
+                return Ok(Some(Value::Str(t)));
+            }
+            if let Some(p) = parse_datetime(&text) {
+                return Ok(Some(Value::Str(format!("{:02}:{:02}:{:02}", p.3, p.4, p.5))));
+            }
+            Ok(Some(Value::Str("00:00:00".to_string())))
         }
         "STR_TO_DATE" => {
             let input = match text_arg_val(access, args, 0, cols, row, session)? { Some(s) => s, None => return Ok(Some(Value::Null)) };
@@ -1741,7 +1752,15 @@ pub(crate) fn eval_scalar_fn(
             } else {
                 ",".to_string()
             };
-            let nbits = if args.len() > 4 { arg_value(access, args, 4, cols, row, session)?.as_i64().unwrap_or(64).max(0) as usize } else { 64 };
+            let nbits = if args.len() > 4 {
+                let nv = arg_value(access, args, 4, cols, row, session)?;
+                if nv.is_null() {
+                    return Ok(Some(Value::Null));
+                }
+                nv.as_i64().unwrap_or(64).max(0) as usize
+            } else {
+                64
+            };
             let mut parts = Vec::new();
             for i in 0..nbits {
                 let bit = if i < 64 { (bits >> i) & 1 } else { 0 };
@@ -2218,7 +2237,11 @@ fn eval_extra_scalar_fn(
             }
             if args.len() == 2 {
                 let v = &got[0];
-                let out = serde_json::to_string(v).unwrap_or_default();
+                let out = match v {
+                    serde_json::Value::String(s) => s.clone(),
+                    serde_json::Value::Null => "null".to_string(),
+                    other => serde_json::to_string(other).unwrap_or_default(),
+                };
                 Ok(Some(Value::Str(out)))
             } else {
                 let arr = serde_json::Value::Array(got);
@@ -2351,6 +2374,26 @@ fn eval_extra_scalar_fn(
             }
             Ok(Some(Value::Str(serde_json::to_string(&serde_json::Value::Array(arr)).unwrap_or_default())))
         }
+        "__CAST_BINARY_LEN" => {
+            let v = av!(0)?;
+            let n = av!(1)?.as_i64().unwrap_or(0).max(0) as usize;
+            if v.is_null() {
+                return Ok(Some(Value::Null));
+            }
+            let mut bytes = match v {
+                Value::Bytes(b) => b,
+                Value::Str(s) => crate::types::encode_blob_string(&s),
+                other => other.to_text().unwrap_or_default().into_bytes(),
+            };
+            if n == 0 {
+                bytes.clear();
+            } else if bytes.len() > n {
+                bytes.truncate(n);
+            } else if bytes.len() < n {
+                bytes.resize(n, 0);
+            }
+            Ok(Some(Value::Bytes(bytes)))
+        }
         "__CAST_TIME_FSP" => {
             let v = av!(0)?;
             let fsp = av!(1)?.as_i64().unwrap_or(0).clamp(0, 6) as usize;
@@ -2368,15 +2411,71 @@ fn eval_extra_scalar_fn(
                 None => (body, ""),
             };
             if fsp == 0 {
+                // round fractional seconds at the seconds position
+                let frac_us: i64 = {
+                    let digs: String = frac.chars().take(6).collect();
+                    format!("{:0<6}", digs).parse().unwrap_or(0)
+                };
+                if frac_us >= 500_000 {
+                    let parts: Vec<&str> = hms.split(':').collect();
+                    if parts.len() == 3 {
+                        let h: i64 = parts[0].parse().unwrap_or(0);
+                        let m: i64 = parts[1].parse().unwrap_or(0);
+                        let s: i64 = parts[2].parse().unwrap_or(0);
+                        let mut total = h * 3600 + m * 60 + s + 1;
+                        let max = 838 * 3600 + 59 * 60 + 59;
+                        if total > max {
+                            total = max;
+                        }
+                        let nh = total / 3600;
+                        let nm = (total % 3600) / 60;
+                        let ns = total % 60;
+                        return Ok(Some(Value::Str(format!(
+                            "{}{:02}:{:02}:{:02}",
+                            if neg { "-" } else { "" },
+                            nh, nm, ns
+                        ))));
+                    }
+                }
                 return Ok(Some(Value::Str(format!("{}{}", if neg { "-" } else { "" }, hms))));
             }
             let padded = format!("{:0<6}", frac);
-            let take = &padded[..fsp];
+            let digits: Vec<u8> = padded.bytes().take(6).collect();
+            let mut us: i64 = 0;
+            for d in &digits {
+                us = us * 10 + (*d - b'0') as i64;
+            }
+            let scale = 10i64.pow((6 - fsp) as u32);
+            let rem = us % scale;
+            let mut rounded_us = (us / scale) * scale;
+            if rem * 2 >= scale {
+                rounded_us += scale;
+            }
+            let parts: Vec<&str> = hms.split(':').collect();
+            let mut h: i64 = parts.first().and_then(|x| x.parse().ok()).unwrap_or(0);
+            let mut m: i64 = parts.get(1).and_then(|x| x.parse().ok()).unwrap_or(0);
+            let mut s: i64 = parts.get(2).and_then(|x| x.parse().ok()).unwrap_or(0);
+            if rounded_us >= 1_000_000 {
+                rounded_us -= 1_000_000;
+                s += 1;
+                if s >= 60 {
+                    s -= 60;
+                    m += 1;
+                    if m >= 60 {
+                        m -= 60;
+                        h += 1;
+                    }
+                }
+            }
+            let frac_out = format!("{:06}", rounded_us);
+            let take = &frac_out[..fsp];
             let trimmed = take.trim_end_matches('0');
             Ok(Some(Value::Str(format!(
-                "{}{}{}",
+                "{}{:02}:{:02}:{:02}{}",
                 if neg { "-" } else { "" },
-                hms,
+                h,
+                m,
+                s,
                 if trimmed.is_empty() { String::new() } else { format!(".{}", trimmed) }
             ))))
         }
@@ -3480,8 +3579,17 @@ pub fn infer_type(e: &Expr, cols: &[Column]) -> DataType {
             let _ = b;
             DataType::Blob
         }
-        Expr::Bin(_, op, _) => match op {
-            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => DataType::Double,
+        Expr::Bin(l, op, _r) => match op {
+            BinOp::Add | BinOp::Sub => {
+                if matches!(&**l, Expr::Func(n, _) if n.eq_ignore_ascii_case("INTERVAL"))
+                    || matches!(infer_type(l, cols), DataType::Date | DataType::DateTime | DataType::Time)
+                {
+                    DataType::VarChar(255)
+                } else {
+                    DataType::Double
+                }
+            }
+            BinOp::Mul | BinOp::Div | BinOp::Mod => DataType::Double,
             _ => DataType::BigInt,
         },
         Expr::Neg(_) => DataType::Double,
@@ -3507,7 +3615,7 @@ pub fn infer_type(e: &Expr, cols: &[Column]) -> DataType {
                 }
                 "STDDEV" | "STDDEV_POP" | "STDDEV_SAMP" | "VARIANCE" | "VAR_POP"
                 | "VAR_SAMP" | "PERCENT_RANK" | "CUME_DIST" => return DataType::Double,
-                "PI" | "SIN" | "COS" | "TAN" | "ASIN" | "ACOS" | "ATAN" | "COT"
+                "POW" | "POWER" | "SQRT" | "MOD" | "PI" | "SIN" | "COS" | "TAN" | "ASIN" | "ACOS" | "ATAN" | "COT"
                 | "DEGREES" | "RADIANS" | "EXP" | "LN" | "LOG" | "LOG2" | "LOG10" => {
                     return DataType::Double
                 }
@@ -3589,6 +3697,7 @@ pub fn infer_type(e: &Expr, cols: &[Column]) -> DataType {
                 }
                 "DATE" => return DataType::Date,
                 "__CAST_TIME_FSP" => return DataType::Time,
+                "__CAST_BINARY_LEN" => return DataType::Blob,
                 "JSON_TYPE" | "JSON_EXTRACT" | "JSON_UNQUOTE" | "JSON_QUOTE" | "JSON_OBJECT"
                 | "JSON_ARRAY" | "JSON_KEYS" | "JSON_PRETTY" => return DataType::VarChar(1024),
                 "JSON_VALID" | "JSON_CONTAINS" | "JSON_OVERLAPS" | "JSON_LENGTH"

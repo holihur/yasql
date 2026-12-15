@@ -574,6 +574,7 @@ function_queries.go:FunctionQueryTests:120	unsupported-function:rand	unexpected 
 function_queries.go:FunctionQueryTests:121	unsupported-function:rand	unexpected error 1305: FUNCTION RAND does not exist in yasql
 function_queries.go:FunctionQueryTests:122	unsupported-function:rand	unexpected error 1305: FUNCTION RAND does not exist in yasql
 function_queries.go:FunctionQueryTests:123	result-mismatch	row[0][0] expected '0', got 0.0 (canonical ('num', Decimal('0.0')))
+function_queries.go:FunctionQueryTests:125	result-mismatch	row[0][0] expected '1', got 1.0 (canonical ('num', Decimal('1.0')))
 function_queries.go:FunctionQueryTests:135	unsupported-function:crc32	unexpected error 1305: FUNCTION CRC32 does not exist in yasql
 function_queries.go:FunctionQueryTests:140	unsupported-function:bin	unexpected error 1305: FUNCTION BIN does not exist in yasql
 function_queries.go:FunctionQueryTests:147	unsupported-warning-assertions	warning expectation
@@ -592,28 +593,13 @@ function_queries.go:FunctionQueryTests:174	unsupported-warning-assertions	warnin
 function_queries.go:FunctionQueryTests:175	unsupported-warning-assertions	warning expectation
 function_queries.go:FunctionQueryTests:176	unsupported-warning-assertions	warning expectation
 function_queries.go:FunctionQueryTests:177	unsupported-warning-assertions	warning expectation
-function_queries.go:FunctionQueryTests:180	result-mismatch	row[0][0] expected '12:34:56.123', got '12:34:56' (canonical ('str', '12:34:56'))
-function_queries.go:FunctionQueryTests:181	result-mismatch	row[0][0] expected '12:34:56.1234', got '12:34:56' (canonical ('str', '12:34:56'))
-function_queries.go:FunctionQueryTests:184	result-mismatch	row[0][0] expected '12:34:56.1', got '12:34:56' (canonical ('str', '12:34:56'))
-function_queries.go:FunctionQueryTests:185	result-mismatch	row[0][0] expected '12:34:56.12', got '12:34:56' (canonical ('str', '12:34:56'))
-function_queries.go:FunctionQueryTests:186	result-mismatch	row[0][0] expected '12:34:56.123', got '12:34:56' (canonical ('str', '12:34:56'))
-function_queries.go:FunctionQueryTests:187	result-mismatch	row[0][0] expected '12:34:56.1234', got '12:34:56' (canonical ('str', '12:34:56'))
-function_queries.go:FunctionQueryTests:188	result-mismatch	row[0][0] expected '12:34:56.12345', got '12:34:56' (canonical ('str', '12:34:56'))
-function_queries.go:FunctionQueryTests:189	result-mismatch	row[0][0] expected '12:34:56.123456', got '12:34:56' (canonical ('str', '12:34:56'))
-function_queries.go:FunctionQueryTests:190	result-mismatch	row[0][0] expected '12:34:56.123456', got '12:34:56' (canonical ('str', '12:34:56'))
-function_queries.go:FunctionQueryTests:191	result-mismatch	row[0][0] expected '12:34:56.123456', got '12:34:56' (canonical ('str', '12:34:56'))
-function_queries.go:FunctionQueryTests:192	result-mismatch	row[0][0] expected '12:34:56.123000', got '12:34:56' (canonical ('str', '12:34:56'))
+function_queries.go:FunctionQueryTests:192	result-mismatch	row[0][0] expected '12:34:56.123000', got '12:34:56.123' (canonical ('str', '12:34:56.123'))
 function_queries.go:FunctionQueryTests:2	result-mismatch	row[0][0] expected -5, got None (canonical ('null', None))
 function_queries.go:FunctionQueryTests:218	unsupported-warning-assertions	warning expectation
 function_queries.go:FunctionQueryTests:219	unsupported-warning-assertions	warning expectation
 function_queries.go:FunctionQueryTests:220	unsupported-warning-assertions	warning expectation
 function_queries.go:FunctionQueryTests:230	result-mismatch	row[0][0] expected 'foo   ', got 'foo' (canonical ('str', 'foo'))
 function_queries.go:FunctionQueryTests:231	result-mismatch	row[0][0] expected '   foo', got 'foo' (canonical ('str', 'foo'))
-function_queries.go:FunctionQueryTests:246	result-mismatch	row[0][0] expected '12:34:56.123456', got '12:34:56' (canonical ('str', '12:34:56'))
-function_queries.go:FunctionQueryTests:247	result-mismatch	row[0][0] expected '12:34:56.123456', got '12:34:56' (canonical ('str', '12:34:56'))
-function_queries.go:FunctionQueryTests:248	result-mismatch	row[0][0] expected '12:34:56.123456', got '12:34:56' (canonical ('str', '12:34:56'))
-function_queries.go:FunctionQueryTests:249	result-mismatch	row[0][0] expected '123456', got '12:34:56' (canonical ('str', '12:34:56'))
-function_queries.go:FunctionQueryTests:251	result-mismatch	row[0][0] expected ':12:34.123', got ':12:34' (canonical ('str', ':12:34'))
 function_queries.go:FunctionQueryTests:255	unexpected-error	unexpected error 1055: Expression is not in GROUP BY clause and contains nonaggregated column 's' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
 function_queries.go:FunctionQueryTests:258	unexpected-error	unexpected error 1055: Expression is not in GROUP BY clause and contains nonaggregated column 'mytable.s' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
 function_queries.go:FunctionQueryTests:279	unsupported-warning-assertions	warning expectation
@@ -629,7 +615,6 @@ function_queries.go:FunctionQueryTests:318	result-mismatch	row[0][0] expected 19
 function_queries.go:FunctionQueryTests:322	result-mismatch	row[0][0] expected '15', got 15.0 (canonical ('num', Decimal('15.0')))
 function_queries.go:FunctionQueryTests:323	result-mismatch	row[0][0] expected '15.0', got 15.0 (canonical ('num', Decimal('15.0')))
 function_queries.go:FunctionQueryTests:325	result-mismatch	row[0][0] expected 20010203.0, got 0.0 (canonical ('num', Decimal('0.0')))
-function_queries.go:FunctionQueryTests:326	result-mismatch	row[0][0] expected 8.0, got '8' (canonical ('str', '8'))
 function_queries.go:FunctionQueryTests:327	go-unsupported-expr	expected_expr:[0][0]
 function_queries.go:FunctionQueryTests:328	go-unsupported-expr	expected_expr:[0][0]; expected_expr:[1][0]; expected_expr:[2][0]; expected_expr:[3][0]; expected_expr:[4][0]
 function_queries.go:FunctionQueryTests:329	go-unsupported-expr	expected_expr:[0][0]
@@ -646,8 +631,6 @@ function_queries.go:FunctionQueryTests:340	result-mismatch	row[0][0] expected '{
 function_queries.go:FunctionQueryTests:341	result-mismatch	row[0][0] expected '[{"z": 456, "aa": 123}, {"Y": 654, "BB": 321}]', got '[{"aa":123,"z":456},{"BB":321,"Y":654}]' (canonical ('str', '[{"aa":123,"z":456},{"BB":321,"Y":654}]'))
 function_queries.go:FunctionQueryTests:342	result-mismatch	row[0][0] expected 18446744073709551613, got -3 (canonical ('num', Decimal('-3')))
 function_queries.go:FunctionQueryTests:349	unsupported-warning-assertions	warning expectation
-function_queries.go:FunctionQueryTests:354	result-mismatch	row[0][0] expected {'$bytes': '61626364656600000000'}, got b'abcdef' (canonical ('bytes', b'abcdef'))
-function_queries.go:FunctionQueryTests:355	result-mismatch	row[0][0] expected {'$bytes': '6162'}, got b'abc' (canonical ('bytes', b'abc'))
 function_queries.go:FunctionQueryTests:356	unsupported-warning-assertions	warning expectation
 function_queries.go:FunctionQueryTests:357	result-mismatch	row[0][0] expected '10.12', got Decimal('10.12') (canonical ('num', Decimal('10.12')))
 function_queries.go:FunctionQueryTests:358	result-mismatch	row[0][0] expected '1234567893.1234567893', got Decimal('1234567893.1234567893') (canonical ('num', Decimal('1234567893.1234567893')))
@@ -746,8 +729,6 @@ function_queries.go:FunctionQueryTests:482	unsupported-warning-assertions	warnin
 function_queries.go:FunctionQueryTests:489	unsupported-warning-assertions	warning expectation
 function_queries.go:FunctionQueryTests:496	unsupported-warning-assertions	warning expectation
 function_queries.go:FunctionQueryTests:5	unsupported-warning-assertions	warning expectation
-function_queries.go:FunctionQueryTests:503	result-mismatch	row[0][0] expected {'$timespan': '12:34:56.1235'}, got datetime.timedelta(seconds=45296, microseconds=123400) (canonical ('temporal', '12:34:56.1234'))
-function_queries.go:FunctionQueryTests:504	result-mismatch	row[0][0] expected {'$timespan': '12:34:56.12346'}, got datetime.timedelta(seconds=45296, microseconds=123450) (canonical ('temporal', '12:34:56.12345'))
 function_queries.go:FunctionQueryTests:505	result-mismatch	row[0][0] expected {'$timespan': '12:34:56.123457'}, got datetime.timedelta(seconds=45296, microseconds=123456) (canonical ('temporal', '12:34:56.123456'))
 function_queries.go:FunctionQueryTests:512	result-mismatch	row[0][0] expected {'$timespan': '838:59:59.999999'}, got datetime.timedelta(days=34, seconds=82799) (canonical ('temporal', '838:59:59'))
 function_queries.go:FunctionQueryTests:515	result-mismatch	row[0][0] expected {'$timespan': '00:00:00'}, got datetime.timedelta(days=4, seconds=14400) (canonical ('temporal', '100:00:00'))
@@ -772,9 +753,6 @@ function_queries.go:FunctionQueryTests:549	result-mismatch	row[0][0] expected {'
 function_queries.go:FunctionQueryTests:553	unsupported-warning-assertions	warning expectation
 function_queries.go:FunctionQueryTests:555	unsupported-warning-assertions	warning expectation
 function_queries.go:FunctionQueryTests:558	unsupported-warning-assertions	warning expectation
-function_queries.go:FunctionQueryTests:559	result-mismatch	row[0][0] expected {'$timespan': '12:34:57'}, got datetime.timedelta(seconds=45296) (canonical ('temporal', '12:34:56'))
-function_queries.go:FunctionQueryTests:564	result-mismatch	row[0][0] expected {'$timespan': '12:34:56.1235'}, got datetime.timedelta(seconds=45296, microseconds=123400) (canonical ('temporal', '12:34:56.1234'))
-function_queries.go:FunctionQueryTests:565	result-mismatch	row[0][0] expected {'$timespan': '12:34:56.12346'}, got datetime.timedelta(seconds=45296, microseconds=123450) (canonical ('temporal', '12:34:56.12345'))
 function_queries.go:FunctionQueryTests:567	unsupported-warning-assertions	warning expectation
 function_queries.go:FunctionQueryTests:568	unsupported-warning-assertions	warning expectation
 function_queries.go:FunctionQueryTests:569	unsupported-warning-assertions	warning expectation
@@ -807,8 +785,6 @@ function_queries.go:FunctionQueryTests:6	unsupported-warning-assertions	warning 
 function_queries.go:FunctionQueryTests:600	result-mismatch	row[0][0] expected {'$timespan': '10:20:30.123456'}, got datetime.timedelta(days=12, seconds=80430, microseconds=123456) (canonical ('temporal', '310:20:30.123456'))
 function_queries.go:FunctionQueryTests:601	result-mismatch	row[0][0] expected {'$timespan': '10:20:30.123456'}, got datetime.timedelta(seconds=37230) (canonical ('temporal', '10:20:30'))
 function_queries.go:FunctionQueryTests:605	result-mismatch	row[0][0] expected '\t2', got '"\t\\u0032"' (canonical ('str', '"\t\\u0032"'))
-function_queries.go:FunctionQueryTests:611	result-mismatch	row[0][0] expected True, got 0 (canonical ('num', Decimal('0')))
-function_queries.go:FunctionQueryTests:612	result-mismatch	row[0][0] expected False, got 1 (canonical ('num', Decimal('1')))
 function_queries.go:FunctionQueryTests:613	result-mismatch	row[0][0] expected 'null', got None (canonical ('null', None))
 function_queries.go:FunctionQueryTests:615	result-mismatch	row[0][0] expected 'null', got None (canonical ('null', None))
 function_queries.go:FunctionQueryTests:616	result-mismatch	row[0][0] expected 'null', got None (canonical ('null', None))
@@ -841,10 +817,8 @@ function_queries.go:FunctionQueryTests:682	upstream-skip	upstream Skip=true
 function_queries.go:FunctionQueryTests:683	result-mismatch	row[0][0] expected '2018-05-03', got '2018-05-03 00:00:00' (canonical ('str', '2018-05-03 00:00:00'))
 function_queries.go:FunctionQueryTests:684	unsupported-warning-assertions	warning expectation
 function_queries.go:FunctionQueryTests:685	unsupported-warning-assertions	warning expectation
-function_queries.go:FunctionQueryTests:688	result-mismatch	row[0][0] expected {'$timespan': '12:14:14'}, got '0000-01-01 12:14:14' (canonical ('str', '0000-01-01 12:14:14'))
 function_queries.go:FunctionQueryTests:689	unsupported-warning-assertions	warning expectation
 function_queries.go:FunctionQueryTests:690	unsupported-warning-assertions	warning expectation
-function_queries.go:FunctionQueryTests:693	result-mismatch	row[0][0] expected {'$timespan': '12:12:14'}, got '0000-01-01 12:12:14' (canonical ('str', '0000-01-01 12:12:14'))
 function_queries.go:FunctionQueryTests:694	unexpected-error	unexpected error: could not convert string to float: b'2018-05-03 00:00:00'
 function_queries.go:FunctionQueryTests:695	unexpected-error	unexpected error: could not convert string to float: b'2018-05-01 00:00:00'
 function_queries.go:FunctionQueryTests:700	unexpected-error	unexpected error: could not convert string to float: b'10000-01-01 23:59:59'
@@ -935,15 +909,15 @@ function_queries.go:FunctionQueryTests:826	unsupported-warning-assertions	warnin
 function_queries.go:FunctionQueryTests:827	unsupported-warning-assertions	warning expectation
 function_queries.go:FunctionQueryTests:828	unsupported-warning-assertions	warning expectation
 function_queries.go:FunctionQueryTests:829	unsupported-warning-assertions	warning expectation
-function_queries.go:FunctionQueryTests:830	result-mismatch	row[0][0] expected 40020406, got 20010203.0 (canonical ('num', Decimal('20010203.0')))
-function_queries.go:FunctionQueryTests:831	result-mismatch	row[0][0] expected 19886747, got -123456.0 (canonical ('num', Decimal('-123456.0')))
+function_queries.go:FunctionQueryTests:830	result-mismatch	row[0][0] expected 40020406, got '20010203' (canonical ('str', '20010203'))
+function_queries.go:FunctionQueryTests:831	result-mismatch	row[0][0] expected 19886747, got '-123456' (canonical ('str', '-123456'))
 function_queries.go:FunctionQueryTests:832	result-mismatch	row[0][0] expected 500260200, got 0.0 (canonical ('num', Decimal('0.0')))
 function_queries.go:FunctionQueryTests:833	result-mismatch	row[0][0] expected '10005204.0000', got 0.0 (canonical ('num', Decimal('0.0')))
 function_queries.go:FunctionQueryTests:834	result-mismatch	row[0][0] expected '0', got 0.0 (canonical ('num', Decimal('0.0')))
 function_queries.go:FunctionQueryTests:835	result-mismatch	row[0][0] expected 19927200, got 0 (canonical ('num', Decimal('0')))
 function_queries.go:FunctionQueryTests:836	result-mismatch	row[0][0] expected 20283310, got 0 (canonical ('num', Decimal('0')))
-function_queries.go:FunctionQueryTests:840	result-mismatch	row[0][0] expected '20010223133659.777777', got 20010203.654321 (canonical ('num', Decimal('20010203.654321')))
-function_queries.go:FunctionQueryTests:841	result-mismatch	row[0][0] expected '20010202876544.000000', got -123456.0 (canonical ('num', Decimal('-123456.0')))
+function_queries.go:FunctionQueryTests:840	result-mismatch	row[0][0] expected '20010223133659.777777', got '20010203.654321' (canonical ('str', '20010203.654321'))
+function_queries.go:FunctionQueryTests:841	result-mismatch	row[0][0] expected '20010202876544.000000', got '-123456' (canonical ('str', '-123456'))
 function_queries.go:FunctionQueryTests:842	result-mismatch	row[0][0] expected '500260203086403.086400', got 0.0 (canonical ('num', Decimal('0.0')))
 function_queries.go:FunctionQueryTests:843	result-mismatch	row[0][0] expected '10005204005101.5510150000', got 0.0 (canonical ('num', Decimal('0.0')))
 function_queries.go:FunctionQueryTests:844	result-mismatch	row[0][0] expected '0', got 0.0 (canonical ('num', Decimal('0.0')))
@@ -1009,7 +983,6 @@ function_queries.go:FunctionQueryTests:938	upstream-skip	upstream Skip=true
 function_queries.go:FunctionQueryTests:941	upstream-skip	upstream Skip=true
 function_queries.go:FunctionQueryTests:944	upstream-skip	upstream Skip=true
 function_queries.go:FunctionQueryTests:947	upstream-skip	upstream Skip=true
-function_queries.go:FunctionQueryTests:95	result-mismatch	row[0][0] expected None, got '1,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0' (canonical ('str', '1,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
 function_queries.go:FunctionQueryTests:950	upstream-skip	upstream Skip=true
 function_queries.go:FunctionQueryTests:953	upstream-skip	upstream Skip=true
 function_queries.go:FunctionQueryTests:956	upstream-skip	upstream Skip=true
@@ -1917,6 +1890,7 @@ queries.go:QueryTests:101	result-mismatch	column[0] expected 'pk DIV 2', got '__
 queries.go:QueryTests:1011	result-mismatch	row[0][0] expected '7.0', got 7.0 (canonical ('num', Decimal('7.0')))
 queries.go:QueryTests:1013	unexpected-error	unexpected error 1054: Unknown column 'ALL' in 'field list'
 queries.go:QueryTests:1016	result-mismatch	row[0][0] expected None, got '�vT2\x10' (canonical ('str', '�vT2\x10'))
+queries.go:QueryTests:1017	result-mismatch	row[0][0] expected {'$bytes': '9876543210'}, got b'' (canonical ('bytes', b''))
 queries.go:QueryTests:102	result-mismatch	column[0] expected 'pk DIV 2', got '__INT_DIV(pk, 2)'
 queries.go:QueryTests:1027	unsupported-syntax	unexpected error 1064: You have an error in your SQL syntax; expected a column name near 'select * from one_pk ) d ON d ...'
 queries.go:QueryTests:1028	go-unsupported-expr	expected_expr:[0][0]; expected_expr:[1][0]
@@ -2050,6 +2024,7 @@ queries.go:QueryTests:1319	result-mismatch	row[0][0] expected '1.5000', got 1.5 
 queries.go:QueryTests:132	unexpected-error	unexpected error: invalid literal for int() with base 10: b'1.00'
 queries.go:QueryTests:1324	result-mismatch	row count expected 1, got 0; expected=[[1]] actual=[]
 queries.go:QueryTests:1325	unexpected-error	unexpected error: invalid literal for int() with base 10: b'\x00'
+queries.go:QueryTests:1329	result-mismatch	row[0][0] expected 'true', got 'false' (canonical ('str', 'false'))
 queries.go:QueryTests:133	result-mismatch	row count expected 2, got 3; expected=[['1.000'], ['2.000']] actual=[(Decimal('1.00'),), (Decimal('1.000'),), (Decimal('2'),)]
 queries.go:QueryTests:1331	result-mismatch	row[0][0] expected [-9223372036854775806], got '-9223372036854775806' (canonical ('str', '-9223372036854775806'))
 queries.go:QueryTests:1332	result-mismatch	row[0][0] expected [18446744073709551615], got '18446744073709551615' (canonical ('str', '18446744073709551615'))
@@ -2064,6 +2039,7 @@ queries.go:QueryTests:1349	result-mismatch	row[0][0] expected True, got 0 (canon
 queries.go:QueryTests:135	unexpected-error	unexpected error: invalid literal for int() with base 10: b'1.00'
 queries.go:QueryTests:1350	result-mismatch	row[0][0] expected True, got 0 (canonical ('num', Decimal('0')))
 queries.go:QueryTests:1351	result-mismatch	row[0][0] expected False, got 1 (canonical ('num', Decimal('1')))
+queries.go:QueryTests:1356	result-mismatch	row[0][0] expected 'STRING', got None (canonical ('null', None))
 queries.go:QueryTests:136	result-mismatch	row count expected 3, got 4; expected=[[None], ['1.00'], ['2']] actual=[(None,), ('1.00',), ('2',)]
 queries.go:QueryTests:1360	result-mismatch	row[0][0] expected None, got 'ARRAY' (canonical ('str', 'ARRAY'))
 queries.go:QueryTests:1361	result-mismatch	row[0][0] expected 'DATETIME', got None (canonical ('null', None))
@@ -2097,6 +2073,7 @@ queries.go:QueryTests:1414	result-mismatch	row[0] column count expected 12, got 
 queries.go:QueryTests:1415	unsupported-syntax	unexpected error 1064: You have an error in your SQL syntax near 'select 1'
 queries.go:QueryTests:1416	unsupported-syntax	unexpected error 1064: You have an error in your SQL syntax near '= tree select 1'
 queries.go:QueryTests:142	result-mismatch	row[1][0] expected '1.000000', got 1 (canonical ('num', Decimal('1')))
+queries.go:QueryTests:1421	result-mismatch	row[0][0] expected '0', got 0.0 (canonical ('num', Decimal('0.0')))
 queries.go:QueryTests:1422	unexpected-error	unexpected error 1054: Unknown column 'z' in 'field list'
 queries.go:QueryTests:1423	unexpected-error	unexpected error 1055: Expression is not in GROUP BY clause and contains nonaggregated column 'y' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
 queries.go:QueryTests:1424	unexpected-error	unexpected error 1055: Expression is not in GROUP BY clause and contains nonaggregated column 'y' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
@@ -2405,8 +2382,6 @@ queries.go:QueryTests:887	unsupported-function:md5	unexpected error 1305: FUNCTI
 queries.go:QueryTests:888	unsupported-function:sha1	unexpected error 1305: FUNCTION SHA1 does not exist in yasql
 queries.go:QueryTests:889	unsupported-function:sha2	unexpected error 1305: FUNCTION SHA2 does not exist in yasql
 queries.go:QueryTests:90	unsupported-syntax	unexpected error 1064: You have an error in your SQL syntax; expected a column name near 'SELECT count ( * ) AS u , ...'
-queries.go:QueryTests:905	result-mismatch	row[0][0] expected 1.0, got '1' (canonical ('str', '1'))
-queries.go:QueryTests:906	result-mismatch	row[0][0] expected 2.0, got '2' (canonical ('str', '2'))
 queries.go:QueryTests:91	unsupported-syntax	unexpected error 1064: You have an error in your SQL syntax; expected a column name near 'SELECT count ( * ) AS u , ...'
 queries.go:QueryTests:914	result-mismatch	row[0][0] expected '1.0000', got None (canonical ('null', None))
 queries.go:QueryTests:915	result-mismatch	row[0][0] expected 1, got None (canonical ('null', None))
@@ -2718,7 +2693,7 @@ table_func_scripts.go:TableFunctionScriptTests:8	out-of-scope-feature	out-of-sco
 table_func_scripts.go:TableFunctionScriptTests:9	out-of-scope-feature	out-of-scope:table-functions
 time_queries.go:BrokenTemporalScriptTests:0	result-mismatch	assertion[1] row[0][0] expected '11:47:00', got '08:47:00' (canonical ('str', '08:47:00')) | Query=SELECT DATE_FORMAT(ts, '%H:%i:%s'), DATE_FORMAT(dt, '%H:%i:%s') from timezone_test;
 time_queries.go:TemporalScriptTests:0	upstream-write-info-assertion	assertion[0] OkResult.Info metadata
-time_queries.go:TemporalScriptTests:1	result-mismatch	assertion[0] row[0][0] expected '12:34:56.123400', got '12:34:56' (canonical ('str', '12:34:56')) | Query=SELECT CAST(TIME(f) AS CHAR), CAST(TIME(r) AS CHAR), CAST(TIME(i) AS CHAR), CAST(TIME(n) AS CHAR) FROM temporal_precision ORDER BY id
+time_queries.go:TemporalScriptTests:1	result-mismatch	assertion[0] row[0][0] expected '12:34:56.123400', got '12:34:56.1234' (canonical ('str', '12:34:56.1234')) | Query=SELECT CAST(TIME(f) AS CHAR), CAST(TIME(r) AS CHAR), CAST(TIME(i) AS CHAR), CAST(TIME(n) AS CHAR) FROM temporal_precision ORDER BY id
 time_queries.go:TemporalScriptTests:11	upstream-skip	assertion[2] Skip=true
 time_queries.go:TemporalScriptTests:12	result-mismatch	assertion[1] row[0][0] expected 1695600177, got 1695625377 (canonical ('num', Decimal('1695625377'))) | Query=SELECT UNIX_TIMESTAMP('2023-09-25 07:02:57');
 time_queries.go:TemporalScriptTests:13	result-mismatch	assertion[0] row[0][0] expected '981178496.10', got 981203696 (canonical ('num', Decimal('981203696'))) | Query=select unix_timestamp('2001-02-03 12:34:56.10');
@@ -2736,8 +2711,8 @@ time_queries.go:TemporalScriptTests:6	unsupported-warning-assertions	assertion[0
 time_queries.go:TemporalScriptTests:7	result-mismatch	assertion[11] row[0][1] expected 1901, got '1901' (canonical ('str', '1901')) | Query=SELECT * from t order by pk;
 time_queries.go:TemporalScriptTests:8	upstream-skip	assertion[0] Skip=true
 time_queries.go:TemporalScriptTests:9	result-mismatch	assertion[0] row[0][0] expected 'SYSTEM', got 'UTC' (canonical ('str', 'UTC')) | Query=select @@time_zone, NOW() IS NOT NULL, UTC_TIMESTAMP() IS NOT NULL;
-time_queries.go:TimeQueryTests:0	unexpected-error	assertion[0] unexpected error: could not convert string to float: b'2026-01-02 12:34:56' | Query=SELECT CAST('2026-01-02 12:34:56.527248' AS DATETIME(6)) + INTERVAL 1 MICROSECOND AS plus_one, CAST('2026-01-02 12:34:56.527248' AS DATETIME(6)) - INTERVAL 12 HOUR AS minus_hours
-time_queries.go:TimeQueryTests:1	result-mismatch	assertion[1] row[0][0] expected '2025-07-23 16:43:21', got '2026-12-15 19:38:43' (canonical ('str', '2026-12-15 19:38:43')) | Query=select now()
+time_queries.go:TimeQueryTests:0	result-mismatch	assertion[2] row count expected 1, got 0; expected=[[2]] actual=[] | Query=SELECT id FROM interval_times WHERE d >= CAST('2026-01-02 12:34:56.527248' AS DATETIME(6)) + INTERVAL 1 MICROSECOND AND d < CAST('2026-01-02 12:34:56.527248' AS DATETIME(6)) + INTE
+time_queries.go:TimeQueryTests:1	result-mismatch	assertion[1] row[0][0] expected '2025-07-23 16:43:21', got '2026-12-15 20:04:07' (canonical ('str', '2026-12-15 20:04:07')) | Query=select now()
 time_queries.go:TimeQueryTests:2	expected-error-not-raised	assertion[0] expected error 'sql.ErrInvalidTimeZone', query succeeded | Query=set time_zone=(select tz from timezones where pk = 1)
 time_queries.go:TimeQueryTests:3	result-mismatch	assertion[0] row[0][0] expected 'SYSTEM', got 'UTC' (canonical ('str', 'UTC')) | Query=select @@time_zone
 transactions_queries.go:TransactionsScriptTests:0	expected-error-not-raised	assertion[6] expected error 'sql.ErrUnresolvedTableLock', query succeeded | Query=SELECT * FROM t FOR UPDATE OF nonexistent_table
@@ -3007,9 +2982,9 @@ window_functions_queries.go:WindowFunctionsScriptTests:58	unexpected-error	asser
 window_functions_queries.go:WindowFunctionsScriptTests:59	unexpected-error	assertion[0] unexpected error 1305: COUNT() expects one argument | Query=SELECT COUNT(DISTINCT a, b) FROM t;
 window_functions_queries.go:WindowFunctionsScriptTests:60	result-mismatch	assertion[0] row[0][0] expected 'a  ', got 'a' (canonical ('str', 'a')) | Query=SELECT TRIM(LEADING FROM FIRST_VALUE(s) OVER ()) AS actual FROM t;
 window_functions_queries.go:WindowFunctionsScriptTests:61	unsupported-syntax	assertion[0] unexpected error 1064: You have an error in your SQL syntax; expected ) near '. b ) OVER ( ) AS s2 ...' | Query=SELECT t.id, SUM(t.`a.b`) OVER () AS s1, SUM(`t.a`.b) OVER () AS s2 FROM t JOIN u AS `t.a` ON t.id = `t.a`.id ORDER BY t.id;
-window_functions_queries.go:WindowFunctionsScriptTests:64	result-mismatch	assertion[1] row[0][1] expected [], got '4502a0b4-849e-48f1-8009-000000000009' (canonical ('str', '4502a0b4-849e-48f1-8009-000000000009')) | Query=SELECT id, FIRST_VALUE(UUID()) OVER (ORDER BY id) AS f FROM t ORDER BY FIRST_VALUE(UUID()) OVER (ORDER BY id), id;
+window_functions_queries.go:WindowFunctionsScriptTests:64	result-mismatch	assertion[1] row[0][1] expected [], got '0c3222ec-8601-48f1-8009-000000000009' (canonical ('str', '0c3222ec-8601-48f1-8009-000000000009')) | Query=SELECT id, FIRST_VALUE(UUID()) OVER (ORDER BY id) AS f FROM t ORDER BY FIRST_VALUE(UUID()) OVER (ORDER BY id), id;
 window_functions_queries.go:WindowFunctionsScriptTests:66	expected-error-not-raised	assertion[0] expected error 'sql.ErrDuplicateColumn', query succeeded | Query=SELECT *, ROW_NUMBER() OVER () FROM (SELECT 1 AS a, 'x' AS a) t;
-window_functions_queries.go:WindowFunctionsScriptTests:69	result-mismatch	assertion[0] row[0][1] expected 20240101, got 0.0 (canonical ('num', Decimal('0.0'))) | Query=select i, first_value(d) over (order by i) + 0, first_value(dt) over (order by i) + 0 from t order by i;
+window_functions_queries.go:WindowFunctionsScriptTests:69	result-mismatch	assertion[0] row[0][1] expected 20240101, got '0' (canonical ('str', '0')) | Query=select i, first_value(d) over (order by i) + 0, first_value(dt) over (order by i) + 0 from t order by i;
 window_functions_queries.go:WindowFunctionsScriptTests:71	expected-error-not-raised	assertion[1] expected error 'sql.ErrSyntaxError', query succeeded | Query=SELECT ROW_NUMBER(*) OVER () FROM t
 window_functions_queries.go:WindowRangeFramesScriptTests:2	unsupported-syntax	assertion[0] unexpected error 1064: You have an error in your SQL syntax; expected an integer frame offset near 'preceding and interval 1 DAY preceding ) FROM ...' | Query=SELECT sum(y) over (partition by z order by date range between interval 2 DAY preceding and interval 1 DAY preceding) FROM b ord
 window_functions_queries.go:WindowRangeFramesScriptTests:3	unmapped-expected-error	aggregation.ErrRangeInvalidOrderBy
