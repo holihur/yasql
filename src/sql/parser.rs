@@ -1311,25 +1311,6 @@ impl Parser {
         self.parse_references_tail(name.unwrap_or_default(), columns)
     }
 
-    fn parse_index_ident_list(&mut self) -> SqlResult<Vec<String>> {
-        self.expect_sym("(")?;
-        let mut cols = Vec::new();
-        loop {
-            cols.push(self.parse_column_name()?);
-            if self.eat_sym("(") {
-                let _ = self.parse_u64()?;
-                self.expect_sym(")")?;
-            }
-            let _ = self.eat_any_word(&["ASC", "DESC"]);
-            if self.eat_sym(",") {
-                continue;
-            }
-            self.expect_sym(")")?;
-            break;
-        }
-        Ok(cols)
-    }
-
     fn parse_index_specs(&mut self) -> SqlResult<Vec<(String, Option<u32>)>> {
         self.expect_sym("(")?;
         let mut cols = Vec::new();
@@ -1364,8 +1345,8 @@ impl Parser {
             if !self.at_sym("(") && matches!(self.peek(), Some(Tok::Word(_))) {
                 self.ident()?; // optional index name, e.g. PRIMARY KEY pk (id)
             }
-            let cols = self.parse_index_ident_list()?;
-            for name in &cols {
+            let specs = self.parse_index_specs()?;
+            for (name, prefix) in &specs {
                 let idx = columns
                     .iter()
                     .position(|c| c.name.eq_ignore_ascii_case(name))
@@ -1376,6 +1357,7 @@ impl Parser {
                             format!("Key column '{}' doesn't exist in table", name),
                         )
                     })?;
+                validate_prefix(&columns[idx], *prefix, true)?;
                 columns[idx].primary_key = true;
                 columns[idx].nullable = false;
             }
@@ -1390,7 +1372,13 @@ impl Parser {
             {
                 self.ident()?; // optional index name
             }
-            return Ok(Some(self.parse_index_ident_list()?));
+            let specs = self.parse_index_specs()?;
+            for (name, prefix) in &specs {
+                if let Some(idx) = columns.iter().position(|c| c.name.eq_ignore_ascii_case(name)) {
+                    validate_prefix(&columns[idx], *prefix, false)?;
+                }
+            }
+            return Ok(Some(specs.iter().map(|(n, _)| n.clone()).collect()));
         }
 
         if self.eat_word("CONSTRAINT") {
@@ -3141,13 +3129,14 @@ impl Parser {
                 return Err(self.syntax_near("FROM"));
             }
             let name = self.parse_column_name()?;
+            let mut db = None;
             if self.eat_word("FROM") || self.eat_word("IN") {
-                self.ident()?;
+                db = Some(self.ident()?);
             }
             if self.eat_word("WHERE") {
                 self.parse_expr()?;
             }
-            Ok(Stmt::ShowIndex { name })
+            Ok(Stmt::ShowIndex { name, db })
         } else if self.eat_word("VARIABLES") {
             let like = if self.eat_word("LIKE") {
                 Some(self.parse_string_literal()?)
@@ -3583,8 +3572,15 @@ impl Parser {
                         self.advance();
                         let fsp = if self.eat_sym("(") {
                             let n = self.parse_u64()?;
+                            if n > 6 {
+                                return Err(MysqlError::new(
+                                    1426,
+                                    "42000",
+                                    format!("Too-big precision {} specified. Maximum is 6.", n),
+                                ));
+                            }
                             self.expect_sym(")")?;
-                            n.min(6)
+                            n
                         } else {
                             0
                         };
@@ -3611,8 +3607,15 @@ impl Parser {
                         self.advance();
                         let fsp = if self.eat_sym("(") {
                             let n = self.parse_u64()?;
+                            if n > 6 {
+                                return Err(MysqlError::new(
+                                    1426,
+                                    "42000",
+                                    format!("Too-big precision {} specified. Maximum is 6.", n),
+                                ));
+                            }
                             self.expect_sym(")")?;
-                            n.min(6)
+                            n
                         } else {
                             0
                         };
@@ -3973,6 +3976,81 @@ impl Parser {
                 "unexpected token in expression: {}",
                 other.map(|t| tok_text(&t)).unwrap_or_else(|| "<end>".to_string())
             ))),
+        }
+    }
+}
+
+fn declared_type_len(type_name: &str) -> Option<u32> {
+    let l = type_name.to_ascii_lowercase();
+    for p in ["varchar(", "char(", "varbinary(", "binary("] {
+        if let Some(rest) = l.strip_prefix(p) {
+            if let Some(n) = rest.split(')').next().and_then(|x| x.trim().parse::<u32>().ok()) {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
+fn validate_prefix(col: &Column, prefix: Option<u32>, primary: bool) -> SqlResult<()> {
+    let is_blob_text = matches!(col.ty, DataType::Blob | DataType::Text)
+        || col.type_name.to_ascii_lowercase().contains("blob")
+        || col.type_name.to_ascii_lowercase().contains("text");
+    let is_string = matches!(col.ty, DataType::VarChar(_) | DataType::Blob | DataType::Text)
+        || col.type_name.to_ascii_lowercase().contains("char")
+        || col.type_name.to_ascii_lowercase().contains("binary");
+    match prefix {
+        None => {
+            if is_blob_text && (primary || true) {
+                // Inline secondary BLOB/TEXT indexes without a prefix are
+                // diagnosed by the executor; here only catch primary/unique.
+                if primary {
+                    return Err(MysqlError::new(
+                        1170,
+                        "42000",
+                        format!("BLOB/TEXT column '{}' used in key specification without a key length", col.name),
+                    ));
+                }
+            }
+            Ok(())
+        }
+        Some(p) => {
+            if p == 0 {
+                return Err(MysqlError::new(1071, "42000", "Specified key was too long; max key length is 0 bytes"));
+            }
+            if !is_string {
+                return Err(MysqlError::new(
+                    1089,
+                    "HY000",
+                    "Incorrect prefix key; the used key part isn't a string, the used length is longer than the key part, or the storage engine doesn't support unique prefix keys",
+                ));
+            }
+            if primary {
+                return Err(MysqlError::new(
+                    1089,
+                    "HY000",
+                    "Incorrect prefix key; the used key part isn't a string, the used length is longer than the key part, or the storage engine doesn't support unique prefix keys",
+                ));
+            }
+            if is_blob_text {
+                let limit = if col.type_name.to_ascii_lowercase().contains("text") { 768 } else { 3072 };
+                if p > limit {
+                    return Err(MysqlError::new(
+                        1071,
+                        "42000",
+                        format!("Specified key was too long; max key length is {} bytes", limit),
+                    ));
+                }
+            } else if let Some(maxlen) = declared_type_len(&col.type_name) {
+                if p > maxlen {
+                    return Err(MysqlError::new(
+                        1089,
+                        "HY000",
+                        "Incorrect prefix key; the used key part isn't a string, the used length is longer than the key part, or the storage engine doesn't support unique prefix keys",
+                    ));
+                }
+            }
+            Ok(())
         }
     }
 }

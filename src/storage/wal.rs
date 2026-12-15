@@ -699,6 +699,16 @@ impl Writer {
             for c in &idx.columns {
                 self.u32(*c as u32);
             }
+            self.u32(idx.prefixes.len() as u32);
+            for p in &idx.prefixes {
+                match p {
+                    Some(v) => {
+                        self.u8(1);
+                        self.u32(*v);
+                    }
+                    None => self.u8(0),
+                }
+            }
         }
     }
 }
@@ -955,10 +965,21 @@ impl<'a> Reader<'a> {
             for _ in 0..ncols {
                 cols.push(self.u32()? as usize);
             }
+            let np = if self.remaining() >= 4 { self.u32()? as usize } else { 0 };
+            let mut prefixes = Vec::with_capacity(np.min(256));
+            for _ in 0..np.min(256) {
+                let has = self.u8()? != 0;
+                let v = if has { Some(self.u32()?) } else { None };
+                prefixes.push(v);
+            }
+            if prefixes.len() < cols.len() {
+                prefixes.resize(cols.len(), None);
+            }
             indexes.push(IndexDef {
                 name: idx_name,
                 columns: cols,
                 unique,
+                prefixes,
             });
         }
         Ok(TableSchema::new(&name, columns)

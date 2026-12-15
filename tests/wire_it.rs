@@ -1862,6 +1862,7 @@ fn isolation_levels_locks_and_deadlock_over_the_wire() {
     let (ready_a_tx, ready_a_rx) = std::sync::mpsc::channel();
     let (ready_b_tx, ready_b_rx) = std::sync::mpsc::channel();
     let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    let (go_a_tx, go_a_rx) = std::sync::mpsc::channel::<()>();
     let (res_tx, res_rx) = std::sync::mpsc::channel::<Option<(u16, String)>>();
     let tx_a = res_tx.clone();
     let ha = thread::spawn(move || {
@@ -1869,6 +1870,7 @@ fn isolation_levels_locks_and_deadlock_over_the_wire() {
         da.query("BEGIN");
         da.query("SELECT v FROM il WHERE id = 1 FOR UPDATE");
         ready_a_tx.send(()).unwrap();
+        let _ = go_a_rx.recv();
         let r = da.query("SELECT v FROM il WHERE id = 2 FOR UPDATE");
         let err = match r {
             Resp::Err { code, state, .. } => Some((code, state)),
@@ -1896,6 +1898,7 @@ fn isolation_levels_locks_and_deadlock_over_the_wire() {
     ready_a_rx.recv().unwrap();
     ready_b_rx.recv().unwrap();
     go_tx.send(()).unwrap();
+    go_a_tx.send(()).unwrap();
     ha.join().unwrap();
     hb.join().unwrap();
     let ea = res_rx.recv().unwrap();

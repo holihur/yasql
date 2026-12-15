@@ -201,7 +201,7 @@ pub(crate) fn exec_select_single(
             let q = sel
                 .table_alias
                 .clone()
-                .unwrap_or_else(|| split_table(t).1.to_string())
+                .unwrap_or_else(|| qualify_table_name(session, t))
                 .to_ascii_lowercase();
             if !seen.insert(q.clone()) {
                 return Err(MysqlError::new(1066, "42000", format!("Not unique table/alias: '{}'", q)));
@@ -213,7 +213,7 @@ pub(crate) fn exec_select_single(
             let q = j
                 .alias
                 .clone()
-                .unwrap_or_else(|| split_table(&j.table).1.to_string())
+                .unwrap_or_else(|| qualify_table_name(session, &j.table))
                 .to_ascii_lowercase();
             if !seen.insert(q.clone()) {
                 return Err(MysqlError::new(1066, "42000", format!("Not unique table/alias: '{}'", q)));

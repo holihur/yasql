@@ -424,7 +424,7 @@ pub(crate) fn resolve_select(
         let q = sel
             .table_alias
             .clone()
-            .unwrap_or_else(|| split_table(t).1.to_string())
+            .unwrap_or_else(|| qualify_table_name(session, t))
             .to_ascii_lowercase();
         if !seen_tables.insert(q.clone()) {
             return Err(MysqlError::new(
@@ -440,7 +440,7 @@ pub(crate) fn resolve_select(
         let q = j
             .alias
             .clone()
-            .unwrap_or_else(|| split_table(&j.table).1.to_string())
+            .unwrap_or_else(|| qualify_table_name(session, &j.table))
             .to_ascii_lowercase();
         if !seen_tables.insert(q.clone()) {
             return Err(MysqlError::new(
@@ -1408,7 +1408,33 @@ pub(crate) fn execute_with(
                 Ok(describe_outcome(&schema))
             }
         }
-        Stmt::ShowIndex { name } => {
+        Stmt::ShowIndex { name, db } => {
+            if let Some(d) = db.as_deref() {
+                if d.eq_ignore_ascii_case("information_schema") {
+                    let cols = vec![
+                        Column::new("Table", DataType::VarChar(64)),
+                        Column::new("Non_unique", DataType::Int),
+                        Column::new("Key_name", DataType::VarChar(64)),
+                        Column::new("Seq_in_index", DataType::Int),
+                        Column::new("Column_name", DataType::VarChar(64)),
+                        Column::new("Collation", DataType::VarChar(1)),
+                        Column::new("Cardinality", DataType::BigInt),
+                        Column::new("Sub_part", DataType::BigInt),
+                        Column::new("Packed", DataType::VarChar(10)),
+                        Column::new("Null", DataType::VarChar(3)),
+                        Column::new("Index_type", DataType::VarChar(16)),
+                        Column::new("Comment", DataType::VarChar(255)),
+                        Column::new("Index_comment", DataType::VarChar(255)),
+                        Column::new("Visible", DataType::VarChar(3)),
+                        Column::new("Expression", DataType::VarChar(255)),
+                    ];
+                    return Ok(Outcome::Rows { columns: cols, rows: Vec::new() });
+                }
+                let full = format!("{}.{}", d, name);
+                let mut schema = require_schema(&*access, &full, session)?;
+                schema.name = name.clone();
+                return Ok(show_index_outcome(&schema));
+            }
             let schema = require_schema(&*access, name, session)?;
             Ok(show_index_outcome(&schema))
         }

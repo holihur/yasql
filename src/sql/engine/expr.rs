@@ -579,6 +579,26 @@ pub(crate) fn cast_value(v: Value, ty: &DataType) -> Value {
                 ));
             }
             let txt = v.to_text().unwrap_or_default();
+            let txt_trim = txt.trim();
+            if txt_trim.chars().next().map(|c| c == '-' || c == '+').unwrap_or(false)
+                && txt_trim[1..].chars().all(|c| c.is_ascii_digit())
+                && txt_trim.len() <= 7
+            {
+                let neg = txt_trim.starts_with('-');
+                let digits = txt_trim.trim_start_matches(['-', '+']);
+                let padded = format!("{:0>6}", digits);
+                let hh: u32 = padded[0..2].parse().unwrap_or(0);
+                let mm: u32 = padded[2..4].parse().unwrap_or(0);
+                let ss: u32 = padded[4..6].parse().unwrap_or(0);
+                if mm <= 59 && ss <= 59 && hh <= 838 {
+                    return Value::Str(format!(
+                        "{}{:02}:{:02}:{:02}",
+                        if neg { "-" } else { "" },
+                        hh, mm, ss
+                    ));
+                }
+                return Value::Null;
+            }
             if !txt.is_empty() && txt.chars().all(|c| c.is_ascii_digit()) && txt.len() <= 6 {
                 let padded = format!("{:0>6}", txt);
                 let hh: u32 = padded[0..2].parse().unwrap_or(0);
@@ -1658,7 +1678,11 @@ pub(crate) fn eval_scalar_fn(
             }))
         }
         "MAKE_SET" => {
-            let bits = numeric_round_i64(&arg_value(access, args, 0, cols, row, session)?);
+            let bv = arg_value(access, args, 0, cols, row, session)?;
+            if bv.is_null() {
+                return Ok(Some(Value::Null));
+            }
+            let bits = numeric_round_i64(&bv);
             let mut parts = Vec::new();
             for i in 1..args.len() {
                 if (bits >> (i - 1)) & 1 == 1 {
@@ -1670,9 +1694,19 @@ pub(crate) fn eval_scalar_fn(
             Ok(Some(Value::Str(parts.join(","))))
         }
         "EXPORT_SET" => {
-            let bits = numeric_round_i64(&arg_value(access, args, 0, cols, row, session)?);
-            let on = text_arg_val(access, args, 1, cols, row, session)?.unwrap_or_default();
-            let off = text_arg_val(access, args, 2, cols, row, session)?.unwrap_or_default();
+            let bv = arg_value(access, args, 0, cols, row, session)?;
+            if bv.is_null() {
+                return Ok(Some(Value::Null));
+            }
+            let bits = numeric_round_i64(&bv);
+            let on = match text_arg_val(access, args, 1, cols, row, session)? {
+                Some(v) => v,
+                None => return Ok(Some(Value::Null)),
+            };
+            let off = match text_arg_val(access, args, 2, cols, row, session)? {
+                Some(v) => v,
+                None => return Ok(Some(Value::Null)),
+            };
             let sep = if args.len() > 3 { text_arg_val(access, args, 3, cols, row, session)?.unwrap_or_else(|| ",".to_string()) } else { ",".to_string() };
             let nbits = if args.len() > 4 { arg_value(access, args, 4, cols, row, session)?.as_i64().unwrap_or(64).max(0) as usize } else { 64 };
             let mut parts = Vec::new();
@@ -2252,8 +2286,14 @@ fn eval_extra_scalar_fn(
             if v.is_null() {
                 return Ok(Some(Value::Null));
             }
-            let Some(p) = date_parts_of(&v) else {
-                return Ok(Some(Value::Null));
+            let p = match date_parts_of(&v) {
+                Some(p) => p,
+                None => {
+                    if v.to_text().map(|t| t.starts_with("0000-00-00")).unwrap_or(false) {
+                        return Ok(Some(Value::Int(0)));
+                    }
+                    return Ok(Some(Value::Null));
+                }
             };
             let out = match upper {
                 "QUARTER" => Value::Int(((p.1 as i64 - 1) / 3) + 1),
@@ -3190,8 +3230,26 @@ pub fn infer_type(e: &Expr, cols: &[Column]) -> DataType {
                 "IF" => {
                     return args.get(1).map(|a| infer_type(a, cols)).unwrap_or(DataType::VarChar(255))
                 }
-                "IFNULL" | "NULLIF" | "COALESCE" | "GREATEST" | "LEAST" => {
-                    return args.first().map(|a| infer_type(a, cols)).unwrap_or(DataType::VarChar(255))
+                "GREATEST" | "LEAST" => {
+                    let tys: Vec<DataType> = args.iter().map(|a| infer_type(a, cols)).collect();
+                    if tys.iter().any(|t| matches!(t, DataType::VarChar(_) | DataType::Text)) {
+                        return DataType::VarChar(255);
+                    }
+                    if tys.iter().any(|t| matches!(t, DataType::Double)) {
+                        return DataType::Double;
+                    }
+                    if tys.iter().any(|t| matches!(t, DataType::Decimal { .. })) {
+                        return DataType::Decimal { precision: 65, scale: 2 };
+                    }
+                    return DataType::BigInt;
+                }
+                "IFNULL" | "NULLIF" | "COALESCE" => {
+                    for a in args {
+                        if !matches!(a, Expr::Lit(Value::Null)) {
+                            return infer_type(a, cols);
+                        }
+                    }
+                    return DataType::VarChar(255);
                 }
                 "DATE" => return DataType::Date,
                 "__CAST_TIME_FSP" => return DataType::Time,

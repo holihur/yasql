@@ -568,6 +568,36 @@ pub(crate) fn exec_create_table(
         }
     }
     for c in columns {
+        if let Some(d) = &c.default {
+            if !c.nullable && d.is_null() {
+                return Err(MysqlError::new(
+                    1067,
+                    "42000",
+                    format!("Invalid default value for '{}'", c.name),
+                ));
+            }
+            if matches!(c.ty, DataType::Int | DataType::BigInt) {
+                let txt = d.to_text().unwrap_or_default();
+                if txt.trim().is_empty() || parse_i64(&txt).is_none() {
+                    return Err(MysqlError::new(
+                        1067,
+                        "42000",
+                        format!("Invalid default value for '{}'", c.name),
+                    ));
+                }
+                if c.type_name.to_ascii_lowercase().contains("unsigned")
+                    && txt.trim_start().starts_with('-')
+                {
+                    return Err(MysqlError::new(
+                        1067,
+                        "42000",
+                        format!("Invalid default value for '{}'", c.name),
+                    ));
+                }
+            }
+        }
+    }
+    for c in columns {
         if c.auto_increment && !matches!(c.ty, DataType::Int | DataType::BigInt) {
             return Err(MysqlError::new(
                 1063,
@@ -605,6 +635,7 @@ pub(crate) fn exec_create_table(
     let mut index_defs: Vec<IndexDef> = Vec::new();
     for (iname, cols) in inline_indexes {
         let mut idx_cols = Vec::new();
+        let mut idx_prefixes = Vec::new();
         for (c, prefix) in cols {
             let pos = find_column(columns, c).ok_or_else(|| {
                 MysqlError::new(
@@ -613,39 +644,16 @@ pub(crate) fn exec_create_table(
                     format!("Key column '{}' doesn't exist in table", c),
                 )
             })?;
-            if matches!(columns[pos].ty, DataType::Blob | DataType::Text) {
-                match prefix {
-                    None => {
-                        return Err(MysqlError::new(
-                            1170,
-                            "42000",
-                            format!(
-                                "BLOB/TEXT column '{}' used in key specification without a key length",
-                                c
-                            ),
-                        ))
-                    }
-                    Some(p) => {
-                        let limit = if matches!(columns[pos].ty, DataType::Text) { 768 } else { 3072 };
-                        if *p > limit {
-                            return Err(MysqlError::new(
-                                1071,
-                                "42000",
-                                format!("Specified key was too long; max key length is {} bytes", limit),
-                            ));
-                        }
-                    }
-                }
-            } else if prefix.is_some() {
-                // Prefix lengths on non-blob columns are accepted/accepted-as-advisory.
-            }
+            validate_col_prefix(&columns[pos], *prefix, false)?;
             idx_cols.push(pos);
+            idx_prefixes.push(*prefix);
         }
         if !idx_cols.is_empty() {
             index_defs.push(IndexDef {
                 name: iname.clone(),
                 columns: idx_cols,
                 unique: false,
+                prefixes: idx_prefixes,
             });
         }
     }
@@ -659,6 +667,31 @@ pub(crate) fn exec_create_table(
         foreign_keys,
         &[],
     )?;
+    for fk in &fks {
+        let fk_cols_idx: Vec<usize> = fk
+            .columns
+            .iter()
+            .filter_map(|n| find_column(columns, n))
+            .collect();
+        if fk_cols_idx.is_empty() {
+            continue;
+        }
+        let already = groups.iter().any(|g| {
+            g.len() >= fk_cols_idx.len() && g[..fk_cols_idx.len()] == fk_cols_idx[..]
+        }) || index_defs.iter().any(|ix| {
+            ix.columns.len() >= fk_cols_idx.len()
+                && ix.columns[..fk_cols_idx.len()] == fk_cols_idx[..]
+        });
+        if !already {
+            let prefix_len = fk_cols_idx.len();
+            index_defs.push(IndexDef {
+                name: fk.name.clone(),
+                columns: fk_cols_idx,
+                unique: false,
+                prefixes: vec![None; prefix_len],
+            });
+        }
+    }
     access.create_table(
         TableSchema::new(name, columns.to_vec())
             .with_uniques(groups)
@@ -805,6 +838,101 @@ pub(crate) fn exec_drop_table(
     Ok(Outcome::ok_empty())
 }
 
+pub(crate) fn prefix_key_for(
+    values: &[Value],
+    columns: &[usize],
+    prefixes: &[Option<u32>],
+) -> Option<String> {
+    let mut out = String::new();
+    for (k, c) in columns.iter().enumerate() {
+        let v = values.get(*c)?;
+        if v.is_null() {
+            return None;
+        }
+        let p = prefixes.get(k).and_then(|x| *x);
+        let part = match v {
+            Value::Bytes(b) => {
+                let sl = match p {
+                    Some(n) => &b[..(n as usize).min(b.len())],
+                    None => &b[..],
+                };
+                format!("B:{}", sl.iter().map(|x| format!("{:02x}", x)).collect::<String>())
+            }
+            other => {
+                let txt = other.to_text().unwrap_or_default();
+                let t = match p {
+                    Some(n) => txt.chars().take(n as usize).collect::<String>(),
+                    None => txt,
+                };
+                format!("S:{}", t)
+            }
+        };
+        out.push_str(&part);
+        out.push('\u{1f}');
+    }
+    Some(out)
+}
+
+fn type_declared_len(type_name: &str) -> Option<u32> {
+    let l = type_name.to_ascii_lowercase();
+    for p in ["varchar(", "char(", "varbinary(", "binary("] {
+        if let Some(rest) = l.strip_prefix(p) {
+            if let Some(n) = rest.split(')').next().and_then(|x| x.trim().parse::<u32>().ok()) {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
+fn validate_col_prefix(col: &Column, prefix: Option<u32>, primary: bool) -> SqlResult<()> {
+    let is_blob_text = matches!(col.ty, DataType::Blob | DataType::Text)
+        || col.type_name.to_ascii_lowercase().contains("blob")
+        || col.type_name.to_ascii_lowercase().contains("text");
+    let is_string = matches!(col.ty, DataType::VarChar(_) | DataType::Blob | DataType::Text)
+        || col.type_name.to_ascii_lowercase().contains("char")
+        || col.type_name.to_ascii_lowercase().contains("binary");
+    match prefix {
+        None => {
+            if is_blob_text {
+                return Err(MysqlError::new(
+                    1170,
+                    "42000",
+                    format!("BLOB/TEXT column '{}' used in key specification without a key length", col.name),
+                ));
+            }
+            Ok(())
+        }
+        Some(p) => {
+            if p == 0 {
+                return Err(MysqlError::new(1071, "42000", "Specified key was too long; max key length is 0 bytes"));
+            }
+            if !is_string || primary {
+                return Err(MysqlError::new(
+                    1089,
+                    "HY000",
+                    "Incorrect prefix key; the used key part isn't a string, the used length is longer than the key part, or the storage engine doesn't support unique prefix keys",
+                ));
+            }
+            if is_blob_text {
+                let limit = if col.type_name.to_ascii_lowercase().contains("text") { 768 } else { 3072 };
+                if p > limit {
+                    return Err(MysqlError::new(1071, "42000", format!("Specified key was too long; max key length is {} bytes", limit)));
+                }
+            } else if let Some(maxlen) = type_declared_len(&col.type_name) {
+                if p > maxlen {
+                    return Err(MysqlError::new(
+                        1089,
+                        "HY000",
+                        "Incorrect prefix key; the used key part isn't a string, the used length is longer than the key part, or the storage engine doesn't support unique prefix keys",
+                    ));
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
 pub(crate) fn exec_alter_table(
     access: &mut dyn TableAccess,
     session: &Session,
@@ -869,42 +997,24 @@ pub(crate) fn exec_alter_table(
             }
             AlterColumnOp::AddIndex { name, cols, unique } => {
                 let mut idx_cols = Vec::with_capacity(cols.len());
+                let mut idx_prefixes = Vec::with_capacity(cols.len());
                 for (cname, prefix) in cols {
                     let pos = find_column(&schema.columns, cname).ok_or_else(|| {
                         MysqlError::new(1072, "42000", format!("Key column '{}' doesn't exist in table", cname))
                     })?;
                     let col = &schema.columns[pos];
-                    if matches!(col.ty, DataType::Blob | DataType::Text) {
-                        match prefix {
-                            None => {
-                                return Err(MysqlError::new(
-                                    1170,
-                                    "42000",
-                                    format!("BLOB/TEXT column '{}' used in key specification without a key length", cname),
-                                ))
-                            }
-                            Some(p) => {
-                                let limit = if matches!(col.ty, DataType::Text) { 768 } else { 3072 };
-                                if *p > limit {
-                                    return Err(MysqlError::new(
-                                        1071,
-                                        "42000",
-                                        format!("Specified key was too long; max key length is {} bytes", limit),
-                                    ));
-                                }
-                            }
-                        }
-                    }
+                    validate_col_prefix(col, *prefix, false)?;
                     idx_cols.push(pos);
+                    idx_prefixes.push(*prefix);
                 }
                 if schema.indexes.iter().any(|i| i.name.eq_ignore_ascii_case(name)) {
                     return Err(MysqlError::new(1061, "42000", format!("Duplicate key name '{}'", name)));
                 }
                 if *unique {
                     let rows = access.scan(table)?;
-                    let mut seen: HashSet<Vec<crate::storage::KeyPart>> = HashSet::new();
+                    let mut seen: HashSet<String> = HashSet::new();
                     for row in &rows {
-                        if let Some(k) = crate::storage::unique_key(&row.values, &idx_cols) {
+                        if let Some(k) = prefix_key_for(&row.values, &idx_cols, &idx_prefixes) {
                             if seen.contains(&k) {
                                 return Err(crate::storage::duplicate_error(table, name, &row.values, &idx_cols));
                             }
@@ -912,7 +1022,12 @@ pub(crate) fn exec_alter_table(
                         }
                     }
                 }
-                schema.indexes.push(IndexDef { name: name.clone(), columns: idx_cols, unique: *unique });
+                schema.indexes.push(IndexDef {
+                    name: name.clone(),
+                    columns: idx_cols,
+                    unique: *unique,
+                    prefixes: idx_prefixes,
+                });
             }
             AlterColumnOp::DropIndex(name) => {
                 if let Some(pos) = schema.indexes.iter().position(|i| i.name.eq_ignore_ascii_case(name)) {
@@ -938,13 +1053,7 @@ pub(crate) fn exec_alter_table(
                     let pos = find_column(&schema.columns, cname).ok_or_else(|| {
                         MysqlError::new(1072, "42000", format!("Key column '{}' doesn't exist in table", cname))
                     })?;
-                    if prefix.is_some() {
-                        return Err(MysqlError::new(
-                            1176,
-                            "42000",
-                            format!("BLOB/TEXT column '{}' used in key specification without a key length", cname),
-                        ));
-                    }
+                    validate_col_prefix(&schema.columns[pos], *prefix, true)?;
                     idx_cols.push(pos);
                 }
                 let rows = access.scan(table)?;
@@ -1033,6 +1142,30 @@ pub(crate) fn exec_alter_table(
         )?;
         let rows: Vec<Vec<Value>> = access.scan(table)?.into_iter().map(|r| r.values).collect();
         validate_rows_for_fk(access, session, &schema, &child_q, &rows, &new_fks)?;
+        for fk in &new_fks {
+            let idx_cols: Vec<usize> = fk
+                .columns
+                .iter()
+                .filter_map(|n| find_column(&schema.columns, n))
+                .collect();
+            if idx_cols.is_empty() {
+                continue;
+            }
+            let already = schema.uniques.iter().any(|g| {
+                g.len() >= idx_cols.len() && g[..idx_cols.len()] == idx_cols[..]
+            }) || schema.indexes.iter().any(|ix| {
+                ix.columns.len() >= idx_cols.len() && ix.columns[..idx_cols.len()] == idx_cols[..]
+            });
+            if !already {
+                let n = idx_cols.len();
+                schema.indexes.push(IndexDef {
+                    name: fk.name.clone(),
+                    columns: idx_cols,
+                    unique: false,
+                    prefixes: vec![None; n],
+                });
+            }
+        }
         fks.extend(new_fks);
     }
     if let Some(c) = table_comment {
@@ -1087,11 +1220,12 @@ pub(crate) fn exec_create_index(
             "an index must have at least one column",
         ));
     }
+    let new_prefixes = vec![None; idx_cols.len()];
     if unique {
         let rows = access.scan(table)?;
-        let mut seen: HashSet<Vec<crate::storage::KeyPart>> = HashSet::new();
+        let mut seen: HashSet<String> = HashSet::new();
         for row in &rows {
-            if let Some(k) = crate::storage::unique_key(&row.values, &idx_cols) {
+            if let Some(k) = prefix_key_for(&row.values, &idx_cols, &new_prefixes) {
                 if seen.contains(&k) {
                     return Err(crate::storage::duplicate_error(
                         table,
@@ -1106,8 +1240,9 @@ pub(crate) fn exec_create_index(
     }
     schema.indexes.push(IndexDef {
         name: name.to_string(),
-        columns: idx_cols,
+        columns: idx_cols.clone(),
         unique,
+        prefixes: new_prefixes,
     });
     schema.name = table.to_string();
     access.alter_table(schema)?;
@@ -1316,8 +1451,15 @@ pub(crate) fn render_create_table(schema: &TableSchema) -> String {
         let cols: Vec<String> = idx
             .columns
             .iter()
-            .filter_map(|i| schema.columns.get(*i))
-            .map(|c| format!("`{}`", c.name))
+            .enumerate()
+            .filter_map(|(ci, i)| {
+                let c = schema.columns.get(*i)?;
+                let pref = idx.prefixes.get(ci).and_then(|p| *p);
+                Some(match pref {
+                    Some(p) => format!("`{}`({})", c.name, p),
+                    None => format!("`{}`", c.name),
+                })
+            })
             .collect();
         if cols.is_empty() {
             continue;
@@ -1361,15 +1503,20 @@ pub(crate) fn render_create_table(schema: &TableSchema) -> String {
         }
     }
     for fk in &schema.foreign_keys {
-        parts.push(format!(
-            "CONSTRAINT `{}` FOREIGN KEY ({}) REFERENCES `{}` ({}) ON DELETE {} ON UPDATE {}",
+        let mut s = format!(
+            "CONSTRAINT `{}` FOREIGN KEY ({}) REFERENCES `{}` ({})",
             fk.name,
             fk_cols_sql(&fk.columns),
             split_table(&fk.ref_table).1,
             fk_cols_sql(&fk.ref_columns),
-            fk.on_delete.as_sql(),
-            fk.on_update.as_sql(),
-        ));
+        );
+        if !matches!(fk.on_delete, FkAction::Restrict | FkAction::NoAction) {
+            s.push_str(&format!(" ON DELETE {}", fk.on_delete.as_sql()));
+        }
+        if !matches!(fk.on_update, FkAction::Restrict | FkAction::NoAction) {
+            s.push_str(&format!(" ON UPDATE {}", fk.on_update.as_sql()));
+        }
+        parts.push(s);
     }
     let mut out = format!(
         "CREATE TABLE `{}` (\n  {}\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin",
@@ -1547,7 +1694,11 @@ pub(crate) fn show_index_outcome(schema: &TableSchema) -> Outcome {
     }
     for idx in &schema.indexes {
         for (seq, col) in idx.columns.iter().enumerate() {
-            rows.push(row(&idx.name, if idx.unique { 0 } else { 1 }, seq, *col, "BTREE"));
+            let mut r = row(&idx.name, if idx.unique { 0 } else { 1 }, seq, *col, "BTREE");
+            if let Some(Some(p)) = idx.prefixes.get(seq) {
+                r[7] = Value::Int(*p as i64);
+            }
+            rows.push(r);
         }
     }
     Outcome::Rows { columns, rows }

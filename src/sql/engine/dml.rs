@@ -83,6 +83,32 @@ pub(crate) fn exec_insert(
         new_rows.push(row);
     }
 
+    // Unique indexes with prefix lengths compare truncated key parts.
+    for idx in &schema.indexes {
+        if !idx.unique || !idx.prefixes.iter().any(|p| p.is_some()) {
+            continue;
+        }
+        let existing = access.scan(table_name)?;
+        let mut seen: HashSet<String> = HashSet::new();
+        for row in &existing {
+            if let Some(k) = prefix_key_for(&row.values, &idx.columns, &idx.prefixes) {
+                seen.insert(k);
+            }
+        }
+        for row in &new_rows {
+            if let Some(k) = prefix_key_for(row, &idx.columns, &idx.prefixes) {
+                if seen.contains(&k) {
+                    return Err(crate::storage::duplicate_error(
+                        table_name,
+                        &idx.name,
+                        row,
+                        &idx.columns,
+                    ));
+                }
+                seen.insert(k);
+            }
+        }
+    }
     lock_table_for(&*access, session, table_name, DbLockMode::IntentionExclusive)?;
     let triggers_active = access.has_triggers(table_name);
     let fk_child = !schema.foreign_keys.is_empty();

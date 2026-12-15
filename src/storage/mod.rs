@@ -55,6 +55,8 @@ pub struct IndexDef {
     pub name: String,
     pub columns: Vec<usize>,
     pub unique: bool,
+    /// Optional key prefix length (in characters/bytes) per indexed column.
+    pub prefixes: Vec<Option<u32>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

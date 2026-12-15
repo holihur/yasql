@@ -370,6 +370,7 @@ pub enum Stmt {
     },
     ShowIndex {
         name: String,
+        db: Option<String>,
     },
     ShowStatus {
         like: Option<String>,

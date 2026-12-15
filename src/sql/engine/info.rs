@@ -483,67 +483,94 @@ pub(crate) fn information_schema_rows(
         return Some((columns, rows));
     }
     if schema.eq_ignore_ascii_case("statistics") {
+        let columns = vec![
+            Column::new("TABLE_CATALOG", DataType::VarChar(64)),
+            Column::new("TABLE_SCHEMA", DataType::VarChar(64)),
+            Column::new("TABLE_NAME", DataType::VarChar(64)),
+            Column::new("NON_UNIQUE", DataType::BigInt),
+            Column::new("INDEX_SCHEMA", DataType::VarChar(64)),
+            Column::new("INDEX_NAME", DataType::VarChar(64)),
+            Column::new("SEQ_IN_INDEX", DataType::BigInt),
+            Column::new("COLUMN_NAME", DataType::VarChar(64)),
+            Column::new("COLLATION", DataType::VarChar(1)),
+            Column::new("CARDINALITY", DataType::BigInt),
+            Column::new("SUB_PART", DataType::BigInt),
+            Column::new("PACKED", DataType::VarChar(10)),
+            Column::new("NULLABLE", DataType::VarChar(3)),
+            Column::new("INDEX_TYPE", DataType::VarChar(16)),
+            Column::new("COMMENT", DataType::VarChar(255)),
+            Column::new("INDEX_COMMENT", DataType::VarChar(255)),
+            Column::new("IS_VISIBLE", DataType::VarChar(3)),
+            Column::new("EXPRESSION", DataType::VarChar(255)),
+        ];
         let mut rows = Vec::new();
+        let make_row = |schema_name: &str,
+                        tname: &str,
+                        non_unique: i64,
+                        label: &str,
+                        seq: usize,
+                        col: &str,
+                        nullable: bool,
+                        idx_type: &str| -> Vec<Value> {
+            vec![
+                Value::Str("def".to_string()),
+                Value::Str(schema_name.to_string()),
+                Value::Str(tname.to_string()),
+                Value::Int(non_unique),
+                Value::Str(schema_name.to_string()),
+                Value::Str(label.to_string()),
+                Value::Int(seq as i64 + 1),
+                Value::Str(col.to_string()),
+                Value::Str("A".to_string()),
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Str(if nullable { "YES" } else { "" }.to_string()),
+                Value::Str(idx_type.to_string()),
+                Value::Str(String::new()),
+                Value::Str(String::new()),
+                Value::Str("YES".to_string()),
+                Value::Null,
+            ]
+        };
         for t in access.list_tables() {
             let (_, name) = split_table(&t.name);
             for (label, group) in t.constraint_groups() {
                 for (seq, col) in group.iter().enumerate() {
-                    let column = t
-                        .columns
-                        .get(*col)
-                        .map(|c| c.name.clone())
-                        .unwrap_or_default();
-                    rows.push(vec![
-                        Value::Str(schema_name.clone()),
-                        Value::Str(name.to_string()),
-                        Value::Int(0),
-                        Value::Str(label.clone()),
-                        Value::Int(seq as i64 + 1),
-                        Value::Str(column),
-                        Value::Str("A".to_string()),
-                        Value::Null,
-                        Value::Null,
-                        Value::Str("HASH".to_string()),
-                    ]);
+                    let c = t.columns.get(*col);
+                    let column = c.map(|c| c.name.clone()).unwrap_or_default();
+                    let nullable = c.map(|c| c.nullable).unwrap_or(true);
+                    rows.push(make_row(
+                        &schema_name,
+                        name,
+                        0,
+                        &label,
+                        seq,
+                        &column,
+                        nullable,
+                        "BTREE",
+                    ));
                 }
             }
             for idx in &t.indexes {
                 for (seq, col) in idx.columns.iter().enumerate() {
-                    let column = t
-                        .columns
-                        .get(*col)
-                        .map(|c| c.name.clone())
-                        .unwrap_or_default();
-                    rows.push(vec![
-                        Value::Str(schema_name.clone()),
-                        Value::Str(name.to_string()),
-                        Value::Int(if idx.unique { 0 } else { 1 }),
-                        Value::Str(idx.name.clone()),
-                        Value::Int(seq as i64 + 1),
-                        Value::Str(column),
-                        Value::Str("A".to_string()),
-                        Value::Null,
-                        Value::Null,
-                        Value::Str("BTREE".to_string()),
-                    ]);
+                    let c = t.columns.get(*col);
+                    let column = c.map(|c| c.name.clone()).unwrap_or_default();
+                    let nullable = c.map(|c| c.nullable).unwrap_or(true);
+                    rows.push(make_row(
+                        &schema_name,
+                        name,
+                        if idx.unique { 0 } else { 1 },
+                        &idx.name,
+                        seq,
+                        &column,
+                        nullable,
+                        "BTREE",
+                    ));
                 }
             }
         }
-        return Some((
-            vec![
-                Column::new("TABLE_SCHEMA", DataType::VarChar(64)),
-                Column::new("TABLE_NAME", DataType::VarChar(64)),
-                Column::new("NON_UNIQUE", DataType::BigInt),
-                Column::new("INDEX_NAME", DataType::VarChar(64)),
-                Column::new("SEQ_IN_INDEX", DataType::BigInt),
-                Column::new("COLUMN_NAME", DataType::VarChar(64)),
-                Column::new("COLLATION", DataType::VarChar(1)),
-                Column::new("CARDINALITY", DataType::BigInt),
-                Column::new("SUB_PART", DataType::BigInt),
-                Column::new("INDEX_TYPE", DataType::VarChar(16)),
-            ],
-            rows,
-        ));
+        return Some((columns, rows));
     }
     if schema.eq_ignore_ascii_case("table_constraints")
         || schema.eq_ignore_ascii_case("key_column_usage")
@@ -765,7 +792,9 @@ pub(crate) fn information_schema_rows(
         "innodb_ft_sec_index_table", "innodb_ft_sec_index_table_stats", "innodb_ft_sec_index_table_stats_reset",
         "innodb_indexes", "innodb_metrics", "innodb_session_temp_tablespaces", "innodb_tables",
         "innodb_tablespaces", "innodb_tablespaces_brief", "innodb_temp_table_info",
-        "innodb_trx", "innodb_undo_tablespaces", "innodb_undo_logs", "innodb_metrics_reset",
+        "innodb_trx", "innodb_undo_tablespaces", "innodb_undo_logs", "innodb_metrics_reset", "innodb_tablestats", "innodb_buffer_stats",
+        "innodb_buffer_pool_stats_reset", "innodb_tablespaces_extensions", "innodb_redo_log",
+        "innodb_tablespace_files", "innodb_tablespaces_files", "innodb_temptable_info",
     ];
     if KNOWN_EMPTY.iter().any(|n| schema.eq_ignore_ascii_case(n)) {
         let names = [

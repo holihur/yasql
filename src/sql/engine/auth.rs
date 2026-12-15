@@ -240,7 +240,7 @@ pub(crate) fn authorize(storage: &dyn Storage, session: &Session, stmt: &Stmt) -
             }
         }
         Stmt::Describe { name, .. }
-        | Stmt::ShowIndex { name }
+        | Stmt::ShowIndex { name, .. }
         | Stmt::ShowCreateTable { name } => {
             let (db, t) = table_db(session, name);
             if user_can_access_table(&user, db, t)
