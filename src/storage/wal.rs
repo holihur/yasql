@@ -22,8 +22,9 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::collections::HashMap;
 use std::sync::atomic::AtomicU64;
-use std::sync::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, RwLock};
 
 use super::state::State;
 use super::{table_not_found, InsertOutcome, RowId, Storage, StorageKind, StoredRow, TableSchema};
@@ -573,15 +574,36 @@ fn parse_frames(buf: &[u8]) -> (Vec<WalRecord>, usize) {
 // engine
 // ---------------------------------------------------------------------------
 
-pub struct WalStorage {
-    state: RwLock<State>,
-    wal: Mutex<WalFile>,
-    /// Serialises the validate -> log -> apply sequence. It replaces the old
-    /// single write lock: validation and application need the state lock only
-    /// briefly, and **fsync never runs under a lock readers need**.
-    commit: Mutex<()>,
-    dir: PathBuf,
-    scanned: AtomicU64,
+/// Success payload returned by the applier for the three job kinds.
+#[derive(Debug, Clone)]
+enum OkVal {
+    Unit,
+    Count(u64),
+    Insert(InsertOutcome),
+    Ids(Vec<i64>),
+}
+
+type Reply = std::sync::mpsc::SyncSender<SqlResult<OkVal>>;
+
+enum Msg {
+    Insert {
+        table: String,
+        rows: Vec<Vec<Value>>,
+        reply: Reply,
+    },
+    Allocate {
+        table: String,
+        count: usize,
+        reply: Reply,
+    },
+    Op {
+        rec: WalRecord,
+        reply: Reply,
+    },
+    Checkpoint {
+        reply: std::sync::mpsc::SyncSender<SqlResult<()>>,
+    },
+    Stop,
 }
 
 struct WalFile {
@@ -589,6 +611,277 @@ struct WalFile {
     len: u64,
     syncs: u64,
     records: u64,
+}
+
+struct Inner {
+    state: RwLock<State>,
+    wal: Mutex<WalFile>,
+    scanned: AtomicU64,
+    dir: PathBuf,
+}
+
+pub struct WalStorage {
+    inner: Arc<Inner>,
+    tx: std::sync::mpsc::Sender<Msg>,
+    handle: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+fn closed() -> MysqlError {
+    MysqlError::new(1105, "HY000", "storage is shutting down")
+}
+
+fn append_batch(wal: &Mutex<WalFile>, recs: &[WalRecord]) -> SqlResult<()> {
+    let mut buf = Vec::new();
+    for rec in recs {
+        buf.extend_from_slice(&frame(&rec.encode()));
+    }
+    let mut guard = wal.lock().unwrap_or_else(|e| e.into_inner());
+    guard.file.write_all(&buf).map_err(io_err)?;
+    guard.file.sync_data().map_err(io_err)?;
+    guard.len += buf.len() as u64;
+    guard.syncs += 1;
+    guard.records += recs.len() as u64;
+    Ok(())
+}
+
+/// Apply one record and return the number of affected rows (used for
+/// OK-packet affected_rows).
+fn apply_record(state: &mut State, rec: &WalRecord) -> SqlResult<u64> {
+    match rec {
+        WalRecord::CreateTable(schema) => state.create_table(schema.clone()).map(|_| 0),
+        WalRecord::DropTable(name) => state.drop_table(name).map(|_| 0),
+        WalRecord::Truncate(name) => state.truncate(name).map(|_| 0),
+        WalRecord::Insert { table, rows } => {
+            let n = rows.len() as u64;
+            state
+                .insert_with_ids_unchecked(table, rows.clone())
+                .map(|_| n)
+        }
+        WalRecord::Update { table, changes } => state.update(table, changes),
+        WalRecord::Delete { table, ids } => state.delete(table, ids),
+        WalRecord::AllocateIds { table, first, count } => {
+            state.set_auto_after(table, *first, *count).map(|_| 0)
+        }
+    }
+}
+
+fn do_checkpoint(inner: &Inner) -> SqlResult<()> {
+    {
+        let state = inner.state.read().unwrap_or_else(|e| e.into_inner());
+        write_snapshot(&inner.dir, &state)?;
+    }
+    let mut wal = inner.wal.lock().unwrap_or_else(|e| e.into_inner());
+    wal.file.set_len(0).map_err(io_err)?;
+    wal.file.sync_data().map_err(io_err)?;
+    wal.len = 0;
+    Ok(())
+}
+
+/// Apply a batch of queued jobs: assign ids, validate the whole batch against
+/// live + intra-batch state, append all records and `fsync` once, then apply
+/// and acknowledge. If the batch as a whole would fail, fall back to the
+/// one-by-one path so a single bad statement does not fail its neighbours.
+fn flush(inner: &Inner, pending: Vec<Msg>) {
+    if pending.is_empty() {
+        return;
+    }
+    let mut planned: Vec<(WalRecord, OkVal, Reply)> = Vec::new();
+    let mut errors: Vec<(Reply, SqlResult<OkVal>)> = Vec::new();
+
+    {
+        let state = inner.state.read().unwrap_or_else(|e| e.into_inner());
+        let mut next_row: HashMap<String, u64> = HashMap::new();
+        let mut next_auto: HashMap<String, i64> = HashMap::new();
+
+        for msg in pending {
+            match msg {
+                Msg::Insert {
+                    table,
+                    rows,
+                    reply,
+                } => {
+                    let base = next_row
+                        .get(&table)
+                        .copied()
+                        .or_else(|| state.next_row_id(&table));
+                    match base {
+                        None => errors.push((reply, Err(err_table_missing(&table)))),
+                        Some(start) => {
+                            let ids: Vec<RowId> = (start..start + rows.len() as u64).collect();
+                            next_row.insert(table.clone(), start + rows.len() as u64);
+                            let with_ids: Vec<(RowId, Vec<Value>)> =
+                                ids.iter().copied().zip(rows).collect();
+                            // an explicit auto-increment value in this batch must
+                            // advance the counter seen by later Allocate jobs
+                            if let Some(ai) = state
+                                .schema(&table)
+                                .and_then(|sc| sc.auto_increment_column())
+                            {
+                                let entry = next_auto
+                                    .entry(table.clone())
+                                    .or_insert_with(|| state.auto_counter(&table).unwrap_or(1));
+                                for (_, vals) in &with_ids {
+                                    if let Some(n) =
+                                        super::value_i64(vals.get(ai).unwrap_or(&Value::Null))
+                                    {
+                                        if n >= *entry {
+                                            *entry = n + 1;
+                                        }
+                                    }
+                                }
+                            }
+                            planned.push((
+                                WalRecord::Insert {
+                                    table: table.clone(),
+                                    rows: with_ids,
+                                },
+                                OkVal::Insert(InsertOutcome {
+                                    row_ids: ids,
+                                }),
+                                reply,
+                            ));
+                        }
+                    }
+                }
+                Msg::Allocate {
+                    table,
+                    count,
+                    reply,
+                } => {
+                    let cur = next_auto
+                        .get(&table)
+                        .copied()
+                        .or_else(|| state.auto_counter(&table));
+                    match cur {
+                        None => errors.push((reply, Err(err_table_missing(&table)))),
+                        Some(first) => {
+                            if count == 0 {
+                                let _ = reply.send(Ok(OkVal::Ids(Vec::new())));
+                            } else {
+                                next_auto.insert(table.clone(), first + count as i64);
+                                let ids: Vec<i64> = (first..first + count as i64).collect();
+                                planned.push((
+                                    WalRecord::AllocateIds {
+                                        table: table.clone(),
+                                        first,
+                                        count: count as u64,
+                                    },
+                                    OkVal::Ids(ids),
+                                    reply,
+                                ));
+                            }
+                        }
+                    }
+                }
+                Msg::Op { rec, reply } => planned.push((rec, OkVal::Unit, reply)),
+                Msg::Checkpoint { .. } | Msg::Stop => {}
+            }
+        }
+
+        let recs: Vec<WalRecord> = planned.iter().map(|(r, _, _)| r.clone()).collect();
+        if !recs.is_empty() && state.validate_batch(&recs).is_ok() {
+            drop(state);
+            if let Err(e) = append_batch(&inner.wal, &recs) {
+                for (_, _, reply) in planned {
+                    let _ = reply.send(Err(e.clone()));
+                }
+                for (reply, r) in errors {
+                    let _ = reply.send(r);
+                }
+                return;
+            }
+            let mut applied: Vec<u64> = Vec::with_capacity(recs.len());
+            {
+                let mut st = inner.state.write().unwrap_or_else(|e| e.into_inner());
+                for rec in &recs {
+                    applied.push(apply_record(&mut st, rec).unwrap_or(0));
+                }
+            }
+            for (i, (_, payload, reply)) in planned.into_iter().enumerate() {
+                let out = match payload {
+                    OkVal::Unit => OkVal::Count(applied.get(i).copied().unwrap_or(0)),
+                    other => other,
+                };
+                let _ = reply.send(Ok(out));
+            }
+            for (reply, r) in errors {
+                let _ = reply.send(r);
+            }
+            return;
+        }
+    }
+
+    // Fallback: one record at a time, as before (re-validated against the
+    // state as updated by the valid prefix).
+    for (reply, r) in errors {
+        let _ = reply.send(r);
+    }
+    for (rec, payload, reply) in planned {
+        let ok = {
+            let state = inner.state.read().unwrap_or_else(|e| e.into_inner());
+            state.validate_batch(std::slice::from_ref(&rec))
+        };
+        if let Err(e) = ok {
+            let _ = reply.send(Err(e));
+            continue;
+        }
+        if let Err(e) = append_batch(&inner.wal, std::slice::from_ref(&rec)) {
+            let _ = reply.send(Err(e));
+            continue;
+        }
+        let n = {
+            let mut st = inner.state.write().unwrap_or_else(|e| e.into_inner());
+            match apply_record(&mut st, &rec) {
+                Ok(n) => n,
+                Err(e) => {
+                    let _ = reply.send(Err(e));
+                    continue;
+                }
+            }
+        };
+        let out = match payload {
+            OkVal::Unit => OkVal::Count(n),
+            other => other,
+        };
+        let _ = reply.send(Ok(out));
+    }
+}
+
+fn run_applier(inner: Arc<Inner>, rx: std::sync::mpsc::Receiver<Msg>) {
+    loop {
+        let first = match rx.recv() {
+            Ok(m) => m,
+            Err(_) => break,
+        };
+        let mut batch = vec![first];
+        while batch.len() < 256 {
+            match rx.try_recv() {
+                Ok(m) => batch.push(m),
+                Err(_) => break,
+            }
+        }
+        let mut pending: Vec<Msg> = Vec::new();
+        let mut stop = false;
+        for msg in batch {
+            match msg {
+                Msg::Checkpoint { reply } => {
+                    flush(&inner, std::mem::take(&mut pending));
+                    let res = do_checkpoint(&inner);
+                    let _ = reply.send(res);
+                }
+                Msg::Stop => {
+                    flush(&inner, std::mem::take(&mut pending));
+                    stop = true;
+                    break;
+                }
+                other => pending.push(other),
+            }
+        }
+        if stop {
+            break;
+        }
+        flush(&inner, pending);
+    }
 }
 
 impl WalStorage {
@@ -631,7 +924,7 @@ impl WalStorage {
             .append(true)
             .open(&wal_path)?;
 
-        Ok(WalStorage {
+        let inner = Arc::new(Inner {
             state: RwLock::new(state),
             wal: Mutex::new(WalFile {
                 file,
@@ -639,69 +932,77 @@ impl WalStorage {
                 syncs: 0,
                 records: snapshot_records + records.len() as u64,
             }),
-            commit: Mutex::new(()),
-            dir: dir.to_path_buf(),
             scanned: AtomicU64::new(0),
+            dir: dir.to_path_buf(),
+        });
+
+        let (tx, rx) = std::sync::mpsc::channel::<Msg>();
+        let applier_inner = inner.clone();
+        let handle = std::thread::Builder::new()
+            .name("yasql-wal-applier".to_string())
+            .spawn(move || run_applier(applier_inner, rx))
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+
+        Ok(WalStorage {
+            inner,
+            tx,
+            handle: Mutex::new(Some(handle)),
         })
     }
 
     pub fn data_dir(&self) -> &Path {
-        &self.dir
-    }
-
-    fn state_read(&self) -> RwLockReadGuard<'_, State> {
-        self.state.read().unwrap_or_else(|e| e.into_inner())
-    }
-
-    fn state_write(&self) -> RwLockWriteGuard<'_, State> {
-        self.state.write().unwrap_or_else(|e| e.into_inner())
-    }
-
-    fn wal_lock(&self) -> std::sync::MutexGuard<'_, WalFile> {
-        self.wal.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    fn commit_lock(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.commit.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// Append one record and fsync it. No state lock is held here, so readers
-    /// keep running while the disk is busy.
-    fn append(&self, rec: &WalRecord) -> SqlResult<()> {
-        let framed = frame(&rec.encode());
-        let mut wal = self.wal_lock();
-        wal.file.write_all(&framed).map_err(io_err)?;
-        wal.file.sync_data().map_err(io_err)?;
-        wal.len += framed.len() as u64;
-        wal.syncs += 1;
-        wal.records += 1;
-        Ok(())
-    }
-
-    /// Fold the log into a fresh snapshot and truncate it.
-    pub fn checkpoint(&self) -> SqlResult<()> {
-        let _commit = self.commit_lock();
-        write_snapshot(&self.dir, &self.state_read())?;
-        let mut wal = self.wal_lock();
-        wal.file.set_len(0).map_err(io_err)?;
-        wal.file.sync_data().map_err(io_err)?;
-        wal.len = 0;
-        Ok(())
+        &self.inner.dir
     }
 
     pub fn wal_len(&self) -> u64 {
-        self.wal_lock().len
+        self.inner
+            .wal
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len
     }
 
     pub fn sync_count(&self) -> u64 {
-        self.wal_lock().syncs
+        self.inner
+            .wal
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .syncs
+    }
+
+    fn submit_op(&self, rec: WalRecord) -> SqlResult<u64> {
+        let (reply, rx) = std::sync::mpsc::sync_channel(1);
+        self.tx
+            .send(Msg::Op { rec, reply })
+            .map_err(|_| closed())?;
+        match rx.recv().map_err(|_| closed())? {
+            Ok(OkVal::Count(n)) => Ok(n),
+            Ok(_) => Ok(0),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn checkpoint(&self) -> SqlResult<()> {
+        let (reply, rx) = std::sync::mpsc::sync_channel(1);
+        self.tx
+            .send(Msg::Checkpoint { reply })
+            .map_err(|_| closed())?;
+        rx.recv().map_err(|_| closed())?
     }
 }
 
 impl Drop for WalStorage {
     fn drop(&mut self) {
-        // graceful shutdown: fold the log so the next start is fast
-        let _ = self.checkpoint();
+        let _ = self.tx.send(Msg::Stop);
+        if let Some(handle) = self
+            .handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = handle.join();
+        }
+        let _ = do_checkpoint(&self.inner);
     }
 }
 
@@ -786,153 +1087,109 @@ impl Storage for WalStorage {
     }
 
     fn list_tables(&self) -> Vec<TableSchema> {
-        self.state_read().list_tables()
+        self.inner
+            .state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .list_tables()
     }
 
     fn schema(&self, table: &str) -> Option<TableSchema> {
-        self.state_read().schema(table)
+        self.inner
+            .state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .schema(table)
     }
 
     fn create_table(&self, schema: TableSchema) -> SqlResult<()> {
-        let _commit = self.commit_lock();
-        if self.state_read().has_table(&schema.name) {
-            return Err(MysqlError::new(
-                1050,
-                "42S01",
-                format!("Table '{}' already exists", schema.name),
-            ));
-        }
-        self.append(&WalRecord::CreateTable(schema.clone()))?;
-        self.state_write().create_table(schema)
+        self.submit_op(WalRecord::CreateTable(schema)).map(|_| ())
     }
 
     fn drop_table(&self, table: &str) -> SqlResult<()> {
-        let _commit = self.commit_lock();
-        if !self.state_read().has_table(table) {
-            return Err(MysqlError::new(
-                1051,
-                "42S02",
-                format!("Unknown table '{}'", table),
-            ));
-        }
-        self.append(&WalRecord::DropTable(table.to_string()))?;
-        self.state_write().drop_table(table)
+        self.submit_op(WalRecord::DropTable(table.to_string()))
+            .map(|_| ())
     }
 
     fn truncate(&self, table: &str) -> SqlResult<()> {
-        let _commit = self.commit_lock();
-        if !self.state_read().has_table(table) {
-            return Err(err_table_missing(table));
-        }
-        self.append(&WalRecord::Truncate(table.to_string()))?;
-        self.state_write().truncate(table)
+        self.submit_op(WalRecord::Truncate(table.to_string()))
+            .map(|_| ())
     }
 
     fn scan(&self, table: &str) -> SqlResult<Vec<StoredRow>> {
-        let rows = self.state_read().scan(table)?;
-        self.scanned
+        let rows = self
+            .inner
+            .state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .scan(table)?;
+        self.inner
+            .scanned
             .fetch_add(rows.len() as u64, std::sync::atomic::Ordering::Relaxed);
         Ok(rows)
     }
 
     fn insert(&self, table: &str, rows: Vec<Vec<Value>>) -> SqlResult<InsertOutcome> {
-        let _commit = self.commit_lock();
-        let start = {
-            let state = self.state_read();
-            if !state.has_table(table) {
-                return Err(err_table_missing(table));
-            }
-            state.validate_insert(table, &rows)?;
-            state.next_row_id(table).unwrap_or(1)
-        };
-        let ids: Vec<RowId> = (start..start + rows.len() as u64).collect();
-        let with_ids: Vec<(RowId, Vec<Value>)> =
-            ids.iter().copied().zip(rows.into_iter()).collect();
-        self.append(&WalRecord::Insert {
-            table: table.to_string(),
-            rows: with_ids.clone(),
-        })?;
-        self.state_write()
-            .insert_with_ids_unchecked(table, with_ids)?;
-        Ok(InsertOutcome { row_ids: ids })
+        let (reply, rx) = std::sync::mpsc::sync_channel(1);
+        self.tx
+            .send(Msg::Insert {
+                table: table.to_string(),
+                rows,
+                reply,
+            })
+            .map_err(|_| closed())?;
+        match rx.recv().map_err(|_| closed())? {
+            Ok(OkVal::Insert(outcome)) => Ok(outcome),
+            Ok(_) => Ok(InsertOutcome { row_ids: Vec::new() }),
+            Err(e) => Err(e),
+        }
     }
 
     fn update(&self, table: &str, changes: &[(RowId, Vec<(usize, Value)>)]) -> SqlResult<u64> {
-        let _commit = self.commit_lock();
-        {
-            let state = self.state_read();
-            if !state.has_table(table) {
-                return Err(err_table_missing(table));
-            }
-        }
-        if changes.is_empty() {
-            return Ok(0);
-        }
-        self.state_read().validate_update(table, changes)?;
-        self.append(&WalRecord::Update {
+        self.submit_op(WalRecord::Update {
             table: table.to_string(),
             changes: changes.to_vec(),
-        })?;
-        self.state_write().update(table, changes)
+        })
     }
 
     fn delete(&self, table: &str, ids: &[RowId]) -> SqlResult<u64> {
-        let _commit = self.commit_lock();
-        if !self.state_read().has_table(table) {
-            return Err(err_table_missing(table));
-        }
-        if ids.is_empty() {
-            return Ok(0);
-        }
-        self.append(&WalRecord::Delete {
+        self.submit_op(WalRecord::Delete {
             table: table.to_string(),
             ids: ids.to_vec(),
-        })?;
-        self.state_write().delete(table, ids)
+        })
     }
 
     fn allocate_auto_ids(&self, table: &str, count: usize) -> SqlResult<Vec<i64>> {
-        let _commit = self.commit_lock();
-        let first = self
-            .state_read()
-            .auto_counter(table)
-            .ok_or_else(|| err_table_missing(table))?;
-        if count == 0 {
-            return Ok(Vec::new());
+        let (reply, rx) = std::sync::mpsc::sync_channel(1);
+        self.tx
+            .send(Msg::Allocate {
+                table: table.to_string(),
+                count,
+                reply,
+            })
+            .map_err(|_| closed())?;
+        match rx.recv().map_err(|_| closed())? {
+            Ok(OkVal::Ids(ids)) => Ok(ids),
+            Ok(_) => Ok(Vec::new()),
+            Err(e) => Err(e),
         }
-        self.append(&WalRecord::AllocateIds {
-            table: table.to_string(),
-            first,
-            count: count as u64,
-        })?;
-        self.state_write().allocate_auto_ids(table, count)
     }
 
     fn insert_with_ids(&self, table: &str, rows: Vec<(RowId, Vec<Value>)>) -> SqlResult<u64> {
-        let count = rows.len() as u64;
-        let _commit = self.commit_lock();
-        {
-            let state = self.state_read();
-            if !state.has_table(table) {
-                return Err(err_table_missing(table));
-            }
-            if rows.is_empty() {
-                return Ok(0);
-            }
-            let values: Vec<Vec<Value>> = rows.iter().map(|(_, v)| v.clone()).collect();
-            state.validate_insert(table, &values)?;
-        }
-        self.append(&WalRecord::Insert {
+        self.submit_op(WalRecord::Insert {
             table: table.to_string(),
-            rows: rows.clone(),
-        })?;
-        self.state_write()
-            .insert_with_ids_unchecked(table, rows)?;
-        Ok(count)
+            rows,
+        })
     }
 
     fn flush(&self) -> SqlResult<()> {
-        self.wal_lock().file.sync_data().map_err(io_err)
+        self.inner
+            .wal
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .file
+            .sync_data()
+            .map_err(io_err)
     }
 
     fn checkpoint(&self) -> SqlResult<()> {
@@ -940,15 +1197,27 @@ impl Storage for WalStorage {
     }
 
     fn lookup_unique(&self, table: &str, cols: &[usize], key: &[Value]) -> SqlResult<Option<RowId>> {
-        self.scanned
+        self.inner
+            .scanned
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Ok(self.state_read().lookup_unique(table, cols, key))
+        Ok(self
+            .inner
+            .state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .lookup_unique(table, cols, key))
     }
 
     fn get_row(&self, table: &str, id: RowId) -> SqlResult<Option<StoredRow>> {
-        self.scanned
+        self.inner
+            .scanned
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Ok(self.state_read().row_by_id(table, id))
+        Ok(self
+            .inner
+            .state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .row_by_id(table, id))
     }
 
     fn lookup_range(
@@ -958,18 +1227,30 @@ impl Storage for WalStorage {
         lo: Option<(&Value, bool)>,
         hi: Option<(&Value, bool)>,
     ) -> SqlResult<Option<Vec<RowId>>> {
-        let ids = self.state_read().lookup_range(table, col, lo, hi);
+        let ids = self
+            .inner
+            .state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .lookup_range(table, col, lo, hi);
         if let Some(ids) = &ids {
-            self.scanned
+            self.inner
+                .scanned
                 .fetch_add(ids.len() as u64, std::sync::atomic::Ordering::Relaxed);
         }
         Ok(ids)
     }
 
     fn stats(&self) -> Vec<(String, u64)> {
-        let (tables, rows, bytes) = self.state_read().row_counts();
-        let wal = self.wal_lock();
+        let (tables, rows, bytes) = self
+            .inner
+            .state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .row_counts();
+        let wal = self.inner.wal.lock().unwrap_or_else(|e| e.into_inner());
         let scanned = self
+            .inner
             .scanned
             .load(std::sync::atomic::Ordering::Relaxed);
         vec![
@@ -984,7 +1265,8 @@ impl Storage for WalStorage {
     }
 
     fn rows_scanned(&self) -> u64 {
-        self.scanned
+        self.inner
+            .scanned
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 }

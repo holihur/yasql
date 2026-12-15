@@ -1,6 +1,6 @@
 # Concurrency: current state and the product-ready target
 
-## Today (v1.0.0 + P1a)
+## Today (v1.0.0 + P1a + S2 group commit)
 
 * one thread per connection, `--max-connections` cap (ERR 1040 on overflow);
 * one process-wide `RwLock<State>` plus a commit mutex: the commit mutex
@@ -16,17 +16,19 @@ Measured (8 writers + 16 readers x 1000 statements, WAL engine):
 
 | metric | value |
 | --- | --- |
-| QPS | ~455 |
-| p50 | ~3.2 ms |
-| p95 | ~66 ms |
-| p99 | ~97 ms |
+| QPS | ~1555 |
+| p50 | ~8.2 ms |
+| p95 | ~29.8 ms |
+| p99 | ~43.8 ms |
 | errors | 0 |
 
-(before moving fsync out of the state lock: 303 / 54 / 200 / 306.)
+(P1a with per-commit fsync: 455 / 3.2 / 66 / 97; before P1a: 303 / 54 / 200 / 306.)
 
-Still a single-node, low-concurrency design: writes remain serialised and each
-commit fsyncs on its own. Calling it "production OLTP" would be dishonest until
-S2/S3 meet the admission targets below.
+S2 (single applier, batch validation incl. intra-batch unique keys, one fsync
+per batch, apply in log order, ack after fsync) is in. p99 meets the 50 ms
+target; QPS is 1555 vs the 2000 target. Writes are still globally serialised
+(no table/row locks), and reads still take the state lock (no snapshot reads).
+Calling it "production OLTP" waits for S3/S4 and the QPS target.
 
 ## Target
 

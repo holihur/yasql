@@ -118,17 +118,17 @@ Docker 构建与运行验证在 CI 的 `docker` job 里执行（本机不跑容�
 
 | 指标 | 值 |
 | --- | --- |
-| QPS | ~455 |
-| p50 | ~3.2 ms |
-| p95 | ~66 ms |
-| p99 | ~97 ms |
+| QPS | ~1555 |
+| p50 | ~8.2 ms |
+| p95 | ~29.8 ms |
+| p99 | ~43.8 ms |
 | 错误 | 0 |
 
-（fsync 移出状态锁之前的基线：298 / 55 / 202 / 308 ms。）
+（P1a 之前：298 / 55 / 202 / 308 ms；P1a 之后、S2 组提交之前：455 / 3.2 / 66 / 97 ms。）
 
-当前瓶颈：写入仍串行（提交互斥）+ 每次提交一次 `fsync`；读者已不再被 fsync
-阻塞。没有组提交/行锁/MVCC，所以写吞吐仍受 IOPS 限制（455 QPS 远低于目标
-2000）。门槛值按当前基线设，回归以它为准。
+现状：单 applier 组提交（批内一次 fsync），p99 已低于 50ms 目标；写仍全局串行
+（无表级/行级锁、无 MVCC、无快照读），QPS 1555 未达 2000 目标。门槛值
+（QPS ≥ 1200、p99 ≤ 80ms）按当前基线设。
 
 ## CI
 
@@ -158,11 +158,12 @@ SQL 脚本，`<name>.result` 是期望输出，runner 用真实客户端 `--batc
   超出时首包返回 `ERROR 1040 (08004) Too many connections` 并立即关闭（与 mysqld 一致）。
   仍无提交队列上限/超时回收。
 - **状态**：进程内一把全局 `RwLock<State>`；表数据、自增计数、唯一键索引都在里面。
-- **写路径**：提交互斥串行化「校验 → 追加 WAL + `fsync` → 应用内存 → 回 OK」；
-  `fsync` **不在**状态锁内（读者只在毫秒级的校验/应用窗口排队），durability 不变。
+- **写路径**：单一 applier 线程按队列顺序批处理：批内校验（含批内唯一键）→ 一次
+  `fsync` → 按序应用 → 批量 ack；`fsync` 期间不持有状态锁，读者只在毫秒级的校验/
+  应用窗口排队。durability 不变（fsync 后才 ack）。
 - **读路径**：读锁；事务内是快照（首次触及表时物化），跨表无 MVCC。
-- **实测**（8 写 16 读 × 1000，WAL）：QPS ~455，p50 ~3.2ms，p95 ~66ms，p99 ~97ms
-  （把 fsync 移出状态锁之前是 303 / 54 / 200 / 306）。
+- **实测**（8 写 16 读 × 1000，WAL）：QPS ~1555，p50 ~8.2ms，p95 ~29.8ms，
+  p99 ~43.8ms（fsync 移出状态锁后是 455 / 3.2 / 66 / 97；之前是 303 / 54 / 200 / 306）。
 
 结论：这是**单机、低并发、可接受百毫秒尾延迟**的定位（内部工具、CI 测试库、
 协议/引擎教学与实验），**不是高并发 OLTP，也不应以"生产数据库"宣称**。
@@ -407,7 +408,7 @@ cargo test                        # 136 个测试：单元 + 引擎 + 事务 + S
 tests/mtr_subset.sh 3340          # mtr 形态套件（33 例，diff .result）
 tests/shutdown_test.sh 3331       # SHUTDOWN 优雅关闭（退出码 0 + checkpoint）
 tests/dump_roundtrip.sh 3350 3351 # mysqldump 导出→新实例导入→逐行比对
-tests/load.sh 3360                # 8 写 16 读 × 1000，QPS ≥400 / p99 ≤200ms 门禁
+tests/load.sh 3360                # 8 写 16 读 × 1000，QPS ≥1200 / p99 ≤80ms 门禁
 tests/recovery_drill.sh 3307      # WAL 崩溃恢复演练（需 mysql 客户端）
 tests/interop.sh 3306             # 真实 MariaDB/MySQL 客户端互通
 python3 tests/driver_interop.py 3306   # mysql-connector：文本 + 预处理语句
