@@ -86,7 +86,7 @@ cargo build --release
   行锁 probe 不阻塞组提交）、全表扫描谓词下推（`FastPred` + `scan_filtered_at`）、
   `ORDER BY ... LIMIT` top-K 与索引序扫描。8 写 16 读 × 1000（写者混入 10% 并发
   UPDATE 共享计数器，结束校验无丢失更新；WAL，本机 2 vCPU / fdatasync ~2.25ms，
-  loadgen 为热点读谓词 `w` 建二级索引）实测 **~2100–2250 QPS、p99 ~28–32ms、0 错误**；
+  loadgen 为热点读谓词 `w` 建二级索引）实测 **~2100–2250 QPS、p99 ~28–34ms、0 错误**；
   门禁 `tests/load.sh` 要求 QPS ≥ 2000、p99 ≤ 60ms 且 `verify updates=800 counter=800 ok`。
 
 ## 文档
@@ -98,7 +98,7 @@ cargo build --release
 | [`docs/protocol.md`](docs/protocol.md) | 协议支持矩阵、认证、TLS、预处理参数绑定、多库与 `information_schema`、错误码 |
 | [`docs/operations.md`](docs/operations.md) | CLI 选项、配置文件、日志、优雅关闭/信号、备份恢复、Docker 部署、压测基线 |
 | [`docs/concurrency.md`](docs/concurrency.md) | 并发模型、组提交/MVCC、压测历史与本机 10k QPS 不可达的硬件推导、后续路线 |
-| [`docs/testing.md`](docs/testing.md) | 171 项测试清单、门禁脚本（含 TLS、视图/触发器/存储程序、JOIN/子查询、外键、索引/优化器、多库/权限、隔离/锁/死锁 WAL 重启、Docker 卷持久化）、自撰 mtr 套件与 MySQL 官方 mysql-test 子集、CI |
+| [`docs/testing.md`](docs/testing.md) | 172 项测试清单、门禁脚本（含 TLS、视图/触发器/存储程序、JOIN/子查询、外键、索引/优化器、多库/权限、隔离/锁/死锁 WAL 重启、Docker 卷持久化）、自撰 mtr 套件与 MySQL 官方 mysql-test 子集、CI |
 | [`CHANGELOG.md`](CHANGELOG.md) | 版本变更记录 |
 
 ## 状态与限制
@@ -120,7 +120,7 @@ cargo build --release
 ## 测试
 
 ```bash
-cargo test                           # 171 项单元/集成/并发/协议/fuzz 测试
+cargo test                           # 172 项单元/集成/并发/协议/fuzz 测试
 tests/recovery_drill.sh 3307         # WAL 崩溃恢复演练（3 轮，12/12）
 tests/kill9_load.sh 3370             # 并发 kill -9 持久性（7/7）
 tests/interop.sh 3306                # 真实 mysql/mariadb 客户端（23/23）

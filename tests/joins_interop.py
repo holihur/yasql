@@ -263,6 +263,40 @@ def main():
         [(1,), (2,)],
     )
 
+    # Outer JOIN WHERE predicates must be applied after null extension
+    cur.execute("CREATE TABLE lja (id INT PRIMARY KEY, v INT)")
+    cur.execute("INSERT INTO lja VALUES (1,10),(2,20)")
+    cur.execute("CREATE TABLE ljb (id INT PRIMARY KEY, a_id INT, note VARCHAR(8))")
+    cur.execute("INSERT INTO ljb VALUES (10,1,'x'),(11,NULL,'y')")
+    cur.execute("CREATE INDEX idx_ljb_a ON ljb (a_id)")
+    check(
+        "LEFT JOIN WHERE IS NULL anti-join",
+        rows(cur, "SELECT lja.id, ljb.id FROM lja LEFT JOIN ljb ON ljb.a_id=lja.id WHERE ljb.id IS NULL ORDER BY lja.id"),
+        [(2, None)],
+    )
+    check(
+        "RIGHT JOIN WHERE IS NULL anti-join",
+        rows(cur, "SELECT ljb.id FROM lja RIGHT JOIN ljb ON ljb.a_id=lja.id WHERE lja.id IS NULL ORDER BY ljb.id"),
+        [(11,)],
+    )
+    check(
+        "LEFT JOIN ON residual + WHERE IS NULL",
+        rows(cur, "SELECT lja.id FROM lja LEFT JOIN ljb ON ljb.a_id=lja.id AND ljb.note='x' WHERE ljb.id IS NULL"),
+        [(2,)],
+    )
+    check(
+        "LEFT JOIN WHERE right IS NULL",
+        rows(cur, "SELECT lja.id FROM lja LEFT JOIN ljb ON ljb.a_id=lja.id WHERE ljb.note IS NULL"),
+        [(2,)],
+    )
+    check(
+        "INNER JOIN WHERE pushdown regression",
+        rows(cur, "SELECT lja.id, ljb.id FROM lja JOIN ljb ON ljb.a_id=lja.id WHERE ljb.id=10"),
+        [(1, 10)],
+    )
+    cur.execute("DROP TABLE ljb")
+    cur.execute("DROP TABLE lja")
+
     # correlated errors
     expect_error("scalar subquery multiple rows", cur, "SELECT (SELECT uid FROM co) AS x", 1242)
     expect_error("scalar subquery two columns", cur, "SELECT (SELECT uid, amount FROM co LIMIT 1)", 1241)

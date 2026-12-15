@@ -108,20 +108,21 @@ Docker 构建与卷持久化验证由 CI 的 `docker` job 执行（见 [`testing
 | QPS | ~2100–2250（含 10% UPDATE 共享计数器，loadgen 热点读列已建二级索引，行/表锁已启用） |
 | p50 | ~4.0 ms |
 | p95 | ~16.8 ms |
-| p99 | ~28–32 ms |
+| p99 | ~28–34 ms |
 | 错误 | 0 |
 | 无丢失更新校验 | `verify updates=800 counter=800 ok` |
 | wal_records / wal_syncs | ~8001 / ~1500 |
 
 历史：锁内 fsync 303 QPS / p99 306ms → fsync 移出锁 455 / 97ms → 单 applier 组提交 1555 /
 43.8ms → MVCC + 融合自增插入 + 过滤下推历史无 UPDATE 混合基线 ~2819 / 28ms →
-索引+隔离级别/行锁+多写者 leader 组提交（10% UPDATE 混合）~2100–2250 / ~28–32ms。
+索引+隔离级别/行锁+多写者 leader 组提交（10% UPDATE 混合）~2100–2250 / ~28–34ms。
 
 隔离场景：只写 8×1000 ≈ 2100 QPS（fsync 受限）；空/小表只读 16×1000 ≈ 11k QPS；
 8000 行表只读在未建索引时 ≈ 460 QPS（全表扫描）；loadgen 为 `w` 建二级索引后热点读走索引路径。
 
 **10k QPS 在本机不可达**（2 vCPU 且客户端与服务端共享；8 同步写者 × 2.25ms fsync
 的绝对写上限 ≈ 3555/s；24000 语句 10k QPS 需要 2.4s，等于零 CPU 与零调度损耗；
-叠加 90% 读为全表扫描的 CPU 下限）。完整推导与并发模型见
+叠加客户端共享 CPU 与并发调度开销）。完整推导与并发模型见
 [`concurrency.md`](concurrency.md)。再往上需要结构性功能：流式扫描/过滤/top-K
-下推、非唯一二级索引（`CREATE INDEX`）、`Arc<State>` 快照读、表级/行级锁。
+下推（不克隆命中行）、有界提交队列（满载拒绝/排队，ER 1203）、连接超时、
+`SHUTDOWN` 先排空队列再 checkpoint。

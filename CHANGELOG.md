@@ -27,7 +27,7 @@
     限定列误匹配基表索引且忽略连接表的问题。
   * 相关旧断言按真实语义迁移（非覆盖 `SELECT *` 不再错误显示 `Using index`、
     无残余谓词不再虚报 `Using index condition`），`tests/indexes_interop.py`
-    扩充至 67 checks，引擎单测覆盖覆盖/ICP/索引序/JOIN EXPLAIN。
+    扩充至 73 checks，引擎单测覆盖覆盖/ICP/索引序/JOIN EXPLAIN。
 - 并发写模型升级：删除专用单一 `yasql-wal-applier` 线程，改为多写者 leader 选举
   组提交（`CommitQueue` + Condvar）：连接线程并行执行 SQL、加表/行锁、以全局
   row-id 原子分配器与按表自增预占生成记录；任一写线程成为 leader 后在约 250µs
@@ -36,11 +36,13 @@
   append+fsync 与有序 MVCC 应用为全局提交点。保留 ack 前 fsync、单条 Txn 原子
   记录、kill -9 持久性、幂等重放与唯一键/自增/无丢失更新不变量；新增 `wal_batches`
   状态指标与 4 线程多表并发提交测试。
-- 文档同步：README/docs（含 `docs/testing.md` 的 171 项测试与迁移说明、官方 mtr
+- 外连接 WHERE 下推修正：仅当查询全部为 INNER JOIN 时把单表 WHERE 谓词下推到基表/右表访问路径；LEFT/RIGHT JOIN 保留空值扩展行，最终 WHERE 在连接结果上执行（修复 `LEFT JOIN ... WHERE right.id IS NULL` / `RIGHT JOIN ... WHERE left.id IS NULL` 反连接多出行）；新增引擎回归与 `tests/joins_interop.py` 真实客户端检查；`tests/indexes_interop.py` 增加 ICP/索引序 `rows_scanned` 断言。
+- 文档矛盾清理：同步 `docs/concurrency.md` 基准索引现状、`docs/architecture.md` 读路径（覆盖/ICP/索引序/JOIN 索引）与 `docs/operations.md` 后续路线，删除已实现项仍列为未来的描述。
+- 文档同步：README/docs（含 `docs/testing.md` 的 172 项测试与迁移说明、官方 mtr
   33 例 30 通过/3 skip、`SHOW TABLES FROM`、集合类型/括号分支、覆盖/ICP/索引序/
-  JOIN 路径、多写者提交模型、当前压测基线 ~2100–2250 QPS/p99 ~28–32ms）与
-  CHANGELOG 全面对齐，删除已解决的"不支持/限制"描述；测试总数由 168 增至 171
-  （lib 123、wire 20、concurrency_it 5）。
+  JOIN 路径、多写者提交模型、当前压测基线 ~2100–2250 QPS/p99 ~28–34ms）与
+  CHANGELOG 全面对齐，删除已解决的"不支持/限制"描述；测试总数由 168 增至 172
+  （lib 124、wire 20、concurrency_it 5）。
 
 ### 全量门禁、官方 mysql-test 扩展、文档与 CI 收尾
 - 官方 mysql-test 子集扩展：新增并解除 `t/de_limit.test`（顺带实现
@@ -52,10 +54,10 @@
   套件 34/34，skip 理由在 `tests/official_mtr/SKIP.txt` 逐条列明。
 - 文档同步：README、`docs/sql.md`、`docs/protocol.md`、`docs/architecture.md`、
   `docs/concurrency.md`、`docs/operations.md`、`docs/testing.md` 与 CHANGELOG
-  统一描述当前测试（审计修正后 171 项）、33 例官方子集、四种隔离级别/行表锁/死锁、权限、外键、
+  统一描述当前测试（审计修正后 172 项）、33 例官方子集、四种隔离级别/行表锁/死锁、权限、外键、
   索引/优化器、显式数据库目录等能力；`docs/testing.md` 新增原 143 项测试与断言
   迁移说明，明确无删除/改名且未弱化持久性/并发/协议断言。
-- 全量门禁最终验证通过：`cargo test`（审计修正后 171 项）、`cargo clippy --all-targets -- -D warnings`、
+- 全量门禁最终验证通过：`cargo test`（审计修正后 172 项）、`cargo clippy --all-targets -- -D warnings`、
   `recovery_drill.sh` 3 轮 12/12、`kill9_load.sh` 7/7、`interop.sh` 23/23、
   `tls_test.sh` 5/5、`shutdown_test.sh` 13/13、`dump_roundtrip.sh` 5/5、
   `load.sh` PASS（verify updates=800 counter=800 ok）、driver/sqlalchemy 全绿，

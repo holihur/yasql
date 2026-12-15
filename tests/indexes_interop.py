@@ -267,6 +267,21 @@ def main():
     rows(cur, "SELECT id FROM rs WHERE a = 2 AND b = 30")
     check("rows_scanned composite ref 1 row", rows_scanned(cur) - before, 1)
 
+    before = rows_scanned(cur)
+    got = rows(cur, "SELECT id FROM rs WHERE a = 2 AND a + 0 = 2 ORDER BY id")
+    check("rows_scanned ICP index entries 25", rows_scanned(cur) - before, 25)
+    check("ICP result 25 rows", len(got), 25)
+
+    before = rows_scanned(cur)
+    got = rows(cur, "SELECT id FROM rs WHERE a = 2 AND a + 0 = 3")
+    check("rows_scanned ICP filtered 25", rows_scanned(cur) - before, 25)
+    check("ICP filtered result empty", got, [])
+
+    before = rows_scanned(cur)
+    got = rows(cur, "SELECT id FROM rs ORDER BY a DESC")
+    check("rows_scanned index order 100", rows_scanned(cur) - before, 100)
+    check("index order result rows", len(got), 100)
+
     # ONLY_FULL_GROUP_BY
     check("default sql_mode contains ONLY_FULL_GROUP_BY", "ONLY_FULL_GROUP_BY" in rows(cur, "SELECT @@sql_mode")[0][0], True)
     expect_error(

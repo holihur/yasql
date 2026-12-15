@@ -244,7 +244,7 @@ ROLLBACK;                                -- 丢弃；或者 COMMIT 落库
 - **持久化覆盖**：`wal` 引擎保证单机崩溃不丢已提交数据，但没有压缩、归档、
   增量备份、时间点恢复；`memory` 引擎退出即丢。
 - **性能**：定位单机低并发（实测 8w16r × 1000 含 10% 并发 UPDATE：QPS ~2100–2250、
-  p99 ~28–32ms，本机 2 vCPU / 2.25ms fsync；历史无 UPDATE/索引基线见
+  p99 ~28–34ms，本机 2 vCPU / 2.25ms fsync；历史无 UPDATE/索引基线见
   [`concurrency.md`](concurrency.md)）。结果集一次性
   在内存里构包，不分块流式发送；未索引列查询是全表扫描；不要用于生产 OLTP 或大表。
 

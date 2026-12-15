@@ -103,10 +103,13 @@ WAL 记录类型：`CreateTable`、`DropTable`、`Truncate`、`Insert`（显式 
   NULL 键，随插入/更新/删除按提交时间戳维护并在 GC 中裁剪；显式索引 DDL 通过
   `AlterTable(TableSchema)` 记录持久化并重建该表索引；
 - `TRUNCATE` 记录时间戳，旧快照仍能看到截断前的行。
-- 读路径：优化器基于 WHERE 简单合取谓词（`= < <= > >=`、`BETWEEN`、AND）按索引
-  左前缀选择 `const`/`ref`/`range`/`ALL`，索引只作为候选行过滤，残余谓词在引擎层
-  继续求值；`rows_scanned` 对唯一等值计 1、索引等值/范围计匹配行数、全表过滤计
-  实际检查行数。
+- 读路径：优化器基于表行数与选择率估计及 WHERE 简单合取谓词（`= < <= > >=`、
+  `BETWEEN`、AND）按索引左前缀选择 `const`/`ref`/`range`/`index`/`ALL`；索引条目
+  接口返回 `(row_id, 索引列解码行)`，支持声明列覆盖索引免回表（`Using index`）、
+  索引键序扫描消除排序（`Using index for order by`）、仅引用索引列的残余谓词在
+  回表前求值（真实 ICP，`Using index condition`）以及 JOIN 内表等值索引嵌套循环；
+  `rows_scanned` 对唯一等值计 1、索引等值/范围/ICP/索引序按检查的索引条目数、
+  全表过滤按实际检查行数。
 - 目录对象（视图 `views`、触发器 `triggers` + 创建顺序 `trigger_order`、存储过程/
   函数 `routines`、表级外键 `foreign_keys`、表级显式索引 `indexes`、数据库集合
   `databases`、用户/授权 `users`）保存在 `State` 内，DDL 以独立 WAL 记录提交

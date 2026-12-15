@@ -1735,6 +1735,10 @@ fn explain_outcome(
     // JOIN EXPLAIN: emit one row per participating table with the chosen
     // access path (base/filter index or inner-table join index lookup).
     if !sel.joins.is_empty() {
+        // WHERE predicates may be pre-pushed into single-table access paths
+        // only for all-INNER joins; outer joins must keep null-extended rows
+        // until the final WHERE filter (IS NULL anti-joins etc.).
+        let all_inner = sel.joins.iter().all(|j| j.kind == JoinKind::Inner);
         let base = sel
             .table
             .clone()
@@ -1752,7 +1756,11 @@ fn explain_outcome(
             )
         })?;
         let base_cols = explain_cols_for(&base_schema, &base_qualifier);
-        let base_where = conjuncts_matching_cols(&sel.filter, &base_cols);
+        let base_where = if all_inner {
+            conjuncts_matching_cols(&sel.filter, &base_cols)
+        } else {
+            None
+        };
         let base_est = access.table_row_count(&base);
         let base_plan = plan_for(&base_schema, &base_where, base_est);
         let base_meta = plan_meta(
@@ -1804,7 +1812,11 @@ fn explain_outcome(
                 continue;
             };
             let right_cols = explain_cols_for(&rschema, &qualifier);
-            let right_where = conjuncts_matching_cols(&sel.filter, &right_cols);
+            let right_where = if all_inner {
+                conjuncts_matching_cols(&sel.filter, &right_cols)
+            } else {
+                None
+            };
             let est = access.table_row_count(&join.table);
             let mut rplan = plan_for(&rschema, &right_where, est);
             let mut meta = plan_meta(&rplan, &rschema, &explain_dummy_sel(), &right_where, est);
@@ -9681,6 +9693,7 @@ fn load_joined_sources(
     sel: &SelectStmt,
     virtuals: &VirtualMap,
 ) -> SqlResult<(Vec<Column>, Vec<Vec<Value>>)> {
+    let all_inner = sel.joins.iter().all(|j| j.kind == JoinKind::Inner);
     let base = sel
         .table
         .clone()
@@ -9698,7 +9711,11 @@ fn load_joined_sources(
         for c in &mut cols {
             c.qualifier = base_qualifier.clone();
         }
-        let base_where = conjuncts_matching_cols(&sel.filter, &cols);
+        let base_where = if all_inner {
+            conjuncts_matching_cols(&sel.filter, &cols)
+        } else {
+            None
+        };
         let mut base_rows = vt.rows;
         if let Some(wf) = &base_where {
             let mut kept = Vec::with_capacity(base_rows.len());
@@ -9722,7 +9739,11 @@ fn load_joined_sources(
                 c
             })
             .collect();
-        let base_where = conjuncts_matching_cols(&sel.filter, &cols);
+        let base_where = if all_inner {
+            conjuncts_matching_cols(&sel.filter, &cols)
+        } else {
+            None
+        };
         let rows_est = access.table_row_count(&base);
         let plan = plan_for(&base_schema, &base_where, rows_est);
         let base_rows = fetch_plan_rows_no_cover(
@@ -9765,7 +9786,11 @@ fn load_joined_sources(
                     c
                 })
                 .collect();
-            let right_where = conjuncts_matching_cols(&sel.filter, &cols);
+            let right_where = if all_inner {
+                conjuncts_matching_cols(&sel.filter, &cols)
+            } else {
+                None
+            };
             let rows_est = access.table_row_count(&join_table);
             let plan = plan_for(&schema, &right_where, rows_est);
             let right_rows = fetch_plan_rows_no_cover(
@@ -9781,7 +9806,7 @@ fn load_joined_sources(
         };
         // Right-side WHERE predicates (if any) are pushed to both fixed scan
         // and index join-lookup candidates.
-        let right_where = if right_schema_opt.is_some() {
+        let right_where = if all_inner && right_schema_opt.is_some() {
             conjuncts_matching_cols(&sel.filter, &right_cols)
         } else {
             None
@@ -9978,7 +10003,11 @@ fn load_joined_sources(
         if join.kind != JoinKind::Right {
             if let Some(rschema) = &right_schema_opt {
                 let right_plan_is_scan = {
-                    let right_where2 = conjuncts_matching_cols(&sel.filter, &right_cols);
+                    let right_where2 = if all_inner {
+                        conjuncts_matching_cols(&sel.filter, &right_cols)
+                    } else {
+                        None
+                    };
                     matches!(
                         plan_for(rschema, &right_where2, access.table_row_count(&join_table)),
                         Plan::Scan
@@ -14583,6 +14612,37 @@ mod tests {
         assert_eq!(xs, vec![1, 3]);
         let (_, rows) = db.rows("SELECT 1 AS x UNION SELECT 2 AS x ORDER BY x LIMIT 1");
         assert_eq!(rows, vec![vec![Value::Int(1)]]);
+    }
+
+    #[test]
+    fn outer_join_where_null_rejection_and_antijoin() {
+        let mut db = Db::new();
+        db.run("CREATE TABLE ja (id INT PRIMARY KEY, v INT)");
+        db.run("INSERT INTO ja VALUES (1,10),(2,20)");
+        db.run("CREATE TABLE jb (id INT PRIMARY KEY, a_id INT, note VARCHAR(8))");
+        db.run("INSERT INTO jb VALUES (10,1,'x'),(11,NULL,'y')");
+        db.run("CREATE INDEX idx_jb_a ON jb (a_id)");
+        let (_, rows) = db.rows(
+            "SELECT ja.id, jb.id FROM ja LEFT JOIN jb ON jb.a_id=ja.id WHERE jb.id IS NULL ORDER BY ja.id",
+        );
+        assert_eq!(rows, vec![vec![Value::Int(2), Value::Null]]);
+        let (_, rows) = db.rows(
+            "SELECT jb.id FROM ja RIGHT JOIN jb ON jb.a_id=ja.id WHERE ja.id IS NULL ORDER BY jb.id",
+        );
+        assert_eq!(rows, vec![vec![Value::Int(11)]]);
+        let (_, rows) = db.rows(
+            "SELECT ja.id FROM ja LEFT JOIN jb ON jb.a_id=ja.id AND jb.note='x' WHERE jb.id IS NULL",
+        );
+        assert_eq!(rows, vec![vec![Value::Int(2)]]);
+        let (_, rows) = db.rows(
+            "SELECT ja.id FROM ja LEFT JOIN jb ON jb.a_id=ja.id WHERE jb.note IS NULL",
+        );
+        assert_eq!(rows, vec![vec![Value::Int(2)]]);
+        // INNER JOIN keeps WHERE pushdown semantics
+        let (_, rows) = db.rows(
+            "SELECT ja.id, jb.id FROM ja JOIN jb ON jb.a_id=ja.id WHERE jb.id=10",
+        );
+        assert_eq!(rows, vec![vec![Value::Int(1), Value::Int(10)]]);
     }
 
 }
