@@ -2,6 +2,34 @@
 
 ## Unreleased
 
+### 隔离级别、行/表锁、死锁检测与并发写模型
+- 隔离级别：`Session.isolation` + `State.global_isolation`，支持
+  `SET [SESSION|GLOBAL] TRANSACTION ISOLATION LEVEL READ UNCOMMITTED/READ COMMITTED/
+  REPEATABLE READ/SERIALIZABLE`、`SET [SESSION|GLOBAL] tx_isolation/transaction_isolation`、
+  `SELECT @@transaction_isolation/@@tx_isolation`；事务中修改会话隔离级别返回 1568，
+  非法值 1231；`SetGlobalIsolation` WAL 记录与快照持久化，新连接继承全局设置。
+- 可观察语义：RU 通过 `State.uncommitted` 每连接未提交差分 overlay 实现脏读（提交/
+  回滚/断连清除，`Txn::load`/rebase 内部读取规避 overlay 污染）；RC/RU 每语句调用
+  `Txn::rebase_read_committed` 刷新读视图并保留本地写；RR 固定快照；SERIALIZABLE
+  普通 SELECT 获取表 S 锁阻塞并发写。
+- 锁管理器 `storage/locks.rs`：表意向锁 IS/IX、表共享/排他 S/X、行 S/X；条件变量
+  等待 `innodb_lock_wait_timeout`（默认 50s，支持 `SET SESSION/GLOBAL` 与
+  `SELECT @@innodb_lock_wait_timeout`）超时 1205、等待图 DFS 死锁检测返回
+  1213/40001 并回滚牺牲者整笔事务；`SELECT ... FOR UPDATE`/`FOR SHARE`/`LOCK IN
+  SHARE MODE` 真实加锁，DML 加表 IX + 命中行 X、`INSERT` 加表 IX 阻止 SERIALIZABLE
+  读幻读；锁定读与 DML 为当前读（持锁后刷新读视图并重读最新行），锁持有到
+  COMMIT/ROLLBACK/断连/`COM_RESET_CONNECTION`。
+- 并发写模型：显式事务行锁串行化冲突行并允许不同行/表并行；自动提交 DML 的行锁
+  采用 `probe_row`（仅等待显式事务持有的锁后立即释放），保留 `update_checked`
+  乐观重试与单 applier 组提交 fsync 聚合（load gate 仍 ~2250 QPS / p99 ~28ms）。
+  事务提交仍为单条 `Txn` WAL 记录原子落盘、崩溃恢复不变量不变。
+- 原 `mvcc_snapshot_isolation_and_conflict` 中显式事务 stale UPDATE 的断言按行锁
+  当前读语义更新（UPDATE 持锁读取最新已提交行并成功提交；唯一键提交时 1062
+  冲突、快照读与恢复不变量保持）；其余 143 项历史测试全部保持通过。
+- 新增引擎并发/锁/隔离单测、WAL 全局隔离恢复单测、wire 多连接测试与
+  `tests/isolation_locks_interop.py` + `tests/isolation_locks_test.sh`（34+2 项
+  真实 mysql-connector 多线程 + WAL kill -9 重启），接入 CI；测试总数 168。
+
 ### 多库目录与用户权限体系
 - 数据库目录：`CREATE DATABASE [IF NOT EXISTS]` / `DROP DATABASE [IF EXISTS]`
   显式持久化目录（`1007`/`1008`）；`USE`/`COM_INIT_DB`/初始数据库校验存在与权限
@@ -21,7 +49,7 @@
   DROP 后的默认库/用户不会复活；`kill -9` 重启后用户、授权、数据库及其中对象一致。
 - 新增引擎/WAL/wire 单测、`tests/multidb_permissions_interop.py` +
   `tests/multidb_permissions_test.sh`（真实 mysql-connector + SQLAlchemy + WAL
-  kill -9 重启，47+20 项），接入 CI；测试总数 165。
+  kill -9 重启，47+20 项），接入 CI；测试总数 168。
 
 ### 索引、优化器/EXPLAIN 与 ONLY_FULL_GROUP_BY
 - 索引 DDL：`CREATE [UNIQUE] INDEX name ON table (cols...)` / `DROP INDEX name ON table`；
@@ -46,7 +74,7 @@
   `tests/indexes_test.sh`（56 项），接入 CI；`examples/loadgen.rs` 为热点读列
   `w` 创建二级索引，混合压测 ~2200 QPS / p99 ~29ms（load gate 通过）；官方
   mysql-test 子集解除两个 CREATE INDEX 用例 skip（28 通过 / 3 skip = 9.7%）；
-  测试总数 165。
+  测试总数 168。
 
 ### 外键约束与级联
 - DDL：`CREATE TABLE` 表级/列级 `[CONSTRAINT] FOREIGN KEY ... REFERENCES ...`
@@ -67,7 +95,7 @@
   `indexed_range` 只匹配单列唯一键）。
 - 新增 2 个引擎单测、1 个 WAL 重放/快照恢复单测、1 个 wire 测试、
   `tests/foreign_keys_interop.py` + `tests/foreign_keys_test.sh`（32+12 项真实
-  mysql-connector + WAL kill -9 重启），接入 CI；测试总数 165。
+  mysql-connector + WAL kill -9 重启），接入 CI；测试总数 168。
 
 ### JOIN 与相关子查询
 - JOIN：支持 `RIGHT [OUTER] JOIN`、`NATURAL [LEFT|RIGHT] [OUTER] JOIN`、
@@ -83,7 +111,7 @@
   `1052`；DML 列补上表限定符以支持相关引用；动态结果列类型按值修正。
 - 新增引擎单测 `right_natural_and_using_joins`、`correlated_subqueries`、wire 协议测试
   与 `tests/joins_interop.py` + `tests/joins_subquery_test.sh`（36 项真实 mysql-connector
-  检查），接入 CI；测试总数 165。
+  检查），接入 CI；测试总数 168。
 
 ### 视图、触发器、存储过程/函数与用户变量
 - 视图：`CREATE [OR REPLACE] VIEW [(cols)] AS SELECT ...`、`DROP VIEW [IF EXISTS]`、

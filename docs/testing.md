@@ -2,13 +2,13 @@
 
 ## 测试清单
 
-`cargo test` 共 **165** 项：
+`cargo test` 共 **168** 项：
 
 | 测试 | 内容 |
 | --- | --- |
-| lib 单元测试（120） | 存储 conformance/恢复/撕裂尾部/幂等重放/自增、MVCC 快照与 GC、事务提交/冲突、SQL 解析与执行（聚合/JOIN/子查询/函数/类型/DECIMAL/DATE/TIME/BLOB/rows_scanned/日期）、RIGHT/NATURAL/USING JOIN 与相关子查询、视图/触发器/存储过程与函数/用户变量、外键约束与级联、显式索引/优化器/ONLY_FULL_GROUP_BY、数据库目录与用户/GRANT/REVOKE/权限错误码、数据库/用户目录 WAL/快照恢复、绑定参数、协议编解码等 |
+| lib 单元测试（122） | 存储 conformance/恢复/撕裂尾部/幂等重放/自增、MVCC 快照与 GC、事务提交/冲突、SQL 解析与执行（聚合/JOIN/子查询/函数/类型/DECIMAL/DATE/TIME/BLOB/rows_scanned/日期）、RIGHT/NATURAL/USING JOIN 与相关子查询、视图/触发器/存储过程与函数/用户变量、外键约束与级联、显式索引/优化器/ONLY_FULL_GROUP_BY、数据库目录与用户/GRANT/REVOKE、四种隔离级别（RU 脏读/RC/RR/SERIALIZABLE）、行/表锁、1205 超时、等待图死锁 1213、并发 FOR UPDATE 递增无丢失更新、全局隔离级别 WAL 恢复、绑定参数、协议编解码等 |
 | `src/main.rs`（6） | CLI 参数、配置文件默认值与 CLI 覆盖 |
-| `tests/wire_it.rs`（18） | 手写 std 客户端的协议级集成测试：握手、查询、错误、预处理、`autocommit=0` 回滚、多语句、集合运算/CTE/窗口、视图/触发器/存储过程、RIGHT/NATURAL/USING JOIN 与相关子查询、外键约束/级联/ALTER/元数据、显式索引/优化器/EXPLAIN/ONLY_FULL_GROUP_BY、多库/用户认证/GRANT/REVOKE/SHOW GRANTS、未配置 TLS 时 SSLRequest 拒绝路径等 |
+| `tests/wire_it.rs`（19） | 手写 std 客户端的协议级集成测试：握手、查询、错误、预处理、`autocommit=0` 回滚、多语句、集合运算/CTE/窗口、视图/触发器/存储过程、RIGHT/NATURAL/USING JOIN 与相关子查询、外键约束/级联/ALTER/元数据、显式索引/优化器/EXPLAIN/ONLY_FULL_GROUP_BY、多库/用户认证/GRANT/REVOKE/SHOW GRANTS、隔离级别/行锁/超时/死锁/并发 FOR UPDATE 递增、未配置 TLS 时 SSLRequest 拒绝路径等 |
 | `tests/concurrency_it.rs`（4） | 并发不变量：唯一键唯一赢家、自增唯一、读一致、并发 UPDATE 无丢失更新（内存 + WAL） |
 | `tests/fuzz_it.rs`（17） | 确定性 fuzz 目标（解析/绑定/二进制参数/协议/WAL 解码等，种子可复现） |
 
@@ -25,6 +25,7 @@
 | `tests/foreign_keys_test.sh 3387` | 真实 mysql-connector 验证外键 DDL（CREATE/ALTER/内联/复合/唯一列）、四种动作与多级/自引用级联、1451/1452/3730 等错误码、information_schema/SHOW CREATE 元数据；WAL `kill -9` 重启后约束与级联恢复 | 32 + 12 checks |
 | `tests/indexes_test.sh 3388` | 真实 mysql-connector 验证 CREATE [UNIQUE] INDEX/DROP INDEX、普通/唯一/复合索引查询与 DML 维护、EXPLAIN 访问类型/命中/估计、rows_scanned 精确口径、ONLY_FULL_GROUP_BY 默认与关闭、索引相关错误码、预处理查询 | 56 checks |
 | `tests/multidb_permissions_test.sh 3389` | 真实 mysql-connector + SQLAlchemy 验证 CREATE/DROP DATABASE（含非空库清理与 IF 规则）、库隔离、information_schema 元数据、CREATE USER/GRANT/REVOKE/SHOW GRANTS、1045/1044/1142/1227/1396 等错误码；WAL `kill -9` 重启后数据库/用户/授权恢复 | 47 + 20 checks |
+| `tests/isolation_locks_test.sh 3390` | 真实 mysql-connector 多连接/多线程：四种隔离级别可观察差异（RU 脏读/RC 不可重复读/RR 快照/SERIALIZABLE 阻写）、FOR UPDATE/FOR SHARE、1205 超时、1213/40001 死锁牺牲者回滚、并发 FOR UPDATE 递增与并行不同行更新、全局隔离级别 WAL `kill -9` 重启恢复 | 34 + 2 checks |
 | `tests/mtr_subset.sh 3340` | 自撰 mtr 形态套件（34 例）+ **官方 MySQL mysql-test 子集**（31 例，diff 官方 `.result`） | 34/34；官方 28/28 通过 + 3 skip（9.7%） |
 | `tests/shutdown_test.sh 3331` | `SHUTDOWN` / SIGTERM 优雅关闭、退出码 0、checkpoint 后重启一致 | 13/13 |
 | `tests/dump_roundtrip.sh 3350 3351` | mysqldump 导出 → 新实例导入 → 逐行比对 | 5/5 |
@@ -78,7 +79,7 @@ cargo llvm-cov --lib --tests            # 覆盖率（需 cargo-llvm-cov）
 - `test`：`cargo build --release`、`cargo test`、Clippy（阻断门禁：
   `cargo clippy --all-targets -- -D warnings`）、`recovery_drill.sh`、
   `kill9_load.sh`、`interop.sh`、`tls_test.sh`、`mtr_subset.sh`（自撰 + 官方 mysql-test 子集）、
-  `schema_objects_test.sh`、`joins_subquery_test.sh`、`foreign_keys_test.sh`、`indexes_test.sh`、`multidb_permissions_test.sh`、`shutdown_test.sh`、`dump_roundtrip.sh`、`load.sh`，以及真实驱动
+  `schema_objects_test.sh`、`joins_subquery_test.sh`、`foreign_keys_test.sh`、`indexes_test.sh`、`multidb_permissions_test.sh`、`isolation_locks_test.sh`、`shutdown_test.sh`、`dump_roundtrip.sh`、`load.sh`，以及真实驱动
   `driver_interop.py` + `sqlalchemy_interop.py`；
 - `docker`：`docker build` → 带卷 `docker run` → kill/重启验证卷持久化。
 

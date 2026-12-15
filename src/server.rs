@@ -255,6 +255,7 @@ fn handle_connection(
     let (client_caps, initial_db, login_user) = login;
 
     let mut session = Session::new(conn_id, &login_user);
+    session.isolation = storage.global_isolation();
     if let Some(db) = initial_db {
         session.db = db;
     }
@@ -367,9 +368,13 @@ fn handle_connection(
                     txn.rollback();
                     storage.unregister_snapshot(ts);
                 }
+                storage.clear_uncommitted(conn_id);
+                storage.release_locks(conn_id);
                 session.db.clear();
                 session.user_vars.clear();
                 session.sql_mode = "ONLY_FULL_GROUP_BY".to_string();
+                session.isolation = storage.global_isolation();
+                session.lock_wait_timeout_secs = 50;
                 stmts.clear();
                 write_ok(&mut io, session_status(&session))?;
             }
@@ -398,8 +403,11 @@ fn handle_connection(
     })();
     if let Some(txn) = session.txn.take() {
         let ts = txn.snapshot_ts();
+        txn.rollback();
         storage.unregister_snapshot(ts);
     }
+    storage.clear_uncommitted(conn_id);
+    storage.release_locks(conn_id);
     result
 }
 

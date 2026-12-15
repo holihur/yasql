@@ -41,10 +41,13 @@ cargo build --release
 - **崩溃安全持久化**：`wal` 引擎追加 WAL（帧头 + CRC32）并在 ack 前 `fdatasync`，
   组提交合并 fsync；`kill -9` 后重放恢复、撕裂尾部自动截断、重放幂等；
   `memory` 引擎为易失实现。两套引擎共用同一 conformance 测试。
-- **事务与 MVCC**：`BEGIN`/`COMMIT`/`ROLLBACK`；行与唯一/范围索引按提交时间戳
-  多版本，事务在快照上读取（可重复读近似）；提交时首次提交者胜冲突检测
-  （`ERROR 1213` / 40001）、唯一键复检（1062）、整笔事务单条 `Txn` 记录原子落盘；
-  旧版本按最老活跃快照 GC。
+- **事务、隔离级别与锁**：`BEGIN`/`COMMIT`/`ROLLBACK`；行与唯一/范围索引按提交时间戳
+  多版本；`SET SESSION/GLOBAL TRANSACTION ISOLATION LEVEL` 与 `@@transaction_isolation`
+  支持 `READ UNCOMMITTED`（未提交脏读 overlay）/`READ COMMITTED`（逐语句刷新读视图）/
+  `REPEATABLE READ`（默认快照）/`SERIALIZABLE`（表共享锁阻止幻读）；`SELECT ... FOR UPDATE`/
+  `FOR SHARE` 与 DML 使用表意向锁+行锁（当前读、等待/提交时释放），`innodb_lock_wait_timeout`
+  超时返回 `1205`，等待图死锁检测回滚牺牲者返回 `1213`/40001；提交仍以单条 `Txn` 记录
+  经组提交 fsync 原子落盘，旧版本按最老活跃快照 GC。
 - **SQL**：手写 lexer/parser/executor；聚合 + `GROUP BY`/`HAVING`、`DISTINCT`、
   `CASE`/`CAST`、字符串/数值/日期函数、`INNER/LEFT/RIGHT/NATURAL/USING JOIN`、
   非相关与相关（标量/`EXISTS`/`IN`/`NOT IN`）子查询、`UNION`/`INTERSECT`/`EXCEPT`（含 ALL）、`WITH [RECURSIVE]` CTE、
@@ -67,14 +70,15 @@ cargo build --release
 - **多库与权限**：显式数据库目录 `CREATE/DROP DATABASE [IF NOT EXISTS|IF EXISTS]`（`1007`/`1008`、`USE` 未知库 `1049`、非空库 DROP 级联清理表/视图/触发器/存储程序、`SHOW DATABASES`/`information_schema.schemata/tables/columns` 按库与权限过滤）；用户与授权 `CREATE USER/DROP USER`（`IDENTIFIED BY`）、`GRANT/REVOKE`（`*.*`/`db.*`/`db.table` 作用域、`SELECT/INSERT/UPDATE/DELETE/CREATE/DROP/ALTER/INDEX/REFERENCES/...` 与 `ALL`、`WITH GRANT OPTION`）、`SHOW GRANTS [FOR user]`；认证失败 `1045`、库权限 `1044`、表级 `1142`、用户/授权管理 `1227`/`1396`/`1141`；数据库/用户/授权目录随 WAL/快照持久化。
 - **外键**：`CREATE TABLE` 表级/列级 `FOREIGN KEY ... REFERENCES`（`CONSTRAINT` 命名、复合键、省略引用列默认父表主键）与 `ALTER TABLE ADD/DROP FOREIGN KEY`；`ON DELETE/UPDATE` 支持 `CASCADE`/`RESTRICT`/`NO ACTION`/`SET NULL`（含多级级联、自引用、非主键唯一列）；DML 约束错误码 `1451`/`1452`，删父表 `3730`、截断被引用表 `1701`；`SHOW CREATE TABLE` 与 `information_schema.referential_constraints/table_constraints/key_column_usage/columns` 元数据；随 WAL/快照持久化。
 - **SQL 对象**：视图（`CREATE [OR REPLACE] VIEW` / `DROP VIEW` / `SHOW CREATE VIEW`，嵌套视图、列别名、`SHOW FULL TABLES` 标 `VIEW`、`information_schema.views`）；触发器（`BEFORE/AFTER INSERT/UPDATE/DELETE FOR EACH ROW`，`OLD/NEW`、`SET NEW`、多触发器按创建顺序、错误回滚语句/隐式事务、`information_schema.triggers`）；存储过程/函数（`CREATE/DROP PROCEDURE/FUNCTION`、`CALL`、`IN/OUT/INOUT`、`BEGIN...END`/`DECLARE`/`SET`/`IF`/`WHILE`/`LEAVE`/`ITERATE`/`RETURN`、`SELECT ... INTO`、`information_schema.routines`）；用户变量 `SET @v = ...` / `SELECT @v`。
-- **SQL 兼容补充**：多表 `DROP TABLE a, b`、`ANALYZE/CHECK/OPTIMIZE/REPAIR TABLE`、`SELECT ... FOR UPDATE [NOWAIT|SKIP LOCKED]`（解析后按 MVCC 快照读执行）、`SLEEP()`、mysqldump 版本化注释（`/*M!...*/` 忽略、`/*!NNNNN ...*/` 按 80000 版本执行）。
+- **SQL 兼容补充**：多表 `DROP TABLE a, b`、`ANALYZE/CHECK/OPTIMIZE/REPAIR TABLE`、`SELECT ... FOR UPDATE [NOWAIT|SKIP LOCKED]`（行锁/意图锁，NOWAIT/SKIP LOCKED 解析忽略）、`SLEEP()`、mysqldump 版本化注释（`/*M!...*/` 忽略、`/*!NNNNN ...*/` 按 80000 版本执行）。
 - **运维面**：`--config` 配置文件、stderr JSON 日志（`query_error`/`slow_query`）、
   连接上限（ERROR 1040）、`SHUTDOWN`/`SIGTERM`/`SIGINT`/`SIGHUP` 优雅关闭
   （checkpoint 后退出码 0）、`mysqldump` 导出导入 round-trip。
-- **并发与压测**：单 applier 组提交（~250µs 聚合窗口、批内一次 fsync）、全表扫描
-  谓词下推（`FastPred` + `scan_filtered_at`）、`ORDER BY ... LIMIT` top-K。
+- **并发与压测**：单 applier 组提交（~250µs 聚合窗口、批内一次 fsync）、行/表锁管理器
+  （表意向锁+行共享/排他锁、等待超时 1205、死锁检测 1213、自动提交行锁 probe 不阻塞组提交）、
+  全表扫描谓词下推（`FastPred` + `scan_filtered_at`）、`ORDER BY ... LIMIT` top-K。
   8 写 16 读 × 1000（写者混入 10% 并发 UPDATE 共享计数器，结束校验无丢失更新；
-  WAL，本机 2 vCPU / fdatasync ~2.25ms，loadgen 为热点读谓词 `w` 建二级索引）实测 **~2200 QPS、p99 ~29ms、0 错误**；
+  WAL，本机 2 vCPU / fdatasync ~2.25ms，loadgen 为热点读谓词 `w` 建二级索引）实测 **~2250 QPS、p99 ~28ms、0 错误**；
   门禁 `tests/load.sh` 要求 QPS ≥ 2000、p99 ≤ 60ms 且 `verify updates=800 counter=800 ok`。
 
 ## 文档
@@ -86,7 +90,7 @@ cargo build --release
 | [`docs/protocol.md`](docs/protocol.md) | 协议支持矩阵、认证、TLS、预处理参数绑定、多库与 `information_schema`、错误码 |
 | [`docs/operations.md`](docs/operations.md) | CLI 选项、配置文件、日志、优雅关闭/信号、备份恢复、Docker 部署、压测基线 |
 | [`docs/concurrency.md`](docs/concurrency.md) | 并发模型、组提交/MVCC、压测历史与本机 10k QPS 不可达的硬件推导、后续路线 |
-| [`docs/testing.md`](docs/testing.md) | 165 项测试清单、门禁脚本（含 TLS、视图/触发器/存储程序、JOIN/子查询、外键、索引/优化器、多库/权限 WAL 重启、Docker 卷持久化）、自撰 mtr 套件与 MySQL 官方 mysql-test 子集、CI |
+| [`docs/testing.md`](docs/testing.md) | 168 项测试清单、门禁脚本（含 TLS、视图/触发器/存储程序、JOIN/子查询、外键、索引/优化器、多库/权限、隔离/锁/死锁 WAL 重启、Docker 卷持久化）、自撰 mtr 套件与 MySQL 官方 mysql-test 子集、CI |
 | [`CHANGELOG.md`](CHANGELOG.md) | 版本变更记录 |
 
 ## 状态与限制
@@ -94,7 +98,7 @@ cargo build --release
 定位：**单机、低并发、可接受几十毫秒尾延迟**的内部工具 / CI 测试库 / 协议与引擎
 教学实验；**不是高并发 OLTP，不应以"生产数据库"宣称**。
 
-- 写由单个 applier 串行提交；没有隔离级别配置、表锁/行锁、死锁检测。
+- 写提交仍由单个 applier 组提交串行落盘（fsync 顺序保证）；表意向锁/行锁用于隔离与冲突串行化，未实现 next-key/gap 锁与完整 MVCC 多版本读视图池。
 - 索引支持等值/范围/左前缀复合查询与索引条件下推，但仍是单机内存索引（无覆盖索引、无 join 索引嵌套循环优化）；结果集一次性在内存构包。
 - `mysql-test` 门禁含两套：自撰 mtr 形态回归套件（`tests/mtr/`，34 例）与从
   MySQL 8.0.46 `mysql-test` 套件 vendored 的官方子集（`tests/official_mtr/`，
@@ -108,7 +112,7 @@ cargo build --release
 ## 测试
 
 ```bash
-cargo test                           # 165 项单元/集成/并发/协议/fuzz 测试
+cargo test                           # 168 项单元/集成/并发/协议/fuzz 测试
 tests/recovery_drill.sh 3307         # WAL 崩溃恢复演练（3 轮，12/12）
 tests/kill9_load.sh 3370             # 并发 kill -9 持久性（7/7）
 tests/interop.sh 3306                # 真实 mysql/mariadb 客户端（23/23）
@@ -120,6 +124,7 @@ tests/joins_subquery_test.sh 3386    # RIGHT/NATURAL/USING JOIN + 相关子查�
 tests/foreign_keys_test.sh 3387      # 外键 DDL/级联/错误码 + WAL kill -9 重启
 tests/indexes_test.sh 3388           # 索引/优化器/EXPLAIN/rows_scanned/ONLY_FULL_GROUP_BY
 tests/multidb_permissions_test.sh 3389  # 多库目录/用户/权限 + WAL kill -9 重启
+tests/isolation_locks_test.sh 3390   # 隔离级别/行锁/1205/死锁 1213/并发写 + WAL 重启
 tests/dump_roundtrip.sh 3350 3351    # mysqldump 往返（5/5）
 tests/load.sh 3360                   # 8 写 16 读压测门禁
 python3 tests/driver_interop.py 3306        # mysql-connector

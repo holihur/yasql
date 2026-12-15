@@ -451,6 +451,56 @@ pub struct ForeignKey {
     pub on_update: FkAction,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IsolationLevel {
+    ReadUncommitted,
+    ReadCommitted,
+    #[default]
+    RepeatableRead,
+    Serializable,
+}
+
+impl IsolationLevel {
+    pub fn as_mysql(self) -> &'static str {
+        match self {
+            IsolationLevel::ReadUncommitted => "READ-UNCOMMITTED",
+            IsolationLevel::ReadCommitted => "READ-COMMITTED",
+            IsolationLevel::RepeatableRead => "REPEATABLE-READ",
+            IsolationLevel::Serializable => "SERIALIZABLE",
+        }
+    }
+
+    pub fn from_mysql(s: &str) -> Option<IsolationLevel> {
+        let up = s.trim().to_ascii_uppercase().replace([' ', '_'], "-");
+        match up.as_str() {
+            "READ-UNCOMMITTED" => Some(IsolationLevel::ReadUncommitted),
+            "READ-COMMITTED" => Some(IsolationLevel::ReadCommitted),
+            "REPEATABLE-READ" => Some(IsolationLevel::RepeatableRead),
+            "SERIALIZABLE" => Some(IsolationLevel::Serializable),
+            _ => None,
+        }
+    }
+
+    pub fn as_u8(self) -> u8 {
+        match self {
+            IsolationLevel::ReadUncommitted => 0,
+            IsolationLevel::ReadCommitted => 1,
+            IsolationLevel::RepeatableRead => 2,
+            IsolationLevel::Serializable => 3,
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Option<IsolationLevel> {
+        match v {
+            0 => Some(IsolationLevel::ReadUncommitted),
+            1 => Some(IsolationLevel::ReadCommitted),
+            2 => Some(IsolationLevel::RepeatableRead),
+            3 => Some(IsolationLevel::Serializable),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct MysqlError {
     pub code: u16,

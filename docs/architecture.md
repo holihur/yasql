@@ -46,7 +46,8 @@ src/
     mod.rs       trait Storage（含 MVCC 快照读与 insert_auto）+ 引擎选择
     state.rs     MVCC 状态：版本化行与索引、快照读、事务规划/冲突检测、GC
     memory.rs    易失引擎：RwLock<State>
-    wal.rs       崩溃安全引擎：WAL 帧/CRC32/fsync、单 applier 组提交、重放、checkpoint
+    wal.rs       崩溃安全引擎：WAL 帧/CRC32/fsync、单 applier 组提交、重放、checkpoint、入口锁/overlay 委托
+    locks.rs     行/表锁管理器：意向锁/共享/排他、条件变量等待超时 1205、等待图死锁 1213
     conformance.rs  任何 Storage 实现都必须通过的契约测试
 examples/
   loadgen.rs     压测客户端（8 写 16 读 × N 条，统计 QPS/p50/p95/p99）
@@ -72,7 +73,8 @@ WAL 记录类型：`CreateTable`、`DropTable`、`Truncate`、`Insert`（显式 
 `Txn(Vec<WalRecord>)`（整笔事务，共享一个提交时间戳），以及目录对象
 `CreateView`/`ReplaceView`/`DropView`、`CreateTrigger`/`DropTrigger`、
 `CreateRoutine`/`DropRoutine`、`AlterTable`（`ALTER TABLE` 更新表 schema，如外键）、
-`CreateDatabase`/`DropDatabase`、`CreateUser`/`DropUser`/`ReplaceUser`。
+`CreateDatabase`/`DropDatabase`、`CreateUser`/`DropUser`/`ReplaceUser`、
+`SetGlobalIsolation`（全局隔离级别）。
 `TableSchema` 随表保存 `foreign_keys`（列、引用表/列、ON DELETE/UPDATE 动作）。
 快照格式为 `YSNAP005`，头部带 `commit_ts`，快照 body 同样以 `WalRecord` 帧保存表
 数据、数据库/用户/授权目录与上述目录对象（含 `TableSchema.indexes` 显式索引定义）；
@@ -110,6 +112,12 @@ WAL 记录类型：`CreateTable`、`DropTable`、`Truncate`、`Insert`（显式 
   `databases`、用户/授权 `users`）保存在 `State` 内，DDL 以独立 WAL 记录提交
   （不允许放进 `Txn`），随 WAL 重放与快照 checkpoint 持久化；触发器按表名/时机/
   事件查找。`DROP DATABASE` 清理该库前缀的全部表、索引、触发器、视图与存储程序。
+- 隔离/锁：`Session` 保存 `isolation` 与 `lock_wait_timeout_secs`；`Storage::lock_table/row`
+  委托 `LockManager`（表意向锁 IS/IX 与共享/排他 S/X；行 S/X），等待图检测死锁返回
+  1213 并唤醒等待者，超时 1205。`State.uncommitted` 保存每连接当前事务的未提交
+  insert/update/delete 快照，供 READ UNCOMMITTED 读在 `scan/scan_at/scan_filtered_at`
+  叠加；READ COMMITTED / 锁定读通过 `Txn::rebase_read_committed` 刷新读视图并保留本地
+  写。自动提交 DML 的表意向锁/行 probe 不跨越 WAL fsync，保留组提交聚合。
 - 认证/授权：握手阶段从 `State.users` 查询用户口令（`root` 口令由启动参数覆盖），
   `Session.user` 进入执行层；`execute` 入口按语句目标库/表校验全局/库/表作用域授权
   （`1044`/`1142`/`1227`），`SHOW DATABASES`/`SHOW TABLES`/`information_schema`

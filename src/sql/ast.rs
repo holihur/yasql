@@ -138,6 +138,12 @@ pub struct RoutineParam {
     pub ty: crate::types::DataType,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectLock {
+    Update,
+    Share,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct SelectStmt {
     /// `WITH ...` CTE definitions attached to this query.
@@ -161,6 +167,8 @@ pub struct SelectStmt {
     pub having: Option<Expr>,
     /// `SELECT ... INTO target, ...` (user variables or routine locals).
     pub into: Option<Vec<String>>,
+    /// `FOR UPDATE` / `FOR SHARE` row locking clause.
+    pub lock: Option<SelectLock>,
 }
 
 #[derive(Debug, Clone)]
@@ -226,6 +234,10 @@ pub enum Stmt {
     ShowGrants {
         user: Option<String>,
         host: Option<String>,
+    },
+    SetIsolation {
+        global: bool,
+        level: String,
     },
     DropTable {
         names: Vec<String>,

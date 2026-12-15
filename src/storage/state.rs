@@ -12,7 +12,7 @@ use super::{
     duplicate_error, table_not_found, unique_key, value_i64, Grant, InsertOutcome, KeyPart,
     RoutineDef, RowId, StoredRow, TableCommit, TableSchema, TriggerDef, UserDef, ViewDef,
 };
-use crate::types::{MysqlError, SqlResult, Value};
+use crate::types::{IsolationLevel, MysqlError, SqlResult, Value};
 
 pub type Ts = u64;
 
@@ -170,6 +170,15 @@ pub(crate) struct State {
     pub routines: BTreeMap<String, RoutineDef>,
     pub databases: BTreeSet<String>,
     pub users: BTreeMap<String, UserDef>,
+    pub global_isolation: IsolationLevel,
+    pub uncommitted: BTreeMap<u32, BTreeMap<String, UncommittedTable>>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct UncommittedTable {
+    pub inserts: Vec<Vec<Value>>,
+    pub updates: Vec<(RowId, Vec<(usize, Value)>)>,
+    pub deletes: Vec<RowId>,
 }
 
 pub(crate) fn routine_key(name: &str, kind: &str) -> String {
@@ -244,6 +253,81 @@ impl State {
 
     pub(crate) fn new_empty() -> State {
         State::default()
+    }
+
+    pub fn global_isolation(&self) -> IsolationLevel {
+        self.global_isolation
+    }
+
+    pub fn set_global_isolation(&mut self, level: IsolationLevel) {
+        self.global_isolation = level;
+    }
+
+    pub fn set_uncommitted(&mut self, conn_id: u32, commits: &[TableCommit]) {
+        let mut map: BTreeMap<String, UncommittedTable> = BTreeMap::new();
+        for c in commits {
+            if c.create || c.drop {
+                continue;
+            }
+            if c.insert.is_empty() && c.update.is_empty() && c.delete.is_empty() {
+                continue;
+            }
+            let entry = map.entry(key_dir(&c.schema.name)).or_default();
+            for (_id, vals) in &c.insert {
+                entry.inserts.push(vals.clone());
+            }
+            for (id, patch) in &c.update {
+                entry.updates.push((*id, patch.clone()));
+            }
+            for id in &c.delete {
+                entry.deletes.push(*id);
+            }
+        }
+        if map.is_empty() {
+            self.uncommitted.remove(&conn_id);
+        } else {
+            self.uncommitted.insert(conn_id, map);
+        }
+    }
+
+    pub fn clear_uncommitted(&mut self, conn_id: u32) {
+        self.uncommitted.remove(&conn_id);
+    }
+
+    pub fn apply_uncommitted_overlay(
+        &self,
+        table: &str,
+        viewer: u32,
+        rows: &mut Vec<StoredRow>,
+    ) {
+        if self.uncommitted.is_empty() {
+            return;
+        }
+        let key = key_dir(table);
+        for (conn, tables) in &self.uncommitted {
+            if *conn == viewer {
+                continue;
+            }
+            let Some(ov) = tables.get(&key) else {
+                continue;
+            };
+            if !ov.deletes.is_empty() {
+                rows.retain(|r| !ov.deletes.contains(&r.id));
+            }
+            for (rid, patch) in &ov.updates {
+                if let Some(row) = rows.iter_mut().find(|r| r.id == *rid) {
+                    for (idx, val) in patch {
+                        if *idx < row.values.len() {
+                            row.values[*idx] = val.clone();
+                        }
+                    }
+                }
+            }
+            for (j, vals) in ov.inserts.iter().enumerate() {
+                let rid = (0x8000u64 << 48) | ((*conn as u64) << 32) | (j as u64);
+                rows.push(StoredRow::new(rid, vals.clone()));
+            }
+        }
     }
 
     pub fn list_databases(&self) -> Vec<String> {
@@ -1764,7 +1848,8 @@ impl State {
                 | WalRecord::DropDatabase { .. }
                 | WalRecord::CreateUser(_)
                 | WalRecord::DropUser { .. }
-                | WalRecord::ReplaceUser(_) => {
+                | WalRecord::ReplaceUser(_)
+                | WalRecord::SetGlobalIsolation { .. } => {
                     return Err(MysqlError::new(
                         1105,
                         "HY000",
@@ -1901,6 +1986,7 @@ impl State {
                     }
                 }
                 WalRecord::ReplaceUser(_) => {}
+                WalRecord::SetGlobalIsolation { .. } => {}
                 WalRecord::AlterTable(schema) => {
                     if !exists(&mut sims, &schema.name) {
                         return Err(table_not_found("yasql", &schema.name));

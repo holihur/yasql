@@ -16,10 +16,13 @@
 | `CLIENT_DEPRECATE_EOF` | ❌ 不宣告，始终使用 EOF 包 |
 | 压缩协议、`LOAD DATA LOCAL INFILE`、游标（`COM_STMT_FETCH`）、`COM_FIELD_LIST` | ❌ 返回错误包 |
 | 多用户与 GRANT/REVOKE 权限体系 | ✅（库/表作用域；无角色/列权限） |
+| 事务隔离级别 / 行表锁 / 死锁检测 | ✅（4 级隔离、FOR UPDATE/SHARE、1205/1213；NOWAIT/SKIP LOCKED 解析忽略） |
 
 ## 认证
 
-- 单用户：`--user`（默认 `root`）、`--password`（默认空，空表示任意密码通过）。
+- `--user`（默认 `root`）与 `--password` 初始化/覆盖 root 口令；其余用户由
+  `CREATE USER`/`GRANT` 管理并随 WAL/快照持久化。空口令同时接受空 auth response
+  与空串 scramble（兼容测试客户端）。
 - `mysql_native_password`：`SHA1(password) XOR SHA1(scramble + SHA1(SHA1(password)))`，
   手写 SHA-1 实现（`src/sha1.rs`），不引入加密库。
 - 支持用户目录、`CREATE/DROP USER`、`GRANT/REVOKE/SHOW GRANTS` 与库/表级权限校验；
@@ -104,6 +107,10 @@ mysql --ssl -h 127.0.0.1 -P 3306 -u root -e "status" | grep -i cipher
 | No GRANT OPTION / CREATE USER | 1227 / 42000 | 非授权用户执行 GRANT/REVOKE/CREATE/DROP USER |
 | CREATE/DROP USER failed | 1396 / HY000 | 重复创建用户或删除不存在用户 |
 | No such grant defined | 1141 / 42000 | SHOW GRANTS/REVOKE 的用户不存在或授权不存在 |
+| Lock wait timeout | 1205 / HY000 | 行/表锁等待超过 `innodb_lock_wait_timeout` |
+| Deadlock | 1213 / 40001 | 锁等待图死锁（牺牲者整笔事务回滚）或提交版本冲突 |
+| Transaction characteristics in progress | 1568 / 25001 | 事务进行中修改会话隔离级别 |
+| Invalid isolation value | 1231 / 42000 | 非法的 transaction_isolation 取值 |
 | Unsupported feature | 1235 / 42000 | 方言边界内的不支持语句 |
 | Too many connections | 1040 / 08004 | 超过 `--max-connections` |
 | Access denied | 1045 / 28000 | 认证失败 |

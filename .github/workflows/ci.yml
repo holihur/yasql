@@ -68,6 +68,9 @@ jobs:
       - name: Databases, users/GRANT/REVOKE + WAL restart drill
         run: tests/multidb_permissions_test.sh 3389
 
+      - name: Isolation levels, row locks, deadlocks + WAL restart drill
+        run: tests/isolation_locks_test.sh 3390
+
       - name: mysql-test format subset
         run: tests/mtr_subset.sh 3340
 

@@ -1753,6 +1753,188 @@ fn databases_users_and_grants_over_the_wire() {
     root.query("DROP USER 'alice'@'localhost'");
 }
 
+
+#[test]
+fn isolation_levels_locks_and_deadlock_over_the_wire() {
+    let addr = boot();
+    let mut root = Client::connect(addr, "root", "");
+    root.query("CREATE TABLE il (id INT PRIMARY KEY, v INT)");
+    root.query("INSERT INTO il VALUES (1, 10), (2, 20)");
+
+    // Isolation variable and SET forms
+    let r = root.query("SELECT @@transaction_isolation");
+    assert_eq!(r.rows()[0][0].as_deref(), Some("REPEATABLE-READ"));
+    root.query("SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED");
+    let r = root.query("SELECT @@transaction_isolation");
+    assert_eq!(r.rows()[0][0].as_deref(), Some("READ-COMMITTED"));
+    root.query("SET GLOBAL TRANSACTION ISOLATION LEVEL SERIALIZABLE");
+    let mut global_conn = Client::connect(addr, "root", "");
+    let r = global_conn.query("SELECT @@transaction_isolation");
+    assert_eq!(r.rows()[0][0].as_deref(), Some("SERIALIZABLE"));
+    let r = root.query("SELECT @@transaction_isolation");
+    assert_eq!(r.rows()[0][0].as_deref(), Some("READ-COMMITTED"));
+    global_conn.query("SET GLOBAL TRANSACTION ISOLATION LEVEL REPEATABLE READ");
+
+    // READ UNCOMMITTED dirty read and rollback
+    let mut a = Client::connect(addr, "root", "");
+    let mut ru = Client::connect(addr, "root", "");
+    let mut rr = Client::connect(addr, "root", "");
+    ru.query("SET SESSION TRANSACTION ISOLATION LEVEL READ UNCOMMITTED");
+    a.query("BEGIN");
+    a.query("UPDATE il SET v = 111 WHERE id = 1");
+    let r = ru.query("SELECT v FROM il WHERE id = 1");
+    assert_eq!(r.rows(), &vec![vec![Some("111".to_string())]]);
+    let r = rr.query("SELECT v FROM il WHERE id = 1");
+    assert_eq!(r.rows(), &vec![vec![Some("10".to_string())]]);
+    a.query("ROLLBACK");
+    let r = ru.query("SELECT v FROM il WHERE id = 1");
+    assert_eq!(r.rows(), &vec![vec![Some("10".to_string())]]);
+
+    // READ COMMITTED non-repeatable read vs REPEATABLE READ snapshot
+    let mut rc = Client::connect(addr, "root", "");
+    rc.query("SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED");
+    rc.query("BEGIN");
+    let r = rc.query("SELECT v FROM il WHERE id = 1");
+    assert_eq!(r.rows(), &vec![vec![Some("10".to_string())]]);
+    root.query("UPDATE il SET v = 30 WHERE id = 1");
+    let r = rc.query("SELECT v FROM il WHERE id = 1");
+    assert_eq!(r.rows(), &vec![vec![Some("30".to_string())]]);
+    rc.query("COMMIT");
+    rr.query("BEGIN");
+    let r = rr.query("SELECT v FROM il WHERE id = 1");
+    assert_eq!(r.rows(), &vec![vec![Some("30".to_string())]]);
+    root.query("UPDATE il SET v = 40 WHERE id = 1");
+    let r = rr.query("SELECT v FROM il WHERE id = 1");
+    assert_eq!(r.rows(), &vec![vec![Some("30".to_string())]]);
+    rr.query("COMMIT");
+
+    // FOR UPDATE wait timeout 1205, release on commit
+    let mut la = Client::connect(addr, "root", "");
+    let mut lb = Client::connect(addr, "root", "");
+    lb.query("SET SESSION innodb_lock_wait_timeout = 0");
+    la.query("BEGIN");
+    la.query("SELECT v FROM il WHERE id = 1 FOR UPDATE");
+    lb.query("BEGIN");
+    assert_eq!(
+        lb.query("SELECT v FROM il WHERE id = 1 FOR UPDATE").err().0,
+        1205
+    );
+    assert_eq!(lb.query("UPDATE il SET v = 5 WHERE id = 1").err().0, 1205);
+    la.query("COMMIT");
+    lb.query("SELECT v FROM il WHERE id = 1 FOR UPDATE");
+    lb.query("UPDATE il SET v = 55 WHERE id = 1");
+    lb.query("COMMIT");
+    let r = root.query("SELECT v FROM il WHERE id = 1");
+    assert_eq!(r.rows(), &vec![vec![Some("55".to_string())]]);
+
+    // FOR SHARE compatible shared locks block writers
+    let mut sa = Client::connect(addr, "root", "");
+    let mut sb = Client::connect(addr, "root", "");
+    sb.query("SET SESSION innodb_lock_wait_timeout = 0");
+    sa.query("BEGIN");
+    sa.query("SELECT v FROM il WHERE id = 1 FOR SHARE");
+    sb.query("BEGIN");
+    sb.query("SELECT v FROM il WHERE id = 1 FOR SHARE");
+    assert_eq!(sb.query("UPDATE il SET v = 1 WHERE id = 1").err().0, 1205);
+    sa.query("COMMIT");
+    sb.query("UPDATE il SET v = 56 WHERE id = 1");
+    sb.query("COMMIT");
+    let r = root.query("SELECT v FROM il WHERE id = 1");
+    assert_eq!(r.rows(), &vec![vec![Some("56".to_string())]]);
+
+    // SERIALIZABLE table lock blocks concurrent insert
+    let mut ser = Client::connect(addr, "root", "");
+    let mut wi = Client::connect(addr, "root", "");
+    ser.query("SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE");
+    wi.query("SET SESSION innodb_lock_wait_timeout = 0");
+    ser.query("BEGIN");
+    ser.query("SELECT COUNT(*) FROM il");
+    wi.query("BEGIN");
+    assert_eq!(
+        wi.query("INSERT INTO il VALUES (3, 3)").err().0,
+        1205
+    );
+    ser.query("COMMIT");
+    wi.query("INSERT INTO il VALUES (3, 3)");
+    wi.query("COMMIT");
+
+    // Deadlock with two connections: one gets 1213/40001 and rolls back
+    let (ready_a_tx, ready_a_rx) = std::sync::mpsc::channel();
+    let (ready_b_tx, ready_b_rx) = std::sync::mpsc::channel();
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    let (res_tx, res_rx) = std::sync::mpsc::channel::<Option<(u16, String)>>();
+    let tx_a = res_tx.clone();
+    let ha = thread::spawn(move || {
+        let mut da = Client::connect(addr, "root", "");
+        da.query("BEGIN");
+        da.query("SELECT v FROM il WHERE id = 1 FOR UPDATE");
+        ready_a_tx.send(()).unwrap();
+        let r = da.query("SELECT v FROM il WHERE id = 2 FOR UPDATE");
+        let err = match r {
+            Resp::Err { code, state, .. } => Some((code, state)),
+            _ => None,
+        };
+        da.query("COMMIT");
+        tx_a.send(err).unwrap();
+    });
+    let tx_b = res_tx.clone();
+    let hb = thread::spawn(move || {
+        let mut db = Client::connect(addr, "root", "");
+        db.query("BEGIN");
+        db.query("SELECT v FROM il WHERE id = 2 FOR UPDATE");
+        ready_b_tx.send(()).unwrap();
+        let _ = go_rx.recv();
+        thread::sleep(std::time::Duration::from_millis(50));
+        let r = db.query("SELECT v FROM il WHERE id = 1 FOR UPDATE");
+        let err = match r {
+            Resp::Err { code, state, .. } => Some((code, state)),
+            _ => None,
+        };
+        let _ = db.query("ROLLBACK");
+        tx_b.send(err).unwrap();
+    });
+    ready_a_rx.recv().unwrap();
+    ready_b_rx.recv().unwrap();
+    go_tx.send(()).unwrap();
+    ha.join().unwrap();
+    hb.join().unwrap();
+    let ea = res_rx.recv().unwrap();
+    let eb = res_rx.recv().unwrap();
+    let deadlocks = [&ea, &eb]
+        .iter()
+        .filter(|e| matches!(e, Some((1213, st)) if st == "40001"))
+        .count();
+    assert_eq!(deadlocks, 1, "expected one deadlock victim: {:?} {:?}", ea, eb);
+    let mut after = Client::connect(addr, "root", "");
+    after.query("SET SESSION innodb_lock_wait_timeout = 0");
+    after.query("BEGIN");
+    after.query("SELECT v FROM il WHERE id = 1 FOR UPDATE");
+    after.query("SELECT v FROM il WHERE id = 2 FOR UPDATE");
+    after.query("ROLLBACK");
+
+    // Concurrent SELECT FOR UPDATE increments are serialised without loss
+    root.query("CREATE TABLE wi_ctr (id INT PRIMARY KEY, n INT)");
+    root.query("INSERT INTO wi_ctr VALUES (1, 0)");
+    let mut hs = Vec::new();
+    for i in 0..2 {
+        hs.push(thread::spawn(move || {
+            let mut c = Client::connect(addr, "root", "");
+            for _ in 0..5 {
+                c.query("BEGIN");
+                c.query("SELECT n FROM wi_ctr WHERE id = 1 FOR UPDATE");
+                c.query("UPDATE wi_ctr SET n = n + 1 WHERE id = 1");
+                c.query("COMMIT");
+            }
+            let _ = i;
+        }));
+    }
+    for h in hs {
+        h.join().unwrap();
+    }
+    let r = root.query("SELECT n FROM wi_ctr WHERE id = 1");
+    assert_eq!(r.rows(), &vec![vec![Some("10".to_string())]]);
+}
+
 #[test]
 fn large_result_set_is_split_into_valid_packets() {
     // 500 rows is well under MAX_PACKET_SIZE, but it proves row framing works

@@ -43,7 +43,8 @@ use super::{
     ViewDef,
 };
 use crate::storage::IndexDef;
-use crate::types::{Column, DataType, FkAction, ForeignKey, MysqlError, SqlResult, Value};
+use crate::storage::locks::{DbLockMode, LockManager};
+use crate::types::{Column, DataType, FkAction, ForeignKey, IsolationLevel, MysqlError, SqlResult, Value};
 
 pub const WAL_NAME: &str = "wal.log";
 pub const SNAPSHOT_NAME: &str = "snapshot.dat";
@@ -148,6 +149,9 @@ pub enum WalRecord {
         name: String,
     },
     ReplaceUser(UserDef),
+    SetGlobalIsolation {
+        level: u8,
+    },
 }
 
 const KIND_CREATE: u8 = 1;
@@ -171,6 +175,7 @@ const KIND_DROP_DATABASE: u8 = 18;
 const KIND_CREATE_USER: u8 = 19;
 const KIND_DROP_USER: u8 = 20;
 const KIND_REPLACE_USER: u8 = 21;
+const KIND_SET_ISOLATION: u8 = 22;
 
 impl WalRecord {
     pub fn encode(&self) -> Vec<u8> {
@@ -321,6 +326,10 @@ impl WalRecord {
                 w.u8(KIND_REPLACE_USER);
                 w.user(user);
             }
+            WalRecord::SetGlobalIsolation { level } => {
+                w.u8(KIND_SET_ISOLATION);
+                w.u8(*level);
+            }
         }
         w.finish()
     }
@@ -448,6 +457,7 @@ impl WalRecord {
             KIND_CREATE_USER => WalRecord::CreateUser(r.user()?),
             KIND_DROP_USER => WalRecord::DropUser { name: r.str()? },
             KIND_REPLACE_USER => WalRecord::ReplaceUser(r.user()?),
+            KIND_SET_ISOLATION => WalRecord::SetGlobalIsolation { level: r.u8()? },
             other => return Err(corruption(format!("unknown record kind {}", other))),
         };
         if r.remaining() != 0 {
@@ -1059,6 +1069,7 @@ struct Inner {
     wal: Mutex<WalFile>,
     scanned: AtomicU64,
     dir: PathBuf,
+    locks: LockManager,
 }
 
 pub struct WalStorage {
@@ -1168,6 +1179,12 @@ fn apply_record(state: &mut State, rec: &WalRecord) -> SqlResult<u64> {
         WalRecord::CreateUser(user) => state.create_user(user.clone()).map(|_| 0),
         WalRecord::DropUser { name } => state.drop_user(name).map(|_| 0),
         WalRecord::ReplaceUser(user) => state.replace_user(user.clone()).map(|_| 0),
+        WalRecord::SetGlobalIsolation { level } => {
+            let lvl = IsolationLevel::from_u8(*level)
+                .ok_or_else(|| corruption("invalid isolation level"))?;
+            state.set_global_isolation(lvl);
+            Ok(0)
+        }
     }
 }
 
@@ -1592,6 +1609,7 @@ impl WalStorage {
             }),
             scanned: AtomicU64::new(0),
             dir: dir.to_path_buf(),
+            locks: LockManager::new(),
         });
 
         let (tx, rx) = std::sync::mpsc::channel::<Msg>();
@@ -1781,6 +1799,12 @@ fn apply_replay(state: &mut State, rec: &WalRecord) -> SqlResult<()> {
             Ok(())
         }
         WalRecord::ReplaceUser(user) => state.replace_user(user.clone()),
+        WalRecord::SetGlobalIsolation { level } => {
+            if let Some(lvl) = IsolationLevel::from_u8(*level) {
+                state.set_global_isolation(lvl);
+            }
+            Ok(())
+        }
     };
     match outcome {
         // a log written for a table that is already gone is not fatal
@@ -1856,6 +1880,16 @@ fn write_snapshot(dir: &Path, state: &State) -> SqlResult<()> {
         ));
     }
 
+    if state.global_isolation() != IsolationLevel::RepeatableRead {
+        buf.extend_from_slice(
+            &frame(
+                &WalRecord::SetGlobalIsolation {
+                    level: state.global_isolation().as_u8(),
+                }
+                .encode(),
+            ),
+        );
+    }
     for db in state.list_databases() {
         buf.extend_from_slice(&frame(&WalRecord::CreateDatabase { name: db }.encode()));
     }
@@ -1994,6 +2028,81 @@ impl Storage for WalStorage {
         self.submit_op(WalRecord::ReplaceUser(user)).map(|_| ())
     }
 
+    fn global_isolation(&self) -> IsolationLevel {
+        self.inner
+            .state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .global_isolation()
+    }
+
+    fn set_global_isolation(&self, level: IsolationLevel) -> SqlResult<()> {
+        self.submit_op(WalRecord::SetGlobalIsolation {
+            level: level.as_u8(),
+        })
+        .map(|_| ())
+    }
+
+    fn set_uncommitted(&self, conn_id: u32, commits: &[TableCommit]) {
+        self.inner
+            .state
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_uncommitted(conn_id, commits);
+    }
+
+    fn clear_uncommitted(&self, conn_id: u32) {
+        self.inner
+            .state
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear_uncommitted(conn_id);
+    }
+
+    fn apply_uncommitted_overlay(&self, table: &str, viewer: u32, rows: &mut Vec<StoredRow>) {
+        self.inner
+            .state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .apply_uncommitted_overlay(table, viewer, rows);
+    }
+
+    fn lock_table(
+        &self,
+        conn_id: u32,
+        table: &str,
+        mode: DbLockMode,
+        wait_ms: u64,
+    ) -> SqlResult<()> {
+        self.inner.locks.lock_table(conn_id, table, mode, wait_ms)
+    }
+
+    fn lock_row(
+        &self,
+        conn_id: u32,
+        table: &str,
+        row: RowId,
+        mode: DbLockMode,
+        wait_ms: u64,
+    ) -> SqlResult<()> {
+        self.inner.locks.lock_row(conn_id, table, row, mode, wait_ms)
+    }
+
+    fn probe_row(
+        &self,
+        conn_id: u32,
+        table: &str,
+        row: RowId,
+        mode: DbLockMode,
+        wait_ms: u64,
+    ) -> SqlResult<()> {
+        self.inner.locks.probe_row(conn_id, table, row, mode, wait_ms)
+    }
+
+    fn release_locks(&self, conn_id: u32) {
+        self.inner.locks.release_all(conn_id);
+    }
+
     fn drop_table(&self, table: &str) -> SqlResult<()> {
         self.submit_op(WalRecord::DropTable(table.to_string()))
             .map(|_| ())
@@ -2005,12 +2114,14 @@ impl Storage for WalStorage {
     }
 
     fn scan(&self, table: &str) -> SqlResult<Vec<StoredRow>> {
-        let rows = self
-            .inner
-            .state
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .scan(table)?;
+        let rows = {
+            let st = self.inner.state.read().unwrap_or_else(|e| e.into_inner());
+            let mut rows = st.scan(table)?;
+            if let Some(viewer) = super::dirty_view_conn() {
+                st.apply_uncommitted_overlay(table, viewer, &mut rows);
+            }
+            rows
+        };
         self.inner
             .scanned
             .fetch_add(rows.len() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -2327,12 +2438,14 @@ impl Storage for WalStorage {
     }
 
     fn scan_at(&self, table: &str, snapshot: u64) -> SqlResult<Vec<StoredRow>> {
-        let rows = self
-            .inner
-            .state
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .scan_at(table, snapshot)?;
+        let rows = {
+            let st = self.inner.state.read().unwrap_or_else(|e| e.into_inner());
+            let mut rows = st.scan_at(table, snapshot)?;
+            if let Some(viewer) = super::dirty_view_conn() {
+                st.apply_uncommitted_overlay(table, viewer, &mut rows);
+            }
+            rows
+        };
         self.inner
             .scanned
             .fetch_add(rows.len() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -2345,6 +2458,17 @@ impl Storage for WalStorage {
         snapshot: u64,
         pred: &mut dyn FnMut(&[Value]) -> bool,
     ) -> SqlResult<Vec<StoredRow>> {
+        if let Some(viewer) = super::dirty_view_conn() {
+            let st = self.inner.state.read().unwrap_or_else(|e| e.into_inner());
+            let mut rows = st.scan_at(table, snapshot)?;
+            st.apply_uncommitted_overlay(table, viewer, &mut rows);
+            let examined = rows.len() as u64;
+            let rows = rows.into_iter().filter(|r| pred(&r.values)).collect();
+            self.inner
+                .scanned
+                .fetch_add(examined, std::sync::atomic::Ordering::Relaxed);
+            return Ok(rows);
+        }
         let (rows, examined) = self
             .inner
             .state
@@ -3271,6 +3395,41 @@ mod tests {
             assert!(storage.schema("appdb.t").is_none());
             execute_sql(&storage, &mut root, "DROP USER 'u3'@'%'").unwrap();
             execute_sql(&storage, &mut root, "DROP DATABASE empty_db").unwrap();
+        }
+    }
+
+    #[test]
+    fn global_isolation_survives_replay_and_checkpoint() {
+        use crate::types::IsolationLevel;
+        let dir = TempDir::new("isolation");
+        {
+            let storage = open(&dir);
+            storage
+                .set_global_isolation(IsolationLevel::Serializable)
+                .unwrap();
+            std::mem::forget(storage);
+        }
+        {
+            let storage = open(&dir);
+            assert_eq!(storage.global_isolation(), IsolationLevel::Serializable);
+            storage
+                .set_global_isolation(IsolationLevel::ReadCommitted)
+                .unwrap();
+            storage.checkpoint().unwrap();
+            std::mem::forget(storage);
+        }
+        {
+            let storage = open(&dir);
+            assert_eq!(storage.global_isolation(), IsolationLevel::ReadCommitted);
+            storage
+                .set_global_isolation(IsolationLevel::RepeatableRead)
+                .unwrap();
+            storage.checkpoint().unwrap();
+            std::mem::forget(storage);
+        }
+        {
+            let storage = open(&dir);
+            assert_eq!(storage.global_isolation(), IsolationLevel::RepeatableRead);
         }
     }
 

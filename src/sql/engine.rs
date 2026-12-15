@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use crate::sql::ast::*;
 use crate::sql::parser;
 use crate::sql::txn::{StoreAccess, TableAccess, Txn, TxnAccess};
-use crate::storage::{Grant, IndexDef, RoutineDef, RowId, Storage, StoredRow, TableSchema, TriggerDef, UserDef, ViewDef};
+use crate::storage::{DbLockMode, Grant, IndexDef, RoutineDef, RowId, Storage, StoredRow, TableSchema, TriggerDef, UserDef, ViewDef};
 use crate::types::*;
 
 pub const SERVER_VERSION: &str = "8.0.0-yasql";
@@ -27,6 +27,8 @@ pub struct Session {
     pub user_vars: HashMap<String, Value>,
     /// Session `sql_mode` (default enables ONLY_FULL_GROUP_BY).
     pub sql_mode: String,
+    pub isolation: IsolationLevel,
+    pub lock_wait_timeout_secs: u64,
 }
 
 impl Session {
@@ -39,6 +41,8 @@ impl Session {
             autocommit: true,
             user_vars: HashMap::new(),
             sql_mode: "ONLY_FULL_GROUP_BY".to_string(),
+            isolation: IsolationLevel::RepeatableRead,
+            lock_wait_timeout_secs: 50,
         }
     }
 
@@ -1703,6 +1707,36 @@ pub fn execute(storage: &dyn Storage, session: &mut Session, stmt: &Stmt) -> Sql
                 txn.rollback();
                 storage.unregister_snapshot(snap);
             }
+            storage.clear_uncommitted(session.conn_id);
+            storage.release_locks(session.conn_id);
+            Ok(Outcome::ok_empty())
+        }
+        Stmt::SetIsolation { global, level } => {
+            let lvl = IsolationLevel::from_mysql(level).ok_or_else(|| {
+                MysqlError::new(
+                    1231,
+                    "42000",
+                    format!(
+                        "Variable 'transaction_isolation' can't be set to the value of '{}'",
+                        level
+                    ),
+                )
+            })?;
+            if *global {
+                if !is_superuser(session) {
+                    return Err(operation_denied(&session.user, "SUPER"));
+                }
+                storage.set_global_isolation(lvl)?;
+            } else {
+                if session.txn.is_some() {
+                    return Err(MysqlError::new(
+                        1568,
+                        "25001",
+                        "Transaction characteristics can't be changed while a transaction is in progress",
+                    ));
+                }
+                session.isolation = lvl;
+            }
             Ok(Outcome::ok_empty())
         }
         Stmt::SetAutocommit(on) => {
@@ -1712,6 +1746,11 @@ pub fn execute(storage: &dyn Storage, session: &mut Session, stmt: &Stmt) -> Sql
         }
         other => {
             authorize(storage, session, other)?;
+            let _dirty_guard = if session.isolation == IsolationLevel::ReadUncommitted {
+                Some(DirtyViewGuard::install(session.conn_id))
+            } else {
+                None
+            };
             // With autocommit=0 the driver expects statement changes to stay
             // open until COMMIT/ROLLBACK (ORMs rely on this).
             let is_dml = matches!(
@@ -1798,12 +1837,45 @@ pub fn execute(storage: &dyn Storage, session: &mut Session, stmt: &Stmt) -> Sql
                             Err(e) => Err(e),
                         };
                         storage.unregister_snapshot(snap);
+                        storage.clear_uncommitted(session.conn_id);
+                        storage.release_locks(session.conn_id);
                         return final_result;
                     }
                 }
             }
 
             if let Some(mut txn) = session.txn.take() {
+                // READ COMMITTED / READ UNCOMMITTED get a fresh read view for
+                // every statement while preserving local uncommitted writes.
+                let locking_read = match other {
+                    Stmt::Select(sel) => {
+                        sel.lock.is_some()
+                            || session.isolation == IsolationLevel::Serializable
+                    }
+                    _ => false,
+                };
+                if locking_read
+                    || matches!(
+                        session.isolation,
+                        IsolationLevel::ReadCommitted | IsolationLevel::ReadUncommitted
+                    )
+                {
+                    let new_ts = storage.current_ts();
+                    if new_ts > txn.snapshot_ts() {
+                        let old = txn.snapshot_ts();
+                        storage.register_snapshot(new_ts);
+                        let saved_dirty = crate::storage::dirty_view_conn();
+                        crate::storage::set_dirty_view_conn(None);
+                        let rebase_result = txn.rebase_read_committed(storage, new_ts);
+                        crate::storage::set_dirty_view_conn(saved_dirty);
+                        if let Err(e) = rebase_result {
+                            storage.unregister_snapshot(new_ts);
+                            session.txn = Some(txn);
+                            return Err(e);
+                        }
+                        storage.unregister_snapshot(old);
+                    }
+                }
                 let trigger_dml = dml_table_name(other)
                     .map(|tbl| {
                         let qual = if tbl.contains('.') {
@@ -1823,12 +1895,22 @@ pub fn execute(storage: &dyn Storage, session: &mut Session, stmt: &Stmt) -> Sql
                     };
                     execute_with(&mut access, session, other)
                 };
-                if result.is_err() {
+                if let Err(ref e) = result {
+                    if e.code == 1213 {
+                        let conn = session.conn_id;
+                        txn.rollback();
+                        storage.clear_uncommitted(conn);
+                        storage.release_locks(conn);
+                        return result;
+                    }
                     if let Some(b) = backup {
                         txn = b;
                     }
                 }
                 if session.txn.is_none() {
+                    if let Ok(commits) = txn.commits() {
+                        storage.set_uncommitted(session.conn_id, &commits);
+                    }
                     session.txn = Some(txn);
                 }
                 result
@@ -1837,7 +1919,19 @@ pub fn execute(storage: &dyn Storage, session: &mut Session, stmt: &Stmt) -> Sql
                     storage,
                     db: session.db_name().to_string(),
                 };
-                execute_with(&mut access, session, other)
+                let result = execute_with(&mut access, session, other);
+                let may_hold_locks = match other {
+                    Stmt::Insert { .. } | Stmt::Update { .. } | Stmt::Delete { .. } => true,
+                    Stmt::Select(sel) => {
+                        sel.lock.is_some()
+                            || session.isolation == IsolationLevel::Serializable
+                    }
+                    _ => false,
+                };
+                if may_hold_locks {
+                    storage.release_locks(session.conn_id);
+                }
+                result
             }
         }
     }
@@ -2056,6 +2150,7 @@ fn resolve_select(
         group_by,
         having,
         into: sel.into.clone(),
+        lock: sel.lock,
     })
 }
 
@@ -2419,6 +2514,7 @@ fn eval_exists_subquery(
 fn commit_open(storage: &dyn Storage, session: &mut Session) -> SqlResult<()> {
     if let Some(txn) = session.txn.take() {
         let snap = txn.snapshot_ts();
+        let conn = session.conn_id;
         let result = (|| -> SqlResult<()> {
             let commits = txn.commits()?;
             if !commits.is_empty() {
@@ -2427,9 +2523,49 @@ fn commit_open(storage: &dyn Storage, session: &mut Session) -> SqlResult<()> {
             Ok(())
         })();
         storage.unregister_snapshot(snap);
+        storage.clear_uncommitted(conn);
+        storage.release_locks(conn);
         result?;
     }
     Ok(())
+}
+
+struct DirtyViewGuard;
+
+impl DirtyViewGuard {
+    fn install(conn: u32) -> DirtyViewGuard {
+        crate::storage::set_dirty_view_conn(Some(conn));
+        DirtyViewGuard
+    }
+}
+
+impl Drop for DirtyViewGuard {
+    fn drop(&mut self) {
+        crate::storage::set_dirty_view_conn(None);
+    }
+}
+
+fn lock_wait_ms(session: &Session) -> u64 {
+    session.lock_wait_timeout_secs.saturating_mul(1000)
+}
+
+fn lock_table_for(
+    access: &dyn TableAccess,
+    session: &Session,
+    table: &str,
+    mode: DbLockMode,
+) -> SqlResult<()> {
+    access.lock_table(session.conn_id, table, mode, lock_wait_ms(session))
+}
+
+fn lock_row_for(
+    access: &dyn TableAccess,
+    session: &Session,
+    table: &str,
+    row: RowId,
+    mode: DbLockMode,
+) -> SqlResult<()> {
+    access.lock_row(session.conn_id, table, row, mode, lock_wait_ms(session))
 }
 
 fn execute_with(
@@ -2637,7 +2773,7 @@ fn execute_with(
             columns: show_warnings_columns(),
             rows: Vec::new(),
         }),
-        Stmt::ShowVariables { like } => exec_show_variables(like.as_deref(), &session.sql_mode),
+        Stmt::ShowVariables { like } => exec_show_variables(like.as_deref(), &session.sql_mode, session.isolation, session.lock_wait_timeout_secs),
         Stmt::ShowCreateTable { name } => {
             let schema = require_schema(&*access, name, session)?;
             Ok(Outcome::Rows {
@@ -2759,10 +2895,31 @@ fn execute_with(
             session.user_vars.insert(name.clone(), v);
             Ok(Outcome::ok_empty())
         }
+        Stmt::SetIsolation { global, level } => {
+            let lvl = IsolationLevel::from_mysql(level).ok_or_else(|| {
+                MysqlError::new(
+                    1231,
+                    "42000",
+                    format!(
+                        "Variable 'transaction_isolation' can't be set to the value of '{}'",
+                        level
+                    ),
+                )
+            })?;
+            if *global {
+                access.set_global_isolation(lvl)?;
+            } else {
+                session.isolation = lvl;
+            }
+            Ok(Outcome::ok_empty())
+        }
         Stmt::SetSystemVar { name, value } => {
             let v = eval_expr(access, value, &[], &[], session)?;
             if name.eq_ignore_ascii_case("sql_mode") {
                 session.sql_mode = v.to_text().unwrap_or_default();
+            } else if name.eq_ignore_ascii_case("innodb_lock_wait_timeout") {
+                let secs = v.as_i64().unwrap_or(50).max(0) as u64;
+                session.lock_wait_timeout_secs = secs;
             }
             Ok(Outcome::ok_empty())
         }
@@ -4276,6 +4433,7 @@ where
             None => None,
         },
         into: sel.into.clone(),
+        lock: sel.lock,
     })
 }
 
@@ -5584,6 +5742,7 @@ fn exec_insert(
         new_rows.push(row);
     }
 
+    lock_table_for(&*access, session, table_name, DbLockMode::IntentionExclusive)?;
     let triggers_active = access.has_triggers(table_name);
     let fk_child = !schema.foreign_keys.is_empty();
     if triggers_active || fk_child {
@@ -5681,6 +5840,7 @@ fn exec_update(
         validate_expr(f, cols)?;
     }
 
+    lock_table_for(&*access, session, table_name, DbLockMode::IntentionExclusive)?;
     let triggers_active = access.has_triggers(table_name);
     let fks_active = !schema.foreign_keys.is_empty() || access.has_fk_involvement(table_name);
     let row_path = triggers_active || fks_active;
@@ -5708,8 +5868,37 @@ fn exec_update(
                 None => access.scan_at(table_name, snap)?,
             };
 
-            let mut updates: Vec<(RowId, Vec<Value>, Vec<Value>)> = Vec::new();
+            let mut candidates: Vec<RowId> = Vec::new();
             for stored in source_rows {
+                let matches = match filter {
+                    Some(f) => eval_bool(access, f, cols, &stored.values, session)?,
+                    None => true,
+                };
+                if matches {
+                    candidates.push(stored.id);
+                }
+            }
+            for id in &candidates {
+                if access.is_transactional() {
+                    lock_row_for(&*access, session, table_name, *id, DbLockMode::Exclusive)?;
+                } else {
+                    access.probe_row(
+                        session.conn_id,
+                        table_name,
+                        *id,
+                        DbLockMode::Exclusive,
+                        lock_wait_ms(session),
+                    )?;
+                }
+            }
+            if !candidates.is_empty() {
+                access.refresh_read_view()?;
+            }
+            let mut updates: Vec<(RowId, Vec<Value>, Vec<Value>)> = Vec::new();
+            for id in candidates {
+                let Some(stored) = access.get_row(table_name, id)? else {
+                    continue;
+                };
                 let matches = match filter {
                     Some(f) => eval_bool(access, f, cols, &stored.values, session)?,
                     None => true,
@@ -5731,9 +5920,8 @@ fn exec_update(
                         ));
                     }
                 }
-                updates.push((stored.id, stored.values, new_row));
+                updates.push((id, stored.values, new_row));
             }
-
             if !row_path {
                 let changes: Vec<(RowId, Vec<(usize, Value)>)> = updates
                     .into_iter()
@@ -5826,6 +6014,7 @@ fn exec_delete(
     if let Some(f) = filter {
         validate_expr(f, cols)?;
     }
+    lock_table_for(&*access, session, table_name, DbLockMode::IntentionExclusive)?;
 
     let source_rows = match indexed_equality(&schema, filter) {
         Some((_, idx, value)) => match access.lookup_unique(table_name, &[idx], &[value])? {
@@ -5835,8 +6024,37 @@ fn exec_delete(
         None => access.scan(table_name)?,
     };
 
-    let mut matched: Vec<StoredRow> = Vec::new();
+    let mut candidates: Vec<RowId> = Vec::new();
     for stored in source_rows {
+        let matches = match filter {
+            Some(f) => eval_bool(access, f, cols, &stored.values, session)?,
+            None => true,
+        };
+        if matches {
+            candidates.push(stored.id);
+        }
+    }
+    for id in &candidates {
+        if access.is_transactional() {
+            lock_row_for(&*access, session, table_name, *id, DbLockMode::Exclusive)?;
+        } else {
+            access.probe_row(
+                session.conn_id,
+                table_name,
+                *id,
+                DbLockMode::Exclusive,
+                lock_wait_ms(session),
+            )?;
+        }
+    }
+    if !candidates.is_empty() {
+        access.refresh_read_view()?;
+    }
+    let mut matched: Vec<StoredRow> = Vec::new();
+    for id in candidates {
+        let Some(stored) = access.get_row(table_name, id)? else {
+            continue;
+        };
         let matches = match filter {
             Some(f) => eval_bool(access, f, cols, &stored.values, session)?,
             None => true,
@@ -7640,6 +7858,7 @@ fn exec_select_single(
 
     let mut prefiltered = false;
     let mut source_schema: Option<TableSchema> = None;
+    let mut locked_table: Option<String> = None;
     let (src_cols, src_rows): (Vec<Column>, Vec<StoredRow>) = match virtual_source {
         Some(source) => source,
         None => match &sel.table {
@@ -7651,7 +7870,25 @@ fn exec_select_single(
                 source_schema = Some(schema.clone());
             }
             let qualifier = sel.table_alias.clone().unwrap_or(logical);
-            let plan = plan_for(&schema, &sel.filter);
+            let table_lock = if let Some(lock) = sel.lock {
+                Some(match lock {
+                    SelectLock::Update => DbLockMode::IntentionExclusive,
+                    SelectLock::Share => DbLockMode::IntentionShared,
+                })
+            } else if session.isolation == IsolationLevel::Serializable {
+                Some(DbLockMode::Shared)
+            } else {
+                None
+            };
+            if let Some(mode) = table_lock {
+                lock_table_for(&*access, session, name, mode)?;
+            }
+            locked_table = Some(name.clone());
+            let plan = if crate::storage::dirty_view_conn().is_some() {
+                Plan::Scan
+            } else {
+                plan_for(&schema, &sel.filter)
+            };
             let mut cols: Vec<Column> = schema.columns;
             for c in &mut cols {
                 c.qualifier = qualifier.clone();
@@ -7792,7 +8029,7 @@ fn exec_select_single(
     }
 
     // Filter (already applied by the storage scan when `prefiltered`).
-    let matched: Vec<StoredRow> = if prefiltered {
+    let mut matched: Vec<StoredRow> = if prefiltered {
         src_rows
     } else {
         let mut out: Vec<StoredRow> = Vec::with_capacity(src_rows.len());
@@ -7808,6 +8045,40 @@ fn exec_select_single(
         out
     };
 
+    if let (Some(table), Some(lock)) = (locked_table.as_deref(), sel.lock) {
+        let mode = match lock {
+            SelectLock::Update => DbLockMode::Exclusive,
+            SelectLock::Share => DbLockMode::Shared,
+        };
+        for row in &matched {
+            if access.is_transactional() {
+                lock_row_for(&*access, session, table, row.id, mode)?;
+            } else {
+                access.probe_row(
+                    session.conn_id,
+                    table,
+                    row.id,
+                    mode,
+                    lock_wait_ms(session),
+                )?;
+            }
+        }
+        access.refresh_read_view()?;
+        let mut fresh_rows: Vec<StoredRow> = Vec::with_capacity(matched.len());
+        for row in matched {
+            let Some(fresh) = access.get_row(table, row.id)? else {
+                continue;
+            };
+            let keep = match &sel.filter {
+                Some(f) => eval_bool(access, f, &src_cols, &fresh.values, session)?,
+                None => true,
+            };
+            if keep {
+                fresh_rows.push(fresh);
+            }
+        }
+        matched = fresh_rows;
+    }
     let specs = aggregate_specs(&sel.items, &sel.having);
     let grouped = !sel.group_by.is_empty() || !specs.is_empty();
     validate_only_full_group_by(
@@ -8516,7 +8787,7 @@ fn exec_show_tables(
     })
 }
 
-fn exec_show_variables(like: Option<&str>, sql_mode: &str) -> SqlResult<Outcome> {
+fn exec_show_variables(like: Option<&str>, sql_mode: &str, isolation: IsolationLevel, lock_timeout_secs: u64) -> SqlResult<Outcome> {
     let vars: Vec<(&str, String)> = vec![
         ("autocommit", "ON".to_string()),
         ("character_set_client", "utf8".to_string()),
@@ -8536,8 +8807,9 @@ fn exec_show_variables(like: Option<&str>, sql_mode: &str) -> SqlResult<Outcome>
         ("storage_engine", "InnoDB".to_string()),
         ("system_time_zone", "UTC".to_string()),
         ("time_zone", "SYSTEM".to_string()),
-        ("transaction_isolation", "REPEATABLE-READ".to_string()),
-        ("tx_isolation", "REPEATABLE-READ".to_string()),
+        ("transaction_isolation", isolation.as_mysql().to_string()),
+        ("tx_isolation", isolation.as_mysql().to_string()),
+        ("innodb_lock_wait_timeout", lock_timeout_secs.to_string()),
         ("version", SERVER_VERSION.to_string()),
         ("version_comment", SERVER_VERSION_COMMENT.to_string()),
         ("wait_timeout", "28800".to_string()),
@@ -9092,7 +9364,10 @@ fn eval_func(
         "@@AUTOCOMMIT" => Ok(Value::Int(session.autocommit as i64)),
         "@@SQL_MODE" => Ok(Value::Str(session.sql_mode.clone())),
         "@@LOWER_CASE_TABLE_NAMES" => Ok(Value::Int(1)),
-        "@@TRANSACTION_ISOLATION" | "@@TX_ISOLATION" => Ok(Value::Str("REPEATABLE-READ".to_string())),
+        "@@TRANSACTION_ISOLATION" | "@@TX_ISOLATION" => {
+            Ok(Value::Str(session.isolation.as_mysql().to_string()))
+        }
+        "@@INNODB_LOCK_WAIT_TIMEOUT" => Ok(Value::Int(session.lock_wait_timeout_secs as i64)),
         "@@HOSTNAME" => Ok(Value::Str("localhost".to_string())),
         "@@PORT" | "@@SERVER_ID" => Ok(Value::Int(3306)),
         "@@WAIT_TIMEOUT" | "@@INTERACTIVE_TIMEOUT" | "@@NET_WRITE_TIMEOUT" | "@@NET_READ_TIMEOUT" => {
@@ -11010,14 +11285,15 @@ mod tests {
             other => panic!("unexpected {:?}", other),
         }
 
-        // A writes the row that B already changed: first committer wins
+        // A updates the same row under a row lock: UPDATE is a current read in
+        // MySQL (latest committed row + lock), so it sees B's committed value
+        // and the write succeeds without a write-write commit conflict.
         run(&storage, &mut a, "UPDATE m SET v = 11 WHERE id = 1").unwrap();
-        let err = run(&storage, &mut a, "COMMIT").unwrap_err();
-        assert_eq!(err.code, 1213, "write-write conflict must be reported: {}", err);
+        run(&storage, &mut a, "COMMIT").unwrap();
 
-        // B's value stays, and a new session sees both rows
+        // B and a new session see A's committed value and both rows.
         match run(&storage, &mut b, "SELECT v FROM m WHERE id = 1").unwrap() {
-            Outcome::Rows { rows, .. } => assert_eq!(rows[0][0], Value::Int(20)),
+            Outcome::Rows { rows, .. } => assert_eq!(rows[0][0], Value::Int(11)),
             other => panic!("unexpected {:?}", other),
         }
         let mut c = Session::new(3, "root");
@@ -12534,6 +12810,247 @@ mod tests {
         db.run("DROP USER IF EXISTS 'alice'@'localhost'");
         assert_eq!(alice_err!("SELECT v FROM yasql.t"), 1142);
         db.run("DROP USER 'bob'@'%'");
+    }
+
+    #[test]
+    fn isolation_levels_locks_and_deadlock() {
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+        use std::time::Duration;
+
+        let storage = Arc::new(MemoryStorage::new());
+        let run = |s: &MemoryStorage, sess: &mut Session, sql: &str| execute_sql(s, sess, sql);
+        let mut admin = Session::new(1, "root");
+        run(&storage, &mut admin, "CREATE TABLE iso (id INT PRIMARY KEY, v INT)").unwrap();
+        run(&storage, &mut admin, "INSERT INTO iso VALUES (1, 10), (2, 20)").unwrap();
+
+        // Isolation variable / SET forms
+        let mut sess2 = Session::new(2, "root");
+        let vals = |sess: &mut Session, sql: &str| -> Vec<Value> {
+            match run(&storage, sess, sql).unwrap() {
+                Outcome::Rows { rows, .. } => rows.into_iter().next().unwrap_or_default(),
+                other => panic!("unexpected {:?}", other),
+            }
+        };
+        assert_eq!(vals(&mut sess2, "SELECT @@transaction_isolation")[0], s("REPEATABLE-READ"));
+        run(&storage, &mut sess2, "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED").unwrap();
+        assert_eq!(vals(&mut sess2, "SELECT @@transaction_isolation")[0], s("READ-COMMITTED"));
+        assert_eq!(vals(&mut sess2, "SELECT @@tx_isolation")[0], s("READ-COMMITTED"));
+        run(&storage, &mut sess2, "SET tx_isolation = 'READ-UNCOMMITTED'").unwrap();
+        assert_eq!(vals(&mut sess2, "SELECT @@transaction_isolation")[0], s("READ-UNCOMMITTED"));
+        run(&storage, &mut sess2, "SET @@session.transaction_isolation = 'SERIALIZABLE'").unwrap();
+        assert_eq!(vals(&mut sess2, "SELECT @@transaction_isolation")[0], s("SERIALIZABLE"));
+        run(&storage, &mut sess2, "BEGIN").unwrap();
+        assert_eq!(
+            run(&storage, &mut sess2, "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED")
+                .unwrap_err()
+                .code,
+            1568
+        );
+        run(&storage, &mut sess2, "ROLLBACK").unwrap();
+        run(&storage, &mut admin, "SET GLOBAL TRANSACTION ISOLATION LEVEL READ COMMITTED").unwrap();
+        assert_eq!(storage.global_isolation(), IsolationLevel::ReadCommitted);
+        run(&storage, &mut sess2, "SET GLOBAL TRANSACTION ISOLATION LEVEL REPEATABLE READ").unwrap();
+
+        // READ UNCOMMITTED dirty read, rollback clears overlay
+        let mut a = Session::new(10, "root");
+        let mut ru = Session::new(11, "root");
+        let mut rr = Session::new(12, "root");
+        let mut rc = Session::new(13, "root");
+        run(&storage, &mut ru, "SET SESSION TRANSACTION ISOLATION LEVEL READ UNCOMMITTED").unwrap();
+        run(&storage, &mut rc, "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED").unwrap();
+        run(&storage, &mut a, "BEGIN").unwrap();
+        run(&storage, &mut a, "UPDATE iso SET v = 110 WHERE id = 1").unwrap();
+        assert_eq!(vals(&mut ru, "SELECT v FROM iso WHERE id = 1")[0], Value::Int(110));
+        assert_eq!(vals(&mut rr, "SELECT v FROM iso WHERE id = 1")[0], Value::Int(10));
+        assert_eq!(vals(&mut rc, "SELECT v FROM iso WHERE id = 1")[0], Value::Int(10));
+        run(&storage, &mut a, "ROLLBACK").unwrap();
+        assert_eq!(vals(&mut ru, "SELECT v FROM iso WHERE id = 1")[0], Value::Int(10));
+
+        // READ COMMITTED sees committed changes between statements; RR does not
+        run(&storage, &mut rc, "BEGIN").unwrap();
+        assert_eq!(vals(&mut rc, "SELECT v FROM iso WHERE id = 1")[0], Value::Int(10));
+        run(&storage, &mut admin, "UPDATE iso SET v = 30 WHERE id = 1").unwrap();
+        assert_eq!(vals(&mut rc, "SELECT v FROM iso WHERE id = 1")[0], Value::Int(30));
+        run(&storage, &mut rc, "COMMIT").unwrap();
+        run(&storage, &mut rr, "BEGIN").unwrap();
+        assert_eq!(vals(&mut rr, "SELECT v FROM iso WHERE id = 1")[0], Value::Int(30));
+        run(&storage, &mut admin, "UPDATE iso SET v = 40 WHERE id = 1").unwrap();
+        assert_eq!(vals(&mut rr, "SELECT v FROM iso WHERE id = 1")[0], Value::Int(30));
+        run(&storage, &mut rr, "COMMIT").unwrap();
+
+        // RC rebase preserves local uncommitted writes
+        run(&storage, &mut rc, "BEGIN").unwrap();
+        run(&storage, &mut rc, "UPDATE iso SET v = 99 WHERE id = 2").unwrap();
+        run(&storage, &mut admin, "UPDATE iso SET v = 41 WHERE id = 1").unwrap();
+        let (_, rows) = match run(&storage, &mut rc, "SELECT id, v FROM iso ORDER BY id").unwrap() {
+            Outcome::Rows { columns, rows } => (columns, rows),
+            other => panic!("unexpected {:?}", other),
+        };
+        assert_eq!(
+            rows,
+            vec![vec![Value::Int(1), Value::Int(41)], vec![Value::Int(2), Value::Int(99)]]
+        );
+        run(&storage, &mut rc, "COMMIT").unwrap();
+
+        // Explicit lock wait timeout 1205 and lock release on commit
+        let mut la = Session::new(20, "root");
+        let mut lb = Session::new(21, "root");
+        run(&storage, &mut lb, "SET SESSION innodb_lock_wait_timeout = 0").unwrap();
+        run(&storage, &mut la, "BEGIN").unwrap();
+        run(&storage, &mut la, "SELECT v FROM iso WHERE id = 1 FOR UPDATE").unwrap();
+        run(&storage, &mut lb, "BEGIN").unwrap();
+        assert_eq!(
+            run(&storage, &mut lb, "SELECT v FROM iso WHERE id = 1 FOR UPDATE")
+                .unwrap_err()
+                .code,
+            1205
+        );
+        assert_eq!(
+            run(&storage, &mut lb, "UPDATE iso SET v = 5 WHERE id = 1")
+                .unwrap_err()
+                .code,
+            1205
+        );
+        run(&storage, &mut la, "COMMIT").unwrap();
+        run(&storage, &mut lb, "SELECT v FROM iso WHERE id = 1 FOR UPDATE").unwrap();
+        run(&storage, &mut lb, "UPDATE iso SET v = 42 WHERE id = 1").unwrap();
+        run(&storage, &mut lb, "COMMIT").unwrap();
+        assert_eq!(vals(&mut admin, "SELECT v FROM iso WHERE id = 1")[0], Value::Int(42));
+
+        // FOR SHARE compatibility and writer blocking
+        let mut sa = Session::new(22, "root");
+        let mut sb = Session::new(23, "root");
+        run(&storage, &mut sb, "SET SESSION innodb_lock_wait_timeout = 0").unwrap();
+        run(&storage, &mut sa, "BEGIN").unwrap();
+        run(&storage, &mut sa, "SELECT v FROM iso WHERE id = 1 FOR SHARE").unwrap();
+        run(&storage, &mut sb, "BEGIN").unwrap();
+        run(&storage, &mut sb, "SELECT v FROM iso WHERE id = 1 FOR SHARE").unwrap();
+        assert_eq!(
+            run(&storage, &mut sb, "UPDATE iso SET v = 1 WHERE id = 1")
+                .unwrap_err()
+                .code,
+            1205
+        );
+        run(&storage, &mut sa, "COMMIT").unwrap();
+        run(&storage, &mut sb, "UPDATE iso SET v = 43 WHERE id = 1").unwrap();
+        run(&storage, &mut sb, "COMMIT").unwrap();
+        assert_eq!(vals(&mut admin, "SELECT v FROM iso WHERE id = 1")[0], Value::Int(43));
+
+        // SERIALIZABLE plain SELECT holds table shared lock, blocks insert
+        let mut ser = Session::new(30, "root");
+        let mut wi = Session::new(31, "root");
+        run(&storage, &mut ser, "SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE").unwrap();
+        run(&storage, &mut wi, "SET SESSION innodb_lock_wait_timeout = 0").unwrap();
+        run(&storage, &mut ser, "BEGIN").unwrap();
+        run(&storage, &mut ser, "SELECT COUNT(*) FROM iso").unwrap();
+        run(&storage, &mut wi, "BEGIN").unwrap();
+        assert_eq!(
+            run(&storage, &mut wi, "INSERT INTO iso VALUES (3, 3)").unwrap_err().code,
+            1205
+        );
+        run(&storage, &mut ser, "COMMIT").unwrap();
+        run(&storage, &mut wi, "INSERT INTO iso VALUES (3, 3)").unwrap();
+        run(&storage, &mut wi, "COMMIT").unwrap();
+
+        // Deadlock: two transactions lock row 1 / row 2 then cross-lock
+        let barrier = Arc::new(Barrier::new(2));
+        let (txa, rxa) = std::sync::mpsc::channel();
+        let (txb, rxb) = std::sync::mpsc::channel();
+        let st_a = storage.clone();
+        let bar_a = barrier.clone();
+        let ha = thread::spawn(move || {
+            let mut sess = Session::new(40, "root");
+            execute_sql(st_a.as_ref(), &mut sess, "BEGIN").unwrap();
+            execute_sql(
+                st_a.as_ref(),
+                &mut sess,
+                "SELECT v FROM iso WHERE id = 1 FOR UPDATE",
+            )
+            .unwrap();
+            bar_a.wait();
+            let res = execute_sql(
+                st_a.as_ref(),
+                &mut sess,
+                "SELECT v FROM iso WHERE id = 2 FOR UPDATE",
+            );
+            let code = res.as_ref().err().map(|e| e.code);
+            let _ = execute_sql(st_a.as_ref(), &mut sess, "COMMIT");
+            txa.send(code).unwrap();
+        });
+        let st_b = storage.clone();
+        let bar_b = barrier.clone();
+        let hb = thread::spawn(move || {
+            let mut sess = Session::new(41, "root");
+            execute_sql(st_b.as_ref(), &mut sess, "BEGIN").unwrap();
+            execute_sql(
+                st_b.as_ref(),
+                &mut sess,
+                "SELECT v FROM iso WHERE id = 2 FOR UPDATE",
+            )
+            .unwrap();
+            bar_b.wait();
+            thread::sleep(Duration::from_millis(50));
+            let res = execute_sql(
+                st_b.as_ref(),
+                &mut sess,
+                "SELECT v FROM iso WHERE id = 1 FOR UPDATE",
+            );
+            let code = res.as_ref().err().map(|e| e.code);
+            let _ = execute_sql(st_b.as_ref(), &mut sess, "ROLLBACK");
+            txb.send(code).unwrap();
+        });
+        ha.join().unwrap();
+        hb.join().unwrap();
+        let ca = rxa.recv().unwrap();
+        let cb = rxb.recv().unwrap();
+        assert!(
+            (ca == Some(1213) && cb.is_none()) || (cb == Some(1213) && ca.is_none()),
+            "expected exactly one deadlock victim, got a={:?}, b={:?}",
+            ca,
+            cb
+        );
+        // victim rolled back and both row locks are released
+        let mut after = Session::new(42, "root");
+        run(&storage, &mut after, "SET SESSION innodb_lock_wait_timeout = 0").unwrap();
+        run(&storage, &mut after, "BEGIN").unwrap();
+        run(&storage, &mut after, "SELECT v FROM iso WHERE id = 1 FOR UPDATE").unwrap();
+        run(&storage, &mut after, "SELECT v FROM iso WHERE id = 2 FOR UPDATE").unwrap();
+        run(&storage, &mut after, "ROLLBACK").unwrap();
+
+        // Concurrent increments with SELECT ... FOR UPDATE serialise on the row
+        run(&storage, &mut admin, "CREATE TABLE lockctr (id INT PRIMARY KEY, n INT)").unwrap();
+        run(&storage, &mut admin, "INSERT INTO lockctr VALUES (1, 0)").unwrap();
+        let bar = Arc::new(Barrier::new(4));
+        let mut hs = Vec::new();
+        for i in 0..4u32 {
+            let st = storage.clone();
+            let b = bar.clone();
+            hs.push(thread::spawn(move || {
+                let mut sess = Session::new(100 + i, "root");
+                b.wait();
+                for _ in 0..8 {
+                    execute_sql(st.as_ref(), &mut sess, "BEGIN").unwrap();
+                    execute_sql(
+                        st.as_ref(),
+                        &mut sess,
+                        "SELECT n FROM lockctr WHERE id = 1 FOR UPDATE",
+                    )
+                    .unwrap();
+                    execute_sql(
+                        st.as_ref(),
+                        &mut sess,
+                        "UPDATE lockctr SET n = n + 1 WHERE id = 1",
+                    )
+                    .unwrap();
+                    execute_sql(st.as_ref(), &mut sess, "COMMIT").unwrap();
+                }
+            }));
+        }
+        for h in hs {
+            h.join().unwrap();
+        }
+        assert_eq!(vals(&mut admin, "SELECT n FROM lockctr WHERE id = 1")[0], Value::Int(32));
     }
 
 }

@@ -24,7 +24,7 @@
 | `CASE [expr] WHEN ... THEN ... [ELSE ...] END`、`CAST(x AS SIGNED/CHAR/DECIMAL/...)` | |
 | `UPDATE t SET c = expr, ... [WHERE ...]` | 表达式可引用旧值 |
 | `DELETE FROM t [WHERE ...]` | |
-| `SELECT ... FOR UPDATE [NOWAIT|SKIP LOCKED]` / `LOCK IN SHARE MODE` | 解析后忽略：引擎用 MVCC 快照读，没有行/表锁 |
+| `SELECT ... FOR UPDATE [OF ...] [NOWAIT\|SKIP LOCKED]` / `FOR SHARE` / `LOCK IN SHARE MODE` | 表意向锁 + 命中行排他/共享行锁，锁持有到事务结束；锁定读为当前读（获取锁后刷新快照并重读最新已提交行，超时 `1205`、死锁 `1213`）；`NOWAIT`/`SKIP LOCKED` 解析后忽略（按等待处理） |
 | `SHOW TABLES [LIKE 'p%']`、`SHOW DATABASES`、`SHOW VARIABLES [LIKE ...]`、`SHOW WARNINGS`、`SHOW CREATE TABLE t`、`SHOW COLUMNS FROM t`、`SHOW FULL TABLES` | |
 | `DESCRIBE t` / `DESC t` / `EXPLAIN t` | 输出 `Field/Type/Null/Key/Default/Extra` |
 | `EXPLAIN SELECT ...` | 单行查询计划：`type=const`（唯一/主键完整等值）、`ref`（索引左前缀等值）、`range`（索引范围/等值前缀+范围）或 `ALL`（全表扫描）；`possible_keys`/`key`、命中索引、扫描估计 `rows`、`Extra`（`Using index` / `Using index condition` / `Using where`） |
@@ -37,6 +37,8 @@
 | `USE db` / `COM_INIT_DB` | 切换当前库；库不存在 `1049`、无权限 `1044`（表/视图等按 `db.table` 命名空间隔离） |
 | `BEGIN` / `START TRANSACTION`、`COMMIT`、`ROLLBACK` | 真正的事务，见下文 |
 | `SET autocommit = 0|1`（含 `SET @@session.autocommit`） | 关闭后语句进入隐式事务，直到 `COMMIT`/`ROLLBACK`；`SELECT @@autocommit` 反映当前值 |
+| `SET [SESSION\|GLOBAL\|@@session] TRANSACTION ISOLATION LEVEL READ UNCOMMITTED\|READ COMMITTED\|REPEATABLE READ\|SERIALIZABLE` / `SET [SESSION\|GLOBAL] tx_isolation = '...'` | 设置会话或全局隔离级别（默认 `REPEATABLE-READ`）；事务进行中修改会话隔离级别返回 `1568`；`SELECT @@transaction_isolation`/`@@tx_isolation` 返回当前会话值；非法值 `1231`/语法错误 |
+| `SET SESSION innodb_lock_wait_timeout = n` / `SELECT @@innodb_lock_wait_timeout` | 行/表锁等待超时秒数（默认 50）；`GLOBAL` 修改需超级用户 |
 | `SET [SESSION\|@@session] sql_mode = '...'` / `SELECT @@sql_mode` | 默认 `ONLY_FULL_GROUP_BY`；可清空/移除该模式关闭严格分组检查，`SET sql_mode=DEFAULT` 恢复默认 |
 | `CREATE DATABASE [IF NOT EXISTS] db` / `DROP DATABASE [IF EXISTS] db` | 显式数据库目录；重复创建 `1007`、删除不存在 `1008`；DROP 非空库会清理其中的表/视图/触发器/存储程序；库名随 WAL/快照持久化 |
 | `CREATE USER [IF NOT EXISTS] 'u'[@'h'] [IDENTIFIED [WITH plugin] BY 'pw']` / `DROP USER [IF EXISTS] 'u'[@'h'] [, ...]` | 用户目录与密码认证数据；用户名大小写不敏感，host 记录/展示但连接认证不按来源地址过滤；重复创建/删除不存在 `1396` |
@@ -123,11 +125,21 @@ ROLLBACK;                                -- 丢弃；或者 COMMIT 落库
   `COMMIT` 时触发器中写入的其他表变更一并提交或回滚。
 - **自增计数**：事务快照加载会沿用存储层当前自增计数（删除最大值后不复用旧 id）；
   触发器中的 `NEW.id` 可见已分配的自增值。
-- **单语句 UPDATE 的乐观并发**：自动提交（非事务内）的 `UPDATE` 在语句开始时固定
-  一个快照并在存储层做版本校验；若目标行已被其他连接修改（1213），引擎会重新
-  读取最新状态并最多重试 512 次，因此并发 `UPDATE ... SET c = c + 1` 不会丢失
-  更新（`tests/concurrency_it.rs` 与 `tests/load.sh` 的计数器校验覆盖）。
-- **不做**：隔离级别配置、行表锁、跨会话死锁检测、分布式事务。
+- **隔离级别**（`SET SESSION/GLOBAL TRANSACTION ISOLATION LEVEL`，默认
+  `REPEATABLE READ`）：`READ UNCOMMITTED` 读取其他事务未提交写入的 overlay（脏读，
+  提交/回滚后消失）；`READ COMMITTED` 每条语句刷新事务读视图（可重复读失效，保留
+  本事务未提交写）；`REPEATABLE READ` 显式事务固定 `BEGIN` 快照；`SERIALIZABLE`
+  普通 SELECT 获取表共享锁，阻塞并发 INSERT/UPDATE/DELETE（阻止幻读）。
+- **行锁/表锁**：`SELECT ... FOR UPDATE`（表 IX + 行 X）、`FOR SHARE`/`LOCK IN SHARE MODE`
+  （表 IS + 行 S）；DML 获取表 IX 并对命中行加 X 锁（`INSERT` 获取表 IX 以阻止
+  SERIALIZABLE 读幻读）。锁按连接持有到 `COMMIT`/`ROLLBACK`（断连、`COM_RESET_CONNECTION`
+  自动释放）；锁等待超过 `innodb_lock_wait_timeout` 返回 `1205`；等待图成环时当前
+  请求者作为牺牲者回滚整个事务并返回 `1213`/SQLSTATE `40001`。DML 为当前读：
+  持锁后重读最新已提交行再计算 SET/WHERE/触发器；自动提交 `UPDATE` 仍走乐观版本
+  校验重试以保留组提交 fsync 聚合（行锁以 probe 方式等待显式事务锁后立即释放）。
+- **死锁/冲突**：显式事务内死锁由锁管理器检测并回滚牺牲者；提交时仍有首次提交者胜
+  行版本冲突检测（`1213`/40001）与唯一键复检（`1062`）；事务提交仍是整笔单条 `Txn`
+  WAL 记录原子落盘。分布式事务未实现。
 
 ## 视图、触发器与存储程序
 
@@ -218,8 +230,10 @@ ROLLBACK;                                -- 丢弃；或者 COMMIT 落库
   GRANT/REVOKE（内核细节见下节）；未实现角色（ROLE）、列级权限、存储程序 DEFINER
   权限切换、匿名用户来源 host 匹配；`CREATE USER` 口令以明文保存在目录/WAL/快照中
   （非生产安全模型）。
-- **隔离级别**：固定快照隔离/可重复读近似；没有隔离级别配置、行锁、死锁检测；
-  写由单个 applier 串行提交，跨表事务以单条 `Txn` 记录原子落盘。
+- **隔离/锁边界**：四种隔离级别均有可观察语义，但 SERIALIZABLE 采用粗粒度表共享锁
+  （非 InnoDB next-key/gap 行锁）；`NOWAIT`/`SKIP LOCKED` 仅解析接受；锁等待超时
+  回滚当前语句，死锁回滚牺牲者整笔事务；写提交仍由单个 applier 串行提交/组提交
+  落盘，跨表事务以单条 `Txn` 记录原子落盘。
 - **持久化覆盖**：`wal` 引擎保证单机崩溃不丢已提交数据，但没有压缩、归档、
   增量备份、时间点恢复；`memory` 引擎退出即丢。
 - **性能**：定位单机低并发（实测 8w16r × 1000：QPS ~2819、p99 ~28ms，本机

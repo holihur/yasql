@@ -124,6 +124,7 @@ fn bind_select(sel: &SelectStmt, params: &[Value]) -> SqlResult<SelectStmt> {
             None => None,
         },
         into: sel.into.clone(),
+        lock: sel.lock,
     })
 }
 

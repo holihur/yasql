@@ -7,12 +7,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use super::state::State;
-use super::{InsertOutcome, RoutineDef, RowId, Storage, StorageKind, StoredRow, TableCommit, TableSchema, TriggerDef, UserDef, ViewDef};
-use crate::types::{SqlResult, Value};
+use super::locks::LockManager;
+use super::{DbLockMode, InsertOutcome, RoutineDef, RowId, Storage, StorageKind, StoredRow, TableCommit, TableSchema, TriggerDef, UserDef, ViewDef};
+use crate::types::{IsolationLevel, SqlResult, Value};
 
 pub struct MemoryStorage {
     inner: RwLock<State>,
     scanned: AtomicU64,
+    locks: LockManager,
 }
 
 impl Default for MemoryStorage {
@@ -26,6 +28,7 @@ impl MemoryStorage {
         MemoryStorage {
             inner: RwLock::new(State::new()),
             scanned: AtomicU64::new(0),
+            locks: LockManager::new(),
         }
     }
 
@@ -95,6 +98,63 @@ impl Storage for MemoryStorage {
         self.write().replace_user(user)
     }
 
+    fn global_isolation(&self) -> IsolationLevel {
+        self.read().global_isolation()
+    }
+
+    fn set_global_isolation(&self, level: IsolationLevel) -> SqlResult<()> {
+        self.write().set_global_isolation(level);
+        Ok(())
+    }
+
+    fn set_uncommitted(&self, conn_id: u32, commits: &[TableCommit]) {
+        self.write().set_uncommitted(conn_id, commits);
+    }
+
+    fn clear_uncommitted(&self, conn_id: u32) {
+        self.write().clear_uncommitted(conn_id);
+    }
+
+    fn apply_uncommitted_overlay(&self, table: &str, viewer: u32, rows: &mut Vec<StoredRow>) {
+        self.read().apply_uncommitted_overlay(table, viewer, rows);
+    }
+
+    fn lock_table(
+        &self,
+        conn_id: u32,
+        table: &str,
+        mode: DbLockMode,
+        wait_ms: u64,
+    ) -> SqlResult<()> {
+        self.locks.lock_table(conn_id, table, mode, wait_ms)
+    }
+
+    fn lock_row(
+        &self,
+        conn_id: u32,
+        table: &str,
+        row: RowId,
+        mode: DbLockMode,
+        wait_ms: u64,
+    ) -> SqlResult<()> {
+        self.locks.lock_row(conn_id, table, row, mode, wait_ms)
+    }
+
+    fn probe_row(
+        &self,
+        conn_id: u32,
+        table: &str,
+        row: RowId,
+        mode: DbLockMode,
+        wait_ms: u64,
+    ) -> SqlResult<()> {
+        self.locks.probe_row(conn_id, table, row, mode, wait_ms)
+    }
+
+    fn release_locks(&self, conn_id: u32) {
+        self.locks.release_all(conn_id);
+    }
+
     fn drop_table(&self, table: &str) -> SqlResult<()> {
         self.write().drop_table(table)
     }
@@ -104,8 +164,16 @@ impl Storage for MemoryStorage {
     }
 
     fn scan(&self, table: &str) -> SqlResult<Vec<StoredRow>> {
-        let rows = self.read().scan(table)?;
+        let mut rows = {
+            let st = self.read();
+            let mut rows = st.scan(table)?;
+            if let Some(viewer) = super::dirty_view_conn() {
+                st.apply_uncommitted_overlay(table, viewer, &mut rows);
+            }
+            rows
+        };
         self.scanned.fetch_add(rows.len() as u64, Ordering::Relaxed);
+        rows.shrink_to_fit();
         Ok(rows)
     }
 
@@ -278,7 +346,14 @@ impl Storage for MemoryStorage {
     }
 
     fn scan_at(&self, table: &str, snapshot: u64) -> SqlResult<Vec<StoredRow>> {
-        let rows = self.read().scan_at(table, snapshot)?;
+        let rows = {
+            let st = self.read();
+            let mut rows = st.scan_at(table, snapshot)?;
+            if let Some(viewer) = super::dirty_view_conn() {
+                st.apply_uncommitted_overlay(table, viewer, &mut rows);
+            }
+            rows
+        };
         self.scanned.fetch_add(rows.len() as u64, Ordering::Relaxed);
         Ok(rows)
     }
@@ -289,6 +364,15 @@ impl Storage for MemoryStorage {
         snapshot: u64,
         pred: &mut dyn FnMut(&[Value]) -> bool,
     ) -> SqlResult<Vec<StoredRow>> {
+        if let Some(viewer) = super::dirty_view_conn() {
+            let st = self.read();
+            let mut rows = st.scan_at(table, snapshot)?;
+            st.apply_uncommitted_overlay(table, viewer, &mut rows);
+            let examined = rows.len() as u64;
+            let rows = rows.into_iter().filter(|r| pred(&r.values)).collect();
+            self.scanned.fetch_add(examined, Ordering::Relaxed);
+            return Ok(rows);
+        }
         let (rows, examined) = self.read().scan_filtered_at(table, snapshot, pred)?;
         self.scanned.fetch_add(examined, Ordering::Relaxed);
         Ok(rows)

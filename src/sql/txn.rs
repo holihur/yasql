@@ -17,7 +17,8 @@ use crate::storage::{
     table_not_found, InsertOutcome, RoutineDef, RowId, Storage, StoredRow, TableCommit,
     TableSchema, TriggerDef, UserDef, ViewDef,
 };
-use crate::types::{SqlResult, Value};
+use crate::types::{IsolationLevel, SqlResult, Value};
+use crate::storage::DbLockMode;
 
 pub fn txn_key(name: &str) -> String {
     name.to_ascii_lowercase()
@@ -82,7 +83,11 @@ impl Txn {
         let schema = storage
             .schema(name)
             .ok_or_else(|| table_not_found("yasql", name))?;
-        let rows = storage.scan_at(name, self.snapshot_ts)?;
+        let saved_dirty = crate::storage::dirty_view_conn();
+        crate::storage::set_dirty_view_conn(None);
+        let rows_result = storage.scan_at(name, self.snapshot_ts);
+        crate::storage::set_dirty_view_conn(saved_dirty);
+        let rows = rows_result?;
         let _ = self.state.drop_table(&k);
         self.state.create_table(schema)?;
         let with_ids: Vec<(RowId, Vec<Value>)> =
@@ -98,6 +103,74 @@ impl Txn {
         if !self.touched.contains(&k) {
             self.touched.push(k);
         }
+        Ok(())
+    }
+
+    /// Refresh the transaction's read view to `new_snapshot` (READ COMMITTED /
+    /// READ UNCOMMITTED), preserving local uncommitted writes.
+    pub fn rebase_read_committed(
+        &mut self,
+        storage: &dyn Storage,
+        new_snapshot: u64,
+    ) -> SqlResult<()> {
+        if new_snapshot <= self.snapshot_ts {
+            return Ok(());
+        }
+        let touched = self.touched.clone();
+        for name in touched {
+            let k = txn_key(&name);
+            if self.created.contains(&k) || self.dropped.contains(&k) {
+                continue;
+            }
+            let Some(schema) = storage.schema(&name) else {
+                continue;
+            };
+            let latest_rows = storage.scan_at(&name, new_snapshot)?;
+            let mut merged: BTreeMap<RowId, Vec<Value>> = latest_rows
+                .into_iter()
+                .map(|r| (r.id, r.values))
+                .collect();
+            let base = self.base.get(&k).cloned().unwrap_or_default();
+            let current: BTreeMap<RowId, Vec<Value>> = self
+                .state
+                .scan(&name)?
+                .into_iter()
+                .map(|r| (r.id, r.values))
+                .collect();
+            let mut local_updates: Vec<(RowId, Vec<Value>)> = Vec::new();
+            let mut local_inserts: Vec<Vec<Value>> = Vec::new();
+            for (rid, vals) in &current {
+                match base.get(rid) {
+                    None => local_inserts.push(vals.clone()),
+                    Some(old) if old != vals => local_updates.push((*rid, vals.clone())),
+                    _ => {}
+                }
+            }
+            for rid in base.keys() {
+                if !current.contains_key(rid) {
+                    merged.remove(rid);
+                }
+            }
+            for (rid, vals) in local_updates {
+                if merged.contains_key(&rid) {
+                    merged.insert(rid, vals);
+                } else {
+                    let nid = merged.keys().next_back().copied().unwrap_or(0) + 1;
+                    merged.insert(nid, vals);
+                }
+            }
+            for vals in local_inserts {
+                let nid = merged.keys().next_back().copied().unwrap_or(0) + 1;
+                merged.insert(nid, vals);
+            }
+            let rows: Vec<(RowId, Vec<Value>)> = merged.into_iter().collect();
+            self.state.drop_table(&name)?;
+            self.state.create_table(schema)?;
+            self.base
+                .insert(k.clone(), rows.iter().cloned().collect());
+            self.state.insert_with_ids_unchecked(&name, rows)?;
+        }
+        self.snapshot_ts = new_snapshot;
         Ok(())
     }
 
@@ -398,6 +471,55 @@ pub trait TableAccess {
     fn stats(&self) -> Vec<(String, u64)>;
     fn databases(&self) -> Vec<String>;
 
+    // -- locking / isolation ------------------------------------------------
+    fn global_isolation(&self) -> IsolationLevel {
+        IsolationLevel::RepeatableRead
+    }
+    fn set_global_isolation(&mut self, level: IsolationLevel) -> SqlResult<()> {
+        let _ = level;
+        Ok(())
+    }
+    fn lock_table(
+        &self,
+        conn_id: u32,
+        table: &str,
+        mode: DbLockMode,
+        wait_ms: u64,
+    ) -> SqlResult<()> {
+        let _ = (conn_id, table, mode, wait_ms);
+        Ok(())
+    }
+    fn lock_row(
+        &self,
+        conn_id: u32,
+        table: &str,
+        row: RowId,
+        mode: DbLockMode,
+        wait_ms: u64,
+    ) -> SqlResult<()> {
+        let _ = (conn_id, table, row, mode, wait_ms);
+        Ok(())
+    }
+    fn probe_row(
+        &self,
+        conn_id: u32,
+        table: &str,
+        row: RowId,
+        mode: DbLockMode,
+        wait_ms: u64,
+    ) -> SqlResult<()> {
+        self.lock_row(conn_id, table, row, mode, wait_ms)
+    }
+    fn release_locks(&self, conn_id: u32) {
+        let _ = conn_id;
+    }
+    fn is_transactional(&self) -> bool {
+        false
+    }
+    fn refresh_read_view(&mut self) -> SqlResult<()> {
+        Ok(())
+    }
+
     // -- databases / users --------------------------------------------------
     fn create_database(&mut self, name: &str, if_not_exists: bool) -> SqlResult<()>;
     fn drop_database(&mut self, name: &str, if_exists: bool) -> SqlResult<()>;
@@ -598,6 +720,52 @@ impl TableAccess for StoreAccess<'_> {
         self.storage.replace_user(user)
     }
 
+    fn global_isolation(&self) -> IsolationLevel {
+        self.storage.global_isolation()
+    }
+
+    fn set_global_isolation(&mut self, level: IsolationLevel) -> SqlResult<()> {
+        self.storage.set_global_isolation(level)
+    }
+
+    fn lock_table(
+        &self,
+        conn_id: u32,
+        table: &str,
+        mode: DbLockMode,
+        wait_ms: u64,
+    ) -> SqlResult<()> {
+        self.storage
+            .lock_table(conn_id, &self.qual(table), mode, wait_ms)
+    }
+
+    fn lock_row(
+        &self,
+        conn_id: u32,
+        table: &str,
+        row: RowId,
+        mode: DbLockMode,
+        wait_ms: u64,
+    ) -> SqlResult<()> {
+        self.storage
+            .lock_row(conn_id, &self.qual(table), row, mode, wait_ms)
+    }
+
+    fn release_locks(&self, conn_id: u32) {
+        self.storage.release_locks(conn_id);
+    }
+
+    fn probe_row(
+        &self,
+        conn_id: u32,
+        table: &str,
+        row: RowId,
+        mode: DbLockMode,
+        wait_ms: u64,
+    ) -> SqlResult<()> {
+        self.storage
+            .probe_row(conn_id, &self.qual(table), row, mode, wait_ms)
+    }
     fn drop_table(&mut self, table: &str) -> SqlResult<()> {
         self.storage.drop_table(&self.qual(table))
     }
@@ -918,7 +1086,13 @@ impl TableAccess for TxnAccess<'_> {
     }
 
     fn scan(&self, table: &str) -> SqlResult<Vec<StoredRow>> {
-        self.txn.scan(&self.qual(table))
+        let qualified = self.qual(table);
+        let mut rows = self.txn.scan(&qualified)?;
+        if let Some(viewer) = crate::storage::dirty_view_conn() {
+            self.storage
+                .apply_uncommitted_overlay(&qualified, viewer, &mut rows);
+        }
+        Ok(rows)
     }
 
     fn touch(&mut self, table: &str) -> SqlResult<()> {
@@ -969,6 +1143,75 @@ impl TableAccess for TxnAccess<'_> {
 
     fn replace_user(&mut self, user: UserDef) -> SqlResult<()> {
         self.storage.replace_user(user)
+    }
+
+    fn global_isolation(&self) -> IsolationLevel {
+        self.storage.global_isolation()
+    }
+
+    fn set_global_isolation(&mut self, level: IsolationLevel) -> SqlResult<()> {
+        self.storage.set_global_isolation(level)
+    }
+
+    fn lock_table(
+        &self,
+        conn_id: u32,
+        table: &str,
+        mode: DbLockMode,
+        wait_ms: u64,
+    ) -> SqlResult<()> {
+        self.storage
+            .lock_table(conn_id, &self.qual(table), mode, wait_ms)
+    }
+
+    fn lock_row(
+        &self,
+        conn_id: u32,
+        table: &str,
+        row: RowId,
+        mode: DbLockMode,
+        wait_ms: u64,
+    ) -> SqlResult<()> {
+        self.storage
+            .lock_row(conn_id, &self.qual(table), row, mode, wait_ms)
+    }
+
+    fn release_locks(&self, conn_id: u32) {
+        self.storage.release_locks(conn_id);
+    }
+
+    fn probe_row(
+        &self,
+        conn_id: u32,
+        table: &str,
+        row: RowId,
+        mode: DbLockMode,
+        wait_ms: u64,
+    ) -> SqlResult<()> {
+        self.storage
+            .probe_row(conn_id, &self.qual(table), row, mode, wait_ms)
+    }
+
+    fn is_transactional(&self) -> bool {
+        true
+    }
+
+    fn refresh_read_view(&mut self) -> SqlResult<()> {
+        let new_ts = self.storage.current_ts();
+        if new_ts > self.txn.snapshot_ts() {
+            let old = self.txn.snapshot_ts();
+            self.storage.register_snapshot(new_ts);
+            let saved_dirty = crate::storage::dirty_view_conn();
+            crate::storage::set_dirty_view_conn(None);
+            let rebase_result = self.txn.rebase_read_committed(self.storage, new_ts);
+            crate::storage::set_dirty_view_conn(saved_dirty);
+            if let Err(e) = rebase_result {
+                self.storage.unregister_snapshot(new_ts);
+                return Err(e);
+            }
+            self.storage.unregister_snapshot(old);
+        }
+        Ok(())
     }
     fn view(&self, table: &str) -> Option<ViewDef> {
         self.storage.get_view(&self.qual(table)).map(|mut v| {

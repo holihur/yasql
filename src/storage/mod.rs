@@ -14,20 +14,37 @@
 //! concrete `(row id, column index, value)` changes, a WAL engine can log and
 //! replay exactly the operations the executor requested without re-parsing SQL.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::types::{parse_i64, Column, ForeignKey, MysqlError, SqlResult, Value};
+use crate::types::{parse_i64, Column, ForeignKey, IsolationLevel, MysqlError, SqlResult, Value};
 
 pub mod memory;
 pub(crate) mod state;
+pub mod locks;
 pub mod wal;
 
 #[cfg(test)]
 pub mod conformance;
 
 pub use memory::MemoryStorage;
+
+pub use locks::DbLockMode;
+
+thread_local! {
+    static DIRTY_VIEW_CONN: Cell<Option<u32>> = const { Cell::new(None) };
+}
+
+pub fn set_dirty_view_conn(conn: Option<u32>) {
+    DIRTY_VIEW_CONN.with(|c| c.set(conn));
+}
+
+pub fn dirty_view_conn() -> Option<u32> {
+    DIRTY_VIEW_CONN.with(|c| c.get())
+}
+
 
 /// Stable row identity within a table. Never reused after a delete.
 pub type RowId = u64;
@@ -480,6 +497,58 @@ pub trait Storage: Send + Sync {
     fn auto_counter(&self, table: &str) -> Option<i64> {
         let _ = table;
         None
+    }
+
+    // -- locking / isolation / uncommitted visibility ----------------------
+    fn global_isolation(&self) -> IsolationLevel {
+        IsolationLevel::RepeatableRead
+    }
+    fn set_global_isolation(&self, level: IsolationLevel) -> SqlResult<()> {
+        let _ = level;
+        Ok(())
+    }
+    fn set_uncommitted(&self, conn_id: u32, commits: &[TableCommit]) {
+        let _ = (conn_id, commits);
+    }
+    fn clear_uncommitted(&self, conn_id: u32) {
+        let _ = conn_id;
+    }
+    fn apply_uncommitted_overlay(&self, table: &str, viewer: u32, rows: &mut Vec<StoredRow>) {
+        let _ = (table, viewer, rows);
+    }
+    fn lock_table(
+        &self,
+        conn_id: u32,
+        table: &str,
+        mode: DbLockMode,
+        wait_ms: u64,
+    ) -> SqlResult<()> {
+        let _ = (conn_id, table, mode, wait_ms);
+        Ok(())
+    }
+    fn lock_row(
+        &self,
+        conn_id: u32,
+        table: &str,
+        row: RowId,
+        mode: DbLockMode,
+        wait_ms: u64,
+    ) -> SqlResult<()> {
+        let _ = (conn_id, table, row, mode, wait_ms);
+        Ok(())
+    }
+    fn probe_row(
+        &self,
+        conn_id: u32,
+        table: &str,
+        row: RowId,
+        mode: DbLockMode,
+        wait_ms: u64,
+    ) -> SqlResult<()> {
+        self.lock_row(conn_id, table, row, mode, wait_ms)
+    }
+    fn release_locks(&self, conn_id: u32) {
+        let _ = conn_id;
     }
 
     // -- databases / users / grants ----------------------------------------

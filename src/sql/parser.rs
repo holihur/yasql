@@ -2,7 +2,7 @@
 
 use crate::sql::ast::*;
 use crate::sql::lexer::{tokenize, Tok};
-use crate::types::{Column, DataType, FkAction, ForeignKey, MysqlError, SqlResult, Value};
+use crate::types::{Column, DataType, FkAction, ForeignKey, IsolationLevel, MysqlError, SqlResult, Value};
 
 pub fn parse(sql: &str) -> SqlResult<Stmt> {
     parse_with_params(sql).map(|(stmt, _)| stmt)
@@ -1711,13 +1711,16 @@ impl Parser {
             }
         }
         let (limit, offset) = self.parse_limit()?;
-        // Trailing locking clauses are parsed and ignored for now (row locks
-        // are layered on later in the lock milestone).
+        let mut lock = None;
         loop {
             if self.eat_word("FOR") {
-                if !self.eat_word("UPDATE") && !self.eat_word("SHARE") {
-                    return Err(self.syntax_near("UPDATE"));
-                }
+                let mode = if self.eat_word("UPDATE") {
+                    SelectLock::Update
+                } else if self.eat_word("SHARE") {
+                    SelectLock::Share
+                } else {
+                    return Err(self.syntax_near("UPDATE or SHARE"));
+                };
                 if self.eat_word("OF") {
                     loop {
                         let _ = self.parse_column_name()?;
@@ -1729,12 +1732,14 @@ impl Parser {
                 if !self.eat_word("NOWAIT") && self.eat_word("SKIP") {
                     self.expect_word("LOCKED")?;
                 }
+                lock = Some(mode);
                 continue;
             }
             if self.eat_word("LOCK") {
                 self.expect_word("IN")?;
                 self.expect_word("SHARE")?;
                 self.expect_word("MODE")?;
+                lock = Some(SelectLock::Share);
                 continue;
             }
             break;
@@ -1742,6 +1747,7 @@ impl Parser {
         sel.order = order;
         sel.limit = limit;
         sel.offset = offset;
+        sel.lock = lock;
         Ok(sel)
     }
 
@@ -1925,6 +1931,7 @@ impl Parser {
             group_by,
             having,
             into,
+            lock: None,
         })
     }
 
@@ -2234,11 +2241,59 @@ impl Parser {
         Ok(Stmt::Delete { table, filter })
     }
 
+    fn parse_isolation_phrase(&mut self) -> SqlResult<String> {
+        let level = if self.eat_word("READ") {
+            if self.eat_word("UNCOMMITTED") {
+                "READ-UNCOMMITTED"
+            } else if self.eat_word("COMMITTED") {
+                "READ-COMMITTED"
+            } else {
+                return Err(self.syntax_near("UNCOMMITTED or COMMITTED"));
+            }
+        } else if self.eat_word("REPEATABLE") {
+            self.expect_word("READ")?;
+            "REPEATABLE-READ"
+        } else if self.eat_word("SERIALIZABLE") {
+            "SERIALIZABLE"
+        } else {
+            return Err(self.syntax_near("isolation level"));
+        };
+        Ok(level.to_string())
+    }
+
     /// `SET [SESSION|GLOBAL|LOCAL] autocommit = ...`; `SET @var = expr`;
     /// `SET NEW.col = expr` (triggers); plain `SET name = expr` is a routine
     /// local assignment (ignored outside routines); all other SET forms are
     /// accepted and ignored.
     fn parse_set(&mut self) -> SqlResult<Stmt> {
+        if (self.is_word("SESSION") || self.is_word("GLOBAL"))
+            && matches!(self.peek_at(1), Some(Tok::Word(w)) if w.eq_ignore_ascii_case("TRANSACTION"))
+        {
+            let global = self.is_word("GLOBAL");
+            self.advance();
+            self.advance();
+            self.expect_word("ISOLATION")?;
+            self.expect_word("LEVEL")?;
+            let level = self.parse_isolation_phrase()?;
+            self.drain();
+            return Ok(Stmt::SetIsolation { global, level });
+        }
+        if self.is_word("TRANSACTION") {
+            self.advance();
+            if self.eat_word("ISOLATION") {
+                self.expect_word("LEVEL")?;
+                let level = self.parse_isolation_phrase()?;
+                self.drain();
+                return Ok(Stmt::SetIsolation {
+                    global: false,
+                    level,
+                });
+            }
+            self.drain();
+            return Ok(Stmt::Noop {
+                kind: "SET TRANSACTION".to_string(),
+            });
+        }
         // Trigger body: `SET NEW.col = expr`
         if let (Some(Tok::Word(w)), Some(Tok::Sym(dot))) =
             (self.peek().cloned(), self.peek_at(1).cloned())
@@ -2271,7 +2326,10 @@ impl Parser {
             }
         }
 
-        self.eat_any_word(&["SESSION", "GLOBAL", "LOCAL"]);
+        let global_scope = self.eat_word("GLOBAL");
+        if !global_scope {
+            self.eat_any_word(&["SESSION", "LOCAL"]);
+        }
 
         let mut name: Option<String> = None;
         let mut is_system = false;
@@ -2346,22 +2404,74 @@ impl Parser {
             return Ok(Stmt::SetAutocommit(on));
         }
 
-        if name.as_deref() == Some("sql_mode") {
+        if matches!(
+            name.as_deref(),
+            Some("sql_mode")
+                | Some("innodb_lock_wait_timeout")
+                | Some("transaction_isolation")
+                | Some("tx_isolation")
+        ) {
+            let var_name = name.clone().unwrap_or_default();
             if !self.eat_sym("=") && !self.eat_sym(":=") {
                 self.drain();
                 return Ok(Stmt::Noop {
-                    kind: "SET sql_mode".to_string(),
+                    kind: format!("SET {}", var_name),
+                });
+            }
+            if var_name == "transaction_isolation" || var_name == "tx_isolation" {
+                let level = if self.is_word("DEFAULT") {
+                    self.advance();
+                    "REPEATABLE-READ".to_string()
+                } else if let Some(Tok::Str(s)) = self.peek().cloned() {
+                    self.advance();
+                    IsolationLevel::from_mysql(&s)
+                        .map(|l| l.as_mysql().to_string())
+                        .ok_or_else(|| {
+                            MysqlError::new(
+                                1231,
+                                "42000",
+                                format!(
+                                    "Variable 'transaction_isolation' can't be set to the value of '{}'",
+                                    s
+                                ),
+                            )
+                        })?
+                } else if let Some(Tok::Word(w)) = self.peek().cloned() {
+                    self.advance();
+                    IsolationLevel::from_mysql(&w)
+                        .map(|l| l.as_mysql().to_string())
+                        .ok_or_else(|| {
+                            MysqlError::new(
+                                1231,
+                                "42000",
+                                format!(
+                                    "Variable 'transaction_isolation' can't be set to the value of '{}'",
+                                    w
+                                ),
+                            )
+                        })?
+                } else {
+                    return Err(self.syntax_near("isolation level"));
+                };
+                self.drain();
+                return Ok(Stmt::SetIsolation {
+                    global: global_scope,
+                    level,
                 });
             }
             let value = if self.is_word("DEFAULT") {
                 self.advance();
-                Expr::Lit(Value::Str("ONLY_FULL_GROUP_BY".to_string()))
+                if var_name == "sql_mode" {
+                    Expr::Lit(Value::Str("ONLY_FULL_GROUP_BY".to_string()))
+                } else {
+                    Expr::Lit(Value::Int(50))
+                }
             } else {
                 self.parse_expr()?
             };
             self.drain();
             return Ok(Stmt::SetSystemVar {
-                name: "sql_mode".to_string(),
+                name: var_name,
                 value,
             });
         }
