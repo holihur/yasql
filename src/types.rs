@@ -770,18 +770,12 @@ pub fn cmp_values(a: &Value, b: &Value) -> Option<Ordering> {
             }
         }
         (Value::Str(s), other) => {
-            if looks_numeric(s) {
-                parse_f64(s).and_then(|n| n.partial_cmp(&other.as_f64()?))
-            } else {
-                Some(s.as_str().cmp(other.to_text().unwrap_or_default().as_str()))
-            }
+            let n = parse_f64(s).unwrap_or(0.0);
+            n.partial_cmp(&other.as_f64()?)
         }
         (other, Value::Str(s)) => {
-            if looks_numeric(s) {
-                other.as_f64().and_then(|n| n.partial_cmp(&parse_f64(s)?))
-            } else {
-                Some(other.to_text().unwrap_or_default().as_str().cmp(s.as_str()))
-            }
+            let n = parse_f64(s).unwrap_or(0.0);
+            other.as_f64()?.partial_cmp(&n)
         }
     }
 }

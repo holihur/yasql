@@ -783,8 +783,23 @@ where
     let temporal = |t: &DataType| matches!(t, DataType::Date | DataType::DateTime | DataType::Time);
     if temporal(&lty) || temporal(&rty) {
         if let (Some(ls), Some(rs)) = (lv.to_text(), rv.to_text()) {
-            if let (Some(a), Some(b)) = (parse_datetime(&ls), parse_datetime(&rs)) {
-                return Ok(Value::Int(pred(a.cmp(&b)) as i64));
+            match (parse_datetime(&ls), parse_datetime(&rs)) {
+                (Some(a), Some(b)) => return Ok(Value::Int(pred(a.cmp(&b)) as i64)),
+                (None, _) if temporal(&lty) => {
+                    return Err(MysqlError::new(
+                        1292,
+                        "22007",
+                        format!("Incorrect datetime value: '{}'", ls),
+                    ))
+                }
+                (_, None) if temporal(&rty) => {
+                    return Err(MysqlError::new(
+                        1292,
+                        "22007",
+                        format!("Incorrect datetime value: '{}'", rs),
+                    ))
+                }
+                _ => {}
             }
         }
     }
@@ -1319,13 +1334,17 @@ pub(crate) fn eval_scalar_fn(
             let time_only = base.contains(':') && !base.contains('-') && !base.contains('/');
             let shifted = add_interval(parts, sign * amount, &unit);
             // a DATE input stays a DATE unless the interval is sub-day
-            let out = if time_only {
+            let out: String = if time_only {
                 shifted.chars().skip(11).collect()
             } else if !had_time && !matches!(unit.as_str(), "HOUR" | "MINUTE" | "SECOND") {
                 shifted.chars().take(10).collect()
             } else {
                 shifted
             };
+            let ytxt = out.split('-').next().unwrap_or("");
+            if out.starts_with('-') || ytxt.len() > 4 || ytxt.parse::<i64>().map(|y| y > 9999).unwrap_or(true) {
+                return Ok(Some(Value::Null));
+            }
             Ok(Some(Value::Str(out)))
         }
         "DATE_FORMAT" => {
@@ -3641,7 +3660,7 @@ pub fn infer_type(e: &Expr, cols: &[Column]) -> DataType {
                 | "__SHL" | "__SHR" | "__BIT_NOT" | "__INT_DIV" => {
                     return DataType::BigInt
                 }
-                "STDDEV" | "STDDEV_POP" | "STDDEV_SAMP" | "VARIANCE" | "VAR_POP"
+                "STD" | "STDDEV" | "STDDEV_POP" | "STDDEV_SAMP" | "VARIANCE" | "VAR_POP"
                 | "VAR_SAMP" | "PERCENT_RANK" | "CUME_DIST" => return DataType::Double,
                 "POW" | "POWER" | "SQRT" | "MOD" | "PI" | "SIN" | "COS" | "TAN" | "ASIN" | "ACOS" | "ATAN" | "COT"
                 | "DEGREES" | "RADIANS" | "EXP" | "LN" | "LOG" | "LOG2" | "LOG10" => {

@@ -563,6 +563,27 @@ impl Parser {
                     }
                     break;
                 }
+                if kw == "ANALYZE" {
+                    while !self.at_end() && !self.at_sym(";") {
+                        if self.eat_word("USING") {
+                            if self.eat_word("DATA") {
+                                if let Some(Tok::Str(txt)) = self.peek().cloned() {
+                                    self.advance();
+                                    if serde_json::from_str::<serde_json::Value>(&txt).is_err() {
+                                        return Err(MysqlError::new(
+                                            1064,
+                                            "42000",
+                                            "Failed to parse histogram statistics data",
+                                        ));
+                                    }
+                                    continue;
+                                }
+                            }
+                        } else {
+                            self.advance();
+                        }
+                    }
+                }
                 self.drain();
                 Ok(Stmt::TableMaintenance {
                     op: kw.to_ascii_lowercase(),

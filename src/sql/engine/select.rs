@@ -150,7 +150,14 @@ pub(crate) fn validate_only_full_group_by(
             !pks.is_empty() && pks.iter().all(|pi| group_cols.contains(pi))
         })
         .unwrap_or(false);
-    let group_texts: HashSet<String> = group_exprs.iter().map(expr_text_norm).collect();
+    let mut group_texts: HashSet<String> = group_exprs.iter().map(expr_text_norm).collect();
+    for item in &sel.items {
+        if let SelectItem::Expr(e, Some(alias)) = item {
+            if group_texts.contains(&expr_text_norm(e)) {
+                group_texts.insert(alias.to_ascii_lowercase());
+            }
+        }
+    }
     let check = GroupCheck {
         src_cols,
         group_cols,

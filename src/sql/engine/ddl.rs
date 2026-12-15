@@ -828,6 +828,13 @@ pub(crate) fn exec_drop_table(
         if if_exists {
             return Ok(Outcome::ok_empty());
         }
+        if access.view(name).is_some() {
+            return Err(MysqlError::new(
+                1146,
+                "42S02",
+                format!("Table '{}.{}' doesn't exist", session.db_name(), name),
+            ));
+        }
         return Err(MysqlError::new(
             1051,
             "42S02",
@@ -1701,7 +1708,7 @@ pub(crate) fn show_index_outcome(schema: &TableSchema) -> Outcome {
             Value::Int(seq as i64 + 1),
             Value::Str(name),
             Value::Str("A".to_string()),
-            Value::Null,
+            Value::Int(0),
             Value::Null,
             Value::Null,
             Value::Str(if nullable { "YES" } else { "" }.to_string()),

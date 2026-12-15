@@ -4,7 +4,7 @@ pub(crate) fn is_aggregate_name(name: &str) -> bool {
     matches!(
         name.to_ascii_uppercase().as_str(),
         "COUNT" | "SUM" | "AVG" | "MIN" | "MAX" | "ANY_VALUE"
-            | "STDDEV" | "STDDEV_POP" | "STDDEV_SAMP" | "VARIANCE" | "VAR_POP"
+            | "STD" | "STDDEV" | "STDDEV_POP" | "STDDEV_SAMP" | "VARIANCE" | "VAR_POP"
             | "VAR_SAMP" | "BIT_AND" | "BIT_OR" | "BIT_XOR" | "GROUP_CONCAT"
     )
 }
@@ -326,7 +326,7 @@ pub(crate) fn compute_aggregate(
                 }
             }
         }
-        "STDDEV" | "STDDEV_POP" | "STDDEV_SAMP" | "VARIANCE" | "VAR_POP"
+        "STD" | "STDDEV" | "STDDEV_POP" | "STDDEV_SAMP" | "VARIANCE" | "VAR_POP"
         | "VAR_SAMP" => {
             let e = match args.first() {
                 Some(Expr::Func(f, inner)) if f == "__DISTINCT" => {
@@ -348,7 +348,7 @@ pub(crate) fn compute_aggregate(
             let n = vals.len() as f64;
             let mean = vals.iter().sum::<f64>() / n;
             let sq: f64 = vals.iter().map(|x| (x - mean) * (x - mean)).sum();
-            let sample = matches!(name.as_str(), "STDDEV_SAMP" | "VAR_SAMP" | "STDDEV");
+            let sample = matches!(name.as_str(), "STDDEV_SAMP" | "VAR_SAMP" | "STDDEV" | "STD");
             let variance = if sample {
                 if vals.len() < 2 {
                     return Ok(Value::Null);
@@ -357,7 +357,7 @@ pub(crate) fn compute_aggregate(
             } else {
                 sq / n
             };
-            if name.contains("STDDEV") {
+            if name.contains("STDDEV") || name == "STD" {
                 Ok(Value::Double(variance.sqrt()))
             } else {
                 Ok(Value::Double(variance))
