@@ -579,6 +579,16 @@ pub(crate) fn cast_value(v: Value, ty: &DataType) -> Value {
                 ));
             }
             let txt = v.to_text().unwrap_or_default();
+            if !txt.is_empty() && txt.chars().all(|c| c.is_ascii_digit()) && txt.len() <= 6 {
+                let padded = format!("{:0>6}", txt);
+                let hh: u32 = padded[0..2].parse().unwrap_or(0);
+                let mm: u32 = padded[2..4].parse().unwrap_or(0);
+                let ss: u32 = padded[4..6].parse().unwrap_or(0);
+                if mm <= 59 && ss <= 59 && hh <= 838 {
+                    return Value::Str(format!("{:02}:{:02}:{:02}", hh, mm, ss));
+                }
+                return Value::Null;
+            }
             match crate::types::normalize_time(&txt) {
                 Some(x) => Value::Str(x),
                 None => Value::Null,
@@ -1429,23 +1439,30 @@ pub(crate) fn eval_scalar_fn(
             }
         }
         "INSERT" => {
-            let s = match text_arg_val(access, args, 0, cols, row, session)? { Some(s) => s, None => return Ok(Some(Value::Null)) };
-            let pos = arg_value(access, args, 1, cols, row, session)?.as_i64().unwrap_or(1);
-            let len = arg_value(access, args, 2, cols, row, session)?.as_i64().unwrap_or(0).max(0) as usize;
-            let ns = match text_arg_val(access, args, 3, cols, row, session)? { Some(s) => s, None => return Ok(Some(Value::Null)) };
+            let s_val = arg_value(access, args, 0, cols, row, session)?;
+            let pos_val = arg_value(access, args, 1, cols, row, session)?;
+            let len_val = arg_value(access, args, 2, cols, row, session)?;
+            let ns_val = arg_value(access, args, 3, cols, row, session)?;
+            if s_val.is_null() || pos_val.is_null() || len_val.is_null() || ns_val.is_null() {
+                return Ok(Some(Value::Null));
+            }
+            let s = s_val.to_text().unwrap_or_default();
+            let pos = pos_val.as_i64().unwrap_or(1);
+            let raw_len = len_val.as_i64().unwrap_or(0);
+            let ns = ns_val.to_text().unwrap_or_default();
             let chars: Vec<char> = s.chars().collect();
-            if pos < 1 || pos as usize > chars.len() + 1 {
+            if pos < 1 || pos as usize > chars.len() {
                 return Ok(Some(Value::Str(s)));
             }
             let start = (pos - 1) as usize;
             let mut out: String = chars[..start].iter().collect();
             out.push_str(&ns);
-            let end = if len == 0 {
-                start
-            } else if (len as i64) < 0 {
+            let end = if raw_len < 0 {
                 chars.len()
+            } else if raw_len == 0 {
+                start
             } else {
-                (start + len).min(chars.len())
+                (start + raw_len as usize).min(chars.len())
             };
             out.extend(chars[end..].iter());
             Ok(Some(Value::Str(out)))
@@ -1997,11 +2014,7 @@ fn eval_extra_scalar_fn(
                 return Ok(Some(Value::Bytes(ip.octets().to_vec())));
             }
             if let Ok(ip) = txt.parse::<std::net::Ipv4Addr>() {
-                let mut out = vec![0u8; 10];
-                out.push(0xff);
-                out.push(0xff);
-                out.extend_from_slice(&ip.octets());
-                return Ok(Some(Value::Bytes(out)));
+                return Ok(Some(Value::Bytes(ip.octets().to_vec())));
             }
             Ok(Some(Value::Null))
         }
@@ -2044,6 +2057,9 @@ fn eval_extra_scalar_fn(
             let Some(b) = v.as_bytes() else {
                 return Ok(Some(Value::Null));
             };
+            if b.len() == 4 {
+                return Ok(Some(Value::Int(0)));
+            }
             if b.len() != 16 {
                 return Ok(Some(Value::Null));
             }
@@ -2153,6 +2169,13 @@ fn eval_extra_scalar_fn(
             let text = lv.to_text().unwrap_or_default();
             let pat = pv.to_text().unwrap_or_default();
             let esc = ev.to_text().unwrap_or_default();
+            if esc.chars().count() > 1 {
+                return Err(MysqlError::new(
+                    1210,
+                    "HY000",
+                    "Incorrect arguments to ESCAPE",
+                ));
+            }
             let esc = esc.chars().next();
             let m = like_match_escape(&text, &pat, esc);
             Ok(Some(Value::Int(if neg { !m } else { m } as i64)))

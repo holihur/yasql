@@ -53,7 +53,7 @@ PROFILES = {
         "niltable", "typestable", "emptytable", "autoincrement", "othertable",
         "othertable_del_idx",
     ],
-    "blob": ["mydb", "blob"],
+    "blob": ["mydb", "mytable", "blob"],
     "error_simple": [
         "mydb", "mytable", "pk_tables", "myhistorytable", "othertable",
         "specialtable", "datetimetable", "niltable", "foo",

@@ -146,6 +146,10 @@ pub enum SelectLock {
     Share,
 }
 
+pub type IndexColumnSpec = (String, Option<u32>);
+pub type IndexSpecList = Vec<IndexColumnSpec>;
+pub type InlineIndexDef = (String, IndexSpecList);
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct SelectStmt {
     /// `WITH ...` CTE definitions attached to this query.
@@ -207,8 +211,8 @@ pub enum Stmt {
         columns: Vec<Column>,
         /// Table-level unique constraints, by column name.
         uniques: Vec<Vec<String>>,
-        /// Inline plain KEY/INDEX definitions: (name, column names).
-        indexes: Vec<(String, Vec<String>)>,
+        /// Inline plain KEY/INDEX definitions: (name, column specs).
+        indexes: Vec<InlineIndexDef>,
         foreign_keys: Vec<ForeignKey>,
         comment: String,
     },

@@ -194,6 +194,32 @@ pub(crate) fn exec_select_single(
     sel: &SelectStmt,
     virtuals: &VirtualMap,
 ) -> SqlResult<Outcome> {
+    // Reject duplicate table/alias names in the same FROM/JOIN scope.
+    {
+        let mut seen: HashSet<String> = HashSet::new();
+        if let Some(t) = &sel.table {
+            let q = sel
+                .table_alias
+                .clone()
+                .unwrap_or_else(|| split_table(t).1.to_string())
+                .to_ascii_lowercase();
+            if !seen.insert(q.clone()) {
+                return Err(MysqlError::new(1066, "42000", format!("Not unique table/alias: '{}'", q)));
+            }
+        } else if let Some(a) = &sel.table_alias {
+            seen.insert(a.to_ascii_lowercase());
+        }
+        for j in &sel.joins {
+            let q = j
+                .alias
+                .clone()
+                .unwrap_or_else(|| split_table(&j.table).1.to_string())
+                .to_ascii_lowercase();
+            if !seen.insert(q.clone()) {
+                return Err(MysqlError::new(1066, "42000", format!("Not unique table/alias: '{}'", q)));
+            }
+        }
+    }
     // Aggregates are not allowed in WHERE (checked before any scan runs so the
     // raw aggregate call is never evaluated as a scalar expression).
     if let Some(f) = &sel.filter {

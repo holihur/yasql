@@ -418,6 +418,38 @@ pub(crate) fn resolve_select(
     sel: &SelectStmt,
     outer: &VirtualMap,
 ) -> SqlResult<SelectStmt> {
+    // Duplicate table names/aliases in the same FROM/JOIN scope are errors.
+    let mut seen_tables: HashSet<String> = HashSet::new();
+    if let Some(t) = &sel.table {
+        let q = sel
+            .table_alias
+            .clone()
+            .unwrap_or_else(|| split_table(t).1.to_string())
+            .to_ascii_lowercase();
+        if !seen_tables.insert(q.clone()) {
+            return Err(MysqlError::new(
+                1066,
+                "42000",
+                format!("Not unique table/alias: '{}'", q),
+            ));
+        }
+    } else if let Some(a) = &sel.table_alias {
+        seen_tables.insert(a.to_ascii_lowercase());
+    }
+    for j in &sel.joins {
+        let q = j
+            .alias
+            .clone()
+            .unwrap_or_else(|| split_table(&j.table).1.to_string())
+            .to_ascii_lowercase();
+        if !seen_tables.insert(q.clone()) {
+            return Err(MysqlError::new(
+                1066,
+                "42000",
+                format!("Not unique table/alias: '{}'", q),
+            ));
+        }
+    }
     let mut virtuals = outer.clone();
     let mut ctes = Vec::with_capacity(sel.ctes.len());
     for cte in &sel.ctes {

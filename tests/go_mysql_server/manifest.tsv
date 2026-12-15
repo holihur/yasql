@@ -47,7 +47,6 @@ alter_table_queries.go:AlterTableScripts:16	expected-error-not-raised	assertion[
 alter_table_queries.go:AlterTableScripts:17	unsupported-warning-assertions	assertion[0] warning expectation
 alter_table_queries.go:AlterTableScripts:19	result-mismatch	assertion[1] row[0][2] expected 'NO', got 'YES' (canonical ('str', 'YES')) | Query=describe t40
 alter_table_queries.go:AlterTableScripts:2	unmapped-expected-error	analyzererrors.ErrInvalidRowLength
-alter_table_queries.go:AlterTableScripts:20	result-mismatch	assertion[1] row[0][1] expected 'CREATE TABLE `t1` (\n  `i` bigint NOT NULL,\n  `s` varchar(20),\n  `j` int,\n  PRIMARY KEY (`i`),\n  UNIQUE KEY `j` (`j`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin', got 'CREATE TABLE `t1` (\n  `i` bigint NOT NULL,\n  `s` varchar(20),\n  `j` i
 alter_table_queries.go:AlterTableScripts:21	unsupported-syntax	assertion[0] unexpected error 1064: You have an error in your SQL syntax; expected REFERENCES near 'check ( c > 10 )' | Query=alter table t add column c int CONSTRAINT chk_c check(c > 10);
 alter_table_queries.go:AlterTableScripts:22	upstream-skip	upstream Skip=true
 alter_table_queries.go:AlterTableScripts:23	expected-error-not-raised	assertion[0] expected error 'sql.ErrTableColumnNotFound', query succeeded | Query=alter table tbl_i add column j int, drop column j
@@ -106,11 +105,16 @@ auto_increment_queries.go:AlterTableAddAutoIncrementScripts:2	result-mismatch	as
 auto_increment_queries.go:AlterTableAddAutoIncrementScripts:3	expected-error-not-raised	assertion[0] expected error 'sql.ErrInvalidAutoIncCols', query succeeded | Query=alter table t1 add column j int auto_increment
 auto_increment_queries.go:AlterTableAddAutoIncrementScripts:5	result-mismatch	assertion[0] row[2][3] expected '', got 'MUL' (canonical ('str', 'MUL')) | Query=describe test
 auto_increment_queries.go:AlterTableAddAutoIncrementScripts:6	result-mismatch	assertion[0] row[1][3] expected '', got 'MUL' (canonical ('str', 'MUL')) | Query=describe test
-auto_increment_queries.go:AutoIncrementScriptTests:10	expected-error-not-raised	assertion[1] expected error "Incorrect column specifier for column 'e'", query succeeded | Query=ALTER TABLE t MODIFY e enum('a', 'b', 'c') AUTO_INCREMENT
-auto_increment_queries.go:AutoIncrementScriptTests:11	expected-error-not-raised	assertion[1] expected error "Incorrect column specifier for column 's'", query succeeded | Query=alter table t modify s set('a', 'b', 'c') auto_increment;
+auto_increment_queries.go:AutoIncrementScriptTests:10	setup-error	setup[0] errno=1170: BLOB/TEXT column 'e' used in key specification without a key length | SQL=CREATE TABLE t (e enum('a', 'b', 'c') PRIMARY KEY)
+auto_increment_queries.go:AutoIncrementScriptTests:11	setup-error	setup[0] errno=1170: BLOB/TEXT column 's' used in key specification without a key length | SQL=create table t (s set('a', 'b', 'c') primary key);
+auto_increment_queries.go:AutoIncrementScriptTests:12	result-or-error-mismatch	assertion[0] expected error message containing "Incorrect column specifier for column 'b'", got "BLOB/TEXT column 'b' used in key specification without a key length" | Query=create table bad (b bit(1) primary key auto_increment);
 auto_increment_queries.go:AutoIncrementScriptTests:14	expected-error-not-raised	assertion[0] expected error 'sql.ErrValueOutOfRange', query succeeded | Query=insert into tinyint_tbl values (999)
 auto_increment_queries.go:AutoIncrementScriptTests:15	expected-error-not-raised	assertion[0] expected error 'sql.ErrValueOutOfRange', query succeeded | Query=insert into tinyint_tbl values (999)
 auto_increment_queries.go:AutoIncrementScriptTests:3	upstream-skip	upstream Skip=true
+auto_increment_queries.go:AutoIncrementScriptTests:6	result-or-error-mismatch	assertion[0] expected error message containing "Incorrect column specifier for column 'b'", got "BLOB/TEXT column 'b' used in key specification without a key length" | Query=create table bad (b binary(100) primary key auto_increment);
+auto_increment_queries.go:AutoIncrementScriptTests:7	result-or-error-mismatch	assertion[0] expected error message containing "Incorrect column specifier for column 'vb'", got "BLOB/TEXT column 'vb' used in key specification without a key length" | Query=create table bad (vb varbinary(100) primary key auto_increment);
+auto_increment_queries.go:AutoIncrementScriptTests:8	result-or-error-mismatch	assertion[0] expected error message containing "Incorrect column specifier for column 'b'", got "BLOB/TEXT column 'b' used in key specification without a key length" | Query=create table bad (b blob primary key auto_increment);
+auto_increment_queries.go:AutoIncrementScriptTests:9	result-or-error-mismatch	assertion[0] expected error message containing "Incorrect column specifier for column 't'", got "BLOB/TEXT column 't' used in key specification without a key length" | Query=create table bad (t text primary key auto_increment);
 auto_increment_queries.go:CreateTableAutoIncrementTests:0	result-or-error-mismatch	assertion[1] expected insert id 1, got 2 | Query=insert into t1 (b) values (1), (2)
 auto_increment_queries.go:CreateTableAutoIncrementTests:1	result-or-error-mismatch	assertion[1] expected insert id 1, got 2 | Query=insert into t1 (b) values (1), (2)
 auto_increment_queries.go:CreateTableAutoIncrementTests:2	expected-error-not-raised	assertion[0] expected error 'sql.ErrInvalidAutoIncCols', query succeeded | Query=create table t1 (a int auto_increment, b int, primary key(b))
@@ -121,25 +125,8 @@ auto_increment_queries.go:InsertAutoIncrementErrorScripts:2	expected-error-not-r
 auto_increment_queries.go:InsertAutoIncrementScripts:20	unsupported-warning-assertions	assertion[10] SkipResultsCheck
 auto_increment_queries.go:InsertAutoIncrementScripts:8	result-mismatch	assertion[0] row[0][0] expected 9, got None (canonical ('null', None)) | Query=SELECT AUTO_INCREMENT FROM information_schema.tables WHERE table_name = 'auto' AND table_schema = DATABASE()
 auto_increment_queries.go:InsertAutoIncrementScripts:9	result-mismatch	assertion[0] row[3][0] expected 19, got 4 (canonical ('num', Decimal('4'))) | Query=select * from auto order by 1
-blob_queries.go:BlobErrors:0	missing-table-or-fixture	expected error sql.ErrInvalidBlobTextKey (codes [1064, 1170]), got errno 1146: Table 'mydb.mytable' doesn't exist
-blob_queries.go:BlobErrors:1	missing-table-or-fixture	expected error sql.ErrInvalidBlobTextKey (codes [1064, 1170]), got errno 1146: Table 'mydb.mytable' doesn't exist
-blob_queries.go:BlobErrors:10	expected-error-not-raised	expected error 'sql.ErrInvalidBlobTextKey', query succeeded
-blob_queries.go:BlobErrors:11	expected-error-not-raised	expected error 'sql.ErrInvalidBlobTextKey', query succeeded
-blob_queries.go:BlobErrors:12	expected-error-not-raised	expected error 'sql.ErrInvalidBlobTextKey', query succeeded
-blob_queries.go:BlobErrors:13	expected-error-not-raised	expected error 'sql.ErrKeyTooLong', query succeeded
-blob_queries.go:BlobErrors:14	expected-error-not-raised	expected error 'sql.ErrKeyTooLong', query succeeded
-blob_queries.go:BlobErrors:15	expected-error-not-raised	expected error 'sql.ErrInvalidBlobTextKey', query succeeded
-blob_queries.go:BlobErrors:16	expected-error-not-raised	expected error 'sql.ErrKeyTooLong', query succeeded
-blob_queries.go:BlobErrors:17	expected-error-not-raised	expected error 'sql.ErrInvalidBlobTextKey', query succeeded
-blob_queries.go:BlobErrors:18	expected-error-not-raised	expected error 'sql.ErrInvalidBlobTextKey', query succeeded
-blob_queries.go:BlobErrors:2	result-or-error-mismatch	expected error sql.ErrInvalidBlobTextKey (codes [1064, 1170]), got errno 1176: BLOB/TEXT column 'b' used in key specification without a key length
-blob_queries.go:BlobErrors:3	result-or-error-mismatch	expected error sql.ErrInvalidBlobTextKey (codes [1064, 1170]), got errno 1176: BLOB/TEXT column 'b' used in key specification without a key length
-blob_queries.go:BlobErrors:4	expected-error-not-raised	expected error 'sql.ErrKeyTooLong', query succeeded
-blob_queries.go:BlobErrors:5	result-or-error-mismatch	expected error sql.ErrInvalidBlobTextKey (codes [1064, 1170]), got errno 1176: BLOB/TEXT column 't' used in key specification without a key length
-blob_queries.go:BlobErrors:6	expected-error-not-raised	expected error 'sql.ErrKeyTooLong', query succeeded
-blob_queries.go:BlobErrors:7	result-or-error-mismatch	expected error sql.ErrInvalidBlobTextKey (codes [1064, 1170]), got errno 1176: BLOB/TEXT column 't' used in key specification without a key length
-blob_queries.go:BlobErrors:8	expected-error-not-raised	expected error 'sql.ErrInvalidBlobTextKey', query succeeded
-blob_queries.go:BlobErrors:9	expected-error-not-raised	expected error 'sql.ErrInvalidBlobTextKey', query succeeded
+blob_queries.go:BlobErrors:13	result-or-error-mismatch	expected error sql.ErrKeyTooLong (codes [1071]), got errno 1170: BLOB/TEXT column 'b' used in key specification without a key length
+blob_queries.go:BlobErrors:14	result-or-error-mismatch	expected error sql.ErrKeyTooLong (codes [1071]), got errno 1170: BLOB/TEXT column 't' used in key specification without a key length
 blob_queries.go:BlobUnsupported:0	result-mismatch	row[0] column count expected 2, got 1; expected=[1, 'first row'] actual=['first row']
 blob_queries.go:BlobWriteQueries:4	unexpected-error	write unexpected error 1064: unsupported DEFAULT value: Some(Sym("(")) | WriteQuery=ALTER TABLE blobt ADD COLUMN v2 BIGINT DEFAULT (i + 2) AFTER b
 blob_queries.go:BlobWriteQueries:9	unexpected-error	write unexpected error 1064: unsupported DEFAULT value: Some(Sym("(")) | WriteQuery=ALTER TABLE textt ADD COLUMN v2 BIGINT DEFAULT (i + 2) AFTER t
@@ -301,9 +288,9 @@ create_database_queries.go:CreateDatabaseScriptTests:3	result-or-error-mismatch	
 create_database_queries.go:CreateDatabaseScriptTests:4	result-or-error-mismatch	assertion[0] expected affected rows 1, got 0 | Query=CREATE DATABASE newtestdb CHARACTER SET utf8mb4 ENCRYPTION='N'
 create_database_queries.go:DatabaseDefinitionsScriptTests:0	result-mismatch	assertion[1] row[0][1] expected 'CREATE DATABASE `latin1_db` /*!40100 DEFAULT CHARACTER SET latin1 COLLATE latin1_swedish_ci */', got 'CREATE DATABASE `latin1_db` /*!40100 DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin */' (canonical ('str', 'CREATE DATABASE `latin1_db` /*!40100 DEFAULT CHAR
 create_database_queries.go:DatabaseDefinitionsScriptTests:1	result-mismatch	assertion[1] row[0][0] expected 'latin1', got 'utf8mb4' (canonical ('str', 'utf8mb4')) | Query=select @@session.character_set_server, @@session.collation_server;
-create_table_queries.go:BrokenCreateTableQueries:0	result-mismatch	select row[0][1] expected 'CREATE TABLE `t1` (\n  `b` blob NOT NULL,\n  PRIMARY KEY (`b`(1))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin', got 'CREATE TABLE `t1` (\n  `b` blob NOT NULL,\n  PRIMARY KEY (`b`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin' (can
-create_table_queries.go:BrokenCreateTableQueries:1	result-mismatch	select row[0][1] expected 'CREATE TABLE `t1` (\n  `b1` blob NOT NULL,\n  `b2` blob NOT NULL,\n  PRIMARY KEY (`b1`(123),`b2`(456))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin', got 'CREATE TABLE `t1` (\n  `b1` blob NOT NULL,\n  `b2` blob NOT NULL,\n  PRIMARY KEY (`b1`,`b2`)\n) E
-create_table_queries.go:BrokenCreateTableQueries:2	result-mismatch	select row[0][1] expected 'CREATE TABLE `t1` (\n  `i` int NOT NULL,\n  `b1` blob NOT NULL,\n  `b2` blob NOT NULL,\n  PRIMARY KEY (`b1`(123),`b2`(456),`i`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin', got 'CREATE TABLE `t1` (\n  `i` int NOT NULL,\n  `b1` blob NOT NULL,\n  `b2` 
+create_table_queries.go:BrokenCreateTableQueries:0	unexpected-error	write unexpected error 1170: BLOB/TEXT column 'b' used in key specification without a key length | WriteQuery=create table t1 (b blob, primary key(b(1)))
+create_table_queries.go:BrokenCreateTableQueries:1	unexpected-error	write unexpected error 1170: BLOB/TEXT column 'b1' used in key specification without a key length | WriteQuery=create table t1 (b1 blob, b2 blob, primary key(b1(123), b2(456)))
+create_table_queries.go:BrokenCreateTableQueries:2	unexpected-error	write unexpected error 1170: BLOB/TEXT column 'b1' used in key specification without a key length | WriteQuery=create table t1 (i int, b1 blob, b2 blob, primary key(b1(123), b2(456), i))
 create_table_queries.go:CreateTableInSubroutineTests:0	upstream-skip	assertion[0] Skip=true
 create_table_queries.go:CreateTableInSubroutineTests:2	expected-error-not-raised	assertion[0] expected error 'sql.ErrCommitNotAllowedInSubStatement', query succeeded | Query=CREATE TRIGGER foo AFTER UPDATE ON t FOR EACH ROW BEGIN CREATE TABLE bar AS SELECT 1; END;
 create_table_queries.go:CreateTableQueries:17	unexpected-error	write unexpected error 1064: unsupported DEFAULT value: Some(Word("NOW")) | WriteQuery=CREATE TABLE t1 (a INTEGER, create_time timestamp(6) NOT NULL DEFAULT NOW(6), primary key (a))
@@ -339,7 +326,7 @@ create_table_queries.go:CreateTableQueries:52	result-mismatch	select row[0][1] e
 create_table_queries.go:CreateTableScriptTests:0	setup-error	setup[3] errno=1136: Column count doesn't match value count at row 1 | SQL=INSERT INTO t2 VALUES (1, 10)
 create_table_queries.go:CreateTableScriptTests:1	result-or-error-mismatch	assertion[0] expected affected rows 4, got 0 | Query=CREATE TABLE people_copy AS (SELECT * FROM people)
 create_table_queries.go:CreateTableScriptTests:10	expected-error-not-raised	assertion[0] expected error 'sql.ErrDuplicateColumn', query succeeded | Query=create table t1 (abc int, abc int)
-create_table_queries.go:CreateTableScriptTests:11	expected-error-not-raised	assertion[0] expected error 'types.ErrBinaryCollation', query succeeded | Query=CREATE TABLE t1 (pk varbinary(10) primary key collate utf8mb4_0900_bin)
+create_table_queries.go:CreateTableScriptTests:11	result-or-error-mismatch	assertion[0] expected error types.ErrBinaryCollation (codes [1064]), got errno 1170: BLOB/TEXT column 'pk' used in key specification without a key length | Query=CREATE TABLE t1 (pk varbinary(10) primary key collate utf8mb4_0900_bin)
 create_table_queries.go:CreateTableScriptTests:12	result-mismatch	assertion[1] row[0][1] expected 'CREATE TABLE `t1` (\n  `i` int\n) ENGINE=InnoDB DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci', got 'CREATE TABLE `t1` (\n  `i` int\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin' (canonical ('str', 'CREATE TABLE `t1` (\n  `i` int\n) ENGINE=Inno
 create_table_queries.go:CreateTableScriptTests:14	upstream-skip	assertion[18] Skip=true
 create_table_queries.go:CreateTableScriptTests:15	setup-error	setup[2] errno=1064: a table must have at least one column | SQL=CREATE TABLE mat_entries (INDEX mat_entries_id (id(255))) AS SELECT * FROM source_entries
@@ -385,6 +372,7 @@ descending_indexes_queries.go:DescendingIndexesScriptTests:0	result-mismatch	ass
 descending_indexes_queries.go:DescendingIndexesScriptTests:2	result-mismatch	assertion[0] row[0][1] expected 'CREATE TABLE `u` (\n  `pk` int NOT NULL,\n  `a` int,\n  `b` int,\n  PRIMARY KEY (`pk`),\n  UNIQUE KEY `ua` (`a` DESC),\n  UNIQUE KEY `uab` (`b` DESC,`a`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin', got 'CREATE TABLE `u` (\n  `pk` int NOT NULL,
 descending_indexes_queries.go:DescendingIndexesScriptTests:3	unmapped-expected-error	sql.ErrColumnFunctionalIndexDependency
 descending_indexes_queries.go:DescendingIndexesScriptTests:4	result-mismatch	assertion[0] row[0][1] expected 'CREATE TABLE `k` (\n  `a` int,\n  `b` int,\n  KEY `kab` (`a` DESC,`b` DESC)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin', got 'CREATE TABLE `k` (\n  `a` int,\n  `b` int,\n  KEY `kab` (`a`,`b`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf
+descending_indexes_queries.go:DescendingIndexesScriptTests:6	setup-error	setup[0] errno=1170: BLOB/TEXT column 'e' used in key specification without a key length | SQL=CREATE TABLE ty (pk INT PRIMARY KEY, d DATETIME, dc DECIMAL(10,2), f DOUBLE, bt BIGINT, e ENUM('a','b','c'), INDEX dd (d DESC), INDEX decd (
 drop_queries.go:DropDatabaseScriptTests:0	upstream-skip	assertion[2] Skip=true
 drop_queries.go:DropDatabaseScriptTests:1	result-or-error-mismatch	assertion[0] expected result rows, got OK/no result set (expected=[]) | Query=USE testdb
 drop_queries.go:DropDatabaseScriptTests:2	result-or-error-mismatch	assertion[0] expected affected rows 1, got 0 | Query=DROP DATABASE TESTDB
@@ -421,7 +409,7 @@ event_queries.go:EventTests:7	out-of-scope-feature	out-of-scope:events
 event_queries.go:EventTests:8	out-of-scope-feature	out-of-scope:events
 event_queries.go:EventTests:9	out-of-scope-feature	out-of-scope:events
 expressions_queries.go:ExpressionsScriptTests:0	result-mismatch	assertion[0] row[0][0] expected 1, got '1' (canonical ('str', '1')) | Query=select * from c;
-expressions_queries.go:ExpressionsScriptTests:1	expected-error-not-raised	assertion[0] expected error 'sql.ErrSyntaxError', query succeeded | Query=select hex(*) from t;
+expressions_queries.go:ExpressionsScriptTests:1	setup-error	setup[0] errno=1170: BLOB/TEXT column 'b' used in key specification without a key length | SQL=create table t (b binary(2) primary key);
 expressions_queries.go:ExpressionsScriptTests:10	unsupported-function:st_geohash	assertion[3] expected error sql.ErrSyntaxError (codes [1064, 1149]), got errno 1305: FUNCTION ST_GEOHASH does not exist in yasql | Query=SELECT ST_GEOHASH(*, 0, 0)
 expressions_queries.go:ExpressionsScriptTests:2	unsupported-function:name_const	assertion[0] unexpected error 1305: FUNCTION NAME_CONST does not exist in yasql | Query=select name_const(123, 123)
 expressions_queries.go:ExpressionsScriptTests:3	setup-error	setup[0] errno=1193: Unknown system variable 'ADMIN_PORT' | SQL=create table t as select @@admin_port as port1, @@port as port2, COALESCE(@@admin_port, @@port) as  port3;
@@ -443,7 +431,7 @@ foreign_key_queries.go:CreateForeignKeyTests:0	setup-error	setup[6] errno=1822: 
 foreign_key_queries.go:CreateForeignKeyTests:2	unexpected-error	assertion[1] unexpected error 1824: Failed to open the referenced table 'delayed_parent4' | Query=CREATE TABLE child4 (pk BIGINT PRIMARY KEY, CONSTRAINT fk_child4 FOREIGN KEY (pk) REFERENCES delayed_parent4 (pk))
 foreign_key_queries.go:CreateForeignKeyTests:3	unmapped-expected-error	sql.ErrStoredGeneratedColumnForeignKeyConflict
 foreign_key_queries.go:CreateForeignKeyTests:4	result-or-error-mismatch	assertion[2] expected error sql.ErrDataTooLongForColumn (codes [1406]), got errno 1452: Cannot add or update a child row: a foreign key constraint fails (`mydb.child_char_1`, CONSTRAINT `child_char_1_ibfk_1` FOREIGN KEY (`c`) REFERENCES `parent` (`c`)) | Query=insert into child_char_1 values ('abc')
-foreign_key_queries.go:CreateForeignKeyTests:5	expected-error-not-raised	assertion[2] expected error 'sql.ErrDataTooLongForColumn', query succeeded | Query=insert into child_binary_1 values ('abc');
+foreign_key_queries.go:CreateForeignKeyTests:5	setup-error	setup[0] errno=1170: BLOB/TEXT column 'b' used in key specification without a key length | SQL=create table parent (b binary(3) primary key);
 foreign_key_queries.go:CreateForeignKeyTests:6	expected-error-not-raised	assertion[0] expected error 'sql.ErrForeignKeyColumnTypeMismatch', query succeeded | Query=create table child_tinyint (ti tinyint, foreign key (ti) references parent (i));
 foreign_key_queries.go:DropForeignKeyTests:0	setup-error	setup[4] errno=1822: Failed to add the foreign key constraint. Missing index for constraint 'fk3' in the referenced table 'child' | SQL=ALTER TABLE child2 ADD CONSTRAINT fk2 FOREIGN KEY (f) REFERENCES parent(b) ON DELETE RESTRICT,   ADD CONSTRAINT fk3 FOREIGN KEY (f) REFERE
 foreign_key_queries.go:ForeignKeyTests:0	result-mismatch	assertion[0] row[0][1] expected 'CREATE TABLE `child` (\n  `id` int NOT NULL,\n  `v1` int,\n  `v2` int,\n  PRIMARY KEY (`id`),\n  KEY `fk_named` (`v1`),\n  CONSTRAINT `fk_named` FOREIGN KEY (`v1`) REFERENCES `parent` (`v1`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin', got 'CRE
@@ -521,18 +509,19 @@ foreign_key_resolution_queries.go:ForeignKeyResolutionTests:4	setup-error	setup[
 foreign_key_resolution_queries.go:ForeignKeyResolutionTests:5	unexpected-error	assertion[3] unexpected error 1701: Cannot truncate a table referenced in a foreign key constraint (`mydb.child`, CONSTRAINT `fk_dropped` FOREIGN KEY (`v1`) REFERENCES `parent` (`v1`)) | Query=TRUNCATE parent;
 foreign_key_resolution_queries.go:ForeignKeyResolutionTests:6	upstream-write-info-assertion	assertion[0] OkResult.Info metadata
 foreign_key_types_queries.go:ForeignKeyTypeTests:0	expected-error-not-raised	assertion[0] expected error 'sql.ErrForeignKeyColumnTypeMismatch', query succeeded | Query=ALTER TABLE sibling ADD CONSTRAINT fk1 FOREIGN KEY (v1) REFERENCES parent(v1);
+foreign_key_types_queries.go:ForeignKeyTypeTests:1	setup-error	setup[2] errno=1170: BLOB/TEXT column 'v1' used in key specification without a key length | SQL=CREATE TABLE parent3 (pk BIGINT PRIMARY KEY, v1 BINARY(20), INDEX (v1));
 foreign_key_types_queries.go:ForeignKeyTypeTests:10	setup-error	setup[0] errno=1064: unsupported column type 'POINT' | SQL=CREATE TABLE restaurants(id INT PRIMARY KEY,coordinate POINT)
-foreign_key_types_queries.go:ForeignKeyTypeTests:11	result-mismatch	assertion[2] row[1][0] expected 'a', got '1' (canonical ('str', '1')) | Query=select * from child0 order by e
-foreign_key_types_queries.go:ForeignKeyTypeTests:12	expected-error-not-raised	assertion[0] expected error 'sql.ErrForeignKeyChildViolation', query succeeded | Query=insert into pets values ('rat');
+foreign_key_types_queries.go:ForeignKeyTypeTests:11	setup-error	setup[0] errno=1170: BLOB/TEXT column 'e' used in key specification without a key length | SQL=create table parent (e enum('a', 'b', 'c') primary key);
+foreign_key_types_queries.go:ForeignKeyTypeTests:12	setup-error	setup[0] errno=1170: BLOB/TEXT column 'e' used in key specification without a key length | SQL=create table animals(e enum('rat','ox','tiger','dog') primary key);
 foreign_key_types_queries.go:ForeignKeyTypeTests:13	upstream-skip	upstream Skip=true
-foreign_key_types_queries.go:ForeignKeyTypeTests:14	result-mismatch	assertion[2] row[1][0] expected 'a', got '1' (canonical ('str', '1')) | Query=select * from child0 order by s;
+foreign_key_types_queries.go:ForeignKeyTypeTests:14	setup-error	setup[0] errno=1170: BLOB/TEXT column 's' used in key specification without a key length | SQL=create table parent (s set('a', 'b', 'c') primary key);
 foreign_key_types_queries.go:ForeignKeyTypeTests:15	upstream-write-info-assertion	assertion[0] OkResult.Info metadata
 foreign_key_types_queries.go:ForeignKeyTypeTests:16	expected-error-not-raised	assertion[5] expected error 'sql.ErrForeignKeyChildViolation', query succeeded | Query=insert into child_dec_4_1 values (78.9);
 foreign_key_types_queries.go:ForeignKeyTypeTests:17	expected-error-not-raised	assertion[1] expected error 'sql.ErrForeignKeyChildViolation', query succeeded | Query=insert into child_datetime0 values ('2001-02-03 12:34:56');
 foreign_key_types_queries.go:ForeignKeyTypeTests:18	expected-error-not-raised	assertion[1] expected error 'sql.ErrForeignKeyChildViolation', query succeeded | Query=insert into child_timestamp0 values ('2001-02-03 12:34:56');
 foreign_key_types_queries.go:ForeignKeyTypeTests:19	upstream-skip	assertion[1] Skip=true
 foreign_key_types_queries.go:ForeignKeyTypeTests:3	expected-error-not-raised	assertion[0] expected error 'sql.ErrForeignKeyTypeChange', query succeeded | Query=ALTER TABLE parent MODIFY v1 MEDIUMINT;
-foreign_key_types_queries.go:ForeignKeyTypeTests:4	expected-error-not-raised	assertion[0] expected error 'sql.ErrForeignKeyTypeChange', query succeeded | Query=ALTER TABLE parent1 MODIFY v1 CHAR(10);
+foreign_key_types_queries.go:ForeignKeyTypeTests:4	setup-error	setup[2] errno=1170: BLOB/TEXT column 'v1' used in key specification without a key length | SQL=CREATE TABLE parent3 (pk BIGINT PRIMARY KEY, v1 BINARY(20), INDEX (v1));
 foreign_key_types_queries.go:ForeignKeyTypeTests:5	expected-error-not-raised	assertion[0] expected error 'sql.ErrForeignKeyTypeChange', query succeeded | Query=ALTER TABLE parent1 MODIFY v1 BIGINT;
 foreign_key_types_queries.go:ForeignKeyTypeTests:6	expected-error-not-raised	assertion[0] expected error 'sql.ErrForeignKeyTypeChangeSetNull', query succeeded | Query=ALTER TABLE child CHANGE COLUMN v1 v1 INT NOT NULL;
 foreign_key_types_queries.go:ForeignKeyTypeTests:7	expected-error-not-raised	assertion[0] expected error 'sql.ErrForeignKeyTypeChangeSetNull', query succeeded | Query=ALTER TABLE child CHANGE COLUMN v1 v1 INT NOT NULL;
@@ -640,13 +629,10 @@ function_queries.go:FunctionQueryTests:249	result-mismatch	row[0][0] expected '1
 function_queries.go:FunctionQueryTests:251	result-mismatch	row[0][0] expected ':12:34.123', got ':12:34' (canonical ('str', ':12:34'))
 function_queries.go:FunctionQueryTests:255	unexpected-error	unexpected error 1055: Expression is not in GROUP BY clause and contains nonaggregated column 's' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
 function_queries.go:FunctionQueryTests:258	unexpected-error	unexpected error 1055: Expression is not in GROUP BY clause and contains nonaggregated column 'mytable.s' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
-function_queries.go:FunctionQueryTests:273	result-mismatch	row[0][0] expected '0A000509', got '00000000000000000000FFFF0A000509' (canonical ('str', '00000000000000000000FFFF0A000509'))
-function_queries.go:FunctionQueryTests:275	result-mismatch	row[0][0] expected '01020304', got '00000000000000000000FFFF01020304' (canonical ('str', '00000000000000000000FFFF01020304'))
 function_queries.go:FunctionQueryTests:279	unsupported-warning-assertions	warning expectation
 function_queries.go:FunctionQueryTests:28	result-mismatch	row[0][0] expected 1.7976931348623157e+308, got inf (canonical ('float_inf', 'inf'))
 function_queries.go:FunctionQueryTests:282	result-mismatch	row[0][0] expected '::255.255.255.255', got '::ffff:ffff' (canonical ('str', '::ffff:ffff'))
 function_queries.go:FunctionQueryTests:287	unsupported-warning-assertions	warning expectation
-function_queries.go:FunctionQueryTests:298	result-mismatch	row[0][0] expected False, got 1 (canonical ('num', Decimal('1')))
 function_queries.go:FunctionQueryTests:30	result-mismatch	row[0][0] expected -1e+300, got '-inf' (canonical ('str', '-inf'))
 function_queries.go:FunctionQueryTests:31	result-mismatch	row[0][0] expected 1e+300, got 1.0 (canonical ('num', Decimal('1.0')))
 function_queries.go:FunctionQueryTests:314	result-mismatch	row[0][0] expected 1, got 0 (canonical ('num', Decimal('0')))
@@ -710,10 +696,8 @@ function_queries.go:FunctionQueryTests:410	unsupported-warning-assertions	warnin
 function_queries.go:FunctionQueryTests:411	unsupported-warning-assertions	warning expectation
 function_queries.go:FunctionQueryTests:412	unsupported-warning-assertions	warning expectation
 function_queries.go:FunctionQueryTests:414	result-mismatch	row[0][0] expected '2010-12-10 10:10:10', got datetime.datetime(2010, 12, 10, 0, 0) (canonical ('temporal', '2010-12-10 00:00:00'))
-function_queries.go:FunctionQueryTests:415	result-mismatch	row[0][0] expected '2010-12-10 10:10:10', got None (canonical ('null', None))
 function_queries.go:FunctionQueryTests:416	result-mismatch	row[0][0] expected '2010-12-10 10:10:10', got None (canonical ('null', None))
 function_queries.go:FunctionQueryTests:417	result-mismatch	row[0][0] expected '2010-12-10 10:10:10', got None (canonical ('null', None))
-function_queries.go:FunctionQueryTests:418	result-mismatch	row[0][0] expected '2010-01-02 01:02:03', got None (canonical ('null', None))
 function_queries.go:FunctionQueryTests:419	result-mismatch	row[0][0] expected '2001-02-03 12:00:00', got None (canonical ('null', None))
 function_queries.go:FunctionQueryTests:42	unsupported-warning-assertions	warning expectation
 function_queries.go:FunctionQueryTests:420	unsupported-warning-assertions	warning expectation
@@ -783,12 +767,6 @@ function_queries.go:FunctionQueryTests:512	result-mismatch	row[0][0] expected {'
 function_queries.go:FunctionQueryTests:515	result-mismatch	row[0][0] expected {'$timespan': '00:00:00'}, got datetime.timedelta(days=4, seconds=14400) (canonical ('temporal', '100:00:00'))
 function_queries.go:FunctionQueryTests:516	result-mismatch	row[0][0] expected {'$timespan': '12:34:56.123456'}, got datetime.timedelta(days=4, seconds=59696, microseconds=123456) (canonical ('temporal', '112:34:56.123456'))
 function_queries.go:FunctionQueryTests:517	result-mismatch	row[0][0] expected {'$timespan': '12:34:56.123456'}, got datetime.timedelta(days=13, seconds=2096, microseconds=123456) (canonical ('temporal', '312:34:56.123456'))
-function_queries.go:FunctionQueryTests:518	result-mismatch	row[0][0] expected {'$timespan': '00:00:01'}, got datetime.timedelta(seconds=3600) (canonical ('temporal', '01:00:00'))
-function_queries.go:FunctionQueryTests:519	result-mismatch	row[0][0] expected {'$timespan': '00:00:12'}, got datetime.timedelta(seconds=43200) (canonical ('temporal', '12:00:00'))
-function_queries.go:FunctionQueryTests:520	result-mismatch	row[0][0] expected {'$timespan': '00:01:23'}, got datetime.timedelta(days=5, seconds=10800) (canonical ('temporal', '123:00:00'))
-function_queries.go:FunctionQueryTests:521	result-mismatch	row[0][0] expected {'$timespan': '00:12:34'}, got None (canonical ('null', None))
-function_queries.go:FunctionQueryTests:522	result-mismatch	row[0][0] expected {'$timespan': '01:23:45'}, got None (canonical ('null', None))
-function_queries.go:FunctionQueryTests:523	result-mismatch	row[0][0] expected {'$timespan': '12:34:56'}, got None (canonical ('null', None))
 function_queries.go:FunctionQueryTests:524	unsupported-warning-assertions	warning expectation
 function_queries.go:FunctionQueryTests:525	result-mismatch	row[0][0] expected {'$timespan': '-00:00:01'}, got None (canonical ('null', None))
 function_queries.go:FunctionQueryTests:526	result-mismatch	row[0][0] expected {'$timespan': '-00:00:12'}, got None (canonical ('null', None))
@@ -813,8 +791,6 @@ function_queries.go:FunctionQueryTests:545	result-mismatch	row[0][0] expected {'
 function_queries.go:FunctionQueryTests:547	result-mismatch	row[0][0] expected {'$timespan': '60:00:00'}, got datetime.timedelta(days=2, seconds=43199, microseconds=999999) (canonical ('temporal', '59:59:59.999999'))
 function_queries.go:FunctionQueryTests:548	result-mismatch	row[0][0] expected {'$timespan': '60:00:00'}, got None (canonical ('null', None))
 function_queries.go:FunctionQueryTests:549	result-mismatch	row[0][0] expected {'$timespan': '60:00:00'}, got datetime.timedelta(days=2, seconds=43199, microseconds=999999) (canonical ('temporal', '59:59:59.999999'))
-function_queries.go:FunctionQueryTests:551	result-mismatch	row[0][0] expected {'$timespan': '00:00:01'}, got datetime.timedelta(seconds=3600) (canonical ('temporal', '01:00:00'))
-function_queries.go:FunctionQueryTests:552	result-mismatch	row[0][0] expected {'$timespan': '00:00:12'}, got datetime.timedelta(seconds=43200) (canonical ('temporal', '12:00:00'))
 function_queries.go:FunctionQueryTests:553	unsupported-warning-assertions	warning expectation
 function_queries.go:FunctionQueryTests:555	unsupported-warning-assertions	warning expectation
 function_queries.go:FunctionQueryTests:558	unsupported-warning-assertions	warning expectation
@@ -851,7 +827,6 @@ function_queries.go:FunctionQueryTests:594	result-mismatch	row[0][0] expected {'
 function_queries.go:FunctionQueryTests:598	result-mismatch	row[0][0] expected {'$timespan': '10:20:30'}, got None (canonical ('null', None))
 function_queries.go:FunctionQueryTests:599	unsupported-warning-assertions	warning expectation
 function_queries.go:FunctionQueryTests:6	unsupported-warning-assertions	warning expectation
-function_queries.go:FunctionQueryTests:60	result-mismatch	row[0][0] expected 'xyz', got 'xyzhello' (canonical ('str', 'xyzhello'))
 function_queries.go:FunctionQueryTests:600	result-mismatch	row[0][0] expected {'$timespan': '10:20:30.123456'}, got datetime.timedelta(days=12, seconds=80430, microseconds=123456) (canonical ('temporal', '310:20:30.123456'))
 function_queries.go:FunctionQueryTests:601	result-mismatch	row[0][0] expected {'$timespan': '10:20:30.123456'}, got datetime.timedelta(seconds=37230) (canonical ('temporal', '10:20:30'))
 function_queries.go:FunctionQueryTests:602	unsupported-function:json_unquote	unexpected error 1305: FUNCTION JSON_UNQUOTE does not exist in yasql
@@ -862,7 +837,6 @@ function_queries.go:FunctionQueryTests:606	unsupported-function:json_unquote	une
 function_queries.go:FunctionQueryTests:607	unsupported-function:json_quote	unexpected error 1305: FUNCTION JSON_QUOTE does not exist in yasql
 function_queries.go:FunctionQueryTests:608	unsupported-function:json_quote	unexpected error 1305: FUNCTION JSON_QUOTE does not exist in yasql
 function_queries.go:FunctionQueryTests:609	unsupported-function:json_quote	unexpected error 1305: FUNCTION JSON_QUOTE does not exist in yasql
-function_queries.go:FunctionQueryTests:61	result-mismatch	row[0][0] expected 'hexyz', got 'hexyzllo' (canonical ('str', 'hexyzllo'))
 function_queries.go:FunctionQueryTests:610	unsupported-function:json_quote	unexpected error 1305: FUNCTION JSON_QUOTE does not exist in yasql
 function_queries.go:FunctionQueryTests:611	unsupported-function:json_extract	unexpected error 1305: FUNCTION JSON_EXTRACT does not exist in yasql
 function_queries.go:FunctionQueryTests:612	unsupported-function:json_extract	unexpected error 1305: FUNCTION JSON_EXTRACT does not exist in yasql
@@ -885,7 +859,6 @@ function_queries.go:FunctionQueryTests:641	unexpected-error	unexpected error: in
 function_queries.go:FunctionQueryTests:643	unexpected-error	unexpected error: invalid literal for int() with base 10: b'first row'
 function_queries.go:FunctionQueryTests:648	result-mismatch	row[0][0] expected '2022-06-01 00:00:00', got '2022-06-01' (canonical ('str', '2022-06-01'))
 function_queries.go:FunctionQueryTests:649	result-mismatch	row[0][0] expected '2002-01-01', got 'invalid date' (canonical ('str', 'invalid date'))
-function_queries.go:FunctionQueryTests:65	result-mismatch	row[0][0] expected '', got 'xyz' (canonical ('str', 'xyz'))
 function_queries.go:FunctionQueryTests:651	unsupported-warning-assertions	warning expectation
 function_queries.go:FunctionQueryTests:652	result-mismatch	row[0][0] expected '2002-01-01 00:00:00.000000', got '2002-01-01 00:00:00' (canonical ('str', '2002-01-01 00:00:00'))
 function_queries.go:FunctionQueryTests:653	unsupported-warning-assertions	warning expectation
@@ -897,13 +870,11 @@ function_queries.go:FunctionQueryTests:663	result-mismatch	row[0][0] expected '2
 function_queries.go:FunctionQueryTests:664	unsupported-warning-assertions	warning expectation
 function_queries.go:FunctionQueryTests:668	result-mismatch	row[0][2] expected '2020-01-04', got None (canonical ('null', None))
 function_queries.go:FunctionQueryTests:669	unexpected-error	unexpected error 1193: Unknown system variable 'BACK_LOG'
-function_queries.go:FunctionQueryTests:67	result-mismatch	row[0][0] expected None, got 'xyzllo' (canonical ('str', 'xyzllo'))
 function_queries.go:FunctionQueryTests:671	unsupported-warning-assertions	warning expectation
 function_queries.go:FunctionQueryTests:672	unsupported-warning-assertions	warning expectation
 function_queries.go:FunctionQueryTests:673	unsupported-warning-assertions	warning expectation
 function_queries.go:FunctionQueryTests:674	unsupported-warning-assertions	warning expectation
 function_queries.go:FunctionQueryTests:675	unsupported-warning-assertions	warning expectation
-function_queries.go:FunctionQueryTests:68	result-mismatch	row[0][0] expected None, got 'xyzhello' (canonical ('str', 'xyzhello'))
 function_queries.go:FunctionQueryTests:681	unexpected-error	unexpected error: Could not convert b'0' to python datetime.timedelta
 function_queries.go:FunctionQueryTests:682	upstream-skip	upstream Skip=true
 function_queries.go:FunctionQueryTests:683	result-mismatch	row[0][0] expected '2018-05-03', got '2018-05-03 00:00:00' (canonical ('str', '2018-05-03 00:00:00'))
@@ -1047,8 +1018,6 @@ function_queries.go:FunctionQueryTests:885	result-mismatch	row[0][0] expected '2
 function_queries.go:FunctionQueryTests:886	result-mismatch	row[0][0] expected '2002-01-01', got datetime.date(2001, 12, 31) (canonical ('temporal', '2001-12-31'))
 function_queries.go:FunctionQueryTests:890	unsupported-warning-assertions	warning expectation
 function_queries.go:FunctionQueryTests:892	unsupported-warning-assertions	warning expectation
-function_queries.go:FunctionQueryTests:896	expected-error-not-raised	expected error 'sql.ErrTooBigPrecision', query succeeded
-function_queries.go:FunctionQueryTests:897	expected-error-not-raised	expected error 'sql.ErrTooBigScale', query succeeded
 function_queries.go:FunctionQueryTests:898	result-or-error-mismatch	expected error sql.ErrTooBigPrecision (codes [1426, 1439]), got errno None: not enough values to unpack (expected 2, got 1)
 function_queries.go:FunctionQueryTests:899	expected-error-not-raised	expected error 'sql.ErrTooBigPrecision', query succeeded
 function_queries.go:FunctionQueryTests:9	unsupported-warning-assertions	warning expectation
@@ -1183,6 +1152,7 @@ generated_columns.go:GeneratedColumnTests:8	out-of-scope-feature	out-of-scope:ge
 generated_columns.go:GeneratedColumnTests:9	out-of-scope-feature	out-of-scope:generated-columns
 index_key_types_queries.go:IndexKeyTypesScriptTests:0	result-mismatch	assertion[0] row count expected 1, got 0; expected=[['77367106']] actual=[] | Query=select c0 from t0 where 1630944823 >= t0.c0
 index_key_types_queries.go:IndexKeyTypesScriptTests:3	result-mismatch	assertion[25] row count expected 2, got 1; expected=[[-1], [0]] actual=[(-1,)] | Query=select * from t0 where i < 0.1 order by i;
+index_key_types_queries.go:IndexKeyTypesScriptTests:5	setup-error	setup[0] errno=1170: BLOB/TEXT column 'b' used in key specification without a key length | SQL=create table t (b binary(3) primary key);
 index_key_types_queries.go:IndexKeyTypesScriptTests:6	upstream-skip	assertion[10] Skip=true
 index_key_types_queries.go:IndexKeyTypesScriptTests:7	upstream-skip	assertion[10] Skip=true
 index_key_types_queries.go:IndexKeyTypesScriptTests:8	result-mismatch	assertion[0] row count expected 1, got 0; expected=[[1]] actual=[] | Query=select 1 from t1 where false=t1.c0
@@ -1190,13 +1160,13 @@ index_prefix_queries.go:IndexPrefixQueries:0	expected-error-not-raised	assertion
 index_prefix_queries.go:IndexPrefixQueries:1	expected-error-not-raised	assertion[1] expected error 'sql.ErrInvalidIndexPrefix', query succeeded | Query=alter table t add index (f(10))
 index_prefix_queries.go:IndexPrefixQueries:10	result-mismatch	assertion[1] row[0][1] expected 'CREATE TABLE `t` (\n  `i` int NOT NULL,\n  `v` varbinary(10),\n  PRIMARY KEY (`i`),\n  UNIQUE KEY `v` (`v`(1))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin', got 'CREATE TABLE `t` (\n  `i` int NOT NULL,\n  `v` varbinary(10),\n  PRIMARY KEY (`i`),
 index_prefix_queries.go:IndexPrefixQueries:11	result-mismatch	assertion[1] row[0][1] expected 'CREATE TABLE `t` (\n  `v` varbinary(10),\n  UNIQUE KEY `v` (`v`(1))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin', got 'CREATE TABLE `t` (\n  `v` varbinary(10),\n  UNIQUE KEY `v` (`v`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900
-index_prefix_queries.go:IndexPrefixQueries:12	expected-error-not-raised	assertion[1] expected error 'sql.ErrUnsupportedIndexPrefix', query succeeded | Query=create table b_tbl (b binary(100), primary key (b(10)))
+index_prefix_queries.go:IndexPrefixQueries:12	result-or-error-mismatch	assertion[1] expected error sql.ErrUnsupportedIndexPrefix (codes [1089, 1176]), got errno 1170: BLOB/TEXT column 'b' used in key specification without a key length | Query=create table b_tbl (b binary(100), primary key (b(10)))
 index_prefix_queries.go:IndexPrefixQueries:13	result-mismatch	assertion[1] row[0][1] expected 'CREATE TABLE `t` (\n  `i` int NOT NULL,\n  `b` binary(10),\n  PRIMARY KEY (`i`),\n  UNIQUE KEY `b` (`b`(1))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin', got 'CREATE TABLE `t` (\n  `i` int NOT NULL,\n  `b` binary(10),\n  PRIMARY KEY (`i`),\n  UN
 index_prefix_queries.go:IndexPrefixQueries:14	result-mismatch	assertion[1] row[0][1] expected 'CREATE TABLE `t` (\n  `b` binary(10),\n  UNIQUE KEY `b` (`b`(1))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin', got 'CREATE TABLE `t` (\n  `b` binary(10),\n  UNIQUE KEY `b` (`b`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin' 
-index_prefix_queries.go:IndexPrefixQueries:15	expected-error-not-raised	assertion[1] expected error 'sql.ErrUnsupportedIndexPrefix', query succeeded | Query=create table b_tbl (b blob, primary key (b(10)))
+index_prefix_queries.go:IndexPrefixQueries:15	result-or-error-mismatch	assertion[1] expected error sql.ErrUnsupportedIndexPrefix (codes [1089, 1176]), got errno 1170: BLOB/TEXT column 'b' used in key specification without a key length | Query=create table b_tbl (b blob, primary key (b(10)))
 index_prefix_queries.go:IndexPrefixQueries:16	result-mismatch	assertion[2] row[0][1] expected 'CREATE TABLE `t` (\n  `i` int NOT NULL,\n  `b` blob,\n  PRIMARY KEY (`i`),\n  KEY `b` (`b`(1))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin', got 'CREATE TABLE `t` (\n  `i` int NOT NULL,\n  `b` blob,\n  PRIMARY KEY (`i`),\n  KEY `b` (`b`)\n) ENGI
 index_prefix_queries.go:IndexPrefixQueries:17	result-mismatch	assertion[1] row[0][1] expected 'CREATE TABLE `t` (\n  `b` blob,\n  UNIQUE KEY `b` (`b`(1))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin', got 'CREATE TABLE `t` (\n  `b` blob,\n  UNIQUE KEY `b` (`b`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin' (canonical (
-index_prefix_queries.go:IndexPrefixQueries:18	expected-error-not-raised	assertion[1] expected error 'sql.ErrUnsupportedIndexPrefix', query succeeded | Query=create table b_tbl (t text, primary key (t(10)))
+index_prefix_queries.go:IndexPrefixQueries:18	result-or-error-mismatch	assertion[1] expected error sql.ErrUnsupportedIndexPrefix (codes [1089, 1176]), got errno 1170: BLOB/TEXT column 't' used in key specification without a key length | Query=create table b_tbl (t text, primary key (t(10)))
 index_prefix_queries.go:IndexPrefixQueries:19	result-mismatch	assertion[2] row[0][1] expected 'CREATE TABLE `t` (\n  `i` int NOT NULL,\n  `t` text,\n  PRIMARY KEY (`i`),\n  KEY `t` (`t`(1))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin', got 'CREATE TABLE `t` (\n  `i` int NOT NULL,\n  `t` text,\n  PRIMARY KEY (`i`),\n  KEY `t` (`t`)\n) ENGI
 index_prefix_queries.go:IndexPrefixQueries:2	result-or-error-mismatch	assertion[0] expected error sql.ErrKeyZero (codes [1071]), got errno 1176: BLOB/TEXT column 'v' used in key specification without a key length | Query=alter table v_tbl add primary key (v(0))
 index_prefix_queries.go:IndexPrefixQueries:20	result-mismatch	assertion[1] row[0][1] expected 'CREATE TABLE `t` (\n  `t` text,\n  UNIQUE KEY `t` (`t`(1))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin', got 'CREATE TABLE `t` (\n  `t` text,\n  UNIQUE KEY `t` (`t`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin' (canonical (
@@ -1221,7 +1191,7 @@ index_prefix_queries.go:IndexPrefixQueries:5	result-mismatch	assertion[1] row[0]
 index_prefix_queries.go:IndexPrefixQueries:6	expected-error-not-raised	assertion[1] expected error 'sql.ErrUnsupportedIndexPrefix', query succeeded | Query=create table c_tbl (c char(100), primary key (c(10)))
 index_prefix_queries.go:IndexPrefixQueries:7	result-mismatch	assertion[1] row[0][1] expected 'CREATE TABLE `t` (\n  `i` int NOT NULL,\n  `c` char(10),\n  PRIMARY KEY (`i`),\n  UNIQUE KEY `c` (`c`(1))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin', got 'CREATE TABLE `t` (\n  `i` int NOT NULL,\n  `c` char(10),\n  PRIMARY KEY (`i`),\n  UNIQUE
 index_prefix_queries.go:IndexPrefixQueries:8	result-mismatch	assertion[1] row[0][1] expected 'CREATE TABLE `t` (\n  `c` char(10),\n  UNIQUE KEY `c` (`c`(1))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin', got 'CREATE TABLE `t` (\n  `c` char(10),\n  UNIQUE KEY `c` (`c`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin' (can
-index_prefix_queries.go:IndexPrefixQueries:9	expected-error-not-raised	assertion[1] expected error 'sql.ErrUnsupportedIndexPrefix', query succeeded | Query=create table v_tbl (v varbinary(100), primary key (v(10)))
+index_prefix_queries.go:IndexPrefixQueries:9	result-or-error-mismatch	assertion[1] expected error sql.ErrUnsupportedIndexPrefix (codes [1089, 1176]), got errno 1170: BLOB/TEXT column 'v' used in key specification without a key length | Query=create table v_tbl (v varbinary(100), primary key (v(10)))
 index_queries.go:IndexQueries:10	result-or-error-mismatch	assertion[1] expected error message containing "invalid index name 'primary'", got "Duplicate key name 'primary'" | Query=create index `primary` on t(i)
 index_queries.go:IndexQueries:11	result-mismatch	assertion[1] row[0][0] expected 'table_One', got 'TABLE_ONE' (canonical ('str', 'TABLE_ONE')) | Query=show create table TABLE_one;
 index_queries.go:IndexQueries:12	setup-error	setup[2] errno=1061: Duplicate key name 'i' | SQL=alter table t add index (i);
@@ -1383,7 +1353,7 @@ insert_ignore_queries.go:InsertIgnoreScripts:7	unsupported-warning-assertions	as
 insert_ignore_queries.go:InsertIgnoreScripts:8	unsupported-warning-assertions	assertion[0] warning expectation
 insert_ignore_queries.go:InsertIgnoreScripts:9	unsupported-warning-assertions	assertion[0] warning expectation
 insert_queries.go:InsertBrokenScripts:0	unsupported-warning-assertions	assertion[2] warning expectation
-insert_queries.go:InsertBrokenScripts:1	unexpected-error	assertion[0] unexpected error 1048: Column 'v1' cannot be null | Query=INSERT INTO test (pk) VALUES (1);
+insert_queries.go:InsertBrokenScripts:1	unexpected-error	assertion[0] unexpected error 1364: Field 'v1' doesn't have a default value | Query=INSERT INTO test (pk) VALUES (1);
 insert_queries.go:InsertDuplicateKeyKeyless:10	unsupported-warning-assertions	assertion[2] SkipResultsCheck
 insert_queries.go:InsertDuplicateKeyKeyless:11	unsupported-syntax	assertion[4] unexpected error 1064: You have an error in your SQL syntax near 'INDEX ( a ) WHERE a >= 1 ...' | Query=SELECT * FROM t FORCE INDEX(a) WHERE a >= 1 ORDER BY a
 insert_queries.go:InsertDuplicateKeyKeyless:12	result-or-error-mismatch	assertion[0] expected affected rows 2, got 1 | Query=REPLACE INTO t VALUES (2,2,'aabb')
@@ -1419,7 +1389,7 @@ insert_queries.go:InsertQueries:56	result-or-error-mismatch	write expected inser
 insert_queries.go:InsertQueries:63	unsupported-syntax	write unexpected error 1064: You have an error in your SQL syntax; expected SELECT near 'insert into mytable select i , f from ...' | WriteQuery=with t (i,f) as (select 4,'fourth row' from dual) insert into mytable select i,f from t
 insert_queries.go:InsertQueries:64	unsupported-syntax	write unexpected error 1064: You have an error in your SQL syntax; expected SELECT near 'insert into mytable select i , f from ...' | WriteQuery=with recursive t (i,f) as (select 4,4 from dual union all select i + 1, i + 1 from t where i < 5) insert into mytable select i,f from t
 insert_queries.go:InsertScripts:0	expected-error-not-raised	assertion[0] expected error 'sql.ErrDataTooLongForColumn', query succeeded | Query=INSERT INTO s VALUES (1, 'abcdefgh', 'xyz', 'ab');
-insert_queries.go:InsertScripts:1	result-or-error-mismatch	assertion[0] expected error sql.ErrFieldNoDefaultValue (codes [1364]), got errno 1048: Column 'notes' cannot be null | Query=INSERT INTO c (id, name) VALUES (1, 'a');
+insert_queries.go:InsertScripts:1	unexpected-error	assertion[2] unexpected error 1364: Field 'notes' doesn't have a default value | Query=INSERT INTO c (id, name) VALUES (1, 'a');
 insert_queries.go:InsertScripts:10	setup-error	setup[0] errno=1064: unsupported DEFAULT value: Some(Sym("(")) | SQL=CREATE TABLE t1 (a int default 1, b int default (a+1));
 insert_queries.go:InsertScripts:11	unsupported-warning-assertions	assertion[1] warning expectation
 insert_queries.go:InsertScripts:17	unsupported-syntax	assertion[0] unexpected error 1064: You have an error in your SQL syntax; expected ) near '* from b ) on duplicate key update ...' | Query=insert into a (select * from b) on duplicate key update a.i = b.j + 100
@@ -1498,14 +1468,19 @@ join_queries.go:JoinQueryTests:68	unsupported-syntax	unexpected error 1064: You 
 join_queries.go:JoinQueryTests:69	unsupported-syntax	unexpected error 1064: You have an error in your SQL syntax; expected SELECT near 'ab JOIN pq ON ( a = 1 ...'
 join_queries.go:JoinQueryTests:70	unsupported-syntax	unexpected error 1064: You have an error in your SQL syntax; expected SELECT near 'ab JOIN pq ON ( a = 1 ...'
 join_queries.go:JoinQueryTests:71	unsupported-syntax	unexpected error 1064: You have an error in your SQL syntax; expected an identifier near ', '$[*]' COLUMNS ( x float path '$.a' ...'
-join_queries.go:JoinQueryTests:78	unexpected-error	unexpected error 1054: Unknown column 'mydb.othertable.s2' in 'field list'
-join_queries.go:JoinQueryTests:79	unexpected-error	unexpected error 1054: Unknown column 'foo.othertable.text' in 'field list'
-join_queries.go:JoinQueryTests:81	unexpected-error	unexpected error 1054: Unknown column 'mydb.othertable.s2' in 'field list'
-join_queries.go:JoinQueryTests:82	unexpected-error	unexpected error 1054: Unknown column 'foo.othertable.text' in 'field list'
-join_queries.go:JoinQueryTests:84	unexpected-error	unexpected error 1054: Unknown column 'mydb.othertable.s2' in 'field list'
-join_queries.go:JoinQueryTests:85	unexpected-error	unexpected error 1054: Unknown column 'foo.othertable.text' in 'field list'
-join_queries.go:JoinQueryTests:87	unexpected-error	unexpected error 1054: Unknown column 'mydb.othertable.s2' in 'field list'
-join_queries.go:JoinQueryTests:88	unexpected-error	unexpected error 1054: Unknown column 'foo.othertable.text' in 'field list'
+join_queries.go:JoinQueryTests:76	unexpected-error	unexpected error 1066: Not unique table/alias: 'othertable'
+join_queries.go:JoinQueryTests:77	unexpected-error	unexpected error 1066: Not unique table/alias: 'othertable'
+join_queries.go:JoinQueryTests:78	unexpected-error	unexpected error 1066: Not unique table/alias: 'othertable'
+join_queries.go:JoinQueryTests:79	unexpected-error	unexpected error 1066: Not unique table/alias: 'othertable'
+join_queries.go:JoinQueryTests:80	unexpected-error	unexpected error 1066: Not unique table/alias: 'othertable'
+join_queries.go:JoinQueryTests:81	unexpected-error	unexpected error 1066: Not unique table/alias: 'othertable'
+join_queries.go:JoinQueryTests:82	unexpected-error	unexpected error 1066: Not unique table/alias: 'othertable'
+join_queries.go:JoinQueryTests:83	unexpected-error	unexpected error 1066: Not unique table/alias: 'othertable'
+join_queries.go:JoinQueryTests:84	unexpected-error	unexpected error 1066: Not unique table/alias: 'othertable'
+join_queries.go:JoinQueryTests:85	unexpected-error	unexpected error 1066: Not unique table/alias: 'othertable'
+join_queries.go:JoinQueryTests:86	unexpected-error	unexpected error 1066: Not unique table/alias: 'othertable'
+join_queries.go:JoinQueryTests:87	unexpected-error	unexpected error 1066: Not unique table/alias: 'othertable'
+join_queries.go:JoinQueryTests:88	unexpected-error	unexpected error 1066: Not unique table/alias: 'othertable'
 join_queries.go:JoinQueryTests:97	unexpected-error	unexpected error 1235: STRAIGHT_JOIN/LATERAL/FULL JOIN variants are not supported by yasql
 join_queries.go:JoinScriptTests:0	expected-error-not-raised	assertion[0] expected error 'sql.ErrColumnNotFound', query succeeded | Query=select x from xy, uv join ab on x = a and u = -1;
 join_queries.go:JoinScriptTests:1	unsupported-syntax	assertion[0] unexpected error 1064: You have an error in your SQL syntax near '. `username` , COUNT ( `t1` . `id` ...' | Query= SELECT `t1`.`username`, COUNT(`t1`.`id`) AS `ct` FROM ((SELECT `t2`.`id`, `t2`.`content`, `t3`.`username` FROM `tweet` AS `t2` INNER JOIN `users` AS `t3` ON (`t2`.`user_id`
@@ -1727,7 +1702,7 @@ numeric_queries.go:NumericScriptTests:9	result-mismatch	assertion[0] row[0][0] e
 ordering_queries.go:OrderingScriptTests:0	upstream-skip	upstream Skip=true
 ordering_queries.go:OrderingScriptTests:1	unexpected-error	assertion[5] unexpected error 1222: The used SELECT statements have a different number of columns | Query=with recursive cte as ((select * from xy order by y asc limit 1 offset 1) union (select * from xy order by y asc limit 1 offset 2)) select * from cte
 ordering_queries.go:OrderingScriptTests:10	unsupported-function:json_extract	assertion[0] unexpected error 1305: FUNCTION JSON_EXTRACT does not exist in yasql | Query=SELECT DISTINCT JSON_EXTRACT(j, '$.A') AS x, JSON_EXTRACT(j, '$.a') AS y FROM tj ORDER BY JSON_EXTRACT(j, '$.A') LIMIT 1;
-ordering_queries.go:OrderingScriptTests:11	unexpected-error	assertion[0] unexpected error 1054: Unknown column 'db1.t.id' in 'field list' | Query=SELECT DISTINCT ABS(db1.t.a) AS x, ABS(db2.t.a) AS y FROM db1.t JOIN db2.t ON db1.t.id = db2.t.id ORDER BY ABS(db2.t.a);
+ordering_queries.go:OrderingScriptTests:11	unexpected-error	assertion[0] unexpected error 1066: Not unique table/alias: 't' | Query=SELECT DISTINCT ABS(db1.t.a) AS x, ABS(db2.t.a) AS y FROM db1.t JOIN db2.t ON db1.t.id = db2.t.id ORDER BY ABS(db2.t.a);
 ordering_queries.go:OrderingScriptTests:12	unsupported-function:found_rows	assertion[1] unexpected error 1305: FUNCTION FOUND_ROWS does not exist in yasql | Query=SELECT FOUND_ROWS();
 ordering_queries.go:OrderingScriptTests:2	unsupported-syntax	assertion[0] unexpected error 1064: You have an error in your SQL syntax; expected an identifier near ', avg ( value ) AS 'value' FROM ...' | Query=SELECT UNIX_TIMESTAMP(time) DIV 60 * 60 AS "time", avg(value) AS "value"  FROM test GROUP BY 1 ORDER BY UNIX_TIMESTAMP(test.time) DIV 60 * 60
 ordering_queries.go:OrderingScriptTests:4	expected-error-not-raised	assertion[1] expected error 'column "100" could not be found in any table in scope', query succeeded | Query=select * from t order by 100
@@ -1890,10 +1865,10 @@ queries.go:BrokenErrorQueries:12	unsupported-function:json_storage_free	expected
 queries.go:BrokenErrorQueries:13	unsupported-function:json_storage_size	expected error sql.ErrInvalidArgumentNumber (codes [1064, 1210, 1582, 1583]), got errno 1305: FUNCTION JSON_STORAGE_SIZE does not exist in yasql
 queries.go:BrokenErrorQueries:14	unsupported-function:json_type	expected error sql.ErrInvalidArgumentNumber (codes [1064, 1210, 1582, 1583]), got errno 1305: FUNCTION JSON_TYPE does not exist in yasql
 queries.go:BrokenErrorQueries:15	unsupported-function:json_valid	expected error sql.ErrInvalidArgumentNumber (codes [1064, 1210, 1582, 1583]), got errno 1305: FUNCTION JSON_VALID does not exist in yasql
-queries.go:BrokenErrorQueries:16	expected-error-not-raised	expected error 'sql.ErrUnknownColumn', query succeeded
-queries.go:BrokenErrorQueries:17	expected-error-not-raised	expected error 'sql.ErrUnknownColumn', query succeeded
-queries.go:BrokenErrorQueries:18	expected-error-not-raised	expected error 'sql.ErrUnknownColumn', query succeeded
-queries.go:BrokenErrorQueries:19	expected-error-not-raised	expected error 'sql.ErrUnknownColumn', query succeeded
+queries.go:BrokenErrorQueries:16	result-or-error-mismatch	expected error sql.ErrUnknownColumn (codes [1054]), got errno 1066: Not unique table/alias: 'othertable'
+queries.go:BrokenErrorQueries:17	result-or-error-mismatch	expected error sql.ErrUnknownColumn (codes [1054]), got errno 1066: Not unique table/alias: 'othertable'
+queries.go:BrokenErrorQueries:18	result-or-error-mismatch	expected error sql.ErrUnknownColumn (codes [1054]), got errno 1066: Not unique table/alias: 'othertable'
+queries.go:BrokenErrorQueries:19	result-or-error-mismatch	expected error sql.ErrUnknownColumn (codes [1054]), got errno 1066: Not unique table/alias: 'othertable'
 queries.go:BrokenErrorQueries:2	result-or-error-mismatch	expected error sql.ErrTableNotFound (codes [1146]), got errno 1054: Unknown column 'n' in 'field list'
 queries.go:BrokenErrorQueries:3	expected-error-not-raised	expected error 'analyzererrors.ErrValidationGroupBy', query succeeded
 queries.go:BrokenErrorQueries:4	unsupported-function:json_depth	expected error sql.ErrInvalidArgumentNumber (codes [1064, 1210, 1582, 1583]), got errno 1305: FUNCTION JSON_DEPTH does not exist in yasql
@@ -1914,11 +1889,11 @@ queries.go:BrokenQueries:16	unsupported-function:json_type	unexpected error 1305
 queries.go:BrokenQueries:17	unsupported-function:json_type	unexpected error 1305: FUNCTION JSON_TYPE does not exist in yasql
 queries.go:BrokenQueries:18	unsupported-function:json_type	unexpected error 1305: FUNCTION JSON_TYPE does not exist in yasql
 queries.go:BrokenQueries:19	unsupported-function:json_type	unexpected error 1305: FUNCTION JSON_TYPE does not exist in yasql
-queries.go:BrokenQueries:2	unexpected-error	unexpected error 1054: Unknown column 'mytable.i' in 'field list'
+queries.go:BrokenQueries:2	unexpected-error	unexpected error 1066: Not unique table/alias: 'mytable'
 queries.go:BrokenQueries:20	unsupported-function:json_type	unexpected error 1305: FUNCTION JSON_TYPE does not exist in yasql
 queries.go:BrokenQueries:21	unsupported-function:json_type	unexpected error 1305: FUNCTION JSON_TYPE does not exist in yasql
 queries.go:BrokenQueries:22	unsupported-function:json_type	unexpected error 1305: FUNCTION JSON_TYPE does not exist in yasql
-queries.go:BrokenQueries:3	unexpected-error	unexpected error 1054: Unknown column 'mytable.i' in 'field list'
+queries.go:BrokenQueries:3	unexpected-error	unexpected error 1066: Not unique table/alias: 'mytable'
 queries.go:BrokenQueries:5	unexpected-error	unexpected error 1054: Unknown column 'k' in 'field list'
 queries.go:BrokenQueries:6	unexpected-error	unexpected error 1353: In definition of view, derived table or common table expression, SELECT list and column names list have different column counts
 queries.go:BrokenQueries:7	unsupported-function:json_table	unexpected error 1305: FUNCTION JSON_TABLE does not exist in yasql
@@ -1951,9 +1926,7 @@ queries.go:DateParseQueries:8	result-mismatch	row[0][0] expected '-001-11-30 09:
 queries.go:DateParseQueries:9	result-mismatch	row[0][0] expected '-001-11-30 21:30:17', got '21:30:17' (canonical ('str', '21:30:17'))
 queries.go:ErrorQueries:0	unsupported-function:interval	expected error sql.ErrIntervalInvalidUse (codes [1064, 1235]), got errno 1305: FUNCTION INTERVAL does not exist in yasql
 queries.go:ErrorQueries:1	expected-error-not-raised	expected error 'planbuilder.ErrFailedToParseStats', query succeeded
-queries.go:ErrorQueries:10	expected-error-not-raised	expected error 'sql.ErrDuplicateAliasOrTable', query succeeded
-queries.go:ErrorQueries:100	expected-error-not-raised	expected error 'sql.ErrTooBigPrecision', query succeeded
-queries.go:ErrorQueries:101	expected-error-not-raised	expected error 'sql.ErrTooBigScale', query succeeded
+queries.go:ErrorQueries:101	result-or-error-mismatch	expected error sql.ErrTooBigScale (codes [1425, 1438]), got errno 1426: Too-big precision 66 specified. Maximum is 65.
 queries.go:ErrorQueries:102	unmapped-expected-error	expression.ErrIntDivDataOutOfRange
 queries.go:ErrorQueries:103	unmapped-expected-error	expression.ErrIntDivDataOutOfRange
 queries.go:ErrorQueries:104	unmapped-expected-error	expression.ErrIntDivDataOutOfRange
@@ -1969,6 +1942,7 @@ queries.go:ErrorQueries:116	unsupported-function:json_contains	expected error sq
 queries.go:ErrorQueries:117	unsupported-function:json_contains_path	expected error sql.ErrInvalidArgumentNumber (codes [1064, 1210, 1582, 1583]), got errno 1305: FUNCTION JSON_CONTAINS_PATH does not exist in yasql
 queries.go:ErrorQueries:118	unsupported-function:json_insert	expected error sql.ErrInvalidArgumentNumber (codes [1064, 1210, 1582, 1583]), got errno 1305: FUNCTION JSON_INSERT does not exist in yasql
 queries.go:ErrorQueries:119	unsupported-function:json_merge	expected error sql.ErrInvalidArgumentNumber (codes [1064, 1210, 1582, 1583]), got errno 1305: FUNCTION JSON_MERGE does not exist in yasql
+queries.go:ErrorQueries:12	result-or-error-mismatch	expected error sql.ErrAmbiguousColumnName (codes [1052]), got errno 1066: Not unique table/alias: 'mytable'
 queries.go:ErrorQueries:120	unsupported-function:json_merge_preserve	expected error sql.ErrInvalidArgumentNumber (codes [1064, 1210, 1582, 1583]), got errno 1305: FUNCTION JSON_MERGE_PRESERVE does not exist in yasql
 queries.go:ErrorQueries:121	unsupported-function:json_remove	expected error sql.ErrInvalidArgumentNumber (codes [1064, 1210, 1582, 1583]), got errno 1305: FUNCTION JSON_REMOVE does not exist in yasql
 queries.go:ErrorQueries:122	unsupported-function:json_replace	expected error sql.ErrInvalidArgumentNumber (codes [1064, 1210, 1582, 1583]), got errno 1305: FUNCTION JSON_REPLACE does not exist in yasql
@@ -1985,33 +1959,31 @@ queries.go:ErrorQueries:136	expected-error-not-raised	expected error 'sql.ErrToo
 queries.go:ErrorQueries:137	expected-error-not-raised	expected error 'sql.ErrTooBigPrecision', query succeeded
 queries.go:ErrorQueries:138	unsupported-function:json_extract	expected error sql.ErrInvalidJSONText (codes [3140]), got errno 1305: FUNCTION JSON_EXTRACT does not exist in yasql
 queries.go:ErrorQueries:14	expected-error-not-raised	expected error 'sql.ErrConflictingExternalQuery', query succeeded
+queries.go:ErrorQueries:2	result-or-error-mismatch	expected error sql.ErrTableColumnNotFound (codes [1054]), got errno 1066: Not unique table/alias: 'othertable'
 queries.go:ErrorQueries:21	result-or-error-mismatch	expected error sql.ErrTableNotFound (codes [1146]), got errno 1054: Unknown column 'foo.i' in 'field list'
 queries.go:ErrorQueries:22	result-or-error-mismatch	expected error sql.ErrTableNotFound (codes [1146]), got errno 1054: Unknown column 'foo.i' in 'field list'
 queries.go:ErrorQueries:23	expected-error-not-raised	expected error 'sql.ErrTableNotFound', query succeeded
 queries.go:ErrorQueries:24	expected-error-not-raised	expected error 'sql.ErrTableNotFound', query succeeded
 queries.go:ErrorQueries:29	result-or-error-mismatch	expected error sql.ErrTableNotFound (codes [1146]), got errno 1054: Unknown column 'myTable.i' in 'field list'
+queries.go:ErrorQueries:3	result-or-error-mismatch	expected error sql.ErrTableColumnNotFound (codes [1054]), got errno 1066: Not unique table/alias: 'othertable'
 queries.go:ErrorQueries:30	expected-error-not-raised	expected error 'sql.ErrTableNotFound', query succeeded
 queries.go:ErrorQueries:31	result-or-error-mismatch	expected error sql.ErrTableNotFound (codes [1146]), got errno 1054: Unknown column 'one_pk.pk' in 'field list'
 queries.go:ErrorQueries:32	result-or-error-mismatch	expected error sql.ErrTableNotFound (codes [1146]), got errno 1054: Unknown column 'one_pk.pk' in 'field list'
 queries.go:ErrorQueries:33	result-or-error-mismatch	expected error sql.ErrTableNotFound (codes [1146]), got errno 1054: Unknown column 'myview1.s' in 'field list'
-queries.go:ErrorQueries:34	expected-error-not-raised	expected error 'sql.ErrDuplicateAliasOrTable', query succeeded
-queries.go:ErrorQueries:35	expected-error-not-raised	expected error 'sql.ErrAmbiguousColumnName', query succeeded
-queries.go:ErrorQueries:36	expected-error-not-raised	expected error 'sql.ErrDuplicateAliasOrTable', query succeeded
-queries.go:ErrorQueries:37	expected-error-not-raised	expected error 'sql.ErrDuplicateAliasOrTable', query succeeded
+queries.go:ErrorQueries:35	result-or-error-mismatch	expected error sql.ErrAmbiguousColumnName (codes [1052]), got errno 1066: Not unique table/alias: 'a'
 queries.go:ErrorQueries:38	unsupported-syntax	expected error message containing 'the given regular expression is invalid', got "You have an error in your SQL syntax near 'REGEXP ( '*main.go' )'"
+queries.go:ErrorQueries:4	result-or-error-mismatch	expected error sql.ErrTableColumnNotFound (codes [1054]), got errno 1066: Not unique table/alias: 'othertable'
 queries.go:ErrorQueries:40	result-or-error-mismatch	expected error sql.ErrTableNotFound (codes [1146]), got errno 1054: Unknown column 'one_pk.pk' in 'field list'
 queries.go:ErrorQueries:41	result-or-error-mismatch	expected error sql.ErrTableNotFound (codes [1146]), got errno 1054: Unknown column 'b.pk' in 'field list'
 queries.go:ErrorQueries:42	result-or-error-mismatch	expected error sql.ErrTableNotFound (codes [1146]), got errno 1054: Unknown column 'b.pk' in 'field list'
+queries.go:ErrorQueries:5	result-or-error-mismatch	expected error sql.ErrTableColumnNotFound (codes [1054]), got errno 1066: Not unique table/alias: 'othertable'
 queries.go:ErrorQueries:51	unsupported-syntax	expected error message containing 'invalid AS OF expression type', got "You have an error in your SQL syntax; expected ) near '1 )'"
 queries.go:ErrorQueries:55	result-or-error-mismatch	expected error sql.ErrUnboundPreparedStatementVariable (codes [1210]), got errno 1064: unexpected token in expression: :
 queries.go:ErrorQueries:58	result-or-error-mismatch	expected error sql.ErrColumnCountMismatch (codes [1136]), got errno 1353: In definition of view, derived table or common table expression, SELECT list and column names list have different column counts
-queries.go:ErrorQueries:66	expected-error-not-raised	expected error 'sql.ErrInvalidArgument', query succeeded
-queries.go:ErrorQueries:67	expected-error-not-raised	expected error 'sql.ErrInvalidArgument', query succeeded
 queries.go:ErrorQueries:68	unsupported-function:json_object	expected error sql.ErrInvalidArgumentNumber (codes [1064, 1210, 1582, 1583]), got errno 1305: FUNCTION JSON_OBJECT does not exist in yasql
-queries.go:ErrorQueries:69	expected-error-not-raised	expected error 'sql.ErrMultiplePrimaryKeysDefined', query succeeded
+queries.go:ErrorQueries:7	result-or-error-mismatch	expected error sql.ErrAmbiguousColumnName (codes [1052]), got errno 1066: Not unique table/alias: 'mytable'
 queries.go:ErrorQueries:77	expected-error-not-raised	expected error 'sql.ErrInvalidOperandColumns', query succeeded
 queries.go:ErrorQueries:78	expected-error-not-raised	expected error 'sql.ErrInvalidOperandColumns', query succeeded
-queries.go:ErrorQueries:8	expected-error-not-raised	expected error 'sql.ErrDuplicateAliasOrTable', query succeeded
 queries.go:ErrorQueries:80	expected-error-not-raised	expected error 'sql.ErrInvalidOperandColumns', query succeeded
 queries.go:ErrorQueries:81	expected-error-not-raised	expected error 'sql.ErrInvalidOperandColumns', query succeeded
 queries.go:ErrorQueries:85	expected-error-not-raised	expected error 'sql.ErrInvalidAutoIncCols', query succeeded
@@ -2019,7 +1991,6 @@ queries.go:ErrorQueries:86	expected-error-not-raised	expected error 'sql.ErrInva
 queries.go:ErrorQueries:87	expected-error-not-raised	expected error 'sql.ErrInvalidAutoIncCols', query succeeded
 queries.go:ErrorQueries:88	unmapped-expected-error	sql.ErrCteRecursionLimitExceeded
 queries.go:ErrorQueries:89	unmapped-expected-error	sql.ErrCteRecursionLimitExceeded
-queries.go:ErrorQueries:9	expected-error-not-raised	expected error 'sql.ErrDuplicateAliasOrTable', query succeeded
 queries.go:ErrorQueries:90	expected-error-not-raised	expected error 'sql.ErrIncorrectValue', query succeeded
 queries.go:ErrorQueries:91	expected-error-not-raised	expected error 'sql.ErrIncorrectValue', query succeeded
 queries.go:ErrorQueries:96	missing-table-or-fixture	expected error message containing 'table not found: c', got "Table 'mydb.c' doesn't exist"
@@ -2508,7 +2479,7 @@ queries.go:QueryTests:797	unsupported-function:json_extract	unexpected error 130
 queries.go:QueryTests:798	result-mismatch	row[0][0] expected 1, got 4550 (canonical ('num', Decimal('4550')))
 queries.go:QueryTests:8	unsupported-syntax	unexpected error 1064: You have an error in your SQL syntax; expected a column name near 'select t2 . y from xy t2 where ...'
 queries.go:QueryTests:801	missing-table-or-fixture	unexpected error 1146: Table 'mydb.myview' doesn't exist
-queries.go:QueryTests:802	result-mismatch	row[0][1] expected 'CREATE VIEW `myview` AS SELECT * FROM mytable', got 'CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER VIEW `myview` AS SELECT * FROM mytable' (canonical ('str', 'CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER VIEW `myview` AS 
+queries.go:QueryTests:802	result-mismatch	row[0][3] expected 'utf8mb4_0900_bin', got 'utf8mb4_general_ci' (canonical ('str', 'utf8mb4_general_ci'))
 queries.go:QueryTests:803	missing-table-or-fixture	unexpected error 1146: Table 'mydb.myview' doesn't exist
 queries.go:QueryTests:814	result-mismatch	row[0][0] expected 123, got '123' (canonical ('str', '123'))
 queries.go:QueryTests:818	result-mismatch	column[0] expected 'if(123 = 123, NULL, "b")', got "if(123 = 123, NULL, 'b')"
@@ -2884,7 +2855,7 @@ time_queries.go:TemporalScriptTests:7	result-mismatch	assertion[11] row[0][1] ex
 time_queries.go:TemporalScriptTests:8	upstream-skip	assertion[0] Skip=true
 time_queries.go:TemporalScriptTests:9	result-mismatch	assertion[0] row[0][0] expected 'SYSTEM', got 'UTC' (canonical ('str', 'UTC')) | Query=select @@time_zone, NOW() IS NOT NULL, UTC_TIMESTAMP() IS NOT NULL;
 time_queries.go:TimeQueryTests:0	unexpected-error	assertion[0] unexpected error: could not convert string to float: b'2026-01-02 12:34:56' | Query=SELECT CAST('2026-01-02 12:34:56.527248' AS DATETIME(6)) + INTERVAL 1 MICROSECOND AS plus_one, CAST('2026-01-02 12:34:56.527248' AS DATETIME(6)) - INTERVAL 12 HOUR AS minus_hours
-time_queries.go:TimeQueryTests:1	result-mismatch	assertion[1] row[0][0] expected '2025-07-23 16:43:21', got '2026-12-15 18:20:21' (canonical ('str', '2026-12-15 18:20:21')) | Query=select now()
+time_queries.go:TimeQueryTests:1	result-mismatch	assertion[1] row[0][0] expected '2025-07-23 16:43:21', got '2026-12-15 18:40:59' (canonical ('str', '2026-12-15 18:40:59')) | Query=select now()
 time_queries.go:TimeQueryTests:2	expected-error-not-raised	assertion[0] expected error 'sql.ErrInvalidTimeZone', query succeeded | Query=set time_zone=(select tz from timezones where pk = 1)
 time_queries.go:TimeQueryTests:3	result-mismatch	assertion[0] row[0][0] expected 'SYSTEM', got 'UTC' (canonical ('str', 'UTC')) | Query=select @@time_zone
 transactions_queries.go:TransactionsScriptTests:0	expected-error-not-raised	assertion[6] expected error 'sql.ErrUnresolvedTableLock', query succeeded | Query=SELECT * FROM t FOR UPDATE OF nonexistent_table
@@ -2939,9 +2910,7 @@ trigger_queries.go:TriggerTests:16	result-mismatch	assertion[0] row[0][1] expect
 trigger_queries.go:TriggerTests:17	result-mismatch	assertion[0] row[0][1] expected 100, got 10 (canonical ('num', Decimal('10'))) | Query=select *, @@auto_increment_increment from x order by 1
 trigger_queries.go:TriggerTests:18	result-mismatch	assertion[1] row[0][1] expected 15, got 5 (canonical ('num', Decimal('5'))) | Query=select x, y from a order by 1
 trigger_queries.go:TriggerTests:19	result-mismatch	assertion[1] row[0][1] expected 15, got 5 (canonical ('num', Decimal('5'))) | Query=select x, y, z from a order by 1
-trigger_queries.go:TriggerTests:24	unexpected-error	assertion[0] unexpected error 1048: Column 'j' cannot be null | Query=INSERT INTO t (i) VALUES (1);
-trigger_queries.go:TriggerTests:25	result-or-error-mismatch	assertion[0] expected error sql.ErrFieldNoDefaultValue (codes [1364]), got errno 1048: Column 'j' cannot be null | Query=INSERT INTO t (i) VALUES (1);
-trigger_queries.go:TriggerTests:26	result-or-error-mismatch	assertion[0] expected error sql.ErrFieldNoDefaultValue (codes [1364]), got errno 1048: Column 'j' cannot be null | Query=INSERT INTO t (i) VALUES (1);
+trigger_queries.go:TriggerTests:24	unexpected-error	assertion[0] unexpected error 1364: Field 'j' doesn't have a default value | Query=INSERT INTO t (i) VALUES (1);
 trigger_queries.go:TriggerTests:27	upstream-write-info-assertion	assertion[2] OkResult.Info metadata
 trigger_queries.go:TriggerTests:30	upstream-write-info-assertion	assertion[2] OkResult.Info metadata
 trigger_queries.go:TriggerTests:35	result-mismatch	assertion[0] row[0][1] expected 5, got 4 (canonical ('num', Decimal('4'))) | Query=select x, y from a order by 1
@@ -3141,7 +3110,7 @@ view_queries.go:ViewCreateInSubroutineTests:3	expected-error-not-raised	assertio
 view_queries.go:ViewScripts:0	unexpected-error	assertion[0] unexpected error 1050: Table 'mydb.v' already exists | Query=create view if not exists v as select 2;
 view_queries.go:ViewScripts:12	missing-table-or-fixture	assertion[0] unexpected error 1146: Table 'mydb.v' doesn't exist | Query=show keys from v
 view_queries.go:ViewScripts:13	setup-error	setup[2] errno=1064: unsupported DEFAULT value: Some(Sym("(")) | SQL=create table tt (ii int primary key, jj int default (pow(11, 2)));
-view_queries.go:ViewScripts:14	result-mismatch	assertion[0] row[0][1] expected 'CREATE VIEW `v` AS SELECT * FROM t', got 'CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER VIEW `v` AS SELECT * FROM t' (canonical ('str', 'CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER VIEW `v` AS SELECT * FROM 
+view_queries.go:ViewScripts:14	result-mismatch	assertion[0] row[0][3] expected 'utf8mb4_0900_bin', got 'utf8mb4_general_ci' (canonical ('str', 'utf8mb4_general_ci')) | Query=SHOW CREATE VIEW v;
 view_queries.go:ViewScripts:15	result-mismatch	assertion[2] row[1][0] expected 'view1', got 'v1' (canonical ('str', 'v1')) | Query=show tables;
 view_queries.go:ViewScripts:16	unmapped-expected-error	sql.ErrExpectedTableFoundView
 view_queries.go:ViewScripts:17	upstream-skip	assertion[1] Skip=true
@@ -3177,7 +3146,7 @@ window_functions_queries.go:WindowFunctionsScriptTests:58	unexpected-error	asser
 window_functions_queries.go:WindowFunctionsScriptTests:59	unexpected-error	assertion[0] unexpected error 1305: COUNT() expects one argument | Query=SELECT COUNT(DISTINCT a, b) FROM t;
 window_functions_queries.go:WindowFunctionsScriptTests:60	result-mismatch	assertion[0] row[0][0] expected 'a  ', got 'a' (canonical ('str', 'a')) | Query=SELECT TRIM(LEADING FROM FIRST_VALUE(s) OVER ()) AS actual FROM t;
 window_functions_queries.go:WindowFunctionsScriptTests:61	unsupported-syntax	assertion[0] unexpected error 1064: You have an error in your SQL syntax; expected ) near '. b ) OVER ( ) AS s2 ...' | Query=SELECT t.id, SUM(t.`a.b`) OVER () AS s1, SUM(`t.a`.b) OVER () AS s2 FROM t JOIN u AS `t.a` ON t.id = `t.a`.id ORDER BY t.id;
-window_functions_queries.go:WindowFunctionsScriptTests:64	result-mismatch	assertion[1] row[0][1] expected [], got '80dbf097-8057-48f1-8009-000000000009' (canonical ('str', '80dbf097-8057-48f1-8009-000000000009')) | Query=SELECT id, FIRST_VALUE(UUID()) OVER (ORDER BY id) AS f FROM t ORDER BY FIRST_VALUE(UUID()) OVER (ORDER BY id), id;
+window_functions_queries.go:WindowFunctionsScriptTests:64	result-mismatch	assertion[1] row[0][1] expected [], got 'be0a05dd-8177-48f1-8009-000000000009' (canonical ('str', 'be0a05dd-8177-48f1-8009-000000000009')) | Query=SELECT id, FIRST_VALUE(UUID()) OVER (ORDER BY id) AS f FROM t ORDER BY FIRST_VALUE(UUID()) OVER (ORDER BY id), id;
 window_functions_queries.go:WindowFunctionsScriptTests:66	expected-error-not-raised	assertion[0] expected error 'sql.ErrDuplicateColumn', query succeeded | Query=SELECT *, ROW_NUMBER() OVER () FROM (SELECT 1 AS a, 'x' AS a) t;
 window_functions_queries.go:WindowFunctionsScriptTests:69	result-mismatch	assertion[0] row[0][1] expected 20240101, got 0.0 (canonical ('num', Decimal('0.0'))) | Query=select i, first_value(d) over (order by i) + 0, first_value(dt) over (order by i) + 0 from t order by i;
 window_functions_queries.go:WindowFunctionsScriptTests:71	expected-error-not-raised	assertion[1] expected error 'sql.ErrSyntaxError', query succeeded | Query=SELECT ROW_NUMBER(*) OVER () FROM t

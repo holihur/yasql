@@ -526,7 +526,7 @@ pub(crate) fn exec_create_table(
     if_not_exists: bool,
     columns: &[Column],
     unique_names: &[Vec<String>],
-    inline_indexes: &[(String, Vec<String>)],
+    inline_indexes: &[InlineIndexDef],
     foreign_keys: &[ForeignKey],
     comment: &str,
 ) -> SqlResult<Outcome> {
@@ -553,6 +553,20 @@ pub(crate) fn exec_create_table(
         ));
     }
 
+    for c in columns {
+        if matches!(c.ty, DataType::Blob | DataType::Text)
+            && (c.primary_key || c.unique)
+        {
+            return Err(MysqlError::new(
+                1170,
+                "42000",
+                format!(
+                    "BLOB/TEXT column '{}' used in key specification without a key length",
+                    c.name
+                ),
+            ));
+        }
+    }
     for c in columns {
         if c.auto_increment && !matches!(c.ty, DataType::Int | DataType::BigInt) {
             return Err(MysqlError::new(
@@ -591,7 +605,7 @@ pub(crate) fn exec_create_table(
     let mut index_defs: Vec<IndexDef> = Vec::new();
     for (iname, cols) in inline_indexes {
         let mut idx_cols = Vec::new();
-        for c in cols {
+        for (c, prefix) in cols {
             let pos = find_column(columns, c).ok_or_else(|| {
                 MysqlError::new(
                     1072,
@@ -599,6 +613,32 @@ pub(crate) fn exec_create_table(
                     format!("Key column '{}' doesn't exist in table", c),
                 )
             })?;
+            if matches!(columns[pos].ty, DataType::Blob | DataType::Text) {
+                match prefix {
+                    None => {
+                        return Err(MysqlError::new(
+                            1170,
+                            "42000",
+                            format!(
+                                "BLOB/TEXT column '{}' used in key specification without a key length",
+                                c
+                            ),
+                        ))
+                    }
+                    Some(p) => {
+                        let limit = if matches!(columns[pos].ty, DataType::Text) { 768 } else { 3072 };
+                        if *p > limit {
+                            return Err(MysqlError::new(
+                                1071,
+                                "42000",
+                                format!("Specified key was too long; max key length is {} bytes", limit),
+                            ));
+                        }
+                    }
+                }
+            } else if prefix.is_some() {
+                // Prefix lengths on non-blob columns are accepted/accepted-as-advisory.
+            }
             idx_cols.push(pos);
         }
         if !idx_cols.is_empty() {
@@ -786,7 +826,14 @@ pub(crate) fn exec_alter_table(
                         format!("Duplicate column name '{}'", c.name),
                     ));
                 }
+                let new_idx = schema.columns.len();
                 schema.columns.push(c.clone());
+                if c.unique {
+                    schema.uniques.push(vec![new_idx]);
+                }
+                if c.primary_key {
+                    schema.columns[new_idx].nullable = false;
+                }
             }
             AlterColumnOp::Drop(name) => {
                 let pos = find_column(&schema.columns, name).ok_or_else(|| {
@@ -827,12 +874,26 @@ pub(crate) fn exec_alter_table(
                         MysqlError::new(1072, "42000", format!("Key column '{}' doesn't exist in table", cname))
                     })?;
                     let col = &schema.columns[pos];
-                    if matches!(col.ty, DataType::Blob | DataType::Text) && prefix.is_none() {
-                        return Err(MysqlError::new(
-                            1176,
-                            "42000",
-                            format!("BLOB/TEXT column '{}' used in key specification without a key length", cname),
-                        ));
+                    if matches!(col.ty, DataType::Blob | DataType::Text) {
+                        match prefix {
+                            None => {
+                                return Err(MysqlError::new(
+                                    1170,
+                                    "42000",
+                                    format!("BLOB/TEXT column '{}' used in key specification without a key length", cname),
+                                ))
+                            }
+                            Some(p) => {
+                                let limit = if matches!(col.ty, DataType::Text) { 768 } else { 3072 };
+                                if *p > limit {
+                                    return Err(MysqlError::new(
+                                        1071,
+                                        "42000",
+                                        format!("Specified key was too long; max key length is {} bytes", limit),
+                                    ));
+                                }
+                            }
+                        }
                     }
                     idx_cols.push(pos);
                 }
@@ -865,6 +926,13 @@ pub(crate) fn exec_alter_table(
                 }
             }
             AlterColumnOp::AddPrimary(cols) => {
+                if schema.columns.iter().any(|c| c.primary_key) {
+                    return Err(MysqlError::new(
+                        1068,
+                        "42000",
+                        "Multiple primary key defined",
+                    ));
+                }
                 let mut idx_cols = Vec::new();
                 for (cname, prefix) in cols {
                     let pos = find_column(&schema.columns, cname).ok_or_else(|| {
@@ -913,6 +981,22 @@ pub(crate) fn exec_alter_table(
                 nc.unique = old.unique;
                 if nc.auto_increment {
                     nc.nullable = false;
+                }
+                if matches!(nc.ty, DataType::Blob | DataType::Text) {
+                    let in_key = old.primary_key
+                        || old.unique
+                        || schema.uniques.iter().any(|g| g.contains(&pos))
+                        || schema.indexes.iter().any(|ix| ix.columns.contains(&pos));
+                    if in_key {
+                        return Err(MysqlError::new(
+                            1170,
+                            "42000",
+                            format!(
+                                "BLOB/TEXT column '{}' used in key specification without a key length",
+                                nc.name
+                            ),
+                        ));
+                    }
                 }
                 schema.columns[pos] = nc;
             }
@@ -1149,10 +1233,8 @@ pub(crate) fn exec_show_create_view(
         )
     })?;
     let logical = split_table(name).1;
-    let create = format!(
-        "CREATE ALGORITHM=UNDEFINED DEFINER=`{}`@`localhost` SQL SECURITY DEFINER VIEW `{}` AS {}",
-        session.user, logical, v.query_sql
-    );
+    let _ = &session.user;
+    let create = format!("CREATE VIEW `{}` AS {}", logical, v.query_sql);
     Ok(Outcome::Rows {
         columns: vec![
             Column::new("View", DataType::VarChar(64)),

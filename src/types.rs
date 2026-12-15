@@ -312,6 +312,21 @@ pub fn parse_datetime_parts(s: &str) -> Option<(i64, u32, u32, u32, u32, u32)> {
             return Some(p);
         }
     }
+    // Dotted date/time form: YYYY.MM.DD[.HH.MM.SS[.ffffff]]
+    if raw.contains('.') && raw.chars().all(|c| c.is_ascii_digit() || c == '.') {
+        let parts: Vec<&str> = raw.split('.').collect();
+        if parts.len() >= 3 && parts[0].len() == 4 {
+            let y: i64 = parts[0].parse().ok()?;
+            let m: u32 = parts[1].parse().ok()?;
+            let d: u32 = parts[2].parse().ok()?;
+            let hh: u32 = parts.get(3).map(|v| v.parse()).transpose().ok()?.unwrap_or(0);
+            let mi: u32 = parts.get(4).map(|v| v.parse()).transpose().ok()?.unwrap_or(0);
+            let ss: u32 = parts.get(5).map(|v| v.parse()).transpose().ok()?.unwrap_or(0);
+            if valid(y, m, d) && hh <= 23 && mi <= 59 && ss <= 59 {
+                return Some((y, m, d, hh, mi, ss));
+            }
+        }
+    }
     // time-only literal
     if !raw.contains('-') && !raw.contains('/') {
         let mut s_time = raw;

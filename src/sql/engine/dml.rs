@@ -59,6 +59,14 @@ pub(crate) fn exec_insert(
 
         for (i, c) in cols.iter().enumerate() {
             if !c.nullable && row[i].is_null() && !c.auto_increment {
+                let provided = indices.contains(&i);
+                if !provided && c.default.is_none() {
+                    return Err(MysqlError::new(
+                        1364,
+                        "HY000",
+                        format!("Field '{}' doesn't have a default value", c.name),
+                    ));
+                }
                 return Err(MysqlError::new(
                     1048,
                     "23000",

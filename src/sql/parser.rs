@@ -864,7 +864,7 @@ impl Parser {
             self.expect_sym("(")?;
             let mut columns: Vec<Column> = Vec::new();
             let mut uniques: Vec<Vec<String>> = Vec::new();
-            let mut indexes: Vec<(String, Vec<String>)> = Vec::new();
+            let mut indexes: Vec<InlineIndexDef> = Vec::new();
             let mut foreign_keys: Vec<ForeignKey> = Vec::new();
             loop {
                 if self.eat_sym(")") {
@@ -1357,7 +1357,7 @@ impl Parser {
         &mut self,
         columns: &mut Vec<Column>,
         foreign_keys: &mut Vec<ForeignKey>,
-        indexes: &mut Vec<(String, Vec<String>)>,
+        indexes: &mut Vec<InlineIndexDef>,
     ) -> SqlResult<Option<Vec<String>>> {
         if self.eat_word("PRIMARY") {
             self.eat_word("KEY");
@@ -1426,8 +1426,8 @@ impl Parser {
             {
                 idx_name = Some(self.ident()?);
             }
-            let cols = self.parse_index_ident_list()?;
-            let name = idx_name.unwrap_or_else(|| cols.first().cloned().unwrap_or_default());
+            let cols = self.parse_index_specs()?;
+            let name = idx_name.unwrap_or_else(|| cols.first().map(|c| c.0.clone()).unwrap_or_default());
             indexes.push((name, cols));
             return Ok(None);
         }
@@ -1750,12 +1750,24 @@ impl Parser {
                     }
                 }
                 DataType::Decimal { .. } => {
-                    let precision = nums.first().copied().unwrap_or(10).clamp(1, 65) as u8;
-                    let scale = nums
-                        .get(1)
-                        .copied()
-                        .unwrap_or(0)
-                        .min(precision as u32) as u8;
+                    let raw_precision = nums.first().copied().unwrap_or(10);
+                    if raw_precision > 65 {
+                        return Err(MysqlError::new(
+                            1426,
+                            "42000",
+                            format!("Too-big precision {} specified. Maximum is 65.", raw_precision),
+                        ));
+                    }
+                    let raw_scale = nums.get(1).copied().unwrap_or(0);
+                    if raw_scale > raw_precision {
+                        return Err(MysqlError::new(
+                            1425,
+                            "42000",
+                            format!("Too big scale {} specified for column. Maximum is {}.", raw_scale, raw_precision),
+                        ));
+                    }
+                    let precision = raw_precision.max(1) as u8;
+                    let scale = raw_scale.min(precision as u32) as u8;
                     base = DataType::Decimal { precision, scale };
                 }
                 DataType::Text | DataType::Blob => {}
