@@ -1098,7 +1098,7 @@ impl WalStorage {
         let handle = std::thread::Builder::new()
             .name("yasql-wal-applier".to_string())
             .spawn(move || run_applier(applier_inner, rx))
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+            .map_err(|e| io::Error::other(e.to_string()))?;
 
         Ok(WalStorage {
             inner,

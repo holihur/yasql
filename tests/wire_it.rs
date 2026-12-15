@@ -302,7 +302,7 @@ impl Client {
         p.push(0); // flags: CURSOR_TYPE_NO_CURSOR
         p.extend_from_slice(&1u32.to_le_bytes()); // iteration count
         if !params.is_empty() {
-            let bitmap_len = (params.len() + 7) / 8;
+            let bitmap_len = params.len().div_ceil(8);
             let mut bitmap = vec![0u8; bitmap_len];
             for (i, prm) in params.iter().enumerate() {
                 if prm.is_null() {

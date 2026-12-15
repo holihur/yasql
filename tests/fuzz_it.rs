@@ -537,7 +537,7 @@ fn fuzz_engine_never_panics() {
         assert_eq!(ids, sorted, "iteration {}: scan order broke", i);
         let unique: std::collections::BTreeSet<u64> = ids.iter().copied().collect();
         assert_eq!(unique.len(), ids.len(), "iteration {}: duplicate row id", i);
-        let _ = ids.iter().map(|id| *id).collect::<Vec<_>>();
+        let _ = ids.to_vec();
     }
 
     // the engine still answers after all that abuse

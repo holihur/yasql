@@ -229,7 +229,7 @@ mod tests {
         // a hostile value stays a literal value
         let (stmt, _) = parser::parse_with_params("SELECT * FROM t WHERE name = ?").unwrap();
         let hostile = Value::Str("' OR '1'='1".into());
-        let bound = bind(&stmt, &[hostile.clone()]).unwrap();
+        let bound = bind(&stmt, std::slice::from_ref(&hostile)).unwrap();
         match bound {
             Stmt::Select(sel) => match sel.filter.unwrap() {
                 Expr::Bin(_, BinOp::Eq, r) => assert_eq!(*r, Expr::Lit(hostile)),

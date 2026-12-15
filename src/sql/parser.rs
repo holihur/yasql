@@ -117,7 +117,7 @@ impl Parser {
         if self.eat_word(kw) {
             Ok(())
         } else {
-            Err(self.syntax_near(&format!("{}", kw)))
+            Err(self.syntax_near(kw))
         }
     }
 
@@ -844,10 +844,7 @@ impl Parser {
         loop {
             let kind = if self.eat_word("JOIN") {
                 JoinKind::Inner
-            } else if self.eat_word("INNER") {
-                self.expect_word("JOIN")?;
-                JoinKind::Inner
-            } else if self.eat_word("CROSS") {
+            } else if self.eat_word("INNER") || self.eat_word("CROSS") {
                 self.expect_word("JOIN")?;
                 JoinKind::Inner
             } else if self.eat_word("LEFT") {

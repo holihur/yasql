@@ -685,7 +685,7 @@ fn exec_prepared(
 
         let mut values: Vec<Value> = vec![Value::Null; prepared.param_count];
         if prepared.param_count > 0 {
-            let bitmap_len = (prepared.param_count + 7) / 8;
+            let bitmap_len = prepared.param_count.div_ceil(8);
             if pos + bitmap_len + 1 > data.len() {
                 write_err(
                     io,

@@ -735,11 +735,10 @@ fn plan_for(schema: &TableSchema, filter: &Option<Expr>) -> Plan {
     Plan::Scan
 }
 
+type IndexedRange = (String, usize, Option<(Value, bool)>, Option<(Value, bool)>);
+
 /// Recognise `col <op> literal` on a single-column unique/primary key.
-fn indexed_range(
-    schema: &TableSchema,
-    filter: &Option<Expr>,
-) -> Option<(String, usize, Option<(Value, bool)>, Option<(Value, bool)>)> {
+fn indexed_range(schema: &TableSchema, filter: &Option<Expr>) -> Option<IndexedRange> {
     let (col, op, value) = match filter {
         Some(Expr::Bin(l, op, r)) => match (&**l, &**r) {
             (Expr::Col(c), Expr::Lit(v)) => (c.clone(), *op, v.clone()),
@@ -1976,10 +1975,7 @@ fn fast_val<'a>(v: &FastVal<'a>, row: &'a [Value]) -> Option<&'a Value> {
 
 impl FastPred<'_> {
     fn eval(&self, row: &[Value], cols: &[Column], session: &Session) -> SqlResult<bool> {
-        Ok(match self.eval_opt(row, cols, session)? {
-            Some(b) => b,
-            None => false,
-        })
+        Ok(self.eval_opt(row, cols, session)?.unwrap_or_default())
     }
 
     fn eval_opt(
@@ -1998,10 +1994,7 @@ impl FastPred<'_> {
                 };
                 Ok(Some(if *neg { !is_null } else { is_null }))
             }
-            FastPred::Not(x) => Ok(match x.eval_opt(row, cols, session)? {
-                Some(b) => Some(!b),
-                None => None,
-            }),
+            FastPred::Not(x) => Ok(x.eval_opt(row, cols, session)?.map(|b| !b)),
             FastPred::Cmp(l, op, r) => {
                 let (Some(lv), Some(rv)) = (fast_val(l, row), fast_val(r, row)) else {
                     return Ok(None);
@@ -2209,7 +2202,7 @@ fn exec_select(access: &mut dyn TableAccess, session: &mut Session, sel: &Select
     }
 
     // Filter (already applied by the storage scan when `prefiltered`).
-    let mut matched: Vec<StoredRow> = if prefiltered {
+    let matched: Vec<StoredRow> = if prefiltered {
         src_rows
     } else {
         let mut out: Vec<StoredRow> = Vec::with_capacity(src_rows.len());
@@ -2563,7 +2556,7 @@ fn load_joined_sources(
             if !matched && join.kind == JoinKind::Left {
                 let mut combined: Vec<Value> = Vec::with_capacity(visible.len());
                 combined.extend_from_slice(left);
-                combined.extend(std::iter::repeat(Value::Null).take(right_cols.len()));
+                combined.extend((0..right_cols.len()).map(|_| Value::Null));
                 next.push(combined);
             }
         }
@@ -3515,7 +3508,7 @@ fn eval_scalar_fn(
 /// (Y, M, D, h, m, s)
 fn parse_datetime(s: &str) -> Option<(i64, u32, u32, u32, u32, u32)> {
     let s = s.trim();
-    let (date_part, time_part) = match s.split_once(|c| c == ' ' || c == 'T') {
+    let (date_part, time_part) = match s.split_once([' ', 'T']) {
         Some((d, t)) => (d, Some(t)),
         None => (s, None),
     };
@@ -3853,9 +3846,6 @@ pub fn infer_type(e: &Expr, cols: &[Column]) -> DataType {
                 } else {
                     DataType::BigInt
                 }
-            } else if matches!(upper.as_str(), "USER" | "CURRENT_USER" | "SESSION_USER" | "SYSTEM_USER")
-            {
-                DataType::VarChar(255)
             } else {
                 DataType::VarChar(255)
             }
@@ -4689,13 +4679,26 @@ mod tests {
             vec![s("x"), s("x"), s("x"), s("z-b-z")]
         );
 
-        let (_, rows) = db.rows("SELECT ABS(-5), ROUND(3.14159, 2), CEIL(1.2), FLOOR(1.8), MOD(7, 3), POW(2, 10)");
+        let (_, rows) = db.rows("SELECT ABS(-5), ROUND(2.71828, 2), CEIL(1.2), FLOOR(1.8), MOD(7, 3), POW(2, 10)");
         assert_eq!(rows[0][0], Value::Int(5));
-        assert_eq!(rows[0][1], Value::Double(3.14));
+        assert_eq!(rows[0][1], Value::Double(2.72));
         assert_eq!(rows[0][2], Value::Int(2));
         assert_eq!(rows[0][3], Value::Int(1));
         assert_eq!(rows[0][4], Value::Int(1));
         assert_eq!(rows[0][5], Value::Double(1024.0));
+
+        // NOW() / CURDATE() produce well-formed current values
+        let (_, rows) = db.rows(
+            "SELECT CURDATE(), NOW(), NOW() IS NOT NULL, LENGTH(CURDATE()), YEAR(CURDATE()) >= 2020",
+        );
+        assert_eq!(rows[0][2], Value::Int(1));
+        assert_eq!(rows[0][3], Value::Int(10));
+        assert_eq!(rows[0][4], Value::Int(1));
+        let d = rows[0][0].to_text().unwrap();
+        let ts = rows[0][1].to_text().unwrap();
+        assert_eq!(d.len(), 10, "CURDATE() must be YYYY-MM-DD, got {}", d);
+        assert!(ts.len() >= 19, "NOW() must be a datetime, got {}", ts);
+        assert!(ts.starts_with(&d), "NOW() date part matches CURDATE(): {} vs {}", ts, d);
 
         let (_, rows) = db.rows(
             "SELECT YEAR('2024-03-15'), MONTH('2024-03-15'), DAY('2024-03-15'), DATEDIFF('2024-03-20', '2024-03-15')",

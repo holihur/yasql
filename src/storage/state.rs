@@ -46,11 +46,15 @@ impl MemTable {
 
 /// One versioned hash map per unique group and one versioned ordered map per
 /// single-column unique group.
+type KeyHist = BTreeMap<Ts, Option<RowId>>;
+
 #[derive(Debug, Clone, Default)]
 struct TableIndex {
-    groups: Vec<HashMap<Vec<KeyPart>, BTreeMap<Ts, Option<RowId>>>>,
-    ranges: Vec<BTreeMap<KeyPart, BTreeMap<Ts, Option<RowId>>>>,
+    groups: Vec<HashMap<Vec<KeyPart>, KeyHist>>,
+    ranges: Vec<BTreeMap<KeyPart, KeyHist>>,
 }
+
+type UpdateCandidates = (Vec<(RowId, Vec<Value>)>, BTreeSet<RowId>);
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct State {
@@ -364,7 +368,7 @@ impl State {
             .ok_or_else(|| table_not_found("yasql", table))?;
         let ids: Vec<RowId> = (start..start + rows.len() as u64).collect();
         self.validate_insert_ids(table, &ids, &rows)?;
-        let with_ids: Vec<(RowId, Vec<Value>)> = ids.iter().copied().zip(rows.into_iter()).collect();
+        let with_ids: Vec<(RowId, Vec<Value>)> = ids.iter().copied().zip(rows).collect();
         let ts = self.next_ts();
         self.apply_insert_at(table, with_ids, ts)?;
         Ok(InsertOutcome { row_ids: ids, auto_ids: Vec::new() })
@@ -501,30 +505,6 @@ impl State {
         self.check_unique(table, &schema, &candidates, &BTreeSet::new())
     }
 
-    pub fn validate_insert(&self, table: &str, rows: &[Vec<Value>]) -> SqlResult<()> {
-        let start = self
-            .next_row_id(table)
-            .ok_or_else(|| table_not_found("yasql", table))?;
-        let ids: Vec<RowId> = (start..start + rows.len() as u64).collect();
-        self.validate_insert_ids(table, &ids, rows)
-    }
-
-    pub fn validate_update(
-        &self,
-        table: &str,
-        changes: &[(RowId, Vec<(usize, Value)>)],
-    ) -> SqlResult<()> {
-        let schema = self
-            .schema(table)
-            .ok_or_else(|| table_not_found("yasql", table))?;
-        let (candidates, skip) = self.update_candidates(table, changes)?;
-        let refs: Vec<(RowId, &[Value])> = candidates
-            .iter()
-            .map(|(id, row)| (*id, row.as_slice()))
-            .collect();
-        self.check_unique(table, &schema, &refs, &skip)
-    }
-
     fn check_unique(
         &self,
         table: &str,
@@ -570,7 +550,7 @@ impl State {
         &self,
         table: &str,
         changes: &[(RowId, Vec<(usize, Value)>)],
-    ) -> SqlResult<(Vec<(RowId, Vec<Value>)>, BTreeSet<RowId>)> {
+    ) -> SqlResult<UpdateCandidates> {
         let t = self.table(table)?;
         let ts = self.commit_ts;
         let mut out = Vec::with_capacity(changes.len());
@@ -711,14 +691,8 @@ impl State {
     }
 
     pub fn delete(&mut self, table: &str, ids: &[RowId]) -> SqlResult<u64> {
-        let schema = self
-            .schema(table)
-            .ok_or_else(|| table_not_found("yasql", table))?;
         let ts = self.next_ts();
-        self.apply_delete_at(table, ids, ts).map(|n| {
-            let _ = &schema;
-            n
-        })
+        self.apply_delete_at(table, ids, ts)
     }
 
     fn apply_delete_at(&mut self, table: &str, ids: &[RowId], ts: Ts) -> SqlResult<u64> {
@@ -990,15 +964,14 @@ impl State {
             } else {
                 self.visible_rows_map(&name)
             };
-            let mut next_id = if commit.create {
+            let base_id = if commit.create {
                 1
             } else {
                 self.next_row_id(&name).unwrap_or(1)
             };
             let mut insert_rows: Vec<(RowId, Vec<Value>)> = Vec::new();
-            for (_old, values) in &commit.insert {
-                let rid = next_id;
-                next_id += 1;
+            for (offset, (_old, values)) in commit.insert.iter().enumerate() {
+                let rid = base_id + offset as u64;
                 after.insert(rid, values.clone());
                 insert_rows.push((rid, values.clone()));
             }
@@ -1133,10 +1106,9 @@ impl State {
     /// would apply successfully in that order.
     pub fn validate_batch(&self, recs: &[super::wal::WalRecord]) -> SqlResult<()> {
         use super::wal::WalRecord;
-        use std::collections::HashSet;
 
         let mut sims: BTreeMap<String, BatchSim> = BTreeMap::new();
-        let mut exists = |sims: &mut BTreeMap<String, BatchSim>, table: &str| -> bool {
+        let exists = |sims: &mut BTreeMap<String, BatchSim>, table: &str| -> bool {
             match sims.get(&key_dir(table)) {
                 Some(sim) if sim.dropped => false,
                 Some(sim) if sim.created => true,

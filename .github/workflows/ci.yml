@@ -38,8 +38,8 @@ jobs:
       - name: Unit + integration tests
         run: cargo test
 
-      - name: Clippy (informational)
-        run: cargo clippy --all-targets || true
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
 
       - name: Crash recovery drill (WAL)
         run: tests/recovery_drill.sh 3307

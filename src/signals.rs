@@ -1,15 +1,32 @@
-//! SIGTERM / SIGINT handling: the handler only stores an atomic flag, the
-//! accept loop polls it and then runs the same graceful shutdown path as
+//! SIGTERM / SIGINT / SIGHUP handling: the handler only stores an atomic flag,
+//! the accept loop polls it and then runs the same graceful shutdown path as
 //! `SHUTDOWN` (checkpoint, exit 0).
 //!
 //! The only `unsafe` in the project lives here, out of necessity: installing a
 //! POSIX signal handler has no safe `std` equivalent. The handler is
 //! async-signal-safe (one atomic store, no allocation, no locks), and the
 //! disposition is installed once before the server starts accepting.
+//!
+//! `signal(2)` is declared directly instead of pulling in the `libc` crate:
+//! the C runtime is always linked by std, and this keeps the dependency list
+//! to the whitelist (`rustls`, `rustls-pemfile`).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static REQUESTED: AtomicBool = AtomicBool::new(false);
+
+const SIGHUP: i32 = 1;
+const SIGINT: i32 = 2;
+const SIGTERM: i32 = 15;
+
+type Sighandler = usize;
+const SIG_ERR: Sighandler = usize::MAX;
+
+extern "C" {
+    // POSIX signal(2). On glibc this installs persistent BSD semantics
+    // (handler stays installed and syscalls are restarted).
+    fn signal(signum: i32, handler: Sighandler) -> Sighandler;
+}
 
 pub fn requested() -> bool {
     REQUESTED.load(Ordering::SeqCst)
@@ -22,17 +39,12 @@ pub fn clear() {
 /// Install handlers for SIGTERM, SIGINT and SIGHUP. Call once, from the thread
 /// that runs the accept loop.
 pub fn install() -> std::io::Result<()> {
-    // SAFETY: `handle` performs a single atomic store, which is
-    // async-signal-safe. The sigaction struct is zeroed (valid empty mask) and
-    // the call happens before the server is exposed, so no racing access to
-    // the handler table can occur.
+    // SAFETY: `handle` is an `extern "C" fn(i32)` that performs a single
+    // atomic store (async-signal-safe, no allocation, no locks), and the
+    // registration happens once before any connection can race with it.
     unsafe {
-        let mut action: libc::sigaction = std::mem::zeroed();
-        action.sa_sigaction = handle as *const () as libc::sighandler_t;
-        action.sa_flags = libc::SA_RESTART;
-        libc::sigemptyset(&mut action.sa_mask);
-        for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
-            if libc::sigaction(sig, &action, std::ptr::null_mut()) != 0 {
+        for sig in [SIGTERM, SIGINT, SIGHUP] {
+            if signal(sig, handle as extern "C" fn(i32) as Sighandler) == SIG_ERR {
                 return Err(std::io::Error::last_os_error());
             }
         }
@@ -40,7 +52,7 @@ pub fn install() -> std::io::Result<()> {
     Ok(())
 }
 
-extern "C" fn handle(_signal: libc::c_int) {
+extern "C" fn handle(_signal: i32) {
     // async-signal-safe
     REQUESTED.store(true, Ordering::SeqCst);
 }
@@ -61,7 +73,7 @@ mod tests {
     #[test]
     fn handler_sets_the_flag() {
         clear();
-        handle(libc::SIGTERM);
+        handle(SIGTERM);
         assert!(requested(), "handler must record the request");
         clear();
     }

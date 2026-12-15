@@ -175,7 +175,7 @@ pub fn parse_datetime_parts(s: &str) -> Option<(i64, u32, u32, u32, u32, u32)> {
         }
         return Some((0, 1, 1, hh, mi.min(59), ss.min(59)));
     }
-    let (date_part, time_part) = match s.split_once(|c| c == ' ' || c == 'T') {
+    let (date_part, time_part) = match s.split_once([' ', 'T']) {
         Some((d, t)) => (d, Some(t)),
         None => (s, None),
     };

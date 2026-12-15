@@ -89,10 +89,10 @@ impl Conn {
         let first = self.read_packet()?;
         match first.first() {
             Some(0x00) => Ok(()),
-            Some(0xff) => Err(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                format!("query error: {}", String::from_utf8_lossy(&first[3..])),
-            )),
+            Some(0xff) => Err(std::io::Error::other(format!(
+                "query error: {}",
+                String::from_utf8_lossy(&first[3..])
+            ))),
             Some(_) => {
                 // resultset: column count, defs, EOF, rows, EOF
                 let mut pos = 0usize;
@@ -105,12 +105,7 @@ impl Conn {
                     let p = self.read_packet()?;
                     match p.first() {
                         Some(0xfe) if p.len() < 9 => return Ok(()),
-                        Some(0xff) => {
-                            return Err(std::io::Error::new(
-                                std::io::ErrorKind::Other,
-                                "row error",
-                            ))
-                        }
+                        Some(0xff) => return Err(std::io::Error::other("row error")),
                         _ => continue,
                     }
                 }

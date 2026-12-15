@@ -53,7 +53,7 @@ start() {
     "$BIN" --host "$HOST" --port "$PORT" --storage memory >>"$LOG" 2>&1 &
     SRV=$!
     for _ in $(seq 1 100); do
-        if "$CLIENT" -h "$HOST" -P "$PORT" -u root --batch -e "SELECT 1" >/dev/null 2>&1; then
+        if "$CLIENT" -h "$HOST" -P "$PORT" -u root --skip-ssl --batch -e "SELECT 1" >/dev/null 2>&1; then
             return 0
         fi
         sleep 0.1
@@ -65,6 +65,7 @@ start() {
 normalize() {
     sed -E \
         -e 's/[[:space:]]+$//' \
+        -e '/^WARNING: option --ssl-verify-server-cert is disabled/d' \
         -e 's/at line [0-9]+/at line N/' \
         -e 's/MySQL server version for the right syntax to use near/MySQL server version for the right syntax to use near/' \
         "$1"
@@ -87,7 +88,7 @@ for test in "$SUITE"/*.test; do
             ;;
     esac
 
-    timeout 30 "$CLIENT" -h "$HOST" -P "$PORT" -u root --batch --force <"$test" >"$TMP" 2>&1
+    timeout 30 "$CLIENT" -h "$HOST" -P "$PORT" -u root --skip-ssl --batch --force <"$test" >"$TMP" 2>&1
     normalize "$TMP" >"$TMP.norm"
 
     if [ "$MODE" = "record" ]; then
