@@ -634,7 +634,7 @@ pub(crate) fn resolve_expr(
                 }
                 // Missing column may be an outer reference: keep the subquery
                 // in the AST and evaluate it per row at runtime.
-                Err(e) if e.code == 1054 => Ok(Expr::Subquery(sel.clone())),
+                Err(e) if e.code == 1054 || e.code == 1146 => Ok(Expr::Subquery(sel.clone())),
                 Err(e) => Err(e),
             }
         }
@@ -655,7 +655,7 @@ pub(crate) fn resolve_expr(
                     sub: sub.clone(),
                     negated: *negated,
                 }),
-                Err(e) if e.code == 1054 || e.code == 1241 => Ok(Expr::InSubquery {
+                Err(e) if e.code == 1054 || e.code == 1146 || e.code == 1241 => Ok(Expr::InSubquery {
                     lhs,
                     sub: sub.clone(),
                     negated: *negated,
@@ -669,7 +669,7 @@ pub(crate) fn resolve_expr(
                     Ok((_cols, rows)) => {
                         return Ok(Expr::Lit(Value::Int(if rows.is_empty() { 0 } else { 1 })));
                     }
-                    Err(e) if e.code == 1054 => {
+                    Err(e) if e.code == 1054 || e.code == 1146 => {
                         return Ok(Expr::Func(
                             name.clone(),
                             vec![Expr::Subquery(sel.clone())],
@@ -1213,8 +1213,18 @@ pub(crate) fn execute_with(
             joins,
             filter,
         } => exec_delete_join(access, session, targets, table, alias.as_deref(), joins, filter),
-        Stmt::ShowTables { db, like, full } => {
-            exec_show_tables(access, session, db.as_deref(), like.as_deref(), *full)
+        Stmt::ShowTables { db, like, full, filter } => {
+            let mut out = exec_show_tables(access, session, db.as_deref(), like.as_deref(), *full)?;
+            if let (Some(f), Outcome::Rows { columns, rows }) = (filter, &mut out) {
+                let mut kept = Vec::with_capacity(rows.len());
+                for row in rows.drain(..) {
+                    if eval_bool(access, f, columns, &row, session)? {
+                        kept.push(row);
+                    }
+                }
+                *rows = kept;
+            }
+            Ok(out)
         }
         Stmt::ShowRoutineStatus { kind, like, filter } => {
             let _ = (kind, like, filter);
@@ -1418,7 +1428,7 @@ pub(crate) fn execute_with(
                 ]],
             })
         }
-        Stmt::Describe { name, full, db } => {
+        Stmt::Describe { name, full, db, like, filter } => {
             let lookup_name = match db {
                 Some(d) => format!("{}.{}", d, name),
                 None => name.clone(),
@@ -1426,11 +1436,32 @@ pub(crate) fn execute_with(
             access.touch(&lookup_name)?;
             let mut schema = require_schema(&*access, &lookup_name, session)?;
             schema.name = name.clone();
-            if *full {
-                Ok(show_full_columns_outcome(&schema))
+            let mut out = if *full {
+                show_full_columns_outcome(&schema)
             } else {
-                Ok(describe_outcome(&schema))
+                describe_outcome(&schema)
+            };
+            if let Outcome::Rows { columns, rows } = &mut out {
+                if let Some(pat) = like.as_deref() {
+                    let pl = pat.to_ascii_lowercase();
+                    rows.retain(|r| {
+                        r.first()
+                            .and_then(|v| v.to_text())
+                            .map(|n| like_match(&n.to_ascii_lowercase(), &pl))
+                            .unwrap_or(false)
+                    });
+                }
+                if let Some(f) = filter {
+                    let mut kept = Vec::with_capacity(rows.len());
+                    for row in rows.drain(..) {
+                        if eval_bool(access, f, columns, &row, session)? {
+                            kept.push(row);
+                        }
+                    }
+                    *rows = kept;
+                }
             }
+            Ok(out)
         }
         Stmt::ShowIndex { name, db, filter } => {
             let mut out = if db
@@ -1466,9 +1497,34 @@ pub(crate) fn execute_with(
                 show_index_outcome(&schema)
             };
             if let (Some(f), Outcome::Rows { columns, rows }) = (filter, &mut out) {
+                fn lower_expr(e: &Expr) -> Expr {
+                    match e {
+                        Expr::Lit(Value::Str(s)) => Expr::Lit(Value::Str(s.to_ascii_lowercase())),
+                        Expr::Bin(l, op, r) => Expr::Bin(
+                            Box::new(lower_expr(l)),
+                            *op,
+                            Box::new(lower_expr(r)),
+                        ),
+                        Expr::Not(x) => Expr::Not(Box::new(lower_expr(x))),
+                        Expr::In(a, list, n) => Expr::In(
+                            Box::new(lower_expr(a)),
+                            list.iter().map(lower_expr).collect(),
+                            *n,
+                        ),
+                        other => other.clone(),
+                    }
+                }
+                let lowered_f = lower_expr(f);
                 let mut kept = Vec::with_capacity(rows.len());
                 for row in rows.drain(..) {
-                    if eval_bool(access, f, columns, &row, session)? {
+                    let lrow: Vec<Value> = row
+                        .iter()
+                        .map(|v| match v {
+                            Value::Str(s) => Value::Str(s.to_ascii_lowercase()),
+                            other => other.clone(),
+                        })
+                        .collect();
+                    if eval_bool(access, &lowered_f, columns, &lrow, session)? {
                         kept.push(row);
                     }
                 }

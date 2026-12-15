@@ -419,6 +419,8 @@ impl Parser {
                     name: self.parse_column_name()?,
                     full: false,
                     db: None,
+                    like: None,
+                    filter: None,
                 })
             }
             "USE" => {
@@ -2386,14 +2388,24 @@ impl Parser {
         if self.eat_word("FROM") {
             if self.at_sym("(") {
                 self.advance();
-                let sub = self.parse_select()?;
-                self.expect_sym(")")?;
-                derived = Some(Box::new(sub));
-                table_alias = self.parse_alias()?;
-                if self.at_sym("(") {
-                    table_alias_cols = self.parse_ident_list()?;
+                if self.is_word("SELECT") || self.is_word("WITH") || self.is_word("VALUES") {
+                    let sub = self.parse_select()?;
+                    self.expect_sym(")")?;
+                    derived = Some(Box::new(sub));
+                    table_alias = self.parse_alias()?;
+                    if self.at_sym("(") {
+                        table_alias_cols = self.parse_ident_list()?;
+                    }
+                    joins = self.parse_joins()?;
+                } else {
+                    let name = self.parse_column_name()?;
+                    table_alias = self.parse_alias()?;
+                    joins = self.parse_joins()?;
+                    self.expect_sym(")")?;
+                    let mut outer = self.parse_joins()?;
+                    joins.append(&mut outer);
+                    stored_table = Some(name);
                 }
-                joins = self.parse_joins()?;
             } else {
                 let name = self.parse_column_name()?;
                 if self.is_word("AS")
@@ -3260,10 +3272,12 @@ impl Parser {
             } else {
                 None
             };
-            if self.eat_word("WHERE") {
-                self.parse_expr()?;
-            }
-            Ok(Stmt::ShowTables { db, like, full })
+            let filter = if self.eat_word("WHERE") {
+                Some(self.parse_expr()?)
+            } else {
+                None
+            };
+            Ok(Stmt::ShowTables { db, like, full, filter })
         } else if self.eat_word("DATABASES") || self.eat_word("SCHEMAS") {
             if self.eat_word("LIKE") {
                 self.parse_string_literal()?;
@@ -3322,12 +3336,17 @@ impl Parser {
             if self.eat_word("FROM") || self.eat_word("IN") {
                 db = Some(self.ident()?);
             }
-            if self.eat_word("LIKE") {
-                self.parse_string_literal()?;
-            } else if self.eat_word("WHERE") {
-                self.parse_expr()?;
-            }
-            Ok(Stmt::Describe { name, full, db })
+            let like = if self.eat_word("LIKE") {
+                Some(self.parse_string_literal()?)
+            } else {
+                None
+            };
+            let filter = if self.eat_word("WHERE") {
+                Some(self.parse_expr()?)
+            } else {
+                None
+            };
+            Ok(Stmt::Describe { name, full, db, like, filter })
         } else if self.eat_word("CREATE") {
             if self.eat_word("VIEW") {
                 Ok(Stmt::ShowCreateView {
@@ -4538,7 +4557,7 @@ mod tests {
 
     #[test]
     fn show_and_use() {
-        assert!(matches!(p("SHOW TABLES"), Stmt::ShowTables { db: None, like: None, full: false }));
+        assert!(matches!(p("SHOW TABLES"), Stmt::ShowTables { db: None, like: None, full: false, .. }));
         assert!(matches!(
             p("SHOW FULL TABLES"),
             Stmt::ShowTables { full: true, .. }

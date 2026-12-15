@@ -810,11 +810,12 @@ pub(crate) fn exec_create_table_as(
         let _ = i;
         cols.push(nc);
     }
+    let affected = rows.len() as u64;
     access.create_table(TableSchema::new(name, cols))?;
     if !rows.is_empty() {
         access.insert(name, rows)?;
     }
-    Ok(Outcome::ok_empty())
+    Ok(Outcome::ok(affected, 0))
 }
 
 pub(crate) fn exec_drop_table(
@@ -1007,6 +1008,32 @@ pub(crate) fn exec_alter_table(
                         format!("Can't DROP '{}'; check that column/key exists", name),
                     )
                 })?;
+                let dropped_col = schema.columns[pos].name.clone();
+                if schema.foreign_keys.iter().any(|fk| {
+                    fk.columns.iter().any(|c| c.eq_ignore_ascii_case(&dropped_col))
+                }) {
+                    return Err(MysqlError::new(
+                        1828,
+                        "HY000",
+                        format!("Cannot drop column '{}': needed in a foreign key constraint", dropped_col),
+                    ));
+                }
+                let this_q = qualify_table_name(session, table);
+                for t in access.all_tables() {
+                    if t.name.eq_ignore_ascii_case(&this_q) {
+                        continue;
+                    }
+                    if t.foreign_keys.iter().any(|fk| {
+                        fk.ref_table.eq_ignore_ascii_case(&this_q)
+                            && fk.ref_columns.iter().any(|c| c.eq_ignore_ascii_case(&dropped_col))
+                    }) {
+                        return Err(MysqlError::new(
+                            1828,
+                            "HY000",
+                            format!("Cannot drop column '{}': needed in a foreign key constraint", dropped_col),
+                        ));
+                    }
+                }
                 schema.columns.remove(pos);
                 schema.uniques.retain_mut(|g| {
                     if g.contains(&pos) {
@@ -1067,6 +1094,37 @@ pub(crate) fn exec_alter_table(
             }
             AlterColumnOp::DropIndex(name) => {
                 if let Some(pos) = schema.indexes.iter().position(|i| i.name.eq_ignore_ascii_case(name)) {
+                    let idx = schema.indexes[pos].clone();
+                    let idx_col_names: Vec<String> = idx
+                        .columns
+                        .iter()
+                        .filter_map(|c| schema.columns.get(*c).map(|c| c.name.clone()))
+                        .collect();
+                    let used_by_fk = schema.foreign_keys.iter().any(|fk| {
+                        idx_col_names.len() >= fk.columns.len()
+                            && idx_col_names[..fk.columns.len()]
+                                .iter()
+                                .zip(fk.columns.iter())
+                                .all(|(a, b)| a.eq_ignore_ascii_case(b))
+                    });
+                    let this_q = qualify_table_name(session, table);
+                    let used_by_child = access.all_tables().into_iter().any(|t| {
+                        t.foreign_keys.iter().any(|fk| {
+                            fk.ref_table.eq_ignore_ascii_case(&this_q)
+                                && idx_col_names.len() >= fk.ref_columns.len()
+                                && idx_col_names[..fk.ref_columns.len()]
+                                    .iter()
+                                    .zip(fk.ref_columns.iter())
+                                    .all(|(a, b)| a.eq_ignore_ascii_case(b))
+                        })
+                    });
+                    if used_by_fk || used_by_child {
+                        return Err(MysqlError::new(
+                            1553,
+                            "HY000",
+                            format!("Cannot drop index '{}': needed in a foreign key constraint", name),
+                        ));
+                    }
                     schema.indexes.remove(pos);
                 } else {
                     return Err(MysqlError::new(

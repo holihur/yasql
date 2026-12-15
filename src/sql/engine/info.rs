@@ -90,6 +90,53 @@ pub(crate) fn information_schema_rows(
                 Value::Str(t.comment.clone()),
             ]);
         }
+        const INFO_TABLES: &[&str] = &[
+            "administrable_role_authorizations", "applicable_roles", "character_sets", "check_constraints",
+            "collations", "collation_character_set_applicability", "columns", "columns_extensions",
+            "column_privileges", "column_statistics", "enabled_roles", "engines", "events", "files",
+            "innodb_buffer_page", "innodb_buffer_page_lru", "innodb_buffer_pool_stats", "innodb_cached_indexes",
+            "innodb_cmp", "innodb_cmpmem", "innodb_cmpmem_reset", "innodb_cmp_per_index",
+            "innodb_cmp_per_index_reset", "innodb_cmp_reset", "innodb_columns", "innodb_datafiles",
+            "innodb_fields", "innodb_foreign", "innodb_foreign_cols", "innodb_ft_being_deleted",
+            "innodb_ft_config", "innodb_ft_default_stopword", "innodb_ft_deleted", "innodb_ft_index_cache",
+            "innodb_ft_index_table", "innodb_indexes", "innodb_metrics", "innodb_session_temp_tablespaces",
+            "innodb_tables", "innodb_tablespaces", "innodb_tablespaces_brief", "innodb_tablestats",
+            "innodb_temp_table_info", "innodb_trx", "innodb_virtual", "keywords", "key_column_usage",
+            "optimizer_trace", "parameters", "partitions", "plugins", "processlist", "profiling",
+            "referential_constraints", "resource_groups", "role_column_grants", "role_routine_grants",
+            "role_table_grants", "routines", "schemata", "schemata_extensions", "schema_privileges",
+            "statistics", "st_geometry_columns", "st_spatial_reference_systems", "st_units_of_measure",
+            "tables", "tablespaces", "tablespaces_extensions", "tables_extensions", "table_constraints",
+            "table_constraints_extensions", "table_privileges", "triggers", "user_attributes",
+            "user_privileges", "views", "view_routine_usage", "view_table_usage",
+        ];
+        if can_see_db_name("information_schema") {
+            for tname in INFO_TABLES {
+                rows.push(vec![
+                    Value::Str("def".to_string()),
+                    Value::Str("information_schema".to_string()),
+                    Value::Str((*tname).to_string()),
+                    Value::Str("SYSTEM VIEW".to_string()),
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                    Value::Str(String::new()),
+                ]);
+            }
+        }
         for v in access.all_views() {
             let (sdb, name) = split_table(&v.name);
             let sdb = sdb.unwrap_or(db_name);

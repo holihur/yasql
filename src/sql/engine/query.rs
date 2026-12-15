@@ -106,7 +106,7 @@ pub(crate) fn plan_projection(
                     out_cols.push(c);
                     dyn_cols.push(false);
                 }
-                Err(e) if e.code == 1054 => {
+                Err(e) if e.code == 1054 || e.code == 1146 => {
                     if let Some(def) = find_outer_column_def(name)? {
                         let colname = name.rsplit('.').next().unwrap_or(name).to_string();
                         let mut c = Column::new(&colname, def.ty);
@@ -149,7 +149,7 @@ pub(crate) fn validate_expr(e: &Expr, cols: &[Column]) -> SqlResult<()> {
         }
         Expr::Col(name) => match resolve_column(cols, name) {
             Ok(_) => Ok(()),
-            Err(e) if e.code == 1054 => {
+            Err(e) if e.code == 1054 || e.code == 1146 => {
                 if find_outer_column_def(name)?.is_some() {
                     Ok(())
                 } else {

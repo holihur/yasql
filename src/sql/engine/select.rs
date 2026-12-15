@@ -382,13 +382,13 @@ pub(crate) fn exec_select_single(
             } else {
                 match &sel.table {
         Some(name) if sel.joins.is_empty() => {
-            let logical = split_table(name).1.to_string();
+            let full_qual = name.clone();
             access.touch(name)?;
             let schema = require_schema(&*access, name, session)?;
             if !sel.group_by.is_empty() {
                 source_schema = Some(schema.clone());
             }
-            let qualifier = sel.table_alias.clone().unwrap_or(logical);
+            let qualifier = sel.table_alias.clone().unwrap_or(full_qual);
             let table_lock = if let Some(lock) = sel.lock {
                 Some(match lock {
                     SelectLock::Update => DbLockMode::IntentionExclusive,

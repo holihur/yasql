@@ -144,10 +144,19 @@ pub fn prepare_stmt(
 
 pub fn find_column(cols: &[Column], name: &str) -> Option<usize> {
     if let Some((qualifier, column)) = name.rsplit_once('.') {
-        let table = qualifier.rsplit('.').next().unwrap_or(qualifier);
+        if qualifier.contains('.') {
+            return cols.iter().position(|c| {
+                c.qualifier.eq_ignore_ascii_case(qualifier)
+                    && c.name.eq_ignore_ascii_case(column)
+            });
+        }
         return cols.iter().position(|c| {
-            (c.qualifier.eq_ignore_ascii_case(table)
-                || c.qualifier.eq_ignore_ascii_case(qualifier))
+            (c.qualifier.eq_ignore_ascii_case(qualifier)
+                || c.qualifier
+                    .rsplit('.')
+                    .next()
+                    .map(|t| t.eq_ignore_ascii_case(qualifier))
+                    .unwrap_or(false))
                 && c.name.eq_ignore_ascii_case(column)
         });
     }
@@ -224,7 +233,7 @@ pub fn eval_expr(access: &mut dyn TableAccess, e: &Expr, cols: &[Column], row: &
         Expr::Star => Err(MysqlError::syntax("unexpected '*' in expression")),
         Expr::Col(name) => match resolve_column(cols, name) {
             Ok(idx) => Ok(row.get(idx).cloned().unwrap_or(Value::Null)),
-            Err(e) if e.code == 1054 => {
+            Err(e) if e.code == 1054 || e.code == 1146 => {
                 if let Some(v) = lookup_outer_value(name)? {
                     Ok(v)
                 } else {
@@ -1284,7 +1293,10 @@ pub(crate) fn eval_scalar_fn(
             let parts = match parse_datetime(&text) {
                 Some(p) => p,
                 None => {
-                    if text.starts_with("0000-00-00") {
+                    if text.starts_with("0000-00-00")
+                        || text == "0"
+                        || text.eq_ignore_ascii_case("false")
+                    {
                         return Ok(Some(Value::Int(0)));
                     }
                     return Ok(Some(Value::Null));
@@ -2681,8 +2693,13 @@ fn eval_extra_scalar_fn(
             let p = match date_parts_of(&v) {
                 Some(p) => p,
                 None => {
-                    if v.to_text().map(|t| t.starts_with("0000-00-00")).unwrap_or(false) {
-                        return Ok(Some(Value::Int(0)));
+                    if let Some(t) = v.to_text() {
+                        if t.starts_with("0000-00-00")
+                            || t == "0"
+                            || t.eq_ignore_ascii_case("false")
+                        {
+                            return Ok(Some(Value::Int(0)));
+                        }
                     }
                     return Ok(Some(Value::Null));
                 }

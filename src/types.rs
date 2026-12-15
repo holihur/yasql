@@ -328,7 +328,7 @@ pub fn parse_datetime_parts(s: &str) -> Option<(i64, u32, u32, u32, u32, u32)> {
         }
     }
     // time-only literal
-    if !raw.contains('-') && !raw.contains('/') {
+    if !raw.contains('-') && !raw.contains('/') && raw.contains(':') {
         let mut s_time = raw;
         if let Some(st) = s_time.strip_suffix(['Z', 'z']) {
             s_time = st;

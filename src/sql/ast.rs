@@ -353,6 +353,7 @@ pub enum Stmt {
         like: Option<String>,
         /// `SHOW FULL TABLES`: also return the table type column.
         full: bool,
+        filter: Option<Expr>,
     },
     ShowDatabases,
     ShowCreateDatabase {
@@ -390,6 +391,8 @@ pub enum Stmt {
         name: String,
         full: bool,
         db: Option<String>,
+        like: Option<String>,
+        filter: Option<Expr>,
     },
     Use {
         db: String,
