@@ -104,7 +104,7 @@ pub enum Stmt {
         uniques: Vec<Vec<String>>,
     },
     DropTable {
-        name: String,
+        names: Vec<String>,
         if_exists: bool,
     },
     Truncate {
@@ -124,6 +124,11 @@ pub enum Stmt {
     Delete {
         table: String,
         filter: Option<Expr>,
+    },
+    /// ANALYZE / CHECK / OPTIMIZE / REPAIR TABLE (metadata-only ops).
+    TableMaintenance {
+        op: String,
+        tables: Vec<String>,
     },
     ShowTables {
         like: Option<String>,

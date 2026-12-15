@@ -20,8 +20,9 @@ State (storage/state.rs)：MVCC 行/索引版本、唯一键校验、GC
 - **零核心依赖**：存储引擎、WAL、MVCC、索引、SQL 解析与执行、MySQL 协议、
   SHA-1 全部自研。第三方依赖白名单只有 `rustls` + `rustls-pemfile`（TLS）与
   `libc`（`SIGTERM/SIGINT/SIGHUP` 信号处理）；`Cargo.lock` 共 28 个包。
-- **unsafe 只出现一处**：`src/signals.rs` 的 `sigaction` 注册（handler 只做一次
-  原子置位，无锁、无分配）。
+- **unsafe 只出现一处**：`src/signals.rs` 的 `signal(2)` 注册（handler 只做一次
+  原子置位，无锁、无分配）；该信号处理例外已事先与用户确认，并改为用
+  `extern "C"` 直接声明，仓库不再依赖 `libc` crate。
 
 ## 代码结构
 

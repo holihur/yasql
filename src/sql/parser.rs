@@ -50,7 +50,7 @@ struct Parser {
 const CLAUSE_WORDS: &[&str] = &[
     "FROM", "WHERE", "ORDER", "LIMIT", "GROUP", "HAVING", "UNION", "AS", "AND", "OR", "OFFSET",
     "INTO", "VALUES", "SET", "JOIN", "ON", "USING", "ASC", "DESC", "LEFT", "RIGHT", "INNER",
-    "OUTER", "CROSS", "NATURAL", "STRAIGHT_JOIN",
+    "OUTER", "CROSS", "NATURAL", "STRAIGHT_JOIN", "FOR", "LOCK",
 ];
 
 impl Parser {
@@ -277,8 +277,26 @@ impl Parser {
                 self.advance();
                 self.parse_set()
             }
-            "FLUSH" | "SAVEPOINT" | "RELEASE" | "LOCK" | "UNLOCK" | "DO" | "ANALYZE"
-            | "OPTIMIZE" | "CHECK" | "CHECKSUM" | "REPAIR" | "RESET" | "XA" | "CALL" | "KILL"
+            "ANALYZE" | "CHECK" | "OPTIMIZE" | "REPAIR" => {
+                self.advance();
+                self.eat_any_word(&["NO_WRITE_TO_BINLOG", "LOCAL"]);
+                self.eat_word("TABLE");
+                let mut tables = Vec::new();
+                loop {
+                    tables.push(self.ident()?);
+                    if self.eat_sym(",") {
+                        continue;
+                    }
+                    break;
+                }
+                self.drain();
+                Ok(Stmt::TableMaintenance {
+                    op: kw.to_ascii_lowercase(),
+                    tables,
+                })
+            }
+            "FLUSH" | "SAVEPOINT" | "RELEASE" | "LOCK" | "UNLOCK" | "DO"
+            | "CHECKSUM" | "RESET" | "XA" | "CALL" | "KILL"
             | "ALTER" | "RENAME" => {
                 self.drain();
                 Ok(Stmt::Noop {
@@ -366,15 +384,11 @@ impl Parser {
             } else {
                 false
             };
-            let name = self.ident()?;
-            if self.eat_sym(",") {
-                return Err(MysqlError::new(
-                    1235,
-                    "42000",
-                    "DROP TABLE with multiple tables is not supported by yasql",
-                ));
+            let mut names = vec![self.ident()?];
+            while self.eat_sym(",") {
+                names.push(self.ident()?);
             }
-            Ok(Stmt::DropTable { name, if_exists })
+            Ok(Stmt::DropTable { names, if_exists })
         } else if self.eat_any_word(&["DATABASE", "SCHEMA"]) {
             if self.eat_word("IF") {
                 self.expect_word("EXISTS")?;
@@ -833,7 +847,34 @@ impl Parser {
 
         let (limit, offset) = self.parse_limit()?;
 
-        // trailing FOR UPDATE / LOCK IN SHARE MODE are accepted and ignored
+        // Trailing locking clauses are parsed and ignored: this engine uses
+        // MVCC snapshot reads and has no row/table locks.
+        loop {
+            if self.eat_word("FOR") {
+                if !self.eat_word("UPDATE") && !self.eat_word("SHARE") {
+                    return Err(self.syntax_near("UPDATE"));
+                }
+                if self.eat_word("OF") {
+                    loop {
+                        let _ = self.parse_column_name()?;
+                        if !self.eat_sym(",") {
+                            break;
+                        }
+                    }
+                }
+                if !self.eat_word("NOWAIT") && self.eat_word("SKIP") {
+                    self.expect_word("LOCKED")?;
+                }
+                continue;
+            }
+            if self.eat_word("LOCK") {
+                self.expect_word("IN")?;
+                self.expect_word("SHARE")?;
+                self.expect_word("MODE")?;
+                continue;
+            }
+            break;
+        }
         Ok(SelectStmt {
             items,
             distinct,
@@ -1113,7 +1154,15 @@ impl Parser {
                     self.advance();
                     false
                 }
-                _ => return Err(self.syntax_near("0 or 1 for autocommit")),
+                _ => {
+                    // `SET AUTOCOMMIT=@var` / `@@var` (mysqldump restores a
+                    // saved value this way): accept without changing the
+                    // session flag since we have no user-variable storage.
+                    self.drain();
+                    return Ok(Stmt::Noop {
+                        kind: "SET autocommit".to_string(),
+                    });
+                }
             };
             self.drain();
             return Ok(Stmt::SetAutocommit(on));
@@ -1546,7 +1595,7 @@ impl Parser {
                         }
                     }
                     self.expect_sym(")")?;
-                    return Ok(Expr::Func(w.to_ascii_uppercase(), args));
+                    return Ok(Expr::Func(w, args));
                 }
                 if is_reserved_word(&w) {
                     return Err(MysqlError::syntax(format!(
@@ -1799,8 +1848,8 @@ mod tests {
             other => panic!("wrong stmt {:?}", other),
         }
         match p("DROP TABLE IF EXISTS `t2`") {
-            Stmt::DropTable { name, if_exists } => {
-                assert_eq!(name, "t2");
+            Stmt::DropTable { names, if_exists } => {
+                assert_eq!(names, vec!["t2".to_string()]);
                 assert!(if_exists);
             }
             other => panic!("wrong stmt {:?}", other),

@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### 官方 mysql-test 子集与 SQL 兼容
+- vendored MySQL 8.0.46 官方 `mysql-test` 子集到 `tests/official_mtr/`（31 例，
+  保留上游 `t/`、`r/`、`suite/...` 路径，文件未修改）+ 自研 runner
+  `tests/mtr_official.py` 逐行 diff 官方 `.result`；25 通过 / 0 失败 / 6 skip
+  （19%），skip 清单与理由在 `tests/official_mtr/SKIP.txt`；接入
+  `tests/mtr_subset.sh` 与 CI。
+- 支持多表 `DROP TABLE a, b`、`ANALYZE/CHECK/OPTIMIZE/REPAIR TABLE` 结果行、
+  `SELECT ... FOR UPDATE [NOWAIT|SKIP LOCKED]` / `LOCK IN SHARE MODE`（按 MVCC
+  快照读解析忽略）、`SLEEP()`；函数名在结果列名中保留原始大小写。
+- 词法：`/*M!...*/`（MariaDB 注释）忽略，`/*!NNNNN ...*/` 仅当版本 ≤ 80000 时
+  执行；纯注释/空语句返回 OK（修复 mysqldump 头部探测语句与 CI 往返导入）。
+- `SET AUTOCOMMIT=@var` 接受为 no-op（mysqldump 恢复会话变量）。
+
 ### 并发正确性与 CI
 - 自动提交 `UPDATE` 改为乐观快照 + 版本校验（`update_checked` / `pin_snapshot`），
   WAL applier 批内检测同批冲突，执行器在 1213 时重试，保证并发自增不丢失更新；

@@ -133,3 +133,7 @@ if [ "$total" -lt 30 ]; then
     echo "FAIL: suite has $total cases, expected >= 30"; exit 1
 fi
 echo "PASS: mtr-format suite green"
+
+echo
+echo "== official MySQL mysql-test subset =="
+python3 "$ROOT/tests/mtr_official.py" "$PORT" "$ROOT/tests/official_mtr" || exit 1

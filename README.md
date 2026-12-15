@@ -53,6 +53,7 @@ cargo build --release
 - **协议与客户端**：Handshake v10、`mysql_native_password`、文本/二进制结果集、
   多语句、预处理语句 AST 级参数绑定（`sql/bind.rs`）、rustls TLS 1.2/1.3、
   多库隔离（`db.table`）与 `information_schema` 只读视图。
+- **SQL 兼容补充**：多表 `DROP TABLE a, b`、`ANALYZE/CHECK/OPTIMIZE/REPAIR TABLE`、`SELECT ... FOR UPDATE [NOWAIT|SKIP LOCKED]`（解析后按 MVCC 快照读执行）、`SLEEP()`、mysqldump 版本化注释（`/*M!...*/` 忽略、`/*!NNNNN ...*/` 按 80000 版本执行）。
 - **运维面**：`--config` 配置文件、stderr JSON 日志（`query_error`/`slow_query`）、
   连接上限（ERROR 1040）、`SHUTDOWN`/`SIGTERM`/`SIGINT`/`SIGHUP` 优雅关闭
   （checkpoint 后退出码 0）、`mysqldump` 导出导入 round-trip。
@@ -71,7 +72,7 @@ cargo build --release
 | [`docs/protocol.md`](docs/protocol.md) | 协议支持矩阵、认证、TLS、预处理参数绑定、多库与 `information_schema`、错误码 |
 | [`docs/operations.md`](docs/operations.md) | CLI 选项、配置文件、日志、优雅关闭/信号、备份恢复、Docker 部署、压测基线 |
 | [`docs/concurrency.md`](docs/concurrency.md) | 并发模型、组提交/MVCC、压测历史与本机 10k QPS 不可达的硬件推导、后续路线 |
-| [`docs/testing.md`](docs/testing.md) | 141 项测试清单、门禁脚本、mtr 形态子集与偏差声明、CI |
+| [`docs/testing.md`](docs/testing.md) | 141 项测试清单、门禁脚本、自撰 mtr 套件与 MySQL 官方 mysql-test 子集、CI |
 | [`CHANGELOG.md`](CHANGELOG.md) | 版本变更记录 |
 
 ## 状态与限制
@@ -81,8 +82,10 @@ cargo build --release
 
 - 写由单个 applier 串行提交；没有隔离级别配置、表锁/行锁、死锁检测。
 - 非唯一列查询是全表扫描（`CREATE INDEX` 未实现）；结果集一次性在内存构包。
-- `mysql-test` 形态套件（`tests/mtr/`，33 例）为自撰用例，不是官方 `.test/.result`
-  原文，偏差原因见 [`docs/testing.md`](docs/testing.md#mysql-test-子集与偏差声明)。
+- `mysql-test` 门禁含两套：自撰 mtr 形态回归套件（`tests/mtr/`，33 例）与从
+  MySQL 8.0.46 `mysql-test` 套件 vendored 的官方子集（`tests/official_mtr/`，
+  31 例：25 通过、6 skip 19% 并逐条给出理由，diff 官方 `.result`）；见
+  [`docs/testing.md`](docs/testing.md#mysql-test-子集)。
 - 本机 10k QPS 不可达的硬件推导与后续结构性路线（流式扫描、二级索引、
   `Arc<State>` 快照读、表级/行级锁）见 [`docs/concurrency.md`](docs/concurrency.md)。
 - 完整方言与协议边界见 [`docs/sql.md`](docs/sql.md#不支持项明确边界) 与
@@ -95,7 +98,7 @@ cargo test                           # 141 项单元/集成/并发/协议/fuzz �
 tests/recovery_drill.sh 3307         # WAL 崩溃恢复演练（3 轮，12/12）
 tests/kill9_load.sh 3370             # 并发 kill -9 持久性（7/7）
 tests/interop.sh 3306                # 真实 mysql/mariadb 客户端（23/23）
-tests/mtr_subset.sh 3340             # mtr 形态套件（33 例）
+tests/mtr_subset.sh 3340             # 自撰 33 例 + 官方 mysql-test 子集 31 例
 tests/shutdown_test.sh 3331          # 优雅关闭（13/13）
 tests/dump_roundtrip.sh 3350 3351    # mysqldump 往返（5/5）
 tests/load.sh 3360                   # 8 写 16 读压测门禁

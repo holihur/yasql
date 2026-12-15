@@ -1,0 +1,6 @@
+t/long_tmpdir.test	CREATE VIEW / DROP VIEW 未实现（ERROR 1235）
+t/bulk_replace.test	REPLACE INTO 语义与 CHECK TABLE 输出未实现（且 InnoDB 唯一键行顺序不同）
+t/func_timestamp.test	UNIX_TIMESTAMP 与 SET time_zone 时区换算未实现
+t/sysdate_is_now.test	DATETIME 减法数值文本格式差异（0.0 vs 0）
+suite/innodb/t/innodb_bug41904.test	CREATE UNIQUE INDEX 尚未支持
+suite/innodb/t/innodb_bug52199.test	CREATE INDEX 尚未支持

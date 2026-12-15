@@ -5,7 +5,7 @@
 | 语句 | 说明 |
 | --- | --- |
 | `CREATE TABLE [IF NOT EXISTS] name (...)` | 列定义、`NOT NULL`、`DEFAULT`、`AUTO_INCREMENT`、`PRIMARY KEY`、表级 `PRIMARY KEY (...)`、`UNIQUE`；表选项（`ENGINE=`、`CHARSET=` 等）解析后忽略 |
-| `DROP TABLE [IF EXISTS] name` | 多表 `DROP TABLE a, b` 返回 `ERROR 1235` |
+| `DROP TABLE [IF EXISTS] name [, name ...]` | 支持一次删除多张表 |
 | `TRUNCATE TABLE name` | 清空行并把自增计数复位（MVCC 下记时间戳，旧快照仍可见截断前行） |
 | `INSERT INTO t [(cols)] VALUES (...), (...)` / `INSERT INTO t SET a=1` | 多行插入，省略的列取 `DEFAULT`；`NULL`/`0` 自增列自动分配 |
 | `SELECT ... [FROM t] [WHERE ...] [GROUP BY ...] [HAVING ...] [ORDER BY ...] [LIMIT ...]` | 支持无 `FROM` 的单行查询 |
@@ -16,10 +16,12 @@
 | `CASE [expr] WHEN ... THEN ... [ELSE ...] END`、`CAST(x AS SIGNED/CHAR/DECIMAL/...)` | |
 | `UPDATE t SET c = expr, ... [WHERE ...]` | 表达式可引用旧值 |
 | `DELETE FROM t [WHERE ...]` | |
+| `SELECT ... FOR UPDATE [NOWAIT|SKIP LOCKED]` / `LOCK IN SHARE MODE` | 解析后忽略：引擎用 MVCC 快照读，没有行/表锁 |
 | `SHOW TABLES [LIKE 'p%']`、`SHOW DATABASES`、`SHOW VARIABLES [LIKE ...]`、`SHOW WARNINGS`、`SHOW CREATE TABLE t`、`SHOW COLUMNS FROM t`、`SHOW FULL TABLES` | |
 | `DESCRIBE t` / `DESC t` / `EXPLAIN t` | 输出 `Field/Type/Null/Key/Default/Extra` |
 | `EXPLAIN SELECT ...` | 单行查询计划：`type=const`（唯一键等值）、`type=range`（唯一键范围）或 `type=ALL`（全表扫描） |
 | `SHOW INDEX FROM t` | 主键/唯一键的索引元数据 |
+| `ANALYZE/CHECK/OPTIMIZE/REPAIR TABLE t [, t2 ...]` | 返回 MySQL 形态的 `Table/Op/Msg_type/Msg_text` 结果行（`status\tOK`，`OPTIMIZE` 附带 note 行） |
 | `SHOW STATUS [LIKE 'p%']` | 引擎指标：`tables`、`rows`、`bytes`、`wal_bytes`/`wal_syncs`/`wal_records`、`rows_scanned` 等 |
 | `SELECT ... FROM information_schema.*` | 只读虚拟视图，见 [`protocol.md`](protocol.md#多库与-information_schema) |
 | `USE db` / `COM_INIT_DB` | 切换当前库（表按 `db.table` 命名空间隔离） |

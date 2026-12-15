@@ -1333,7 +1333,45 @@ fn execute_with(
             columns,
             uniques,
         } => exec_create_table(access, name, *if_not_exists, columns, uniques),
-        Stmt::DropTable { name, if_exists } => exec_drop_table(access, name, *if_exists),
+        Stmt::DropTable { names, if_exists } => {
+            for name in names {
+                exec_drop_table(access, name, *if_exists)?;
+            }
+            Ok(Outcome::ok_empty())
+        }
+        Stmt::TableMaintenance { op, tables } => {
+            let mut rows = Vec::new();
+            for t in tables {
+                let schema = require_schema(&*access, t, session)?;
+                let display = format!("{}.{}", session.db_name(), schema.name);
+                if op == "optimize" {
+                    rows.push(vec![
+                        Value::Str(display.clone()),
+                        Value::Str(op.clone()),
+                        Value::Str("note".to_string()),
+                        Value::Str(
+                            "Table does not support optimize, doing recreate + analyze instead"
+                                .to_string(),
+                        ),
+                    ]);
+                }
+                rows.push(vec![
+                    Value::Str(display),
+                    Value::Str(op.clone()),
+                    Value::Str("status".to_string()),
+                    Value::Str("OK".to_string()),
+                ]);
+            }
+            Ok(Outcome::Rows {
+                columns: vec![
+                    Column::new("Table", DataType::VarChar(64)),
+                    Column::new("Op", DataType::VarChar(16)),
+                    Column::new("Msg_type", DataType::VarChar(16)),
+                    Column::new("Msg_text", DataType::Text),
+                ],
+                rows,
+            })
+        }
         Stmt::Truncate { name } => {
             access.touch(name)?;
             access.truncate(name)?;
@@ -3264,8 +3302,9 @@ fn eval_scalar_fn(
 ) -> SqlResult<Option<Value>> {
     let arg = |i: usize| arg_value(args, i, cols, row, session);
     let text_arg = |i: usize| -> SqlResult<Option<String>> { Ok(arg(i)?.to_text()) };
+    let upper = name.to_ascii_uppercase();
 
-    match name {
+    match upper.as_str() {
         "CONCAT" => {
             let mut out = String::new();
             for i in 0..args.len() {
@@ -3355,7 +3394,7 @@ fn eval_scalar_fn(
             };
             let n = arg(1)?.as_i64().unwrap_or(0).max(0) as usize;
             let chars: Vec<char> = s.chars().collect();
-            let out = if name == "LEFT" {
+            let out = if upper == "LEFT" {
                 chars.iter().take(n).collect::<String>()
             } else {
                 chars
@@ -3382,7 +3421,7 @@ fn eval_scalar_fn(
                 extra.push(pad_chars[i % pad_chars.len()]);
                 i += 1;
             }
-            Ok(Some(Value::Str(if name == "LPAD" {
+            Ok(Some(Value::Str(if upper == "LPAD" {
                 format!("{}{}", extra, s)
             } else {
                 format!("{}{}", s, extra)
@@ -3497,7 +3536,7 @@ fn eval_scalar_fn(
                 }
                 _ => return Ok(None),
             };
-            let sign = if name.contains("SUB") { -1 } else { 1 };
+            let sign = if upper.contains("SUB") { -1 } else { 1 };
             let parts = match parse_datetime(&base) {
                 Some(p) => p,
                 None => return Ok(Some(Value::Null)),
@@ -3521,6 +3560,13 @@ fn eval_scalar_fn(
                 },
                 _ => Ok(Some(Value::Null)),
             }
+        }
+        "SLEEP" => {
+            let secs = arg(0)?.as_f64().unwrap_or(0.0);
+            if secs > 0.0 {
+                std::thread::sleep(std::time::Duration::from_secs_f64(secs.min(3600.0)));
+            }
+            Ok(Some(Value::Int(0)))
         }
         _ => Ok(None),
     }

@@ -19,7 +19,7 @@
 | `tests/recovery_drill.sh 3307` | 3 轮 `kill -9` / 撕裂尾部 / 重启后行数与内容一致 / 幂等重放 | 12/12 |
 | `tests/kill9_load.sh 3370` | 并发写入时随机 `kill -9`，重启后已 ack 数据不丢、无重复/损坏 | 7/7 |
 | `tests/interop.sh 3306` | 真实 mysql/mariadb 客户端：类型、事务、DDL、TLS 等 | 23/23 |
-| `tests/mtr_subset.sh 3340` | mtr 形态用例（33 例）diff `.result` | 33/33，skip 0 |
+| `tests/mtr_subset.sh 3340` | 自撰 mtr 形态套件（33 例）+ **官方 MySQL mysql-test 子集**（31 例，diff 官方 `.result`） | 33/33；官方 25/25 通过 + 6 skip（19%） |
 | `tests/shutdown_test.sh 3331` | `SHUTDOWN` / SIGTERM 优雅关闭、退出码 0、checkpoint 后重启一致 | 13/13 |
 | `tests/dump_roundtrip.sh 3350 3351` | mysqldump 导出 → 新实例导入 → 逐行比对 | 5/5 |
 | `tests/load.sh 3360` | 8 写 16 读 × 1000（写者混入 10% UPDATE 共享计数器）：0 错误、无丢失更新、QPS ≥ 2000、p99 ≤ 60ms | PASS（~2240 / ~30ms，verify updates=800 counter=800 ok） |
@@ -34,31 +34,44 @@ YASQL_FUZZ_ITERS=200000 cargo test --test fuzz_it   # 放大 fuzz 轮次
 cargo llvm-cov --lib --tests            # 覆盖率（需 cargo-llvm-cov）
 ```
 
-## mysql-test 子集与偏差声明
+## mysql-test 子集
 
-`tests/mtr_subset.sh` 是 mtr 形态的 runner：每个 `tests/mtr/<name>.test` 是纯 SQL
-脚本，`<name>.result` 是期望输出；runner 用真实客户端 `--batch --force` 执行并
-diff（归一化行号等易变输出），门禁为 100% 通过、skip ≤20%、用例 ≥30。当前
-**33 例、33/33 通过、0 skip**。
+`tests/mtr_subset.sh` 包含两套门禁，均以真实 MySQL 协议客户端/连接执行：
 
-**偏差必须明确**：这些用例是**按 yasql 支持面自撰**的 mtr 格式文件，**不是**
-MySQL 官方 `mysql-test/t` 原文，也没有 diff 官方 `.result`。原因：
+### 1. 自撰 mtr 形态回归套件（`tests/mtr/`，33 例）
 
-- 官方 802 个 `.test` 里最小的一批几乎全部依赖 `--source include/have_*.inc`
-  与平台/管理环境（如 `admin_interface.test`、`mysqld--help-win.test`）；
-- 官方 `.result` 依赖 `SHOW WARNINGS` 码表、collation/字符集、逐字错误文案等
-  本引擎未实现的行为；
-- 尝试抓取候选文件时网络不可靠（6 个候选中 5 个超时）。
+每个 `<name>.test` 是纯 SQL 脚本，`<name>.result` 是期望输出；用真实 `mysql`
+客户端 `--batch --force` 执行并 diff（归一化行号等易变输出）。当前 **33 例、
+33/33 通过、0 skip**。这是针对 yasql 支持面的自建兼容回归套件（t3/t4 语法、
+事务、类型、约束、索引等），与官方子集互补。
 
-因此 t6 的"官方原文 ≥30 例 + 官方 `.result` diff"契约未满足；当前交付是自撰
-mtr 形态回归套件，已在本文档与 CHANGELOG 中如实记录，未静默降级。
+### 2. MySQL 官方 mysql-test 子集（`tests/official_mtr/`，31 例）
+
+- **来源**：Ubuntu 包 `mysql-testsuite-8.0`（`8.0.46-0ubuntu0.24.04.6`，对应
+  上游 MySQL 8.0.46 `mysql-test/` 树）。`.test` 与官方 `.result` 按原样 vendored
+  进仓库（保留上游 `t/`、`r/` 与 `suite/.../t/`、`suite/.../r/` 路径），未修改
+  内容；逐文件来源与说明见 `tests/official_mtr/README.md`。
+- **筛选**：纯 SQL、单连接、不依赖 binlog/复制/系统表；覆盖主套件 `t/` 与
+  `suite/innodb/t`、`suite/engines/funcs/t`。
+- **runner**：`tests/mtr_official.py` 解析 mtr 指令（`--echo`、`--error`、
+  `--sorted_result`、`--replace_column/result/regex`、`--disable_*_log`、
+  `--query_vertical`、`--delimiter` 等），通过 MySQL 协议连接 yasql 逐条执行，
+  渲染 mtr 输出并与官方 `.result` 逐行 diff；每个用例前重置全部库表。
+- **结果**：**31 个用例：25 通过 / 0 失败 / 6 skip（19% ≤ 20%）**。
+  `tests/official_mtr/SKIP.txt` 逐条列出 skip 用例与未支持特性理由：
+  `CREATE [UNIQUE] INDEX`（2 例）、`CREATE VIEW`、`REPLACE INTO`/`CHECK TABLE`、
+  `UNIX_TIMESTAMP`/`SET time_zone`、DATETIME 减法数值格式差异。
+- **门禁**：`tests/mtr_subset.sh` 依次运行两套套件；官方子集要求 100% 通过
+  （0 失败）、总数 ≥30、skip ≤20%。CI 的 `mysql-test format subset` 步骤执行同一
+  脚本。
 
 ## CI
 
 `.github/workflows/ci.yml` 两个 job：
 
-- `test`：`cargo build --release`、`cargo test`、Clippy（非阻断）、
-  `recovery_drill.sh`、`kill9_load.sh`、`interop.sh`、`mtr_subset.sh`、
+- `test`：`cargo build --release`、`cargo test`、Clippy（阻断门禁：
+  `cargo clippy --all-targets -- -D warnings`）、`recovery_drill.sh`、
+  `kill9_load.sh`、`interop.sh`、`mtr_subset.sh`（自撰 + 官方 mysql-test 子集）、
   `shutdown_test.sh`、`dump_roundtrip.sh`、`load.sh`，以及真实驱动
   `driver_interop.py` + `sqlalchemy_interop.py`；
 - `docker`：`docker build` → 带卷 `docker run` → kill/重启验证卷持久化。
