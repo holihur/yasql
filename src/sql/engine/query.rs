@@ -164,12 +164,15 @@ pub(crate) fn validate_expr(e: &Expr, cols: &[Column]) -> SqlResult<()> {
             if matches!(
                 op,
                 BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
-            ) {
+            ) && (matches!(&**l, Expr::Lit(Value::Str(_))) || matches!(&**r, Expr::Lit(Value::Str(_))))
+            {
                 let check = |ty_side: &Expr, lit_side: &Expr| -> SqlResult<()> {
-                    let ty = infer_type(ty_side, cols);
-                    if matches!(ty, DataType::Date | DataType::DateTime | DataType::Time) {
-                        if let Expr::Lit(Value::Str(s)) = lit_side {
-                            if parse_datetime(s).is_none() {
+                    if let Expr::Lit(Value::Str(s)) = lit_side {
+                        if let Expr::Col(_) = ty_side {
+                            let ty = infer_type(ty_side, cols);
+                            if matches!(ty, DataType::Date | DataType::DateTime | DataType::Time)
+                                && parse_datetime(s).is_none()
+                            {
                                 return Err(MysqlError::new(
                                     1292,
                                     "22007",
@@ -1649,7 +1652,11 @@ pub(crate) fn exec_select_query(
         };
         virtuals.insert(cte.name.to_ascii_lowercase(), vt);
     }
-    let _virt_guard = push_virtuals(&virtuals);
+    let _virt_guard = if virtuals.is_empty() {
+        None
+    } else {
+        Some(push_virtuals(&virtuals))
+    };
     if sel.set_ops.is_empty() {
         return exec_select_single(access, session, sel, &virtuals);
     }

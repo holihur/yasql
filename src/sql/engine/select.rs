@@ -201,8 +201,8 @@ pub(crate) fn exec_select_single(
     sel: &SelectStmt,
     virtuals: &VirtualMap,
 ) -> SqlResult<Outcome> {
-    // Reject duplicate table/alias names in the same FROM/JOIN scope.
-    {
+    // Reject duplicate table/alias names in the same multi-table scope.
+    if !sel.joins.is_empty() {
         let mut aliases: HashSet<String> = HashSet::new();
         let mut full_names: HashSet<String> = HashSet::new();
         let mut unaliased_logical: HashSet<String> = HashSet::new();
