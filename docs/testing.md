@@ -2,13 +2,13 @@
 
 ## 测试清单
 
-`cargo test` 共 **155** 项：
+`cargo test` 共 **159** 项：
 
 | 测试 | 内容 |
 | --- | --- |
-| lib 单元测试（113） | 存储 conformance/恢复/撕裂尾部/幂等重放/自增、MVCC 快照与 GC、事务提交/冲突、SQL 解析与执行（聚合/JOIN/子查询/函数/类型/DECIMAL/DATE/TIME/BLOB/rows_scanned/日期）、RIGHT/NATURAL/USING JOIN 与相关子查询（多层/三值逻辑/DML/JOIN ON）、视图/触发器/存储过程与函数/用户变量、目录对象 WAL 重放与 checkpoint 恢复、索引与 EXPLAIN、绑定参数、协议编解码等 |
+| lib 单元测试（116） | 存储 conformance/恢复/撕裂尾部/幂等重放/自增、MVCC 快照与 GC、事务提交/冲突、SQL 解析与执行（聚合/JOIN/子查询/函数/类型/DECIMAL/DATE/TIME/BLOB/rows_scanned/日期）、RIGHT/NATURAL/USING JOIN 与相关子查询、视图/触发器/存储过程与函数/用户变量、外键约束与级联（CASCADE/RESTRICT/NO ACTION/SET NULL、复合/自引用/多级、ALTER、元数据、WAL+快照恢复）、目录对象 WAL 重放、索引与 EXPLAIN、绑定参数、协议编解码等 |
 | `src/main.rs`（6） | CLI 参数、配置文件默认值与 CLI 覆盖 |
-| `tests/wire_it.rs`（15） | 手写 std 客户端的协议级集成测试：握手、查询、错误、预处理、`autocommit=0` 回滚、多语句、集合运算/CTE/窗口、视图/触发器/存储过程、RIGHT/NATURAL/USING JOIN 与相关子查询、未配置 TLS 时 SSLRequest 拒绝路径等 |
+| `tests/wire_it.rs`（16） | 手写 std 客户端的协议级集成测试：握手、查询、错误、预处理、`autocommit=0` 回滚、多语句、集合运算/CTE/窗口、视图/触发器/存储过程、RIGHT/NATURAL/USING JOIN 与相关子查询、外键约束/级联/ALTER/元数据、未配置 TLS 时 SSLRequest 拒绝路径等 |
 | `tests/concurrency_it.rs`（4） | 并发不变量：唯一键唯一赢家、自增唯一、读一致、并发 UPDATE 无丢失更新（内存 + WAL） |
 | `tests/fuzz_it.rs`（17） | 确定性 fuzz 目标（解析/绑定/二进制参数/协议/WAL 解码等，种子可复现） |
 
@@ -22,6 +22,7 @@
 | `tests/tls_test.sh 3332` | 自签证书启动 TLS（rustls），`mysql --ssl` 握手（含 cipher 校验）+ `--skip-ssl` 明文仍可用 | 全过 |
 | `tests/schema_objects_test.sh 3385` | 真实 mysql-connector 验证视图/触发器/存储过程/函数语义，WAL 下 `kill -9` 重启后视图/触发器/存储程序恢复一致 | 29 + 15 checks |
 | `tests/joins_subquery_test.sh 3386` | 真实 mysql-connector 验证 RIGHT/NATURAL/USING JOIN（列合并/别名/限定/错误码）与相关子查询（标量/EXISTS/IN/NOT IN/嵌套/三值逻辑/JOIN ON/DML/预处理） | 36 checks |
+| `tests/foreign_keys_test.sh 3387` | 真实 mysql-connector 验证外键 DDL（CREATE/ALTER/内联/复合/唯一列）、四种动作与多级/自引用级联、1451/1452/3730 等错误码、information_schema/SHOW CREATE 元数据；WAL `kill -9` 重启后约束与级联恢复 | 32 + 12 checks |
 | `tests/mtr_subset.sh 3340` | 自撰 mtr 形态套件（34 例）+ **官方 MySQL mysql-test 子集**（31 例，diff 官方 `.result`） | 34/34；官方 26/26 通过 + 5 skip（16%） |
 | `tests/shutdown_test.sh 3331` | `SHUTDOWN` / SIGTERM 优雅关闭、退出码 0、checkpoint 后重启一致 | 13/13 |
 | `tests/dump_roundtrip.sh 3350 3351` | mysqldump 导出 → 新实例导入 → 逐行比对 | 5/5 |
@@ -75,7 +76,7 @@ cargo llvm-cov --lib --tests            # 覆盖率（需 cargo-llvm-cov）
 - `test`：`cargo build --release`、`cargo test`、Clippy（阻断门禁：
   `cargo clippy --all-targets -- -D warnings`）、`recovery_drill.sh`、
   `kill9_load.sh`、`interop.sh`、`tls_test.sh`、`mtr_subset.sh`（自撰 + 官方 mysql-test 子集）、
-  `schema_objects_test.sh`、`joins_subquery_test.sh`、`shutdown_test.sh`、`dump_roundtrip.sh`、`load.sh`，以及真实驱动
+  `schema_objects_test.sh`、`joins_subquery_test.sh`、`foreign_keys_test.sh`、`shutdown_test.sh`、`dump_roundtrip.sh`、`load.sh`，以及真实驱动
   `driver_interop.py` + `sqlalchemy_interop.py`；
 - `docker`：`docker build` → 带卷 `docker run` → kill/重启验证卷持久化。
 

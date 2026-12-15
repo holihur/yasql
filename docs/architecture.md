@@ -71,9 +71,10 @@ WAL 记录类型：`CreateTable`、`DropTable`、`Truncate`、`Insert`（显式 
 `Update`（row id + 列下标补丁）、`Delete`（row id 列表）、`AllocateIds`（预占自增）、
 `Txn(Vec<WalRecord>)`（整笔事务，共享一个提交时间戳），以及目录对象
 `CreateView`/`ReplaceView`/`DropView`、`CreateTrigger`/`DropTrigger`、
-`CreateRoutine`/`DropRoutine`。快照格式为 `YSNAP003`，头部带 `commit_ts`，
-快照 body 同样以 `WalRecord` 帧保存表数据与上述目录对象；重启后提交时间戳
-继续单调递增。
+`CreateRoutine`/`DropRoutine`、`AlterTable`（`ALTER TABLE` 更新表 schema，如外键）。
+`TableSchema` 随表保存 `foreign_keys`（列、引用表/列、ON DELETE/UPDATE 动作）。
+快照格式为 `YSNAP004`，头部带 `commit_ts`，快照 body 同样以 `WalRecord` 帧保存表
+数据与上述目录对象；重启后提交时间戳继续单调递增。
 
 ### 持久性保证
 
@@ -95,8 +96,12 @@ WAL 记录类型：`CreateTable`、`DropTable`、`Truncate`、`Insert`（显式 
 - 单列唯一键有序索引（范围查询）：`key -> BTreeMap<Ts, Option<RowId>>`；
 - `TRUNCATE` 记录时间戳，旧快照仍能看到截断前的行。
 - 目录对象（视图 `views`、触发器 `triggers` + 创建顺序 `trigger_order`、存储过程/
-  函数 `routines`）保存在 `State` 内，DDL 以独立 WAL 记录提交（不允许放进 `Txn`），
-  随 WAL 重放与快照 checkpoint 持久化；触发器按表名/时机/事件查找。
+  函数 `routines`、表级外键 `foreign_keys`）保存在 `State` 内，DDL 以独立 WAL
+  记录提交（不允许放进 `Txn`），随 WAL 重放与快照 checkpoint 持久化；触发器按
+  表名/时机/事件查找。
+- 外键级联/约束在引擎层用 `TableAccess` 完成（父/子表扫描、`all_tables`
+  查找引用约束、递归深度保护 32）；涉及外键的表上自动提交 DML 在隐式事务中执行，
+  保证级联失败整条语句回滚，显式事务中失败语句回滚暂存变更。
 
 读取 API 分带快照与不带快照两组（`scan_at` / `lookup_unique_at` / `get_row_at` /
 `lookup_range_at` / `scan_filtered_at`；不带快照即读最新已提交状态）。
@@ -111,8 +116,9 @@ WAL 记录类型：`CreateTable`、`DropTable`、`Truncate`、`Insert`（显式 
 - `ROLLBACK` 直接丢弃副本并释放快照。
 - 事务副本加载表时除了按快照读行，还会复制存储层当前自增计数（`auto_counter`），
   因此删除最高自增 id 后不会在新事务/重启后复用旧 id。
-- 自动提交下命中触发器的 DML 在隐式事务（`Txn` 路径）中执行，保证触发器失败时
-  整条语句回滚；显式事务中触发器失败时回滚该语句的暂存变更（保留事务继续）。
+- 自动提交下命中触发器或外键约束/引用的 DML 在隐式事务（`Txn` 路径）中执行，
+  保证触发器/级联失败时整条语句回滚；显式事务中失败语句回滚该语句的暂存变更
+  （保留事务继续）。
 - **GC**：按最老活跃快照裁剪历史（保留 `> min` 的全部版本 + `<= min` 的最新版本，
   墓碑历史可整段回收）；无活跃快照时每 256 次提交顺带清理一次。
 - 连接断开 / `COM_RESET_CONNECTION` 时回滚事务并释放快照，避免泄漏的快照阻塞 GC。

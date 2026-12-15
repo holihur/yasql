@@ -55,6 +55,10 @@ impl Storage for MemoryStorage {
         self.write().create_table(schema)
     }
 
+    fn alter_table(&self, schema: TableSchema) -> SqlResult<()> {
+        self.write().alter_table_schema(schema)
+    }
+
     fn drop_table(&self, table: &str) -> SqlResult<()> {
         self.write().drop_table(table)
     }
@@ -164,6 +168,14 @@ impl Storage for MemoryStorage {
 
     fn has_triggers(&self, table: &str) -> bool {
         self.read().has_triggers_for_table(table)
+    }
+
+    fn has_fk_involvement(&self, table: &str) -> bool {
+        self.read().has_fk_involvement(table)
+    }
+
+    fn needs_implicit_txn(&self, table: &str) -> bool {
+        self.read().needs_implicit_txn(table)
     }
 
     fn create_routine(&self, def: RoutineDef) -> SqlResult<()> {

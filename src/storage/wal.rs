@@ -40,11 +40,11 @@ use super::{
     TriggerDef,
     ViewDef,
 };
-use crate::types::{Column, DataType, MysqlError, SqlResult, Value};
+use crate::types::{Column, DataType, FkAction, ForeignKey, MysqlError, SqlResult, Value};
 
 pub const WAL_NAME: &str = "wal.log";
 pub const SNAPSHOT_NAME: &str = "snapshot.dat";
-const SNAPSHOT_MAGIC: &[u8; 8] = b"YSNAP003";
+const SNAPSHOT_MAGIC: &[u8; 8] = b"YSNAP004";
 const RECORD_MAGIC: [u8; 4] = *b"YWAL";
 const FRAME_HEADER: usize = 12; // magic + len + crc
 const MAX_RECORD: usize = 64 * 1024 * 1024;
@@ -132,6 +132,8 @@ pub enum WalRecord {
         name: String,
         kind: String,
     },
+    /// ALTER TABLE schema replacement (currently used for foreign keys).
+    AlterTable(TableSchema),
 }
 
 const KIND_CREATE: u8 = 1;
@@ -149,6 +151,7 @@ const KIND_CREATE_TRIGGER: u8 = 12;
 const KIND_DROP_TRIGGER: u8 = 13;
 const KIND_CREATE_ROUTINE: u8 = 14;
 const KIND_DROP_ROUTINE: u8 = 15;
+const KIND_ALTER_TABLE: u8 = 16;
 
 impl WalRecord {
     pub fn encode(&self) -> Vec<u8> {
@@ -275,6 +278,10 @@ impl WalRecord {
                 w.str(name);
                 w.str(kind);
             }
+            WalRecord::AlterTable(schema) => {
+                w.u8(KIND_ALTER_TABLE);
+                w.schema(schema);
+            }
         }
         w.finish()
     }
@@ -396,6 +403,7 @@ impl WalRecord {
                 name: r.str()?,
                 kind: r.str()?,
             },
+            KIND_ALTER_TABLE => WalRecord::AlterTable(r.schema()?),
             other => return Err(corruption(format!("unknown record kind {}", other))),
         };
         if r.remaining() != 0 {
@@ -579,6 +587,21 @@ impl Writer {
                 self.u32(*idx as u32);
             }
         }
+        self.u32(s.foreign_keys.len() as u32);
+        for fk in &s.foreign_keys {
+            self.str(&fk.name);
+            self.u32(fk.columns.len() as u32);
+            for c in &fk.columns {
+                self.str(c);
+            }
+            self.str(&fk.ref_table);
+            self.u32(fk.ref_columns.len() as u32);
+            for c in &fk.ref_columns {
+                self.str(c);
+            }
+            self.u8(fk.on_delete.as_u8());
+            self.u8(fk.on_update.as_u8());
+        }
     }
 }
 
@@ -728,7 +751,46 @@ impl<'a> Reader<'a> {
             }
             uniques.push(group);
         }
-        Ok(TableSchema::new(&name, columns).with_uniques(uniques))
+        let nfks = self.u32()? as usize;
+        if nfks > 1024 {
+            return Err(corruption("implausible foreign key count"));
+        }
+        let mut fks = Vec::with_capacity(nfks);
+        for _ in 0..nfks {
+            let fk_name = self.str()?;
+            let ncols = self.u32()? as usize;
+            if ncols > 256 {
+                return Err(corruption("implausible foreign key column count"));
+            }
+            let mut cols = Vec::with_capacity(ncols);
+            for _ in 0..ncols {
+                cols.push(self.str()?);
+            }
+            let ref_table = self.str()?;
+            let nref = self.u32()? as usize;
+            if nref > 256 {
+                return Err(corruption("implausible foreign key reference count"));
+            }
+            let mut ref_cols = Vec::with_capacity(nref);
+            for _ in 0..nref {
+                ref_cols.push(self.str()?);
+            }
+            let on_delete = FkAction::from_u8(self.u8()?)
+                .ok_or_else(|| corruption("invalid ON DELETE action"))?;
+            let on_update = FkAction::from_u8(self.u8()?)
+                .ok_or_else(|| corruption("invalid ON UPDATE action"))?;
+            fks.push(ForeignKey {
+                name: fk_name,
+                columns: cols,
+                ref_table,
+                ref_columns: ref_cols,
+                on_delete,
+                on_update,
+            });
+        }
+        Ok(TableSchema::new(&name, columns)
+            .with_uniques(uniques)
+            .with_foreign_keys(fks))
     }
 }
 
@@ -944,6 +1006,7 @@ fn apply_record(state: &mut State, rec: &WalRecord) -> SqlResult<u64> {
             })
             .map(|_| 0),
         WalRecord::DropRoutine { name, kind } => state.drop_routine(name, kind).map(|_| 0),
+        WalRecord::AlterTable(schema) => state.alter_table_schema(schema.clone()).map(|_| 0),
     }
 }
 
@@ -1537,6 +1600,7 @@ fn apply_replay(state: &mut State, rec: &WalRecord) -> SqlResult<()> {
             let _ = state.drop_routine(name, kind);
             Ok(())
         }
+        WalRecord::AlterTable(schema) => state.alter_table_schema(schema.clone()),
     };
     match outcome {
         // a log written for a table that is already gone is not fatal
@@ -1650,6 +1714,10 @@ impl Storage for WalStorage {
 
     fn create_table(&self, schema: TableSchema) -> SqlResult<()> {
         self.submit_op(WalRecord::CreateTable(schema)).map(|_| ())
+    }
+
+    fn alter_table(&self, schema: TableSchema) -> SqlResult<()> {
+        self.submit_op(WalRecord::AlterTable(schema)).map(|_| ())
     }
 
     fn drop_table(&self, table: &str) -> SqlResult<()> {
@@ -1867,6 +1935,22 @@ impl Storage for WalStorage {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .has_triggers_for_table(table)
+    }
+
+    fn has_fk_involvement(&self, table: &str) -> bool {
+        self.inner
+            .state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .has_fk_involvement(table)
+    }
+
+    fn needs_implicit_txn(&self, table: &str) -> bool {
+        self.inner
+            .state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .needs_implicit_txn(table)
     }
 
     fn create_routine(&self, def: RoutineDef) -> SqlResult<()> {
@@ -2603,6 +2687,93 @@ mod tests {
             execute_sql(&storage, &mut session, "DROP PROCEDURE p").unwrap();
             execute_sql(&storage, &mut session, "DROP FUNCTION f").unwrap();
             execute_sql(&storage, &mut session, "DROP VIEW v").unwrap();
+        }
+    }
+
+    #[test]
+    fn foreign_keys_survive_replay_and_checkpoint() {
+        use crate::sql::engine::{execute_sql, Outcome, Session};
+        use crate::types::FkAction;
+        let dir = TempDir::new("fk");
+        {
+            let storage = open(&dir);
+            let mut session = Session::new(1, "root");
+            for sql in [
+                "CREATE TABLE fp (id INT PRIMARY KEY)",
+                "CREATE TABLE fc (id INT PRIMARY KEY, pid INT, CONSTRAINT fk_fc FOREIGN KEY (pid) REFERENCES fp(id) ON DELETE CASCADE ON UPDATE CASCADE)",
+                "INSERT INTO fp VALUES (1),(2)",
+                "INSERT INTO fc VALUES (10,1),(11,2)",
+                "CREATE TABLE fad (id INT PRIMARY KEY, pid INT)",
+                "INSERT INTO fad VALUES (1,2)",
+            ] {
+                execute_sql(&storage, &mut session, sql)
+                    .unwrap_or_else(|e| panic!("{}: {}", sql, e));
+            }
+            std::mem::forget(storage);
+        }
+        {
+            let storage = open(&dir);
+            let mut session = Session::new(2, "root");
+            let sch = storage.schema("yasql.fc").expect("fc survived");
+            assert_eq!(sch.foreign_keys.len(), 1);
+            assert_eq!(sch.foreign_keys[0].name, "fk_fc");
+            assert_eq!(sch.foreign_keys[0].on_delete, FkAction::Cascade);
+            execute_sql(&storage, &mut session, "DELETE FROM fp WHERE id = 1").unwrap();
+            let rows = match execute_sql(&storage, &mut session, "SELECT id FROM fc ORDER BY id").unwrap() {
+                Outcome::Rows { rows, .. } => rows,
+                other => panic!("unexpected {:?}", other),
+            };
+            assert_eq!(rows, vec![vec![Value::Int(11)]]);
+            let err = execute_sql(&storage, &mut session, "INSERT INTO fc VALUES (12,99)").unwrap_err();
+            assert_eq!(err.code, 1452);
+            execute_sql(
+                &storage,
+                &mut session,
+                "ALTER TABLE fad ADD CONSTRAINT fk_fad FOREIGN KEY (pid) REFERENCES fp(id) ON DELETE SET NULL",
+            )
+            .unwrap();
+            // Leave AlterTable in the WAL (no checkpoint) to test replay.
+            std::mem::forget(storage);
+        }
+        {
+            let storage = open(&dir);
+            let mut session = Session::new(3, "root");
+            let sch = storage.schema("yasql.fad").expect("fad survived");
+            assert_eq!(sch.foreign_keys.len(), 1);
+            assert_eq!(sch.foreign_keys[0].name, "fk_fad");
+            assert_eq!(sch.foreign_keys[0].on_delete, FkAction::SetNull);
+            let err = execute_sql(&storage, &mut session, "INSERT INTO fad VALUES (2,99)").unwrap_err();
+            assert_eq!(err.code, 1452);
+            execute_sql(&storage, &mut session, "DELETE FROM fp WHERE id = 2").unwrap();
+            let rows = match execute_sql(&storage, &mut session, "SELECT pid FROM fad WHERE id = 1").unwrap() {
+                Outcome::Rows { rows, .. } => rows,
+                other => panic!("unexpected {:?}", other),
+            };
+            assert_eq!(rows, vec![vec![Value::Null]]);
+            let rows = match execute_sql(&storage, &mut session, "SELECT COUNT(*) FROM fc").unwrap() {
+                Outcome::Rows { rows, .. } => rows,
+                other => panic!("unexpected {:?}", other),
+            };
+            assert_eq!(rows[0][0], Value::Int(0));
+            storage.checkpoint().unwrap();
+            std::mem::forget(storage);
+        }
+        {
+            let storage = open(&dir);
+            let mut session = Session::new(4, "root");
+            assert_eq!(storage.schema("yasql.fc").unwrap().foreign_keys.len(), 1);
+            assert_eq!(storage.schema("yasql.fad").unwrap().foreign_keys[0].name, "fk_fad");
+            execute_sql(&storage, &mut session, "INSERT INTO fp VALUES (5)").unwrap();
+            execute_sql(&storage, &mut session, "INSERT INTO fc VALUES (20,5)").unwrap();
+            execute_sql(&storage, &mut session, "DELETE FROM fp WHERE id = 5").unwrap();
+            let rows = match execute_sql(&storage, &mut session, "SELECT COUNT(*) FROM fc").unwrap() {
+                Outcome::Rows { rows, .. } => rows,
+                other => panic!("unexpected {:?}", other),
+            };
+            assert_eq!(rows[0][0], Value::Int(0));
+            execute_sql(&storage, &mut session, "DROP TABLE fad").unwrap();
+            execute_sql(&storage, &mut session, "DROP TABLE fc").unwrap();
+            execute_sql(&storage, &mut session, "DROP TABLE fp").unwrap();
         }
     }
 

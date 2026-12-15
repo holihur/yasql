@@ -4,9 +4,10 @@
 
 | 语句 | 说明 |
 | --- | --- |
-| `CREATE TABLE [IF NOT EXISTS] name (...)` | 列定义、`NOT NULL`、`DEFAULT`、`AUTO_INCREMENT`、`PRIMARY KEY`、表级 `PRIMARY KEY (...)`、`UNIQUE`；表选项（`ENGINE=`、`CHARSET=` 等）解析后忽略 |
-| `DROP TABLE [IF EXISTS] name [, name ...]` | 支持一次删除多张表 |
-| `TRUNCATE TABLE name` | 清空行并把自增计数复位（MVCC 下记时间戳，旧快照仍可见截断前行） |
+| `CREATE TABLE [IF NOT EXISTS] name (...)` | 列定义、`NOT NULL`、`DEFAULT`、`AUTO_INCREMENT`、`PRIMARY KEY`、表级 `PRIMARY KEY (...)`、`UNIQUE`、列级/表级 `[CONSTRAINT name] FOREIGN KEY (cols) REFERENCES parent [(cols)] [ON DELETE/UPDATE action]`；表选项（`ENGINE=`、`CHARSET=` 等）解析后忽略 |
+| `DROP TABLE [IF EXISTS] name [, name ...]` | 支持一次删除多张表（被外键引用且未同时删除子表时返回 `ERROR 3730`） |
+| `ALTER TABLE t ADD [CONSTRAINT name] FOREIGN KEY (cols) REFERENCES parent [(cols)] [ON DELETE/UPDATE action]` / `ALTER TABLE t DROP FOREIGN KEY|CONSTRAINT name` | 列级 `REFERENCES`、复合外键；`ADD` 会校验现有子表行（孤儿行返回 `1452`），`DROP` 不存在返回 `1091`；其它 `ALTER TABLE` 形态接受为 no-op |
+| `TRUNCATE TABLE name` | 清空行并把自增计数复位（MVCC 下记时间戳，旧快照仍可见截断前行）；被外键引用的表返回 `ERROR 1701` |
 | `CREATE [OR REPLACE] VIEW name [(cols)] AS SELECT ...` / `DROP VIEW [IF EXISTS] name [, ...]` / `SHOW CREATE VIEW name` | 视图在执行查询时展开；支持嵌套视图、列别名、`OR REPLACE`；重复创建 `1050`、删除不存在 `1051`、列数不一致 `1353`、循环引用 `1462` |
 | `CREATE TRIGGER name {BEFORE|AFTER} {INSERT|UPDATE|DELETE} ON t FOR EACH ROW body` / `DROP TRIGGER [IF EXISTS] name` | 行级触发器；单个语句或 `BEGIN ... END` 复合体；`OLD.col`/`NEW.col`、`SET NEW.col = ...`；同一表同一时机/事件多个触发器按创建顺序执行；重复 `1359`、不存在 `1360`、AFTER 里 `SET NEW` `1362`、INSERT 用 OLD/DELETE 用 NEW `1363` |
 | `CREATE PROCEDURE|FUNCTION name(params) [RETURNS type] body` / `DROP PROCEDURE|FUNCTION [IF EXISTS] name` / `CALL name(args)` | 参数 `IN`/`OUT`/`INOUT`；复合语句 `BEGIN...END`、`DECLARE`、`SET`（局部/用户变量）、`IF ... ELSEIF ... ELSE ... END IF`、`WHILE ... DO ... END WHILE`、`LEAVE`/`ITERATE`（带标签）、`RETURN`、基本 SQL 与 `SELECT ... INTO`；重复 `1304`、不存在/未知函数 `1305`、参数个数 `1318`、OUT/INOUT 非变量 `1414` |
@@ -142,10 +143,30 @@ ROLLBACK;                                -- 丢弃；或者 COMMIT 落库
   （`DECLARE ... HANDLER`）、`SIGNAL`、`LOOP`/`REPEAT`。
 - **用户变量**：会话级 `@name`，未赋值读取为 `NULL`，不持久化、不跨连接共享。
 
+## 外键
+
+- **DDL**：`CREATE TABLE` 支持表级 `[CONSTRAINT name] FOREIGN KEY (cols) REFERENCES
+  parent (cols)`、列级 `col ... REFERENCES parent (cols)` 及省略引用列（默认父表
+  主键，要求父表有主键）；`ALTER TABLE ... ADD CONSTRAINT ... FOREIGN KEY` /
+  `DROP FOREIGN KEY|CONSTRAINT`；未命名约束自动生成 `<table>_ibfk_N`。
+- **校验**：父表/引用列必须存在且引用列集必须是父表主键或 `UNIQUE`（否则 `1822`），
+  列数不匹配 `1215`、未知列 `1072`、重复约束名 `1826`、`SET NULL` 应用于
+  `NOT NULL` 列 `1830`；支持复合外键、引用非主键唯一列、自引用表与多级级联。
+- **DML 动作**：`ON DELETE` / `ON UPDATE` 支持 `CASCADE`、`RESTRICT`、`NO ACTION`、
+  `SET NULL`（未指定默认 `RESTRICT`）。子表写入/更新无对应父行返回 `1452`；父表
+  删除/更新被 `RESTRICT`/`NO ACTION` 阻止返回 `1451`；`CASCADE`/`SET NULL` 在隐式
+  事务中递归执行（语句失败整体回溯）；触发器在 `BEFORE` 中修改的 `NEW` 值参与外键
+  校验。
+- **元数据与持久化**：`SHOW CREATE TABLE` 输出 `CONSTRAINT ... FOREIGN KEY ...`；
+  `information_schema.referential_constraints`、`table_constraints`、
+  `key_column_usage`、`columns`（`COLUMN_KEY=MUL`）可见；外键定义随 `CREATE TABLE`/
+  `ALTER TABLE` 记录与快照持久化，`kill -9` 重启后约束与级联语义保持一致。
+
 ## 不支持项（明确边界）
 
-- **SQL 方言边界**：外键、`CREATE INDEX`、命名 `WINDOW` 子句、`FULL`/`STRAIGHT_JOIN`/
-  `LATERAL` JOIN 返回 `ERROR 1235`（未知函数为 `ERROR 1305`）；窗口函数只能出现
+- **SQL 方言边界**：`CREATE INDEX`、命名 `WINDOW` 子句、`FULL`/`STRAIGHT_JOIN`/
+  `LATERAL` JOIN、`MATCH FULL/PARTIAL` 与 `ON DELETE/UPDATE SET DEFAULT` 返回
+  `ERROR 1235`（未知函数为 `ERROR 1305`）；窗口函数只能出现
   在 SELECT 列表（WHERE/HAVING/GROUP BY 返回 `ERROR 3593`），`ORDER BY` 仅支持
   列名/别名/序号。
 - **JOIN 限制**：支持 `INNER`/`LEFT`/`RIGHT`/`NATURAL`/`USING`，没有优化器

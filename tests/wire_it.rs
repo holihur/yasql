@@ -1432,6 +1432,64 @@ fn views_triggers_routines_over_the_wire() {
     assert_eq!(c.query("SELECT * FROM obj_v").err().0, 1146);
 }
 
+
+#[test]
+fn foreign_keys_over_the_wire() {
+    let addr = boot();
+    let mut c = Client::connect(addr, "root", "");
+    c.query("CREATE TABLE fp (id INT PRIMARY KEY)");
+    c.query("CREATE TABLE fc (id INT PRIMARY KEY, pid INT, CONSTRAINT fk_fc FOREIGN KEY (pid) REFERENCES fp(id) ON DELETE CASCADE ON UPDATE CASCADE)");
+    c.query("INSERT INTO fp VALUES (1),(2)");
+    c.query("INSERT INTO fc VALUES (10,1),(11,2)");
+
+    assert_eq!(c.query("INSERT INTO fc VALUES (12,99)").err().0, 1452);
+    c.query("DELETE FROM fp WHERE id = 1");
+    let r = c.query("SELECT id FROM fc ORDER BY id");
+    assert_eq!(r.rows(), &vec![vec![Some("11".to_string())]]);
+    c.query("UPDATE fp SET id = 20 WHERE id = 2");
+    let r = c.query("SELECT pid FROM fc WHERE id = 11");
+    assert_eq!(r.rows(), &vec![vec![Some("20".to_string())]]);
+
+    let r = c.query("SELECT CONSTRAINT_NAME, TABLE_NAME, REFERENCED_TABLE_NAME, DELETE_RULE, UPDATE_RULE FROM information_schema.referential_constraints WHERE TABLE_NAME = 'fc'");
+    assert_eq!(
+        r.rows(),
+        &vec![vec![
+            Some("fk_fc".to_string()),
+            Some("fc".to_string()),
+            Some("fp".to_string()),
+            Some("CASCADE".to_string()),
+            Some("CASCADE".to_string()),
+        ]]
+    );
+    let r = c.query("SHOW CREATE TABLE fc");
+    assert!(r.rows()[0][1]
+        .as_ref()
+        .unwrap()
+        .contains("CONSTRAINT `fk_fc` FOREIGN KEY (`pid`) REFERENCES `fp` (`id`)"));
+
+    // RESTRICT blocks parent delete/update.
+    c.query("CREATE TABLE fr (id INT PRIMARY KEY)");
+    c.query("CREATE TABLE cr (id INT PRIMARY KEY, pid INT, CONSTRAINT fk_r FOREIGN KEY (pid) REFERENCES fr(id))");
+    c.query("INSERT INTO fr VALUES (1)");
+    c.query("INSERT INTO cr VALUES (1,1)");
+    assert_eq!(c.query("DELETE FROM fr WHERE id = 1").err().0, 1451);
+    assert_eq!(c.query("UPDATE fr SET id = 2 WHERE id = 1").err().0, 1451);
+
+    // ALTER TABLE ADD / DROP FOREIGN KEY
+    c.query("ALTER TABLE cr DROP FOREIGN KEY fk_r");
+    c.query("DELETE FROM cr WHERE id = 1");
+    c.query("DELETE FROM fr WHERE id = 1");
+    c.query("INSERT INTO fr VALUES (5)");
+    c.query("INSERT INTO cr VALUES (2,5)");
+    c.query("ALTER TABLE cr ADD CONSTRAINT fk_r2 FOREIGN KEY (pid) REFERENCES fr(id) ON DELETE SET NULL");
+    assert_eq!(c.query("INSERT INTO cr VALUES (3,99)").err().0, 1452);
+    c.query("DELETE FROM fr WHERE id = 5");
+    let r = c.query("SELECT pid FROM cr WHERE id = 2");
+    assert_eq!(r.rows(), &vec![vec![None]]);
+    assert_eq!(c.query("DROP TABLE fr").err().0, 3730);
+    c.query("DROP TABLE cr, fr");
+}
+
 #[test]
 fn large_result_set_is_split_into_valid_packets() {
     // 500 rows is well under MAX_PACKET_SIZE, but it proves row framing works

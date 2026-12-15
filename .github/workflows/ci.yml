@@ -59,6 +59,9 @@ jobs:
       - name: RIGHT/NATURAL/USING joins + correlated subqueries
         run: tests/joins_subquery_test.sh 3386
 
+      - name: Foreign keys + cascade actions + WAL restart drill
+        run: tests/foreign_keys_test.sh 3387
+
       - name: mysql-test format subset
         run: tests/mtr_subset.sh 3340
 

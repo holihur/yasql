@@ -2,7 +2,7 @@
 
 use crate::sql::ast::*;
 use crate::sql::lexer::{tokenize, Tok};
-use crate::types::{Column, DataType, MysqlError, SqlResult, Value};
+use crate::types::{Column, DataType, FkAction, ForeignKey, MysqlError, SqlResult, Value};
 
 pub fn parse(sql: &str) -> SqlResult<Stmt> {
     parse_with_params(sql).map(|(stmt, _)| stmt)
@@ -541,9 +541,13 @@ impl Parser {
                     tables,
                 })
             }
+            "ALTER" => {
+                self.advance();
+                self.parse_alter()
+            }
             "FLUSH" | "SAVEPOINT" | "RELEASE" | "LOCK" | "UNLOCK" | "DO"
             | "CHECKSUM" | "RESET" | "XA" | "KILL"
-            | "ALTER" | "RENAME" => {
+            | "RENAME" => {
                 self.drain();
                 Ok(Stmt::Noop {
                     kind: kw.to_string(),
@@ -627,6 +631,7 @@ impl Parser {
             self.expect_sym("(")?;
             let mut columns: Vec<Column> = Vec::new();
             let mut uniques: Vec<Vec<String>> = Vec::new();
+            let mut foreign_keys: Vec<ForeignKey> = Vec::new();
             loop {
                 if self.eat_sym(")") {
                     break;
@@ -642,11 +647,17 @@ impl Parser {
                     "SPATIAL",
                     "CHECK",
                 ]) {
-                    if let Some(group) = self.parse_table_constraint(&mut columns)? {
+                    if let Some(group) =
+                        self.parse_table_constraint(&mut columns, &mut foreign_keys)?
+                    {
                         uniques.push(group);
                     }
                 } else {
-                    columns.push(self.parse_column_def()?);
+                    let (col, inline_fk) = self.parse_column_def()?;
+                    columns.push(col);
+                    if let Some(fk) = inline_fk {
+                        foreign_keys.push(fk);
+                    }
                 }
                 if self.eat_sym(",") {
                     continue;
@@ -666,6 +677,7 @@ impl Parser {
                 if_not_exists,
                 columns,
                 uniques,
+                foreign_keys,
             })
         } else if self.eat_any_word(&["DATABASE", "SCHEMA"]) {
             if self.eat_word("IF") {
@@ -910,7 +922,96 @@ impl Parser {
     /// Parse one table-level constraint. Primary keys are folded into the
     /// columns; unique constraints are returned so the executor can resolve
     /// them to column indices.
-    fn parse_table_constraint(&mut self, columns: &mut Vec<Column>) -> SqlResult<Option<Vec<String>>> {
+    fn parse_fk_action(&mut self) -> SqlResult<FkAction> {
+        if self.eat_word("RESTRICT") {
+            Ok(FkAction::Restrict)
+        } else if self.eat_word("CASCADE") {
+            Ok(FkAction::Cascade)
+        } else if self.eat_word("NO") {
+            self.expect_word("ACTION")?;
+            Ok(FkAction::NoAction)
+        } else if self.eat_word("SET") {
+            if self.eat_word("NULL") {
+                Ok(FkAction::SetNull)
+            } else if self.eat_word("DEFAULT") {
+                Err(MysqlError::new(
+                    1235,
+                    "42000",
+                    "ON DELETE/UPDATE SET DEFAULT is not supported by yasql",
+                ))
+            } else {
+                Err(self.syntax_near("NULL"))
+            }
+        } else {
+            Err(self.syntax_near("RESTRICT, CASCADE, SET NULL or NO ACTION"))
+        }
+    }
+
+    fn parse_fk_actions(&mut self) -> SqlResult<(FkAction, FkAction)> {
+        let mut on_delete = FkAction::Restrict;
+        let mut on_update = FkAction::Restrict;
+        loop {
+            if self.eat_word("MATCH") {
+                self.advance();
+                continue;
+            }
+            if self.eat_word("ON") {
+                if self.eat_word("DELETE") {
+                    on_delete = self.parse_fk_action()?;
+                    continue;
+                }
+                if self.eat_word("UPDATE") {
+                    on_update = self.parse_fk_action()?;
+                    continue;
+                }
+                return Err(self.syntax_near("DELETE or UPDATE"));
+            }
+            break;
+        }
+        Ok((on_delete, on_update))
+    }
+
+    /// `REFERENCES parent [(cols)] [ON DELETE ...] [ON UPDATE ...]`
+    fn parse_references_tail(
+        &mut self,
+        name: String,
+        columns: Vec<String>,
+    ) -> SqlResult<ForeignKey> {
+        let ref_table = self.parse_column_name()?;
+        let ref_columns = if self.at_sym("(") {
+            self.parse_ident_list()?
+        } else {
+            Vec::new()
+        };
+        let (on_delete, on_update) = self.parse_fk_actions()?;
+        Ok(ForeignKey {
+            name,
+            columns,
+            ref_table,
+            ref_columns,
+            on_delete,
+            on_update,
+        })
+    }
+
+    /// `FOREIGN KEY [name] (cols) REFERENCES ...` (FOREIGN already consumed).
+    fn parse_fk_constraint_tail(&mut self, name: Option<String>) -> SqlResult<ForeignKey> {
+        self.eat_word("KEY");
+        if !self.at_sym("(")
+            && matches!(self.peek(), Some(Tok::Word(_)) | Some(Tok::QuotedIdent(_)))
+        {
+            self.ident()?; // optional index name
+        }
+        let columns = self.parse_ident_list()?;
+        self.expect_word("REFERENCES")?;
+        self.parse_references_tail(name.unwrap_or_default(), columns)
+    }
+
+    fn parse_table_constraint(
+        &mut self,
+        columns: &mut Vec<Column>,
+        foreign_keys: &mut Vec<ForeignKey>,
+    ) -> SqlResult<Option<Vec<String>>> {
         if self.eat_word("PRIMARY") {
             self.eat_word("KEY");
             if !self.at_sym("(") && matches!(self.peek(), Some(Tok::Word(_))) {
@@ -946,15 +1047,28 @@ impl Parser {
         }
 
         if self.eat_word("CONSTRAINT") {
-            if matches!(self.peek(), Some(Tok::Word(_)))
+            let mut cname: Option<String> = None;
+            if matches!(self.peek(), Some(Tok::Word(_)) | Some(Tok::QuotedIdent(_)))
                 && !self.is_any_word(&["UNIQUE", "PRIMARY", "FOREIGN", "CHECK"])
             {
-                self.ident()?; // constraint name
+                cname = Some(self.ident()?);
             }
             if self.is_word("UNIQUE") || self.is_word("PRIMARY") {
-                return self.parse_table_constraint(columns);
+                return self.parse_table_constraint(columns, foreign_keys);
+            }
+            if self.eat_word("FOREIGN") {
+                let fk = self.parse_fk_constraint_tail(cname)?;
+                foreign_keys.push(fk);
+                return Ok(None);
             }
             self.skip_until_top_level(&[","])?;
+            return Ok(None);
+        }
+
+        if self.is_word("FOREIGN") {
+            self.advance();
+            let fk = self.parse_fk_constraint_tail(None)?;
+            foreign_keys.push(fk);
             return Ok(None);
         }
 
@@ -966,9 +1080,83 @@ impl Parser {
             return Ok(None);
         }
 
-        // FOREIGN KEY / CHECK / FULLTEXT / SPATIAL: accepted and ignored
+        // CHECK / FULLTEXT / SPATIAL: accepted and ignored
         self.skip_until_top_level(&[","])?;
         Ok(None)
+    }
+
+    fn parse_alter(&mut self) -> SqlResult<Stmt> {
+        if !self.eat_word("TABLE") {
+            self.drain();
+            return Ok(Stmt::Noop {
+                kind: "ALTER".to_string(),
+            });
+        }
+        let table = self.parse_column_name()?;
+        let mut add_foreign_keys = Vec::new();
+        let mut drop_foreign_keys = Vec::new();
+        loop {
+            if self.eat_word("ADD") {
+                let mut cname: Option<String> = None;
+                if self.eat_word("CONSTRAINT")
+                    && matches!(self.peek(), Some(Tok::Word(_)) | Some(Tok::QuotedIdent(_)))
+                    && !self.is_word("FOREIGN")
+                {
+                    cname = Some(self.ident()?);
+                }
+                if self.eat_word("FOREIGN") {
+                    add_foreign_keys.push(self.parse_fk_constraint_tail(cname)?);
+                } else if self.eat_word("KEY") || self.eat_word("INDEX") {
+                    if !self.at_sym("(") {
+                        self.ident()?;
+                    }
+                    if self.at_sym("(") {
+                        let _ = self.parse_ident_list()?;
+                    }
+                    self.skip_until_top_level(&[","])?;
+                } else if self.eat_word("UNIQUE") {
+                    self.eat_word("KEY");
+                    self.eat_word("INDEX");
+                    if !self.at_sym("(") {
+                        self.ident()?;
+                    }
+                    if self.at_sym("(") {
+                        let _ = self.parse_ident_list()?;
+                    }
+                    self.skip_until_top_level(&[","])?;
+                } else {
+                    self.skip_until_top_level(&[","])?;
+                }
+            } else if self.eat_word("DROP") {
+                if self.eat_word("FOREIGN") {
+                    self.expect_word("KEY")?;
+                    drop_foreign_keys.push(self.ident()?);
+                } else if self.eat_word("CONSTRAINT") {
+                    drop_foreign_keys.push(self.ident()?);
+                } else if self.eat_word("INDEX") || self.eat_word("KEY") {
+                    self.ident()?;
+                } else {
+                    self.skip_until_top_level(&[","])?;
+                }
+            } else {
+                self.skip_until_top_level(&[","])?;
+            }
+            if self.eat_sym(",") {
+                continue;
+            }
+            self.drain();
+            break;
+        }
+        if add_foreign_keys.is_empty() && drop_foreign_keys.is_empty() {
+            return Ok(Stmt::Noop {
+                kind: "ALTER".to_string(),
+            });
+        }
+        Ok(Stmt::AlterTable {
+            table,
+            add_foreign_keys,
+            drop_foreign_keys,
+        })
     }
 
     fn parse_if_not_exists(&mut self) -> SqlResult<bool> {
@@ -1006,10 +1194,11 @@ impl Parser {
         Ok(())
     }
 
-    fn parse_column_def(&mut self) -> SqlResult<Column> {
+    fn parse_column_def(&mut self) -> SqlResult<(Column, Option<ForeignKey>)> {
         let name = self.ident()?;
         let ty = self.parse_data_type()?;
         let mut col = Column::new(&name, ty);
+        let mut inline_fk: Option<ForeignKey> = None;
         loop {
             if self.is_word("NOT") && self.peek_at(1).map(|t| tok_is_word(t, "NULL")).unwrap_or(false)
             {
@@ -1032,6 +1221,16 @@ impl Parser {
                 // column-level KEY
             } else if self.eat_word("DEFAULT") {
                 col.default = self.parse_default_value()?;
+            } else if self.eat_word("REFERENCES") {
+                inline_fk = Some(self.parse_references_tail(String::new(), vec![name.clone()])?);
+            } else if self.eat_word("CONSTRAINT") {
+                let cname = if self.is_word("REFERENCES") {
+                    String::new()
+                } else {
+                    self.ident()?
+                };
+                self.expect_word("REFERENCES")?;
+                inline_fk = Some(self.parse_references_tail(cname, vec![name.clone()])?);
             } else if self.eat_any_word(&["UNSIGNED", "SIGNED", "ZEROFILL", "VISIBLE", "INVISIBLE"]) {
                 // ignored modifiers
             } else if self.eat_word("COMMENT") {
@@ -1051,7 +1250,7 @@ impl Parser {
                 break;
             }
         }
-        Ok(col)
+        Ok((col, inline_fk))
     }
 
     fn parse_default_value(&mut self) -> SqlResult<Option<Value>> {

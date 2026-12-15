@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::types::{parse_i64, Column, MysqlError, SqlResult, Value};
+use crate::types::{parse_i64, Column, ForeignKey, MysqlError, SqlResult, Value};
 
 pub mod memory;
 pub(crate) mod state;
@@ -41,6 +41,7 @@ pub struct TableSchema {
     /// are groups of length one). The primary key is derived from the column
     /// flags instead of being duplicated here.
     pub uniques: Vec<Vec<usize>>,
+    pub foreign_keys: Vec<ForeignKey>,
 }
 
 impl TableSchema {
@@ -49,11 +50,17 @@ impl TableSchema {
             name: name.to_string(),
             columns,
             uniques: Vec::new(),
+            foreign_keys: Vec::new(),
         }
     }
 
     pub fn with_uniques(mut self, uniques: Vec<Vec<usize>>) -> TableSchema {
         self.uniques = uniques;
+        self
+    }
+
+    pub fn with_foreign_keys(mut self, fks: Vec<ForeignKey>) -> TableSchema {
+        self.foreign_keys = fks;
         self
     }
 
@@ -337,6 +344,9 @@ pub trait Storage: Send + Sync {
     /// Create an empty table. Returns `ERROR 1050` when it already exists.
     fn create_table(&self, schema: TableSchema) -> SqlResult<()>;
 
+    /// Replace a table schema (used by ALTER TABLE ADD/DROP FOREIGN KEY).
+    fn alter_table(&self, schema: TableSchema) -> SqlResult<()>;
+
     /// Drop a table. Returns `ERROR 1051` when it does not exist.
     fn drop_table(&self, table: &str) -> SqlResult<()>;
 
@@ -427,6 +437,17 @@ pub trait Storage: Send + Sync {
     fn triggers_for_table(&self, table: &str) -> Vec<TriggerDef>;
     fn has_triggers(&self, table: &str) -> bool {
         !self.triggers_for_table(table).is_empty()
+    }
+
+    fn has_fk_involvement(&self, table: &str) -> bool {
+        let _ = table;
+        false
+    }
+
+    /// True when autocommit DML on this table must be wrapped in an implicit
+    /// transaction (triggers or foreign-key involvement may touch other tables).
+    fn needs_implicit_txn(&self, table: &str) -> bool {
+        self.has_triggers(table) || self.has_fk_involvement(table)
     }
 
     fn create_routine(&self, def: RoutineDef) -> SqlResult<()>;

@@ -294,6 +294,7 @@ pub trait TableAccess {
     }
     fn touch(&mut self, table: &str) -> SqlResult<()>;
     fn create_table(&mut self, schema: TableSchema) -> SqlResult<()>;
+    fn alter_table(&mut self, schema: TableSchema) -> SqlResult<()>;
     fn drop_table(&mut self, table: &str) -> SqlResult<()>;
     fn truncate(&mut self, table: &str) -> SqlResult<()>;
     fn insert(&mut self, table: &str, rows: Vec<Vec<Value>>) -> SqlResult<InsertOutcome>;
@@ -359,6 +360,13 @@ pub trait TableAccess {
     fn triggers_for_table(&self, table: &str) -> Vec<TriggerDef>;
     fn has_triggers(&self, table: &str) -> bool {
         !self.triggers_for_table(table).is_empty()
+    }
+    fn has_fk_involvement(&self, table: &str) -> bool {
+        let _ = table;
+        false
+    }
+    fn all_tables(&self) -> Vec<TableSchema> {
+        self.list_tables()
     }
     fn list_triggers(&self) -> Vec<TriggerDef>;
     fn create_trigger(&mut self, def: TriggerDef) -> SqlResult<()>;
@@ -480,6 +488,11 @@ impl TableAccess for StoreAccess<'_> {
     fn create_table(&mut self, mut schema: TableSchema) -> SqlResult<()> {
         schema.name = self.qual(&schema.name);
         self.storage.create_table(schema)
+    }
+
+    fn alter_table(&mut self, mut schema: TableSchema) -> SqlResult<()> {
+        schema.name = self.qual(&schema.name);
+        self.storage.alter_table(schema)
     }
 
     fn drop_table(&mut self, table: &str) -> SqlResult<()> {
@@ -640,6 +653,14 @@ impl TableAccess for StoreAccess<'_> {
         self.storage.has_triggers(&self.qual(table))
     }
 
+    fn has_fk_involvement(&self, table: &str) -> bool {
+        self.storage.has_fk_involvement(&self.qual(table))
+    }
+
+    fn all_tables(&self) -> Vec<TableSchema> {
+        self.storage.list_tables()
+    }
+
     fn list_triggers(&self) -> Vec<TriggerDef> {
         let prefix = format!("{}.", self.db);
         self.storage
@@ -764,6 +785,10 @@ impl TableAccess for TxnAccess<'_> {
         schema.name = self.qual(&schema.name);
         self.txn.create_table(schema)
     }
+    fn alter_table(&mut self, mut schema: TableSchema) -> SqlResult<()> {
+        schema.name = self.qual(&schema.name);
+        self.storage.alter_table(schema)
+    }
     fn view(&self, table: &str) -> Option<ViewDef> {
         self.storage.get_view(&self.qual(table)).map(|mut v| {
             v.name = Self::logical(&v.name);
@@ -811,6 +836,14 @@ impl TableAccess for TxnAccess<'_> {
 
     fn has_triggers(&self, table: &str) -> bool {
         self.storage.has_triggers(&self.qual(table))
+    }
+
+    fn has_fk_involvement(&self, table: &str) -> bool {
+        self.storage.has_fk_involvement(&self.qual(table))
+    }
+
+    fn all_tables(&self) -> Vec<TableSchema> {
+        self.storage.list_tables()
     }
 
     fn list_triggers(&self) -> Vec<TriggerDef> {

@@ -63,9 +63,10 @@ mysql --ssl -h 127.0.0.1 -P 3306 -u root -e "status" | grep -i cipher
   `BASE TABLE` / `VIEW`。视图转义的 `db.view` 名称按当前库过滤。
 - `information_schema` 为只读虚拟库（`SELECT ... FROM information_schema.<view>`），
   实现的视图：
-  - `tables`（含 `VIEW` 行）、`columns`、`schemata`、`views`、`triggers`、
-    `routines`、`statistics`、`table_constraints`、`key_column_usage`、`events`
-    （固定空表；其余返回 `ERROR 1146`）。
+  - `tables`（含 `VIEW` 行）、`columns`（含 `COLUMN_KEY=MUL`）、`schemata`、
+    `views`、`triggers`、`routines`、`statistics`、`table_constraints`、
+    `key_column_usage`、`referential_constraints`、`events`（固定空表；其余返回
+    `ERROR 1146`）。
 - 视图定义、触发器、存储过程/函数存放在目录中并按当前会话库限定；`CREATE DATABASE`
   / `DROP DATABASE` 接受为 no-op（库由表名前缀隐式存在）。
 
@@ -83,6 +84,10 @@ mysql --ssl -h 127.0.0.1 -P 3306 -u root -e "status" | grep -i cipher
 | Ambiguous column | 1052 / 23000 | JOIN 中裸列名歧义 |
 | Syntax error | 1064 / 42000 | 语法错误 |
 | Deadlock / write-write conflict | 1213 / 40001 | MVCC 首次提交者胜冲突 |
+| Child row FK violation | 1452 / 23000 | 子表插入/更新找不到父行或 ALTER ADD 校验失败 |
+| Parent row FK violation | 1451 / 23000 | `RESTRICT`/`NO ACTION` 阻止删除/更新父行 |
+| Drop referenced table | 3730 / HY000 | 被外键引用的表不能单独删除 |
+| Truncate referenced table | 1701 / 42000 | 被外键引用的表不能 TRUNCATE |
 | Unsupported feature | 1235 / 42000 | 方言边界内的不支持语句 |
 | Too many connections | 1040 / 08004 | 超过 `--max-connections` |
 | Access denied | 1045 / 28000 | 认证失败 |

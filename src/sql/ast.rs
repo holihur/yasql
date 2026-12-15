@@ -1,6 +1,6 @@
 //! AST for the supported SQL subset.
 
-use crate::types::{Column, Value};
+use crate::types::{Column, ForeignKey, Value};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BinOp {
@@ -172,6 +172,12 @@ pub enum Stmt {
         columns: Vec<Column>,
         /// Table-level unique constraints, by column name.
         uniques: Vec<Vec<String>>,
+        foreign_keys: Vec<ForeignKey>,
+    },
+    AlterTable {
+        table: String,
+        add_foreign_keys: Vec<ForeignKey>,
+        drop_foreign_keys: Vec<String>,
     },
     DropTable {
         names: Vec<String>,

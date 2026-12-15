@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+### 外键约束与级联
+- DDL：`CREATE TABLE` 表级/列级 `[CONSTRAINT] FOREIGN KEY ... REFERENCES ...`
+  （复合键、省略引用列默认父表主键、未命名自动 `<table>_ibfk_N`）、
+  `ALTER TABLE ADD CONSTRAINT ... FOREIGN KEY` / `DROP FOREIGN KEY|CONSTRAINT`；
+  schema 校验（父表 1824、引用索引 1822、列数 1215、未知列 1072、重名 1826、
+  SET NULL 非空列 1830、DROP 缺失 1091）；被引用父表禁止单独 DROP（3730）与
+  TRUNCATE（1701）。
+- DML：`ON DELETE`/`ON UPDATE` 支持 `CASCADE`/`RESTRICT`/`NO ACTION`/`SET NULL`，
+  子表孤儿写入 1452、父行受限删除/更新 1451；支持复合外键、非主键唯一列、自引用与
+  多级递归级联（深度保护 32），触发器 AFTER/BEFORE 与 FK 顺序衔接；外键涉及表的
+  自动提交 DML 走隐式事务、显式事务失败语句回滚暂存变更。
+- 元数据与持久化：`SHOW CREATE TABLE` 输出外键；`information_schema`
+  `referential_constraints`/`table_constraints`/`key_column_usage`/`columns`
+  （`COLUMN_KEY=MUL`）填充；`TableSchema.foreign_keys` 随 WAL `CreateTable`/
+  新增 `AlterTable` 记录与快照 `YSNAP004` 持久化/恢复。
+- 修复复合主键表按单列等值/范围查询错误走单列唯一索引导致漏行（`indexed_equality`/
+  `indexed_range` 只匹配单列唯一键）。
+- 新增 2 个引擎单测、1 个 WAL 重放/快照恢复单测、1 个 wire 测试、
+  `tests/foreign_keys_interop.py` + `tests/foreign_keys_test.sh`（32+12 项真实
+  mysql-connector + WAL kill -9 重启），接入 CI；测试总数 159。
+
 ### JOIN 与相关子查询
 - JOIN：支持 `RIGHT [OUTER] JOIN`、`NATURAL [LEFT|RIGHT] [OUTER] JOIN`、
   `JOIN ... USING (col, ...)`；USING/NATURAL 合并公共列（`SELECT *` 公共列只输出一次、
@@ -16,7 +37,7 @@
   `1052`；DML 列补上表限定符以支持相关引用；动态结果列类型按值修正。
 - 新增引擎单测 `right_natural_and_using_joins`、`correlated_subqueries`、wire 协议测试
   与 `tests/joins_interop.py` + `tests/joins_subquery_test.sh`（36 项真实 mysql-connector
-  检查），接入 CI；测试总数 155。
+  检查），接入 CI；测试总数 159。
 
 ### 视图、触发器、存储过程/函数与用户变量
 - 视图：`CREATE [OR REPLACE] VIEW [(cols)] AS SELECT ...`、`DROP VIEW [IF EXISTS]`、

@@ -657,10 +657,16 @@ fn information_schema_rows(
                     DataType::DateTime => ("datetime", Value::Null, Value::Null, Value::Null),
                     DataType::Time => ("time", Value::Null, Value::Null, Value::Null),
                 };
+                let fk_col = t
+                    .foreign_keys
+                    .iter()
+                    .any(|fk| fk.columns.iter().any(|fc| fc.eq_ignore_ascii_case(&c.name)));
                 let key = if c.primary_key {
                     "PRI"
                 } else if t.column_is_unique(i) {
                     "UNI"
+                } else if t.column_is_part_of_multi_unique(i) || fk_col {
+                    "MUL"
                 } else {
                     ""
                 };
@@ -708,15 +714,60 @@ fn information_schema_rows(
         ));
     }
     if schema.eq_ignore_ascii_case("referential_constraints") {
-        return Some((
-            vec![
-                Column::new("CONSTRAINT_SCHEMA", DataType::VarChar(64)),
-                Column::new("CONSTRAINT_NAME", DataType::VarChar(64)),
-                Column::new("TABLE_NAME", DataType::VarChar(64)),
-                Column::new("REFERENCED_TABLE_NAME", DataType::VarChar(64)),
-            ],
-            Vec::new(),
-        ));
+        let columns = vec![
+            Column::new("CONSTRAINT_CATALOG", DataType::VarChar(64)),
+            Column::new("CONSTRAINT_SCHEMA", DataType::VarChar(64)),
+            Column::new("CONSTRAINT_NAME", DataType::VarChar(64)),
+            Column::new("UNIQUE_CONSTRAINT_CATALOG", DataType::VarChar(64)),
+            Column::new("UNIQUE_CONSTRAINT_SCHEMA", DataType::VarChar(64)),
+            Column::new("UNIQUE_CONSTRAINT_NAME", DataType::VarChar(64)),
+            Column::new("MATCH_OPTION", DataType::VarChar(64)),
+            Column::new("UPDATE_RULE", DataType::VarChar(64)),
+            Column::new("DELETE_RULE", DataType::VarChar(64)),
+            Column::new("TABLE_NAME", DataType::VarChar(64)),
+            Column::new("REFERENCED_TABLE_NAME", DataType::VarChar(64)),
+        ];
+        let mut rows = Vec::new();
+        for t in access.list_tables() {
+            let (_, tname) = split_table(&t.name);
+            for fk in &t.foreign_keys {
+                let (ref_db, ref_name) = split_table(&fk.ref_table);
+                let ref_schema = ref_db.unwrap_or(&schema_name);
+                let unique_name = access
+                    .schema(&fk.ref_table)
+                    .and_then(|ps| {
+                        ps.unique_groups().into_iter().find_map(|(label, group)| {
+                            if group.len() == fk.ref_columns.len()
+                                && group.iter().enumerate().all(|(i, ci)| {
+                                    ps.columns
+                                        .get(*ci)
+                                        .map(|c| c.name.eq_ignore_ascii_case(&fk.ref_columns[i]))
+                                        .unwrap_or(false)
+                                })
+                            {
+                                Some(label)
+                            } else {
+                                None
+                            }
+                        })
+                    })
+                    .unwrap_or_else(|| "PRIMARY".to_string());
+                rows.push(vec![
+                    Value::Str("def".to_string()),
+                    Value::Str(schema_name.clone()),
+                    Value::Str(fk.name.clone()),
+                    Value::Str("def".to_string()),
+                    Value::Str(ref_schema.to_string()),
+                    Value::Str(unique_name),
+                    Value::Str("NONE".to_string()),
+                    Value::Str(fk.on_update.as_sql().to_string()),
+                    Value::Str(fk.on_delete.as_sql().to_string()),
+                    Value::Str(tname.to_string()),
+                    Value::Str(ref_name.to_string()),
+                ]);
+            }
+        }
+        return Some((columns, rows));
     }
     if schema.eq_ignore_ascii_case("statistics") {
         let mut rows = Vec::new();
@@ -763,25 +814,65 @@ fn information_schema_rows(
     if schema.eq_ignore_ascii_case("table_constraints")
         || schema.eq_ignore_ascii_case("key_column_usage")
     {
-        let mut rows = Vec::new();
+        let mut tc_rows: Vec<Vec<Value>> = Vec::new();
+        let mut kcu_rows: Vec<Vec<Value>> = Vec::new();
         for t in access.list_tables() {
             let (_, name) = split_table(&t.name);
             for (label, group) in t.unique_groups() {
                 let kind = if label == "PRIMARY" { "PRIMARY KEY" } else { "UNIQUE" };
+                tc_rows.push(vec![
+                    Value::Str(schema_name.clone()),
+                    Value::Str(label.clone()),
+                    Value::Str(schema_name.clone()),
+                    Value::Str(name.to_string()),
+                    Value::Str(kind.to_string()),
+                ]);
                 for (seq, col) in group.iter().enumerate() {
                     let column = t
                         .columns
                         .get(*col)
                         .map(|c| c.name.clone())
                         .unwrap_or_default();
-                    rows.push(vec![
+                    kcu_rows.push(vec![
                         Value::Str(schema_name.clone()),
                         Value::Str(label.clone()),
                         Value::Str(schema_name.clone()),
                         Value::Str(name.to_string()),
                         Value::Str(column),
                         Value::Int(seq as i64 + 1),
-                        Value::Str(kind.to_string()),
+                        Value::Null,
+                        Value::Null,
+                        Value::Null,
+                        Value::Null,
+                    ]);
+                }
+            }
+            for fk in &t.foreign_keys {
+                let (ref_db, ref_name) = split_table(&fk.ref_table);
+                tc_rows.push(vec![
+                    Value::Str(schema_name.clone()),
+                    Value::Str(fk.name.clone()),
+                    Value::Str(schema_name.clone()),
+                    Value::Str(name.to_string()),
+                    Value::Str("FOREIGN KEY".to_string()),
+                ]);
+                for (seq, col) in fk.columns.iter().enumerate() {
+                    let ref_col = fk
+                        .ref_columns
+                        .get(seq)
+                        .cloned()
+                        .unwrap_or_default();
+                    kcu_rows.push(vec![
+                        Value::Str(schema_name.clone()),
+                        Value::Str(fk.name.clone()),
+                        Value::Str(schema_name.clone()),
+                        Value::Str(name.to_string()),
+                        Value::Str(col.clone()),
+                        Value::Int(seq as i64 + 1),
+                        Value::Int(seq as i64 + 1),
+                        Value::Str(ref_db.unwrap_or(&schema_name).to_string()),
+                        Value::Str(ref_name.to_string()),
+                        Value::Str(ref_col),
                     ]);
                 }
             }
@@ -795,9 +886,7 @@ fn information_schema_rows(
                     Column::new("TABLE_NAME", DataType::VarChar(64)),
                     Column::new("CONSTRAINT_TYPE", DataType::VarChar(32)),
                 ],
-                rows.into_iter()
-                    .map(|r| vec![r[0].clone(), r[1].clone(), r[2].clone(), r[3].clone(), r[6].clone()])
-                    .collect(),
+                tc_rows,
             ));
         }
         return Some((
@@ -813,22 +902,7 @@ fn information_schema_rows(
                 Column::new("REFERENCED_TABLE_NAME", DataType::VarChar(64)),
                 Column::new("REFERENCED_COLUMN_NAME", DataType::VarChar(64)),
             ],
-            rows.into_iter()
-                .map(|r| {
-                    vec![
-                        r[0].clone(),
-                        r[1].clone(),
-                        r[2].clone(),
-                        r[3].clone(),
-                        r[4].clone(),
-                        r[5].clone(),
-                        Value::Null,
-                        Value::Null,
-                        Value::Null,
-                        Value::Null,
-                    ]
-                })
-                .collect(),
+            kcu_rows,
         ));
     }
 
@@ -912,18 +986,15 @@ fn indexed_range(schema: &TableSchema, filter: &Option<Expr>) -> Option<IndexedR
         return None;
     }
     let idx = find_column(&schema.columns, &col)?;
-    let is_key = schema.columns[idx].primary_key
-        || schema
-            .unique_groups()
-            .iter()
-            .any(|(_, group)| group.len() == 1 && group[0] == idx);
-    if !is_key {
-        return None;
-    }
-    let label = if schema.columns[idx].primary_key {
+    let pk_count = schema.columns.iter().filter(|c| c.primary_key).count();
+    let label = if pk_count == 1 && schema.columns[idx].primary_key {
         "PRIMARY".to_string()
     } else {
-        schema.columns[idx].name.clone()
+        schema
+            .unique_groups()
+            .into_iter()
+            .find(|(_, group)| group.len() == 1 && group[0] == idx)
+            .map(|(label, _)| label)?
     };
     let (lo, hi) = match op {
         BinOp::Lt => (None, Some((value, false))),
@@ -949,18 +1020,15 @@ fn indexed_equality(schema: &TableSchema, filter: &Option<Expr>) -> Option<(Stri
         return None;
     }
     let idx = find_column(&schema.columns, &col)?;
-    let is_key = schema.columns[idx].primary_key
-        || schema
-            .unique_groups()
-            .iter()
-            .any(|(_, group)| group.len() == 1 && group[0] == idx);
-    if !is_key {
-        return None;
-    }
-    let label = if schema.columns[idx].primary_key {
+    let pk_count = schema.columns.iter().filter(|c| c.primary_key).count();
+    let label = if pk_count == 1 && schema.columns[idx].primary_key {
         "PRIMARY".to_string()
     } else {
-        schema.columns[idx].name.clone()
+        schema
+            .unique_groups()
+            .into_iter()
+            .find(|(_, group)| group.len() == 1 && group[0] == idx)
+            .map(|(label, _)| label)?
     };
     Some((label, idx, value))
 }
@@ -1119,6 +1187,7 @@ pub fn execute(storage: &dyn Storage, session: &mut Session, stmt: &Stmt) -> Sql
             let is_ddl = matches!(
                 other,
                 Stmt::CreateTable { .. }
+                    | Stmt::AlterTable { .. }
                     | Stmt::DropTable { .. }
                     | Stmt::Truncate { .. }
                     | Stmt::CreateView { .. }
@@ -1141,7 +1210,7 @@ pub fn execute(storage: &dyn Storage, session: &mut Session, stmt: &Stmt) -> Sql
                     } else {
                         format!("{}.{}", session.db_name(), tbl)
                     };
-                    if storage.has_triggers(&qual) {
+                    if storage.needs_implicit_txn(&qual) {
                         let snap = storage.current_ts();
                         storage.register_snapshot(snap);
                         let mut txn = Txn::with_snapshot(snap);
@@ -1183,7 +1252,7 @@ pub fn execute(storage: &dyn Storage, session: &mut Session, stmt: &Stmt) -> Sql
                         } else {
                             format!("{}.{}", session.db_name(), tbl)
                         };
-                        storage.has_triggers(&qual)
+                        storage.needs_implicit_txn(&qual)
                     })
                     .unwrap_or(false);
                 let backup = if trigger_dml { Some(txn.clone()) } else { None };
@@ -1826,10 +1895,30 @@ fn execute_with(
             if_not_exists,
             columns,
             uniques,
-        } => exec_create_table(access, name, *if_not_exists, columns, uniques),
+            foreign_keys,
+        } => exec_create_table(
+            access,
+            session,
+            name,
+            *if_not_exists,
+            columns,
+            uniques,
+            foreign_keys,
+        ),
+        Stmt::AlterTable {
+            table,
+            add_foreign_keys,
+            drop_foreign_keys,
+        } => exec_alter_table(
+            access,
+            session,
+            table,
+            add_foreign_keys,
+            drop_foreign_keys,
+        ),
         Stmt::DropTable { names, if_exists } => {
             for name in names {
-                exec_drop_table(access, name, *if_exists)?;
+                exec_drop_table(access, session, name, *if_exists, names)?;
             }
             Ok(Outcome::ok_empty())
         }
@@ -1868,6 +1957,25 @@ fn execute_with(
         }
         Stmt::Truncate { name } => {
             access.touch(name)?;
+            let target_q = qualify_table_name(session, name);
+            for t in access.all_tables() {
+                for fk in &t.foreign_keys {
+                    if fk.ref_table.eq_ignore_ascii_case(&target_q) {
+                        return Err(MysqlError::new(
+                            1701,
+                            "42000",
+                            format!(
+                                "Cannot truncate a table referenced in a foreign key constraint (`{}`, CONSTRAINT `{}` FOREIGN KEY ({}) REFERENCES `{}` ({}))",
+                                t.name,
+                                fk.name,
+                                fk_cols_sql(&fk.columns),
+                                split_table(&fk.ref_table).1,
+                                fk_cols_sql(&fk.ref_columns)
+                            ),
+                        ));
+                    }
+                }
+            }
             access.truncate(name)?;
             Ok(Outcome::ok_empty())
         }
@@ -2037,14 +2145,518 @@ fn require_schema(access: &dyn TableAccess, name: &str, session: &Session) -> Sq
     })
 }
 
+fn qualify_table_name(session: &Session, table: &str) -> String {
+    if table.contains('.') {
+        table.to_string()
+    } else {
+        format!("{}.{}", session.db_name(), table)
+    }
+}
+
+fn fk_cols_sql(cols: &[String]) -> String {
+    cols.iter()
+        .map(|c| format!("`{}`", c))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn fk_child_error(child_qualified: &str, fk: &ForeignKey) -> MysqlError {
+    MysqlError::new(
+        1452,
+        "23000",
+        format!(
+            "Cannot add or update a child row: a foreign key constraint fails (`{}`, CONSTRAINT `{}` FOREIGN KEY ({}) REFERENCES `{}` ({}))",
+            child_qualified,
+            fk.name,
+            fk_cols_sql(&fk.columns),
+            split_table(&fk.ref_table).1,
+            fk_cols_sql(&fk.ref_columns),
+        ),
+    )
+}
+
+fn fk_parent_error(_parent_qualified: &str, child_qualified: &str, fk: &ForeignKey) -> MysqlError {
+    MysqlError::new(
+        1451,
+        "23000",
+        format!(
+            "Cannot delete or update a parent row: a foreign key constraint fails (`{}`, CONSTRAINT `{}` FOREIGN KEY ({}) REFERENCES `{}` ({}))",
+            child_qualified,
+            fk.name,
+            fk_cols_sql(&fk.columns),
+            split_table(&fk.ref_table).1,
+            fk_cols_sql(&fk.ref_columns),
+        ),
+    )
+}
+
+fn prepare_foreign_keys(
+    access: &mut dyn TableAccess,
+    _session: &Session,
+    child_schema: &TableSchema,
+    child_qualified: &str,
+    incoming: &[ForeignKey],
+    existing_names: &[String],
+) -> SqlResult<Vec<ForeignKey>> {
+    let logical = split_table(child_qualified).1.to_string();
+    let child_db = split_table(child_qualified)
+        .0
+        .unwrap_or("yasql")
+        .to_string();
+    let mut names: Vec<String> = existing_names.iter().map(|n| n.to_ascii_lowercase()).collect();
+    let mut out = Vec::with_capacity(incoming.len());
+    for (idx, fk) in incoming.iter().enumerate() {
+        if fk.columns.is_empty() {
+            return Err(MysqlError::new(1215, "HY000", "Cannot add foreign key constraint"));
+        }
+        for c in &fk.columns {
+            if child_schema.find_column(c).is_none() {
+                return Err(MysqlError::new(
+                    1072,
+                    "42000",
+                    format!("Key column '{}' doesn't exist in table", c),
+                ));
+            }
+        }
+        let name = if fk.name.trim().is_empty() {
+            let mut n = idx + 1;
+            loop {
+                let cand = format!("{}_ibfk_{}", logical, n);
+                if !names.contains(&cand.to_ascii_lowercase()) {
+                    break cand;
+                }
+                n += 1;
+            }
+        } else {
+            fk.name.trim().to_string()
+        };
+        if names.contains(&name.to_ascii_lowercase()) {
+            return Err(MysqlError::new(
+                1826,
+                "HY000",
+                format!("Duplicate foreign key constraint name '{}'", name),
+            ));
+        }
+        names.push(name.to_ascii_lowercase());
+        let ref_table = if fk.ref_table.contains('.') {
+            fk.ref_table.clone()
+        } else {
+            format!("{}.{}", child_db, fk.ref_table)
+        };
+        let is_self = ref_table.eq_ignore_ascii_case(child_qualified);
+        let parent_schema = if is_self {
+            child_schema.clone()
+        } else {
+            access.schema(&ref_table).ok_or_else(|| {
+                MysqlError::new(
+                    1824,
+                    "HY000",
+                    format!(
+                        "Failed to open the referenced table '{}'",
+                        split_table(&ref_table).1
+                    ),
+                )
+            })?
+        };
+        let mut ref_columns = fk.ref_columns.clone();
+        if ref_columns.is_empty() {
+            ref_columns = parent_schema
+                .columns
+                .iter()
+                .filter(|c| c.primary_key)
+                .map(|c| c.name.clone())
+                .collect();
+            if ref_columns.is_empty() {
+                return Err(MysqlError::new(
+                    1822,
+                    "HY000",
+                    format!(
+                        "Failed to add the foreign key constraint. Missing index for constraint '{}' in the referenced table '{}'",
+                        name,
+                        split_table(&ref_table).1
+                    ),
+                ));
+            }
+        }
+        if ref_columns.len() != fk.columns.len() {
+            return Err(MysqlError::new(1215, "HY000", "Cannot add foreign key constraint"));
+        }
+        for c in &ref_columns {
+            if parent_schema.find_column(c).is_none() {
+                return Err(MysqlError::new(
+                    1072,
+                    "42000",
+                    format!("Key column '{}' doesn't exist in table", c),
+                ));
+            }
+        }
+        let key_match = parent_schema.unique_groups().iter().any(|(_, group)| {
+            group.len() == ref_columns.len()
+                && group.iter().enumerate().all(|(i, ci)| {
+                    parent_schema
+                        .columns
+                        .get(*ci)
+                        .map(|c| c.name.eq_ignore_ascii_case(&ref_columns[i]))
+                        .unwrap_or(false)
+                })
+        });
+        if !key_match {
+            return Err(MysqlError::new(
+                1822,
+                "HY000",
+                format!(
+                    "Failed to add the foreign key constraint. Missing index for constraint '{}' in the referenced table '{}'",
+                    name,
+                    split_table(&ref_table).1
+                ),
+            ));
+        }
+        if fk.on_delete == FkAction::SetNull || fk.on_update == FkAction::SetNull {
+            for c in &fk.columns {
+                if let Some(ci) = child_schema.find_column(c) {
+                    if !child_schema.columns[ci].nullable {
+                        return Err(MysqlError::new(
+                            1830,
+                            "HY000",
+                            format!(
+                                "Column '{}' cannot be NOT NULL: needed in a foreign key constraint SET NULL",
+                                c
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+        out.push(ForeignKey {
+            name,
+            columns: fk.columns.clone(),
+            ref_table,
+            ref_columns,
+            on_delete: fk.on_delete,
+            on_update: fk.on_update,
+        });
+    }
+    Ok(out)
+}
+
+fn fk_child_key(row: &[Value], schema: &TableSchema, fk: &ForeignKey) -> Option<Vec<Value>> {
+    let mut out = Vec::with_capacity(fk.columns.len());
+    for c in &fk.columns {
+        let idx = schema.find_column(c)?;
+        let v = row.get(idx)?;
+        if v.is_null() {
+            return None;
+        }
+        out.push(v.clone());
+    }
+    Some(out)
+}
+
+fn fk_parent_key(row: &[Value], schema: &TableSchema, ref_cols: &[String]) -> Option<Vec<Value>> {
+    let mut out = Vec::with_capacity(ref_cols.len());
+    for c in ref_cols {
+        let idx = schema.find_column(c)?;
+        let v = row.get(idx)?;
+        if v.is_null() {
+            return None;
+        }
+        out.push(v.clone());
+    }
+    Some(out)
+}
+
+fn fk_keys_equal(a: &[Value], b: &[Value]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b.iter()).all(|(x, y)| {
+            !x.is_null() && !y.is_null() && cmp_values(x, y) == Some(Ordering::Equal)
+        })
+}
+
+fn validate_rows_for_fk(
+    access: &mut dyn TableAccess,
+    _session: &Session,
+    child_schema: &TableSchema,
+    child_qualified: &str,
+    rows: &[Vec<Value>],
+    fks: &[ForeignKey],
+) -> SqlResult<()> {
+    for fk in fks {
+        let is_self = fk.ref_table.eq_ignore_ascii_case(child_qualified);
+        let mut keys = Vec::new();
+        for row in rows {
+            if let Some(k) = fk_child_key(row, child_schema, fk) {
+                keys.push(k);
+            }
+        }
+        if keys.is_empty() {
+            continue;
+        }
+        let (parent_schema, parent_rows) = if is_self {
+            (child_schema.clone(), access.scan(child_qualified)?)
+        } else {
+            let ps = access
+                .schema(&fk.ref_table)
+                .ok_or_else(|| fk_child_error(child_qualified, fk))?;
+            access.touch(&fk.ref_table)?;
+            (ps, access.scan(&fk.ref_table)?)
+        };
+        for key in keys {
+            let found = parent_rows.iter().any(|pr| {
+                fk_parent_key(&pr.values, &parent_schema, &fk.ref_columns)
+                    .is_some_and(|pk| fk_keys_equal(&key, &pk))
+            });
+            if !found {
+                return Err(fk_child_error(child_qualified, fk));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn fk_validate_row_parents(
+    access: &mut dyn TableAccess,
+    schema: &TableSchema,
+    table_qualified: &str,
+    row: &[Value],
+) -> SqlResult<()> {
+    for fk in &schema.foreign_keys {
+        let Some(key) = fk_child_key(row, schema, fk) else {
+            continue;
+        };
+        let parent_schema = access
+            .schema(&fk.ref_table)
+            .ok_or_else(|| fk_child_error(table_qualified, fk))?;
+        access.touch(&fk.ref_table)?;
+        let parent_rows = access.scan(&fk.ref_table)?;
+        let found = parent_rows.iter().any(|pr| {
+            fk_parent_key(&pr.values, &parent_schema, &fk.ref_columns)
+                .is_some_and(|pk| fk_keys_equal(&key, &pk))
+        });
+        if !found {
+            return Err(fk_child_error(table_qualified, fk));
+        }
+    }
+    Ok(())
+}
+
+const FK_CASCADE_DEPTH: usize = 32;
+
+fn fk_before_delete_row(
+    access: &mut dyn TableAccess,
+    _session: &Session,
+    parent_qualified: &str,
+    parent_schema: &TableSchema,
+    old_values: &[Value],
+    depth: usize,
+) -> SqlResult<()> {
+    if depth > FK_CASCADE_DEPTH {
+        return Err(MysqlError::new(
+            1451,
+            "23000",
+            "Foreign key cascade depth exceeded",
+        ));
+    }
+    let all_tables = access.all_tables();
+    for child in all_tables {
+        if child.foreign_keys.is_empty() {
+            continue;
+        }
+        let child_q = child.name.clone();
+        for fk in &child.foreign_keys {
+            if !fk.ref_table.eq_ignore_ascii_case(parent_qualified) {
+                continue;
+            }
+            let Some(old_key) = fk_parent_key(old_values, parent_schema, &fk.ref_columns) else {
+                continue;
+            };
+            access.touch(&child_q)?;
+            let child_rows = access.scan(&child_q)?;
+            for crow in child_rows {
+                let Some(cval) = fk_child_key(&crow.values, &child, fk) else {
+                    continue;
+                };
+                if !fk_keys_equal(&cval, &old_key) {
+                    continue;
+                }
+                match fk.on_delete {
+                    FkAction::Restrict | FkAction::NoAction => {
+                        return Err(fk_parent_error(parent_qualified, &child_q, fk));
+                    }
+                    FkAction::Cascade => {
+                        fk_before_delete_row(
+                            access,
+                            _session,
+                            &child_q,
+                            &child,
+                            &crow.values,
+                            depth + 1,
+                        )?;
+                        access.delete(&child_q, &[crow.id])?;
+                    }
+                    FkAction::SetNull => {
+                        let mut new_child = crow.values.clone();
+                        for c in &fk.columns {
+                            if let Some(idx) = child.find_column(c) {
+                                if !child.columns[idx].nullable {
+                                    return Err(MysqlError::new(
+                                        1048,
+                                        "23000",
+                                        format!(
+                                            "Column '{}' cannot be null",
+                                            child.columns[idx].name
+                                        ),
+                                    ));
+                                }
+                                new_child[idx] = Value::Null;
+                            }
+                        }
+                        let patch: Vec<(usize, Value)> = fk
+                            .columns
+                            .iter()
+                            .filter_map(|c| child.find_column(c).map(|i| (i, Value::Null)))
+                            .collect();
+                        access.update(&child_q, &[(crow.id, patch)])?;
+                        fk_after_update(
+                            access,
+                            _session,
+                            &child_q,
+                            &child,
+                            &crow.values,
+                            &new_child,
+                            depth + 1,
+                        )?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn fk_after_update(
+    access: &mut dyn TableAccess,
+    _session: &Session,
+    table_qualified: &str,
+    schema: &TableSchema,
+    old_values: &[Value],
+    new_values: &[Value],
+    depth: usize,
+) -> SqlResult<()> {
+    if depth > FK_CASCADE_DEPTH {
+        return Err(MysqlError::new(
+            1451,
+            "23000",
+            "Foreign key cascade depth exceeded",
+        ));
+    }
+    // Validate this row's own child references against new values.
+    fk_validate_row_parents(access, schema, table_qualified, new_values)?;
+    // Enforce / cascade rows that reference this row.
+    let all_tables = access.all_tables();
+    for child in all_tables {
+        if child.foreign_keys.is_empty() {
+            continue;
+        }
+        let child_q = child.name.clone();
+        for fk in &child.foreign_keys {
+            if !fk.ref_table.eq_ignore_ascii_case(table_qualified) {
+                continue;
+            }
+            let old_key = fk_parent_key(old_values, schema, &fk.ref_columns);
+            let new_key = fk_parent_key(new_values, schema, &fk.ref_columns);
+            let key_changed = match (&old_key, &new_key) {
+                (Some(a), Some(b)) => !fk_keys_equal(a, b),
+                (Some(_), None) => true,
+                _ => false,
+            };
+            if !key_changed {
+                continue;
+            }
+            let Some(old_key) = old_key else {
+                continue;
+            };
+            access.touch(&child_q)?;
+            let child_rows = access.scan(&child_q)?;
+            for crow in child_rows {
+                let Some(cval) = fk_child_key(&crow.values, &child, fk) else {
+                    continue;
+                };
+                if !fk_keys_equal(&cval, &old_key) {
+                    continue;
+                }
+                match fk.on_update {
+                    FkAction::Restrict | FkAction::NoAction => {
+                        return Err(fk_parent_error(table_qualified, &child_q, fk));
+                    }
+                    FkAction::Cascade | FkAction::SetNull => {
+                        let mut new_child = crow.values.clone();
+                        let apply_null = fk.on_update == FkAction::SetNull;
+                        for (i, c) in fk.columns.iter().enumerate() {
+                            if let Some(idx) = child.find_column(c) {
+                                let v = if apply_null {
+                                    Value::Null
+                                } else {
+                                    new_key
+                                        .as_ref()
+                                        .and_then(|k| k.get(i))
+                                        .cloned()
+                                        .unwrap_or(Value::Null)
+                                };
+                                if v.is_null() && !child.columns[idx].nullable {
+                                    return Err(MysqlError::new(
+                                        1048,
+                                        "23000",
+                                        format!(
+                                            "Column '{}' cannot be null",
+                                            child.columns[idx].name
+                                        ),
+                                    ));
+                                }
+                                new_child[idx] = v;
+                            }
+                        }
+                        let patch: Vec<(usize, Value)> = crow
+                            .values
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, ov)| {
+                                if new_child.get(i) != Some(ov) {
+                                    Some((i, new_child[i].clone()))
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect();
+                        if !patch.is_empty() {
+                            access.update(&child_q, &[(crow.id, patch)])?;
+                        }
+                        fk_after_update(
+                            access,
+                            _session,
+                            &child_q,
+                            &child,
+                            &crow.values,
+                            &new_child,
+                            depth + 1,
+                        )?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 // -- DDL --------------------------------------------------------------------
 
 fn exec_create_table(
     access: &mut dyn TableAccess,
+    session: &Session,
     name: &str,
     if_not_exists: bool,
     columns: &[Column],
     unique_names: &[Vec<String>],
+    foreign_keys: &[ForeignKey],
 ) -> SqlResult<Outcome> {
     if access.schema(name).is_some() {
         if if_not_exists {
@@ -2083,11 +2695,31 @@ fn exec_create_table(
         }
     }
 
-    access.create_table(TableSchema::new(name, columns.to_vec()).with_uniques(groups))?;
+    let child_qualified = qualify_table_name(session, name);
+    let base_schema = TableSchema::new(name, columns.to_vec()).with_uniques(groups.clone());
+    let fks = prepare_foreign_keys(
+        access,
+        session,
+        &base_schema,
+        &child_qualified,
+        foreign_keys,
+        &[],
+    )?;
+    access.create_table(
+        TableSchema::new(name, columns.to_vec())
+            .with_uniques(groups)
+            .with_foreign_keys(fks),
+    )?;
     Ok(Outcome::ok_empty())
 }
 
-fn exec_drop_table(access: &mut dyn TableAccess, name: &str, if_exists: bool) -> SqlResult<Outcome> {
+fn exec_drop_table(
+    access: &mut dyn TableAccess,
+    session: &Session,
+    name: &str,
+    if_exists: bool,
+    dropping_names: &[String],
+) -> SqlResult<Outcome> {
     if access.schema(name).is_none() {
         if if_exists {
             return Ok(Outcome::ok_empty());
@@ -2098,7 +2730,82 @@ fn exec_drop_table(access: &mut dyn TableAccess, name: &str, if_exists: bool) ->
             format!("Unknown table '{}'", name),
         ));
     }
+    let target_q = qualify_table_name(session, name);
+    let dropping: Vec<String> = dropping_names
+        .iter()
+        .map(|n| qualify_table_name(session, n))
+        .collect();
+    for t in access.all_tables() {
+        if t.name.eq_ignore_ascii_case(&target_q)
+            || dropping.iter().any(|d| d.eq_ignore_ascii_case(&t.name))
+        {
+            continue;
+        }
+        for fk in &t.foreign_keys {
+            if fk.ref_table.eq_ignore_ascii_case(&target_q) {
+                return Err(MysqlError::new(
+                    3730,
+                    "HY000",
+                    format!(
+                        "Cannot drop table '{}' referenced by a foreign key constraint '{}' on table '{}'.",
+                        split_table(&target_q).1,
+                        fk.name,
+                        split_table(&t.name).1
+                    ),
+                ));
+            }
+        }
+    }
     access.drop_table(name)?;
+    Ok(Outcome::ok_empty())
+}
+
+fn exec_alter_table(
+    access: &mut dyn TableAccess,
+    session: &Session,
+    table: &str,
+    add_foreign_keys: &[ForeignKey],
+    drop_foreign_keys: &[String],
+) -> SqlResult<Outcome> {
+    access.touch(table)?;
+    let schema = require_schema(&*access, table, session)?;
+    let child_q = qualify_table_name(session, table);
+    let mut fks = schema.foreign_keys.clone();
+    for name in drop_foreign_keys {
+        match fks
+            .iter()
+            .position(|fk| fk.name.eq_ignore_ascii_case(name))
+        {
+            Some(pos) => {
+                fks.remove(pos);
+            }
+            None => {
+                return Err(MysqlError::new(
+                    1091,
+                    "42000",
+                    format!("Can't DROP '{}'; check that it exists", name),
+                ))
+            }
+        }
+    }
+    if !add_foreign_keys.is_empty() {
+        let existing: Vec<String> = fks.iter().map(|f| f.name.clone()).collect();
+        let new_fks = prepare_foreign_keys(
+            access,
+            session,
+            &schema,
+            &child_q,
+            add_foreign_keys,
+            &existing,
+        )?;
+        let rows: Vec<Vec<Value>> = access.scan(table)?.into_iter().map(|r| r.values).collect();
+        validate_rows_for_fk(access, session, &schema, &child_q, &rows, &new_fks)?;
+        fks.extend(new_fks);
+    }
+    let mut new_schema = schema;
+    new_schema.foreign_keys = fks;
+    new_schema.name = table.to_string();
+    access.alter_table(new_schema)?;
     Ok(Outcome::ok_empty())
 }
 
@@ -2220,6 +2927,17 @@ fn render_create_table(schema: &TableSchema) -> String {
             continue;
         }
         parts.push(format!("UNIQUE KEY `uk_{}` ({})", gi + 1, cols.join(",")));
+    }
+    for fk in &schema.foreign_keys {
+        parts.push(format!(
+            "CONSTRAINT `{}` FOREIGN KEY ({}) REFERENCES `{}` ({}) ON DELETE {} ON UPDATE {}",
+            fk.name,
+            fk_cols_sql(&fk.columns),
+            split_table(&fk.ref_table).1,
+            fk_cols_sql(&fk.ref_columns),
+            fk.on_delete.as_sql(),
+            fk.on_update.as_sql(),
+        ));
     }
     format!(
         "CREATE TABLE `{}` (\n  {}\n) ENGINE=InnoDB DEFAULT CHARSET=utf8",
@@ -3787,7 +4505,9 @@ fn exec_insert(
     }
 
     let triggers_active = access.has_triggers(table_name);
-    if triggers_active {
+    let fk_child = !schema.foreign_keys.is_empty();
+    if triggers_active || fk_child {
+        let table_qualified = qualify_table_name(session, table_name);
         let mut reserved = if needs_auto > 0 {
             access.allocate_auto_ids(table_name, needs_auto)?
         } else {
@@ -3806,16 +4526,23 @@ fn exec_insert(
                 last_insert_id = row[ai].as_i64().unwrap_or(0).max(0) as u64;
             }
             let mut before_slot = Some(row.clone());
-            fire_triggers(
-                access, session, table_name, "BEFORE", "INSERT", None, before_slot.as_mut(),
-            )?;
+            if triggers_active {
+                fire_triggers(
+                    access, session, table_name, "BEFORE", "INSERT", None, before_slot.as_mut(),
+                )?;
+            }
             let final_row = before_slot.unwrap();
+            if fk_child {
+                fk_validate_row_parents(access, &schema, &table_qualified, &final_row)?;
+            }
             access.insert(table_name, vec![final_row.clone()])?;
             count += 1;
-            let mut after_slot = Some(final_row);
-            fire_triggers(
-                access, session, table_name, "AFTER", "INSERT", None, after_slot.as_mut(),
-            )?;
+            if triggers_active {
+                let mut after_slot = Some(final_row);
+                fire_triggers(
+                    access, session, table_name, "AFTER", "INSERT", None, after_slot.as_mut(),
+                )?;
+            }
         }
         return Ok(Outcome::ok(count, last_insert_id));
     }
@@ -3875,6 +4602,13 @@ fn exec_update(
     }
 
     let triggers_active = access.has_triggers(table_name);
+    let fks_active = !schema.foreign_keys.is_empty() || access.has_fk_involvement(table_name);
+    let row_path = triggers_active || fks_active;
+    let table_qualified = if fks_active {
+        qualify_table_name(session, table_name)
+    } else {
+        String::new()
+    };
     // Optimistic concurrency: read at a snapshot, then let storage reject the
     // write with 1213 if a target row changed meanwhile; retry on conflict so
     // concurrent `UPDATE ... SET c = c + 1` never loses updates.
@@ -3920,7 +4654,7 @@ fn exec_update(
                 updates.push((stored.id, stored.values, new_row));
             }
 
-            if !triggers_active {
+            if !row_path {
                 let changes: Vec<(RowId, Vec<(usize, Value)>)> = updates
                     .into_iter()
                     .map(|(id, _old, new_row)| {
@@ -3936,15 +4670,17 @@ fn exec_update(
             let mut affected = 0u64;
             for (id, old_vals, new_row) in updates {
                 let mut before_slot = Some(new_row);
-                fire_triggers(
-                    access,
-                    session,
-                    table_name,
-                    "BEFORE",
-                    "UPDATE",
-                    Some(&old_vals),
-                    before_slot.as_mut(),
-                )?;
+                if triggers_active {
+                    fire_triggers(
+                        access,
+                        session,
+                        table_name,
+                        "BEFORE",
+                        "UPDATE",
+                        Some(&old_vals),
+                        before_slot.as_mut(),
+                    )?;
+                }
                 let final_new = before_slot.unwrap();
                 let patch: Vec<(usize, Value)> = old_vals
                     .iter()
@@ -3958,17 +4694,30 @@ fn exec_update(
                     })
                     .collect();
                 access.update(table_name, &[(id, patch)])?;
+                if fks_active {
+                    fk_after_update(
+                        access,
+                        session,
+                        &table_qualified,
+                        &schema,
+                        &old_vals,
+                        &final_new,
+                        0,
+                    )?;
+                }
                 affected += 1;
-                let mut after_slot = Some(final_new);
-                fire_triggers(
-                    access,
-                    session,
-                    table_name,
-                    "AFTER",
-                    "UPDATE",
-                    Some(&old_vals),
-                    after_slot.as_mut(),
-                )?;
+                if triggers_active {
+                    let mut after_slot = Some(final_new);
+                    fire_triggers(
+                        access,
+                        session,
+                        table_name,
+                        "AFTER",
+                        "UPDATE",
+                        Some(&old_vals),
+                        after_slot.as_mut(),
+                    )?;
+                }
             }
             Ok(affected)
         })();
@@ -4017,32 +4766,53 @@ fn exec_delete(
         }
     }
     let triggers_active = access.has_triggers(table_name);
-    if !triggers_active {
+    let fks_active = !schema.foreign_keys.is_empty() || access.has_fk_involvement(table_name);
+    let row_path = triggers_active || fks_active;
+    let table_qualified = if fks_active {
+        qualify_table_name(session, table_name)
+    } else {
+        String::new()
+    };
+    if !row_path {
         let victims: Vec<RowId> = matched.iter().map(|r| r.id).collect();
         let affected = access.delete(table_name, &victims)?;
         return Ok(Outcome::ok(affected, 0));
     }
     let mut affected = 0u64;
     for stored in matched {
-        fire_triggers(
-            access,
-            session,
-            table_name,
-            "BEFORE",
-            "DELETE",
-            Some(&stored.values),
-            None,
-        )?;
+        if triggers_active {
+            fire_triggers(
+                access,
+                session,
+                table_name,
+                "BEFORE",
+                "DELETE",
+                Some(&stored.values),
+                None,
+            )?;
+        }
+        if fks_active {
+            fk_before_delete_row(
+                access,
+                session,
+                &table_qualified,
+                &schema,
+                &stored.values,
+                0,
+            )?;
+        }
         affected += access.delete(table_name, &[stored.id])?;
-        fire_triggers(
-            access,
-            session,
-            table_name,
-            "AFTER",
-            "DELETE",
-            Some(&stored.values),
-            None,
-        )?;
+        if triggers_active {
+            fire_triggers(
+                access,
+                session,
+                table_name,
+                "AFTER",
+                "DELETE",
+                Some(&stored.values),
+                None,
+            )?;
+        }
     }
     Ok(Outcome::ok(affected, 0))
 }
@@ -9891,6 +10661,244 @@ mod tests {
             db.err("SELECT shadow1.id FROM shadow1 JOIN shadow2 ON shadow1.id = shadow2.id WHERE EXISTS (SELECT 1 FROM emptyish WHERE v = id)").code,
             1052
         );
+    }
+
+    #[test]
+    fn foreign_keys_and_cascade_actions() {
+        let mut db = Db::new();
+        db.run("CREATE TABLE p (id INT PRIMARY KEY, name VARCHAR(8))");
+        db.run("CREATE TABLE c (id INT PRIMARY KEY, pid INT, CONSTRAINT fk_c FOREIGN KEY (pid) REFERENCES p(id) ON DELETE CASCADE ON UPDATE CASCADE)");
+        db.run("INSERT INTO p VALUES (1,'a'),(2,'b')");
+        db.run("INSERT INTO c VALUES (10,1),(11,2),(12,NULL)");
+        assert_eq!(db.err("INSERT INTO c VALUES (13,99)").code, 1452);
+        assert_eq!(db.affected("DELETE FROM p WHERE id = 1"), 1);
+        let (_, rows) = db.rows("SELECT id FROM c ORDER BY id");
+        assert_eq!(rows, vec![vec![Value::Int(11)], vec![Value::Int(12)]]);
+        assert_eq!(db.affected("UPDATE p SET id = 20 WHERE id = 2"), 1);
+        let (_, rows) = db.rows("SELECT pid FROM c WHERE id = 11");
+        assert_eq!(rows, vec![vec![Value::Int(20)]]);
+        assert_eq!(db.err("UPDATE c SET pid = 999 WHERE id = 12").code, 1452);
+
+        // SET NULL on delete and update.
+        db.run("CREATE TABLE p2 (id INT PRIMARY KEY)");
+        db.run("CREATE TABLE c2 (id INT PRIMARY KEY, pid INT, CONSTRAINT fk_c2 FOREIGN KEY (pid) REFERENCES p2(id) ON DELETE SET NULL ON UPDATE SET NULL)");
+        db.run("INSERT INTO p2 VALUES (1),(2)");
+        db.run("INSERT INTO c2 VALUES (1,1),(2,2)");
+        db.run("DELETE FROM p2 WHERE id = 1");
+        db.run("UPDATE p2 SET id = 30 WHERE id = 2");
+        let (_, rows) = db.rows("SELECT pid FROM c2 ORDER BY id");
+        assert_eq!(rows, vec![vec![Value::Null], vec![Value::Null]]);
+
+        // RESTRICT and NO ACTION block parent changes.
+        db.run("CREATE TABLE pr (id INT PRIMARY KEY)");
+        db.run("CREATE TABLE cr (id INT PRIMARY KEY, pid INT, CONSTRAINT fk_r FOREIGN KEY (pid) REFERENCES pr(id) ON DELETE RESTRICT ON UPDATE NO ACTION)");
+        db.run("INSERT INTO pr VALUES (1)");
+        db.run("INSERT INTO cr VALUES (1,1)");
+        assert_eq!(db.err("DELETE FROM pr WHERE id = 1").code, 1451);
+        assert_eq!(db.err("UPDATE pr SET id = 2 WHERE id = 1").code, 1451);
+        assert_eq!(db.affected("DELETE FROM cr WHERE id = 1"), 1);
+        assert_eq!(db.affected("DELETE FROM pr WHERE id = 1"), 1);
+
+        // NoAction behaves like restrict; empty child table allows parent change.
+        db.run("CREATE TABLE pr2 (id INT PRIMARY KEY)");
+        db.run("CREATE TABLE cr2 (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES pr2(id) ON DELETE NO ACTION)");
+        db.run("INSERT INTO pr2 VALUES (1)");
+        db.run("INSERT INTO cr2 VALUES (1,1)");
+        assert_eq!(db.err("DELETE FROM pr2 WHERE id = 1").code, 1451);
+        db.run("DELETE FROM cr2 WHERE id = 1");
+        db.run("DELETE FROM pr2 WHERE id = 1");
+
+        // Multi-level cascade.
+        db.run("CREATE TABLE g (id INT PRIMARY KEY)");
+        db.run("CREATE TABLE mid (id INT PRIMARY KEY, gid INT, CONSTRAINT fk_mid FOREIGN KEY (gid) REFERENCES g(id) ON DELETE CASCADE)");
+        db.run("CREATE TABLE leaf (id INT PRIMARY KEY, mid_id INT, CONSTRAINT fk_leaf FOREIGN KEY (mid_id) REFERENCES mid(id) ON DELETE CASCADE)");
+        db.run("INSERT INTO g VALUES (1)");
+        db.run("INSERT INTO mid VALUES (10,1)");
+        db.run("INSERT INTO leaf VALUES (100,10)");
+        db.run("DELETE FROM g WHERE id = 1");
+        let (_, rows) = db.rows("SELECT COUNT(*) FROM mid");
+        assert_eq!(rows[0][0], Value::Int(0));
+        let (_, rows) = db.rows("SELECT COUNT(*) FROM leaf");
+        assert_eq!(rows[0][0], Value::Int(0));
+
+        // Composite foreign key and non-PK unique referenced column.
+        db.run("CREATE TABLE cp (a INT, b INT, PRIMARY KEY (a,b))");
+        db.run("CREATE TABLE cc (id INT PRIMARY KEY, ca INT, cb INT, CONSTRAINT fk_cc FOREIGN KEY (ca,cb) REFERENCES cp(a,b) ON DELETE CASCADE)");
+        db.run("INSERT INTO cp VALUES (1,2)");
+        db.run("INSERT INTO cc VALUES (1,1,2)");
+        assert_eq!(db.err("INSERT INTO cc VALUES (2,1,3)").code, 1452);
+        db.run("DELETE FROM cp WHERE a = 1");
+        let (_, rows) = db.rows("SELECT COUNT(*) FROM cc");
+        assert_eq!(rows[0][0], Value::Int(0));
+        db.run("CREATE TABLE pu (id INT PRIMARY KEY, code INT UNIQUE)");
+        db.run("CREATE TABLE cu (id INT PRIMARY KEY, code INT, CONSTRAINT fk_cu FOREIGN KEY (code) REFERENCES pu(code) ON UPDATE CASCADE)");
+        db.run("INSERT INTO pu VALUES (1, 100)");
+        db.run("INSERT INTO cu VALUES (1, 100)");
+        db.run("UPDATE pu SET code = 200 WHERE id = 1");
+        let (_, rows) = db.rows("SELECT code FROM cu WHERE id = 1");
+        assert_eq!(rows, vec![vec![Value::Int(200)]]);
+
+        // Self-referencing table with cascade.
+        db.run("CREATE TABLE selfref (id INT PRIMARY KEY, pid INT, CONSTRAINT fk_self FOREIGN KEY (pid) REFERENCES selfref(id) ON DELETE CASCADE)");
+        db.run("INSERT INTO selfref VALUES (1,NULL),(2,1),(3,2)");
+        db.run("DELETE FROM selfref WHERE id = 1");
+        let (_, rows) = db.rows("SELECT COUNT(*) FROM selfref");
+        assert_eq!(rows[0][0], Value::Int(0));
+
+        // Triggers see the FK-validated final row.
+        db.run("CREATE TABLE pt (id INT PRIMARY KEY)");
+        db.run("CREATE TABLE ct (id INT PRIMARY KEY, pid INT, CONSTRAINT fk_ct FOREIGN KEY (pid) REFERENCES pt(id))");
+        db.run("INSERT INTO pt VALUES (1)");
+        db.run("CREATE TRIGGER ct_bi BEFORE INSERT ON ct FOR EACH ROW SET NEW.pid = 1");
+        db.run("INSERT INTO ct VALUES (1, 999)");
+        let (_, rows) = db.rows("SELECT pid FROM ct");
+        assert_eq!(rows, vec![vec![Value::Int(1)]]);
+
+        // Explicit transaction: a failed FK statement is rolled back without
+        // discarding earlier staged work.
+        db.run("CREATE TABLE ptx (id INT PRIMARY KEY)");
+        db.run("CREATE TABLE ctx (id INT PRIMARY KEY, pid INT, CONSTRAINT fk_ctx FOREIGN KEY (pid) REFERENCES ptx(id) ON DELETE RESTRICT ON UPDATE RESTRICT)");
+        db.run("INSERT INTO ptx VALUES (1),(2)");
+        db.run("INSERT INTO ctx VALUES (1,1)");
+        db.run("BEGIN");
+        db.run("INSERT INTO ptx VALUES (3)");
+        assert_eq!(db.err("UPDATE ptx SET id = 9 WHERE id = 1").code, 1451);
+        db.run("COMMIT");
+        let (_, rows) = db.rows("SELECT id FROM ptx ORDER BY id");
+        assert_eq!(rows, vec![vec![Value::Int(1)], vec![Value::Int(2)], vec![Value::Int(3)]]);
+    }
+
+    #[test]
+    fn foreign_key_ddl_metadata_and_errors() {
+        let mut db = Db::new();
+        db.run("CREATE TABLE fp (id INT PRIMARY KEY, code INT UNIQUE)");
+        db.run("CREATE TABLE fc (id INT PRIMARY KEY, pid INT, pcode INT, CONSTRAINT fk_named FOREIGN KEY (pid) REFERENCES fp(id) ON DELETE CASCADE ON UPDATE SET NULL, CONSTRAINT fk_code FOREIGN KEY (pcode) REFERENCES fp(code))");
+        db.run("INSERT INTO fp VALUES (1,10)");
+        db.run("INSERT INTO fc VALUES (1,1,10)");
+
+        // SHOW CREATE TABLE and information_schema metadata.
+        let (_, rows) = db.rows("SHOW CREATE TABLE fc");
+        let create = rows[0][1].to_text().unwrap();
+        assert!(
+            create.contains(
+                "CONSTRAINT `fk_named` FOREIGN KEY (`pid`) REFERENCES `fp` (`id`) ON DELETE CASCADE ON UPDATE SET NULL"
+            ),
+            "{}",
+            create
+        );
+        assert!(create.contains("fk_code"), "{}", create);
+        let (_, rows) = db.rows("SELECT CONSTRAINT_NAME, TABLE_NAME, REFERENCED_TABLE_NAME, UPDATE_RULE, DELETE_RULE FROM information_schema.referential_constraints ORDER BY CONSTRAINT_NAME");
+        assert_eq!(
+            rows,
+            vec![
+                vec![s("fk_code"), s("fc"), s("fp"), s("RESTRICT"), s("RESTRICT")],
+                vec![s("fk_named"), s("fc"), s("fp"), s("SET NULL"), s("CASCADE")],
+            ]
+        );
+        let (_, rows) = db.rows("SELECT CONSTRAINT_NAME, CONSTRAINT_TYPE FROM information_schema.table_constraints WHERE TABLE_NAME = 'fc' ORDER BY CONSTRAINT_NAME");
+        assert_eq!(
+            rows,
+            vec![
+                vec![s("PRIMARY"), s("PRIMARY KEY")],
+                vec![s("fk_code"), s("FOREIGN KEY")],
+                vec![s("fk_named"), s("FOREIGN KEY")],
+            ]
+        );
+        let (_, rows) = db.rows("SELECT CONSTRAINT_NAME, COLUMN_NAME, ORDINAL_POSITION, REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME FROM information_schema.key_column_usage WHERE TABLE_NAME = 'fc' AND CONSTRAINT_NAME = 'fk_named'");
+        assert_eq!(
+            rows,
+            vec![vec![
+                s("fk_named"),
+                s("pid"),
+                Value::Int(1),
+                s("fp"),
+                s("id")
+            ]]
+        );
+        let (_, rows) = db.rows("SELECT COLUMN_NAME, COLUMN_KEY FROM information_schema.columns WHERE TABLE_NAME = 'fc' ORDER BY ORDINAL_POSITION");
+        assert_eq!(
+            rows,
+            vec![
+                vec![s("id"), s("PRI")],
+                vec![s("pid"), s("MUL")],
+                vec![s("pcode"), s("MUL")],
+            ]
+        );
+
+        // ALTER TABLE ADD / DROP FOREIGN KEY on existing data.
+        db.run("CREATE TABLE fp2 (id INT PRIMARY KEY)");
+        db.run("CREATE TABLE fc2 (id INT PRIMARY KEY, pid INT)");
+        db.run("INSERT INTO fp2 VALUES (1)");
+        db.run("INSERT INTO fc2 VALUES (1,1)");
+        db.run("ALTER TABLE fc2 ADD CONSTRAINT fk2 FOREIGN KEY (pid) REFERENCES fp2(id) ON DELETE CASCADE");
+        assert_eq!(db.err("INSERT INTO fc2 VALUES (2,9)").code, 1452);
+        db.run("DELETE FROM fp2 WHERE id = 1");
+        let (_, rows) = db.rows("SELECT COUNT(*) FROM fc2");
+        assert_eq!(rows[0][0], Value::Int(0));
+        assert_eq!(db.err("ALTER TABLE fc2 DROP FOREIGN KEY nope").code, 1091);
+        db.run("ALTER TABLE fc2 DROP FOREIGN KEY fk2");
+        db.run("INSERT INTO fc2 VALUES (2,9)");
+        db.run("CREATE TABLE orphan (id INT PRIMARY KEY, pid INT)");
+        db.run("INSERT INTO orphan VALUES (1,99)");
+        assert_eq!(
+            db.err("ALTER TABLE orphan ADD CONSTRAINT fko FOREIGN KEY (pid) REFERENCES fp2(id)")
+                .code,
+            1452
+        );
+
+        // Inline column REFERENCES and omitted referenced column list (-> PK).
+        db.run("CREATE TABLE inl (id INT PRIMARY KEY)");
+        db.run("CREATE TABLE inl_c (id INT PRIMARY KEY, pid INT REFERENCES inl(id) ON DELETE CASCADE)");
+        db.run("INSERT INTO inl VALUES (1)");
+        db.run("INSERT INTO inl_c VALUES (1,1)");
+        assert_eq!(db.err("INSERT INTO inl_c VALUES (2,2)").code, 1452);
+        db.run("DELETE FROM inl WHERE id = 1");
+        let (_, rows) = db.rows("SELECT COUNT(*) FROM inl_c");
+        assert_eq!(rows[0][0], Value::Int(0));
+        db.run("CREATE TABLE inl2 (id INT PRIMARY KEY)");
+        db.run("CREATE TABLE inl2_c (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES inl2)");
+        db.run("INSERT INTO inl2 VALUES (5)");
+        db.run("INSERT INTO inl2_c VALUES (1,5)");
+        assert_eq!(db.err("INSERT INTO inl2_c VALUES (2,6)").code, 1452);
+        let (_, rows) = db.rows("SHOW CREATE TABLE inl2_c");
+        assert!(rows[0][1].to_text().unwrap().contains("inl2_c_ibfk_1"));
+
+        // DDL errors.
+        assert_eq!(
+            db.err("CREATE TABLE bad1 (id INT, pid INT, FOREIGN KEY (pid) REFERENCES no_such_parent(id))")
+                .code,
+            1824
+        );
+        db.run("CREATE TABLE bf (id INT PRIMARY KEY, a INT)");
+        assert_eq!(
+            db.err("CREATE TABLE bad2 (id INT, pid INT, FOREIGN KEY (pid) REFERENCES bf(a))")
+                .code,
+            1822
+        );
+        assert_eq!(
+            db.err("CREATE TABLE bad3 (x INT, y INT, FOREIGN KEY (x,y) REFERENCES bf(id))")
+                .code,
+            1215
+        );
+        assert_eq!(
+            db.err("CREATE TABLE bad4 (x INT, FOREIGN KEY (nope) REFERENCES bf(id))")
+                .code,
+            1072
+        );
+        assert_eq!(
+            db.err("CREATE TABLE bad5 (x INT, CONSTRAINT dup FOREIGN KEY (x) REFERENCES bf(id), CONSTRAINT dup FOREIGN KEY (x) REFERENCES bf(id))")
+                .code,
+            1826
+        );
+        assert_eq!(
+            db.err("CREATE TABLE bad6 (x INT NOT NULL, CONSTRAINT fk6 FOREIGN KEY (x) REFERENCES bf(id) ON DELETE SET NULL)")
+                .code,
+            1830
+        );
+        db.run("CREATE TABLE bf_child (x INT, CONSTRAINT fkbc FOREIGN KEY (x) REFERENCES bf(id))");
+        assert_eq!(db.err("DROP TABLE bf").code, 3730);
+        db.run("DROP TABLE bf_child, bf");
+        assert_eq!(db.err("SELECT * FROM bf").code, 1146);
     }
 
 }

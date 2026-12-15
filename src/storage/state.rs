@@ -151,6 +151,37 @@ impl State {
             .ok_or_else(|| table_not_found("yasql", table))
     }
 
+    pub fn alter_table_schema(&mut self, schema: TableSchema) -> SqlResult<()> {
+        let k = key_dir(&schema.name);
+        let t = self
+            .tables
+            .get_mut(&k)
+            .ok_or_else(|| table_not_found("yasql", &schema.name))?;
+        t.schema = schema;
+        Ok(())
+    }
+
+    /// True when this table has foreign keys or is referenced by another
+    /// table's foreign key (qualified table name expected).
+    pub fn has_fk_involvement(&self, table: &str) -> bool {
+        let target = key_dir(table);
+        if let Some(t) = self.tables.get(&target) {
+            if !t.schema.foreign_keys.is_empty() {
+                return true;
+            }
+        }
+        self.tables.values().any(|t| {
+            t.schema
+                .foreign_keys
+                .iter()
+                .any(|fk| key_dir(&fk.ref_table) == target)
+        })
+    }
+
+    pub fn needs_implicit_txn(&self, table: &str) -> bool {
+        !self.triggers_for_table(table).is_empty() || self.has_fk_involvement(table)
+    }
+
     pub fn create_table(&mut self, schema: TableSchema) -> SqlResult<()> {
         let k = key_dir(&schema.name);
         if self.tables.contains_key(&k) {
@@ -1238,7 +1269,8 @@ impl State {
                 | WalRecord::CreateTrigger { .. }
                 | WalRecord::DropTrigger { .. }
                 | WalRecord::CreateRoutine { .. }
-                | WalRecord::DropRoutine { .. } => {
+                | WalRecord::DropRoutine { .. }
+                | WalRecord::AlterTable { .. } => {
                     return Err(MysqlError::new(
                         1105,
                         "HY000",
@@ -1333,6 +1365,13 @@ impl State {
                     sim.created = true;
                     sim.dropped = false;
                     sim.truncated = false;
+                    sim.schema = Some(schema.clone());
+                }
+                WalRecord::AlterTable(schema) => {
+                    if !exists(&mut sims, &schema.name) {
+                        return Err(table_not_found("yasql", &schema.name));
+                    }
+                    let sim = sims.entry(key_dir(&schema.name)).or_default();
                     sim.schema = Some(schema.clone());
                 }
                 WalRecord::DropTable(name) => {
