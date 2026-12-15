@@ -163,11 +163,14 @@ pub(crate) fn authorize(storage: &dyn Storage, session: &Session, stmt: &Stmt) -
             }
             Ok(())
         }
-        Stmt::Insert { table, .. } => check_table(table, &["INSERT"], "INSERT"),
+        Stmt::Insert { table, .. }
+        | Stmt::InsertSelect { table, .. }
+        | Stmt::InsertOnDup { table, .. } => check_table(table, &["INSERT"], "INSERT"),
         Stmt::Update { table, .. } => check_table(table, &["UPDATE"], "UPDATE"),
         Stmt::Delete { table, .. } => check_table(table, &["DELETE"], "DELETE"),
         Stmt::CreateTable { name, .. } => check_table(name, &["CREATE"], "CREATE"),
         Stmt::CreateTableLike { name, .. } => check_table(name, &["CREATE"], "CREATE"),
+        Stmt::CreateTableAs { name, .. } => check_table(name, &["CREATE"], "CREATE"),
         Stmt::AlterTable { table, .. } => check_table(table, &["ALTER"], "ALTER"),
         Stmt::DropTable { names, .. } => {
             for n in names {
@@ -234,7 +237,7 @@ pub(crate) fn authorize(storage: &dyn Storage, session: &Session, stmt: &Stmt) -
                 Err(db_denied(&session.user, db))
             }
         }
-        Stmt::Describe { name }
+        Stmt::Describe { name, .. }
         | Stmt::ShowIndex { name }
         | Stmt::ShowCreateTable { name } => {
             let (db, t) = table_db(session, name);

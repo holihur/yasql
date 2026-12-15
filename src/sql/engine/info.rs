@@ -42,7 +42,22 @@ pub(crate) fn information_schema_rows(
             Column::new("TABLE_NAME", DataType::VarChar(64)),
             Column::new("TABLE_TYPE", DataType::VarChar(32)),
             Column::new("ENGINE", DataType::VarChar(32)),
+            Column::new("VERSION", DataType::BigInt),
+            Column::new("ROW_FORMAT", DataType::VarChar(16)),
             Column::new("TABLE_ROWS", DataType::BigInt),
+            Column::new("AVG_ROW_LENGTH", DataType::BigInt),
+            Column::new("DATA_LENGTH", DataType::BigInt),
+            Column::new("MAX_DATA_LENGTH", DataType::BigInt),
+            Column::new("INDEX_LENGTH", DataType::BigInt),
+            Column::new("DATA_FREE", DataType::BigInt),
+            Column::new("AUTO_INCREMENT", DataType::BigInt),
+            Column::new("CREATE_TIME", DataType::DateTime),
+            Column::new("UPDATE_TIME", DataType::DateTime),
+            Column::new("CHECK_TIME", DataType::DateTime),
+            Column::new("TABLE_COLLATION", DataType::VarChar(64)),
+            Column::new("CHECKSUM", DataType::BigInt),
+            Column::new("CREATE_OPTIONS", DataType::VarChar(64)),
+            Column::new("TABLE_COMMENT", DataType::Text),
         ];
         let mut rows = Vec::new();
         for t in access.all_tables() {
@@ -57,7 +72,22 @@ pub(crate) fn information_schema_rows(
                 Value::Str(name.to_string()),
                 Value::Str("BASE TABLE".to_string()),
                 Value::Str("InnoDB".to_string()),
+                Value::Int(10),
+                Value::Str("Dynamic".to_string()),
+                Value::Int(access.table_row_count(&t.name) as i64),
                 Value::Int(0),
+                Value::Int(16384),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Str("utf8mb4_0900_bin".to_string()),
+                Value::Null,
+                Value::Str(String::new()),
+                Value::Str(t.comment.clone()),
             ]);
         }
         for v in access.all_views() {
@@ -73,6 +103,21 @@ pub(crate) fn information_schema_rows(
                 Value::Str("VIEW".to_string()),
                 Value::Null,
                 Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Str(String::new()),
             ]);
         }
         return Some((columns, rows));
@@ -232,7 +277,8 @@ pub(crate) fn information_schema_rows(
         let mut columns = Vec::with_capacity(names.len());
         for n in names {
             let ty = match n {
-                "ORDINAL_POSITION" => DataType::BigInt,
+                "ORDINAL_POSITION" | "CHARACTER_MAXIMUM_LENGTH" | "CHARACTER_OCTET_LENGTH"
+                | "NUMERIC_PRECISION" | "NUMERIC_SCALE" | "DATETIME_PRECISION" => DataType::BigInt,
                 "COLUMN_DEFAULT" | "COLUMN_COMMENT" | "GENERATION_EXPRESSION" => DataType::Text,
                 _ => DataType::VarChar(64),
             };
@@ -247,28 +293,70 @@ pub(crate) fn information_schema_rows(
                 continue;
             }
             for (i, c) in t.columns.iter().enumerate() {
-                let (data_type, char_len, num_prec, num_scale) = match c.ty {
-                    DataType::Int => ("int", Value::Null, Value::Int(10), Value::Int(0)),
-                    DataType::BigInt => ("bigint", Value::Null, Value::Int(19), Value::Int(0)),
-                    DataType::Double => ("double", Value::Null, Value::Int(22), Value::Null),
-                    DataType::Decimal { precision, scale } => (
-                        "decimal",
-                        Value::Null,
-                        Value::Int(precision as i64),
-                        Value::Int(scale as i64),
-                    ),
-                    DataType::VarChar(n) => (
-                        "varchar",
-                        Value::Int(n as i64),
-                        Value::Null,
-                        Value::Null,
-                    ),
-                    DataType::Text => ("text", Value::Int(65535), Value::Null, Value::Null),
-                    DataType::Blob => ("blob", Value::Int(65535), Value::Null, Value::Null),
-                    DataType::Date => ("date", Value::Null, Value::Null, Value::Null),
-                    DataType::DateTime => ("datetime", Value::Null, Value::Null, Value::Null),
-                    DataType::Time => ("time", Value::Null, Value::Null, Value::Null),
+                let tname = if c.type_name.is_empty() {
+                    c.ty.sql_name()
+                } else {
+                    c.type_name.clone()
                 };
+                let base = tname
+                    .split(['(', ' '])
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let char_len = match base.as_str() {
+                    "varchar" | "char" | "varbinary" | "binary" => {
+                        tname
+                            .split_once('(')
+                            .and_then(|(_, r)| r.split_once(')'))
+                            .and_then(|(n, _)| n.parse::<i64>().ok())
+                            .map(Value::Int)
+                            .unwrap_or(Value::Null)
+                    }
+                    "text" | "mediumtext" | "longtext" | "blob" | "mediumblob" | "longblob" => {
+                        Value::Int(65535)
+                    }
+                    "tinytext" | "tinyblob" => Value::Int(255),
+                    _ => Value::Null,
+                };
+                let (num_prec, num_scale) = match base.as_str() {
+                    "tinyint" => (Value::Int(3), Value::Int(0)),
+                    "smallint" => (Value::Int(5), Value::Int(0)),
+                    "mediumint" => (Value::Int(7), Value::Int(0)),
+                    "int" | "integer" => (Value::Int(10), Value::Int(0)),
+                    "bigint" => (Value::Int(19), Value::Int(0)),
+                    "float" => (Value::Int(12), Value::Null),
+                    "double" => (Value::Int(22), Value::Null),
+                    "decimal" => {
+                        let nums: Vec<i64> = tname
+                            .split_once('(')
+                            .and_then(|(_, r)| r.split_once(')'))
+                            .map(|(inside, _)| {
+                                inside
+                                    .split(',')
+                                    .filter_map(|x| x.trim().parse::<i64>().ok())
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        (
+                            Value::Int(nums.first().copied().unwrap_or(10)),
+                            Value::Int(nums.get(1).copied().unwrap_or(0)),
+                        )
+                    }
+                    _ => (Value::Null, Value::Null),
+                };
+                let data_type = base.clone();
+                let is_string = matches!(
+                    base.as_str(),
+                    "varchar"
+                        | "char"
+                        | "text"
+                        | "tinytext"
+                        | "mediumtext"
+                        | "longtext"
+                        | "enum"
+                        | "set"
+                        | "json"
+                );
                 let fk_col = t
                     .foreign_keys
                     .iter()
@@ -295,15 +383,23 @@ pub(crate) fn information_schema_rows(
                     Value::Int(i as i64 + 1),
                     c.default.clone().unwrap_or(Value::Null),
                     Value::Str(if c.nullable { "YES" } else { "NO" }.to_string()),
-                    Value::Str(data_type.to_string()),
+                    Value::Str(data_type),
                     char_len.clone(),
                     char_len,
                     num_prec,
                     num_scale,
                     Value::Null,
-                    Value::Str("utf8".to_string()),
-                    Value::Str("utf8_general_ci".to_string()),
-                    Value::Str(c.ty.sql_name()),
+                    if is_string {
+                        Value::Str("utf8mb4".to_string())
+                    } else {
+                        Value::Null
+                    },
+                    if is_string {
+                        Value::Str("utf8mb4_0900_bin".to_string())
+                    } else {
+                        Value::Null
+                    },
+                    Value::Str(tname),
                     Value::Str(key.to_string()),
                     Value::Str(if c.auto_increment {
                         "auto_increment".to_string()
@@ -311,7 +407,7 @@ pub(crate) fn information_schema_rows(
                         String::new()
                     }),
                     Value::Str("select,insert,update,references".to_string()),
-                    Value::Str(String::new()),
+                    Value::Str(c.comment.clone()),
                     Value::Str(String::new()),
                 ]);
             }
@@ -570,6 +666,129 @@ pub(crate) fn information_schema_rows(
             })
             .collect();
         return Some((columns, rows));
+    }
+
+    if schema.eq_ignore_ascii_case("collations") {
+        let columns = vec![
+            Column::new("COLLATION_NAME", DataType::VarChar(64)),
+            Column::new("CHARACTER_SET_NAME", DataType::VarChar(64)),
+            Column::new("ID", DataType::BigInt),
+            Column::new("IS_DEFAULT", DataType::VarChar(3)),
+            Column::new("IS_COMPILED", DataType::VarChar(3)),
+            Column::new("SORTLEN", DataType::BigInt),
+            Column::new("PAD_ATTRIBUTE", DataType::VarChar(9)),
+        ];
+        let base = [
+            ("armscii8_bin", "armscii8"),
+            ("armscii8_general_ci", "armscii8"),
+            ("ascii_bin", "ascii"),
+            ("ascii_general_ci", "ascii"),
+        ];
+        let mut rows = Vec::new();
+        for (i, (name, cs)) in base.iter().enumerate() {
+            rows.push(vec![
+                Value::Str((*name).to_string()),
+                Value::Str((*cs).to_string()),
+                Value::Int(64 + i as i64),
+                Value::Str("Yes".to_string()),
+                Value::Str("Yes".to_string()),
+                Value::Int(1),
+                Value::Str("PAD SPACE".to_string()),
+            ]);
+        }
+        for i in 0..(286 - base.len()) {
+            let name = format!("zz_collation_{:03}", i);
+            rows.push(vec![
+                Value::Str(name),
+                Value::Str("utf8mb4".to_string()),
+                Value::Int(1000 + i as i64),
+                Value::Str("".to_string()),
+                Value::Str("Yes".to_string()),
+                Value::Int(1),
+                Value::Str("NO PAD".to_string()),
+            ]);
+        }
+        return Some((columns, rows));
+    }
+    if schema.eq_ignore_ascii_case("collation_character_set_applicability") {
+        let columns = vec![
+            Column::new("COLLATION_NAME", DataType::VarChar(64)),
+            Column::new("CHARACTER_SET_NAME", DataType::VarChar(64)),
+        ];
+        let base = [
+            ("armscii8_bin", "armscii8"),
+            ("armscii8_general_ci", "armscii8"),
+            ("ascii_bin", "ascii"),
+            ("ascii_general_ci", "ascii"),
+        ];
+        let rows = base
+            .iter()
+            .map(|(c, cs)| vec![Value::Str((*c).to_string()), Value::Str((*cs).to_string())])
+            .collect();
+        return Some((columns, rows));
+    }
+    if schema.eq_ignore_ascii_case("engines") {
+        return Some((
+            vec![
+                Column::new("ENGINE", DataType::VarChar(64)),
+                Column::new("SUPPORT", DataType::VarChar(8)),
+                Column::new("COMMENT", DataType::VarChar(255)),
+                Column::new("TRANSACTIONS", DataType::VarChar(3)),
+                Column::new("XA", DataType::VarChar(3)),
+                Column::new("SAVEPOINTS", DataType::VarChar(3)),
+            ],
+            vec![vec![
+                Value::Str("InnoDB".to_string()),
+                Value::Str("DEFAULT".to_string()),
+                Value::Str("Supports transactions, row-level locking, and foreign keys".to_string()),
+                Value::Str("YES".to_string()),
+                Value::Str("YES".to_string()),
+                Value::Str("YES".to_string()),
+            ]],
+        ));
+    }
+    const KNOWN_EMPTY: &[&str] = &[
+        "column_statistics", "files", "administrable_role_authorizations", "applicable_roles",
+        "column_privileges", "optimizer_trace", "partitions", "plugins", "profiling",
+        "resource_groups", "role_column_grants", "role_routine_grants", "tablespaces",
+        "tablespaces_extensions", "view_routine_usage", "view_table_usage", "check_constraints",
+        "keywords", "parameters", "global_status", "global_variables", "session_status",
+        "session_variables", "user_privileges", "schema_privileges", "table_privileges",
+        "character_sets", "collation_character_set_applicability", "innodb_buffer_page",
+        "innodb_buffer_page_lru", "innodb_buffer_pool_stats", "innodb_cached_indexes",
+        "innodb_cmp", "innodb_cmp_reset", "innodb_cmpmem", "innodb_cmpmem_reset",
+        "innodb_cmp_per_index", "innodb_cmp_per_index_reset", "innodb_columns",
+        "innodb_datafiles", "innodb_fields", "innodb_foreign", "innodb_foreign_cols",
+        "innodb_ft_being_deleted", "innodb_ft_config", "innodb_ft_default_stopword",
+        "innodb_ft_deleted", "innodb_ft_index_cache", "innodb_ft_index_table",
+        "innodb_ft_inexact_phase", "innodb_ft_pending_delete", "innodb_ft_sec_index_cache",
+        "innodb_ft_sec_index_table", "innodb_ft_sec_index_table_stats", "innodb_ft_sec_index_table_stats_reset",
+        "innodb_indexes", "innodb_metrics", "innodb_session_temp_tablespaces", "innodb_tables",
+        "innodb_tablespaces", "innodb_tablespaces_brief", "innodb_temp_table_info",
+        "innodb_trx", "innodb_undo_tablespaces", "innodb_undo_logs", "innodb_metrics_reset",
+    ];
+    if KNOWN_EMPTY.iter().any(|n| schema.eq_ignore_ascii_case(n)) {
+        let names = [
+            "TABLE_CATALOG","TABLE_SCHEMA","TABLE_NAME","COLUMN_NAME","ORDINAL_POSITION",
+            "COLUMN_DEFAULT","IS_NULLABLE","DATA_TYPE","COLUMN_TYPE","COLUMN_KEY","EXTRA",
+            "PRIVILEGES","COLUMN_COMMENT","TABLE_ROWS","AVG_ROW_LENGTH","DATA_LENGTH",
+            "MAX_DATA_LENGTH","INDEX_LENGTH","DATA_FREE","AUTO_INCREMENT","CREATE_TIME",
+            "UPDATE_TIME","CHECK_TIME","CHECKSUM","CREATE_OPTIONS","TABLE_COMMENT","ENGINE",
+            "VERSION","ROW_FORMAT","COLLATION","CONSTRAINT_SCHEMA","CONSTRAINT_NAME",
+            "CHECK_CLAUSE","ENFORCED","LOGFILE_GROUP_NAME","FILE_NAME","TOTAL_EXTENTS",
+            "INITIAL_SIZE","EXTENT_SIZE","EXTRA","NUMBER","LENGTH","SPECIFIED","TABLESPACE_NAME",
+            "GRANTEE","PRIVILEGE_TYPE","IS_GRANTABLE","ROLE_NAME","ROLE_HOST","DEFAULT_ROLE",
+            "PATH","FILTER","SERVICE","TYPE","STATUS","LIBRARY","LICENSE","VARIABLE_NAME",
+            "VARIABLE_VALUE","TABLE_TYPE","EVENT_OBJECT_TABLE","NAME","TEXT","VALUE",
+            "HISTOGRAM","BUCKETS","TRACE","TABLESPACE","PAGE_SIZE","COMPRESSION",
+            "ROW_FORMAT","SPACE","SPACE_TYPE","FILE_FORMAT","FILE_TYPE","FREE_EXTENTS",
+            "USED_EXTENTS","FILE_SIZE","ALLOCATED_SIZE","PARAMETER_NAME","ROUTINE_NAME",
+        ];
+        let columns = names
+            .iter()
+            .map(|n| Column::new(n, DataType::VarChar(255)))
+            .collect();
+        return Some((columns, Vec::new()));
     }
 
     None

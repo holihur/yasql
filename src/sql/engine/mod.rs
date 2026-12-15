@@ -27,6 +27,7 @@ pub struct Session {
     pub user_vars: HashMap<String, Value>,
     /// Session `sql_mode` (default enables ONLY_FULL_GROUP_BY).
     pub sql_mode: String,
+    pub system_vars: HashMap<String, Value>,
     pub isolation: IsolationLevel,
     pub lock_wait_timeout_secs: u64,
 }
@@ -41,6 +42,7 @@ impl Session {
             autocommit: true,
             user_vars: HashMap::new(),
             sql_mode: "ONLY_FULL_GROUP_BY".to_string(),
+            system_vars: HashMap::new(),
             isolation: IsolationLevel::RepeatableRead,
             lock_wait_timeout_secs: 50,
         }

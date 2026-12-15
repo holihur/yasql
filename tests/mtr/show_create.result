@@ -1,2 +1,2 @@
 Table	Create Table
-c19	CREATE TABLE `c19` (\n  `id` int NOT NULL AUTO_INCREMENT,\n  `name` varchar(16) NOT NULL,\n  `price` decimal(8,2),\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8
+c19	CREATE TABLE `c19` (\n  `id` int NOT NULL AUTO_INCREMENT,\n  `name` varchar(16) NOT NULL,\n  `price` decimal(8,2),\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin

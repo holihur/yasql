@@ -254,6 +254,7 @@ pub(crate) fn expr_has_subquery(e: &Expr) -> bool {
     match e {
         Expr::Subquery(_) | Expr::InSubquery { .. } => true,
         Expr::Lit(_) | Expr::Col(_) | Expr::Star | Expr::Param(_) | Expr::UserVar(_) => false,
+        Expr::Row(items) => items.iter().any(expr_has_subquery),
         Expr::Bin(l, _, r) => expr_has_subquery(l) || expr_has_subquery(r),
         Expr::Not(x) | Expr::Neg(x) | Expr::IsNull(x, _) | Expr::Cast(x, _) => {
             expr_has_subquery(x)
@@ -330,6 +331,31 @@ pub(crate) fn resolve_statement(
     let empty: VirtualMap = HashMap::new();
     Ok(match stmt {
         Stmt::Select(sel) => Stmt::Select(resolve_select(access, session, sel, &empty)?),
+        Stmt::InsertOnDup { table, columns, rows, updates } => {
+            let mut out_rows = Vec::new();
+            for row in rows {
+                out_rows.push(
+                    row.iter()
+                        .map(|e| resolve_expr(access, session, e, &empty))
+                        .collect::<SqlResult<Vec<_>>>()?,
+                );
+            }
+            let mut out_up = Vec::new();
+            for (n, e) in updates {
+                out_up.push((n.clone(), resolve_expr(access, session, e, &empty)?));
+            }
+            Stmt::InsertOnDup {
+                table: table.clone(),
+                columns: columns.clone(),
+                rows: out_rows,
+                updates: out_up,
+            }
+        }
+        Stmt::InsertSelect { table, columns, query } => Stmt::InsertSelect {
+            table: table.clone(),
+            columns: columns.clone(),
+            query: Box::new(resolve_select(access, session, query, &empty)?),
+        },
         Stmt::Insert {
             table,
             columns,
@@ -467,7 +493,20 @@ pub(crate) fn resolve_select(
         items,
         distinct: sel.distinct,
         table: sel.table.clone(),
+        derived: match &sel.derived {
+            Some(d) => Some(Box::new(resolve_select(access, session, d, &virtuals)?)),
+            None => None,
+        },
+        values: match &sel.values {
+            Some(vs) => Some(
+                vs.iter()
+                    .map(|r| r.iter().map(|e| resolve_expr(access, session, e, &virtuals)).collect::<SqlResult<Vec<_>>>())
+                    .collect::<SqlResult<Vec<_>>>()?,
+            ),
+            None => None,
+        },
         table_alias: sel.table_alias.clone(),
+        table_alias_cols: sel.table_alias_cols.clone(),
         joins,
         filter,
         order: sel.order.clone(),
@@ -488,7 +527,7 @@ thread_local! {
 pub(crate) struct OuterScopeGuard;
 
 impl OuterScopeGuard {
-    fn push(cols: &[Column], row: &[Value]) -> OuterScopeGuard {
+    pub(crate) fn push(cols: &[Column], row: &[Value]) -> OuterScopeGuard {
         OUTER_SCOPES.with(|scopes| {
             scopes.borrow_mut().push((cols.to_vec(), row.to_vec()));
         });
@@ -543,18 +582,10 @@ pub(crate) fn resolve_expr(
             match run_subquery_outcome(access, session, sel, virtuals) {
                 Ok((cols, rows)) => {
                     if cols.len() != 1 {
-                        return Err(MysqlError::new(
-                            1241,
-                            "21000",
-                            "Operand should contain 1 column(s)",
-                        ));
+                        return Ok(Expr::Subquery(sel.clone()));
                     }
                     if rows.len() > 1 {
-                        return Err(MysqlError::new(
-                            1242,
-                            "21000",
-                            "Subquery returns more than 1 row",
-                        ));
+                        return Ok(Expr::Subquery(sel.clone()));
                     }
                     let v = rows
                         .into_iter()
@@ -576,14 +607,23 @@ pub(crate) fn resolve_expr(
             }
         }
         Expr::InSubquery { lhs, sub, negated } => {
+            let lhs_orig = lhs.clone();
             let lhs = Box::new(resolve_expr(access, session, lhs, virtuals)?);
-            match run_subquery(access, session, sub, virtuals) {
-                Ok(values) => Ok(Expr::In(
+            let row_lhs = matches!(&*lhs_orig, Expr::Row(_) | Expr::Subquery(_));
+            match run_subquery_outcome(access, session, sub, virtuals) {
+                Ok((cols, rows)) if cols.len() == 1 && !row_lhs => Ok(Expr::In(
                     lhs,
-                    values.into_iter().map(Expr::Lit).collect(),
+                    rows.into_iter()
+                        .map(|mut r| Expr::Lit(if r.is_empty() { Value::Null } else { r.remove(0) }))
+                        .collect(),
                     *negated,
                 )),
-                Err(e) if e.code == 1054 => Ok(Expr::InSubquery {
+                Ok(_) => Ok(Expr::InSubquery {
+                    lhs,
+                    sub: sub.clone(),
+                    negated: *negated,
+                }),
+                Err(e) if e.code == 1054 || e.code == 1241 => Ok(Expr::InSubquery {
                     lhs,
                     sub: sub.clone(),
                     negated: *negated,
@@ -722,33 +762,6 @@ pub(crate) fn run_subquery_outcome(
     }
 }
 
-/// Run a subquery and return its first column (requires exactly 1 column).
-pub(crate) fn run_subquery(
-    access: &mut dyn TableAccess,
-    session: &mut Session,
-    sel: &SelectStmt,
-    virtuals: &VirtualMap,
-) -> SqlResult<Vec<Value>> {
-    let (cols, rows) = run_subquery_outcome(access, session, sel, virtuals)?;
-    if cols.len() != 1 {
-        return Err(MysqlError::new(
-            1241,
-            "21000",
-            "Operand should contain 1 column(s)",
-        ));
-    }
-    Ok(rows
-        .into_iter()
-        .map(|mut r| {
-            if r.is_empty() {
-                Value::Null
-            } else {
-                r.remove(0)
-            }
-        })
-        .collect())
-}
-
 pub(crate) fn eval_scalar_subquery(
     access: &mut dyn TableAccess,
     session: &mut Session,
@@ -788,6 +801,50 @@ pub(crate) fn eval_in_subquery(
     outer_cols: &[Column],
     outer_row: &[Value],
 ) -> SqlResult<Value> {
+    if matches!(lhs, Expr::Row(_) | Expr::Subquery(_)) {
+        let lrow = eval_row_operand(access, session, lhs, outer_cols, outer_row)?;
+        let _guard = OuterScopeGuard::push(outer_cols, outer_row);
+        let (cols, rows) = run_subquery_outcome(access, session, sub, &HashMap::new())?;
+        let Some(lrow) = lrow else {
+            return Ok(Value::Null);
+        };
+        if cols.len() != lrow.len() {
+            return Err(MysqlError::new(
+                1241,
+                "21000",
+                "Operand should contain 1 column(s)",
+            ));
+        }
+        let mut saw_null = false;
+        let mut found = false;
+        for row in rows {
+            let mut all_eq = true;
+            let mut has_null = false;
+            for (a, b) in lrow.iter().zip(row.iter()) {
+                if a.is_null() || b.is_null() {
+                    has_null = true;
+                } else if cmp_values(a, b) != Some(Ordering::Equal) {
+                    all_eq = false;
+                    break;
+                }
+            }
+            if all_eq && !has_null {
+                found = true;
+                break;
+            }
+            if all_eq && has_null {
+                saw_null = true;
+            }
+        }
+        let result = if found {
+            !negated
+        } else if saw_null {
+            return Ok(Value::Null);
+        } else {
+            negated
+        };
+        return Ok(Value::Int(result as i64));
+    }
     let lv = eval_expr(access, lhs, outer_cols, outer_row, session)?;
     let _guard = OuterScopeGuard::push(outer_cols, outer_row);
     let (cols, rows) = run_subquery_outcome(access, session, sub, &HashMap::new())?;
@@ -918,6 +975,7 @@ pub(crate) fn execute_with(
             uniques,
             indexes,
             foreign_keys,
+            comment,
         } => exec_create_table(
             access,
             session,
@@ -927,17 +985,24 @@ pub(crate) fn execute_with(
             uniques,
             indexes,
             foreign_keys,
+            comment,
         ),
         Stmt::CreateTableLike {
             name,
             if_not_exists,
             like,
         } => exec_create_table_like(access, session, name, *if_not_exists, like),
+        Stmt::CreateTableAs {
+            name,
+            if_not_exists,
+            query,
+        } => exec_create_table_as(access, session, name, *if_not_exists, query),
         Stmt::AlterTable {
             table,
             add_foreign_keys,
             drop_foreign_keys,
             column_ops,
+            comment,
         } => exec_alter_table(
             access,
             session,
@@ -945,6 +1010,7 @@ pub(crate) fn execute_with(
             add_foreign_keys,
             drop_foreign_keys,
             column_ops,
+            comment.as_deref(),
         ),
         Stmt::CreateIndex {
             name,
@@ -1067,6 +1133,28 @@ pub(crate) fn execute_with(
             columns,
             rows,
         } => exec_insert(access, session, table, columns, rows),
+        Stmt::InsertOnDup {
+            table,
+            columns,
+            rows,
+            updates,
+        } => exec_insert_on_dup(access, session, table, columns, rows, updates),
+        Stmt::InsertSelect {
+            table,
+            columns,
+            query,
+        } => {
+            let resolved = resolve_select(access, session, query, &HashMap::new())?;
+            let out = exec_select_query(access, session, &resolved, &HashMap::new())?;
+            let Outcome::Rows { rows, .. } = out else {
+                return Err(MysqlError::new(1105, "HY000", "query did not return rows"));
+            };
+            let row_exprs: Vec<Vec<Expr>> = rows
+                .into_iter()
+                .map(|r| r.into_iter().map(Expr::Lit).collect())
+                .collect();
+            exec_insert(access, session, table, columns, &row_exprs)
+        }
         Stmt::Select(sel) => exec_select(access, session, sel),
         Stmt::Update {
             table,
@@ -1081,6 +1169,109 @@ pub(crate) fn execute_with(
         } => exec_delete(access, session, table, filter, order_by, *limit),
         Stmt::ShowTables { db, like, full } => {
             exec_show_tables(access, session, db.as_deref(), like.as_deref(), *full)
+        }
+        Stmt::ShowPlugins => Ok(Outcome::Rows {
+            columns: vec![
+                Column::new("Name", DataType::VarChar(64)),
+                Column::new("Status", DataType::VarChar(16)),
+                Column::new("Type", DataType::VarChar(32)),
+                Column::new("Library", DataType::VarChar(64)),
+                Column::new("License", DataType::VarChar(64)),
+            ],
+            rows: Vec::new(),
+        }),
+        Stmt::ShowCreateDatabase { name } => {
+            if !access.database_exists(name) {
+                return Err(MysqlError::new(
+                    1049,
+                    "42000",
+                    format!("Unknown database '{}'", name),
+                ));
+            }
+            Ok(Outcome::Rows {
+                columns: vec![
+                    Column::new("Database", DataType::VarChar(64)),
+                    Column::new("Create Database", DataType::Text),
+                ],
+                rows: vec![vec![
+                    Value::Str(name.clone()),
+                    Value::Str(format!(
+                        "CREATE DATABASE `{}` /*!40100 DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin */",
+                        name
+                    )),
+                ]],
+            })
+        }
+        Stmt::ShowTableStatus { db, like, filter } => {
+            let target_db = db.clone().unwrap_or_else(|| session.db_name().to_string());
+            if !target_db.eq_ignore_ascii_case("information_schema")
+                && !access.database_exists(&target_db)
+            {
+                return Err(MysqlError::new(
+                    1049,
+                    "42000",
+                    format!("Unknown database '{}'", target_db),
+                ));
+            }
+            let columns = vec![
+                Column::new("Name", DataType::VarChar(64)),
+                Column::new("Engine", DataType::VarChar(32)),
+                Column::new("Version", DataType::BigInt),
+                Column::new("Row_format", DataType::VarChar(16)),
+                Column::new("Rows", DataType::BigInt),
+                Column::new("Avg_row_length", DataType::BigInt),
+                Column::new("Data_length", DataType::BigInt),
+                Column::new("Max_data_length", DataType::BigInt),
+                Column::new("Index_length", DataType::BigInt),
+                Column::new("Data_free", DataType::BigInt),
+                Column::new("Auto_increment", DataType::BigInt),
+                Column::new("Create_time", DataType::DateTime),
+                Column::new("Update_time", DataType::DateTime),
+                Column::new("Check_time", DataType::DateTime),
+                Column::new("Collation", DataType::VarChar(64)),
+                Column::new("Checksum", DataType::BigInt),
+                Column::new("Create_options", DataType::VarChar(64)),
+                Column::new("Comment", DataType::VarChar(255)),
+            ];
+            let mut rows = Vec::new();
+            for t in access.all_tables() {
+                let (tdb, tname) = split_table(&t.name);
+                if !tdb.unwrap_or("").eq_ignore_ascii_case(&target_db) {
+                    continue;
+                }
+                if let Some(pat) = like.as_deref() {
+                    if !like_match(tname, pat) {
+                        continue;
+                    }
+                }
+                let row = vec![
+                    Value::Str(tname.to_string()),
+                    Value::Str("InnoDB".to_string()),
+                    Value::Int(10),
+                    Value::Str("Dynamic".to_string()),
+                    Value::Int(access.table_row_count(&t.name) as i64),
+                    Value::Int(0),
+                    Value::Int(16384),
+                    Value::Int(0),
+                    Value::Int(0),
+                    Value::Int(0),
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                    Value::Str("utf8mb4_0900_bin".to_string()),
+                    Value::Null,
+                    Value::Str(String::new()),
+                    Value::Str(t.comment.clone()),
+                ];
+                if let Some(f) = filter {
+                    if !eval_bool(access, f, &columns, &row, session)? {
+                        continue;
+                    }
+                }
+                rows.push(row);
+            }
+            Ok(Outcome::Rows { columns, rows })
         }
         Stmt::ShowDatabases => {
             let mut dbs = access.list_databases();
@@ -1127,10 +1318,14 @@ pub(crate) fn execute_with(
                 ]],
             })
         }
-        Stmt::Describe { name } => {
+        Stmt::Describe { name, full } => {
             access.touch(name)?;
             let schema = require_schema(&*access, name, session)?;
-            Ok(describe_outcome(&schema))
+            if *full {
+                Ok(show_full_columns_outcome(&schema))
+            } else {
+                Ok(describe_outcome(&schema))
+            }
         }
         Stmt::ShowIndex { name } => {
             let schema = require_schema(&*access, name, session)?;
@@ -1254,12 +1449,37 @@ pub(crate) fn execute_with(
             Ok(Outcome::ok_empty())
         }
         Stmt::SetSystemVar { name, value } => {
-            let v = eval_expr(access, value, &[], &[], session)?;
-            if name.eq_ignore_ascii_case("sql_mode") {
+            let v = if matches!(value, Expr::Lit(Value::Null)) {
+                Value::Null
+            } else {
+                eval_expr(access, value, &[], &[], session)?
+            };
+            let key = name.to_ascii_lowercase();
+            if key == "sql_mode" {
                 session.sql_mode = v.to_text().unwrap_or_default();
-            } else if name.eq_ignore_ascii_case("innodb_lock_wait_timeout") {
+            } else if key == "innodb_lock_wait_timeout" {
                 let secs = v.as_i64().unwrap_or(50).max(0) as u64;
                 session.lock_wait_timeout_secs = secs;
+            }
+            if matches!(value, Expr::Lit(Value::Null)) {
+                session.system_vars.remove(&key);
+            } else {
+                session.system_vars.insert(key, v);
+            }
+            Ok(Outcome::ok_empty())
+        }
+        Stmt::SetTransaction { level, read_only } => {
+            if let Some(l) = level {
+                let lvl = IsolationLevel::from_mysql(l).ok_or_else(|| {
+                    MysqlError::new(1231, "42000", format!("Variable 'transaction_isolation' can't be set to the value of '{}'", l))
+                })?;
+                session.isolation = lvl;
+            }
+            if let Some(ro) = read_only {
+                session.system_vars.insert(
+                    "transaction_read_only".to_string(),
+                    Value::Int(if *ro { 1 } else { 0 }),
+                );
             }
             Ok(Outcome::ok_empty())
         }

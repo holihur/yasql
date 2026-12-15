@@ -68,6 +68,8 @@ pub struct TableSchema {
     pub foreign_keys: Vec<ForeignKey>,
     /// Explicit indexes (CREATE INDEX / CREATE UNIQUE INDEX), in creation order.
     pub indexes: Vec<IndexDef>,
+    /// Table-level COMMENT text.
+    pub comment: String,
 }
 
 impl TableSchema {
@@ -78,7 +80,13 @@ impl TableSchema {
             uniques: Vec::new(),
             foreign_keys: Vec::new(),
             indexes: Vec::new(),
+            comment: String::new(),
         }
+    }
+
+    pub fn with_comment(mut self, comment: String) -> TableSchema {
+        self.comment = comment;
+        self
     }
 
     pub fn with_uniques(mut self, uniques: Vec<Vec<usize>>) -> TableSchema {

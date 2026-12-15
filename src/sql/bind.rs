@@ -12,6 +12,31 @@ use crate::types::{MysqlError, SqlResult, Value};
 pub fn bind(stmt: &Stmt, params: &[Value]) -> SqlResult<Stmt> {
     Ok(match stmt {
         Stmt::Select(sel) => Stmt::Select(bind_select(sel, params)?),
+        Stmt::InsertOnDup { table, columns, rows, updates } => {
+            let mut out_rows = Vec::new();
+            for row in rows {
+                out_rows.push(
+                    row.iter()
+                        .map(|e| bind_expr(e, params))
+                        .collect::<SqlResult<Vec<_>>>()?,
+                );
+            }
+            let mut out_up = Vec::new();
+            for (n, e) in updates {
+                out_up.push((n.clone(), bind_expr(e, params)?));
+            }
+            Stmt::InsertOnDup {
+                table: table.clone(),
+                columns: columns.clone(),
+                rows: out_rows,
+                updates: out_up,
+            }
+        }
+        Stmt::InsertSelect { table, columns, query } => Stmt::InsertSelect {
+            table: table.clone(),
+            columns: columns.clone(),
+            query: Box::new(bind_select(query, params)?),
+        },
         Stmt::Insert {
             table,
             columns,
@@ -121,7 +146,20 @@ fn bind_select(sel: &SelectStmt, params: &[Value]) -> SqlResult<SelectStmt> {
         items,
         distinct: sel.distinct,
         table: sel.table.clone(),
+        derived: match &sel.derived {
+            Some(d) => Some(Box::new(bind_select(d, params)?)),
+            None => None,
+        },
+        values: match &sel.values {
+            Some(vs) => Some(
+                vs.iter()
+                    .map(|r| r.iter().map(|e| bind_expr(e, params)).collect::<SqlResult<Vec<_>>>())
+                    .collect::<SqlResult<Vec<_>>>()?,
+            ),
+            None => None,
+        },
         table_alias: sel.table_alias.clone(),
+        table_alias_cols: sel.table_alias_cols.clone(),
         joins,
         filter: match &sel.filter {
             Some(f) => Some(bind_expr(f, params)?),

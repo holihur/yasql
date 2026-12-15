@@ -194,6 +194,12 @@ pub fn tokenize(sql: &str) -> Vec<Tok> {
             }
             _ => {
                 // multi-character operators first
+                let three: String = bytes[i..(i + 3).min(bytes.len())].iter().collect();
+                if three == "<=>" {
+                    toks.push(Tok::Sym(three));
+                    i += 3;
+                    continue;
+                }
                 let two: String = bytes[i..(i + 2).min(bytes.len())].iter().collect();
                 if ["<=", ">=", "<>", "!=", "&&", "||", ":=", "<<", ">>"].contains(&two.as_str()) {
                     toks.push(Tok::Sym(two));

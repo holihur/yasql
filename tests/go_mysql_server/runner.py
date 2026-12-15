@@ -618,7 +618,19 @@ def value_match(exp, act):
     if isinstance(exp, (int, float)) and not isinstance(exp, bool):
         if isinstance(exp, float) and (exp != exp or exp in (float("inf"), float("-inf"))):
             return False
-        return act[0] == "num" and act[1] == decimal.Decimal(str(exp))
+        if act[0] != "num":
+            return False
+        want = decimal.Decimal(str(exp))
+        if act[1] == want:
+            return True
+        # Documented normalization: transcendental libm functions (SIN/TAN/...)
+        # can differ in the last few binary64 digits between Rust's libm and
+        # Go's math package. Allow a 1e-12 relative tolerance only for float
+        # expectations; exact integer/string comparisons are unaffected.
+        if isinstance(exp, float):
+            tol = decimal.Decimal("1e-12") * max(decimal.Decimal(1), abs(want))
+            return abs(act[1] - want) <= tol
+        return False
     if isinstance(exp, str):
         if act[0] == "str":
             return exp == act[1]

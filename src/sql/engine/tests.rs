@@ -2086,7 +2086,7 @@
 
         // Metadata
         let (_, rows) = db.rows("SHOW INDEX FROM ix");
-        assert!(rows.iter().any(|r| r[2] == s("idx_a") && r[1] == Value::Int(1) && r[7] == s("BTREE")));
+        assert!(rows.iter().any(|r| r[2] == s("idx_a") && r[1] == Value::Int(1) && r[10] == s("BTREE")));
         assert!(rows.iter().any(|r| r[2] == s("idx_c") && r[1] == Value::Int(0)));
         let (_, rows) = db.rows("SELECT INDEX_NAME, NON_UNIQUE, COLUMN_NAME, INDEX_TYPE FROM information_schema.statistics WHERE TABLE_NAME='ix' AND INDEX_NAME='idx_ab' ORDER BY SEQ_IN_INDEX");
         assert_eq!(

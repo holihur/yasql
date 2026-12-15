@@ -59,6 +59,8 @@ pub enum Expr {
         order_by: Vec<(Expr, bool)>,
         frame: Option<WindowFrame>,
     },
+    /// Row value constructor `(a, b, ...)`.
+    Row(Vec<Expr>),
     /// `*` inside COUNT(*) or similar (unsupported elsewhere).
     Star,
 }
@@ -157,8 +159,14 @@ pub struct SelectStmt {
     pub items: Vec<SelectItem>,
     pub distinct: bool,
     pub table: Option<String>,
+    /// `FROM (SELECT ...) alias` derived table.
+    pub derived: Option<Box<SelectStmt>>,
+    /// `VALUES ROW(...), ...` row constructor source.
+    pub values: Option<Vec<Vec<Expr>>>,
     /// Alias for the base table (`FROM t AS x`).
     pub table_alias: Option<String>,
+    /// Optional alias column list (`FROM (sub) t(a,b)`).
+    pub table_alias_cols: Vec<String>,
     /// INNER / LEFT JOIN clauses, in order.
     pub joins: Vec<JoinClause>,
     pub filter: Option<Expr>,
@@ -194,17 +202,24 @@ pub enum Stmt {
         /// Inline plain KEY/INDEX definitions: (name, column names).
         indexes: Vec<(String, Vec<String>)>,
         foreign_keys: Vec<ForeignKey>,
+        comment: String,
     },
     CreateTableLike {
         name: String,
         if_not_exists: bool,
         like: String,
     },
+    CreateTableAs {
+        name: String,
+        if_not_exists: bool,
+        query: Box<SelectStmt>,
+    },
     AlterTable {
         table: String,
         add_foreign_keys: Vec<ForeignKey>,
         drop_foreign_keys: Vec<String>,
         column_ops: Vec<AlterColumnOp>,
+        comment: Option<String>,
     },
     CreateIndex {
         name: String,
@@ -258,6 +273,10 @@ pub enum Stmt {
         global: bool,
         level: String,
     },
+    SetTransaction {
+        level: Option<String>,
+        read_only: Option<bool>,
+    },
     DropTable {
         names: Vec<String>,
         if_exists: bool,
@@ -269,6 +288,17 @@ pub enum Stmt {
         table: String,
         columns: Option<Vec<String>>,
         rows: Vec<Vec<Expr>>,
+    },
+    InsertSelect {
+        table: String,
+        columns: Option<Vec<String>>,
+        query: Box<SelectStmt>,
+    },
+    InsertOnDup {
+        table: String,
+        columns: Option<Vec<String>>,
+        rows: Vec<Vec<Expr>>,
+        updates: Vec<(String, Expr)>,
     },
     Select(SelectStmt),
     Update {
@@ -294,6 +324,15 @@ pub enum Stmt {
         full: bool,
     },
     ShowDatabases,
+    ShowCreateDatabase {
+        name: String,
+    },
+    ShowTableStatus {
+        db: Option<String>,
+        like: Option<String>,
+        filter: Option<Expr>,
+    },
+    ShowPlugins,
     ShowWarnings,
     ShowVariables {
         like: Option<String>,
@@ -309,6 +348,7 @@ pub enum Stmt {
     },
     Describe {
         name: String,
+        full: bool,
     },
     Use {
         db: String,

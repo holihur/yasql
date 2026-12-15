@@ -343,6 +343,7 @@ pub(crate) fn expr_col_indices_schema(e: &Expr, schema: &TableSchema) -> Option<
                 Some(())
             }
             Expr::Lit(_) | Expr::Param(_) | Expr::UserVar(_) => Some(()),
+            Expr::Row(_) => None,
             Expr::Star | Expr::Subquery(_) | Expr::InSubquery { .. } | Expr::Window { .. } => None,
             Expr::Func(_, args) => {
                 for a in args {
@@ -635,7 +636,10 @@ pub(crate) fn explain_dummy_sel() -> SelectStmt {
         items: vec![SelectItem::Star],
         distinct: false,
         table: None,
+        derived: None,
+        values: None,
         table_alias: None,
+                table_alias_cols: Vec::new(),
         joins: Vec::new(),
         filter: None,
         order: Vec::new(),

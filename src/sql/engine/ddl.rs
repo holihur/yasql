@@ -528,6 +528,7 @@ pub(crate) fn exec_create_table(
     unique_names: &[Vec<String>],
     inline_indexes: &[(String, Vec<String>)],
     foreign_keys: &[ForeignKey],
+    comment: &str,
 ) -> SqlResult<Outcome> {
     if let Some((db, _)) = name.split_once('.') {
         if !db.contains('#')
@@ -552,6 +553,15 @@ pub(crate) fn exec_create_table(
         ));
     }
 
+    for c in columns {
+        if c.auto_increment && !matches!(c.ty, DataType::Int | DataType::BigInt) {
+            return Err(MysqlError::new(
+                1063,
+                "42000",
+                format!("Incorrect column specifier for column '{}'", c.name),
+            ));
+        }
+    }
     // Column-level UNIQUE plus table-level UNIQUE constraints.
     let mut groups: Vec<Vec<usize>> = Vec::new();
     for (idx, c) in columns.iter().enumerate() {
@@ -613,7 +623,8 @@ pub(crate) fn exec_create_table(
         TableSchema::new(name, columns.to_vec())
             .with_uniques(groups)
             .with_indexes(index_defs)
-            .with_foreign_keys(fks),
+            .with_foreign_keys(fks)
+            .with_comment(comment.to_string()),
     )?;
     Ok(Outcome::ok_empty())
 }
@@ -657,8 +668,53 @@ pub(crate) fn exec_create_table_like(
     })?;
     let schema = TableSchema::new(name, src.columns.clone())
         .with_uniques(src.uniques.clone())
-        .with_indexes(src.indexes.clone());
+        .with_indexes(src.indexes.clone())
+        .with_comment(src.comment.clone());
     access.create_table(schema)?;
+    Ok(Outcome::ok_empty())
+}
+
+pub(crate) fn exec_create_table_as(
+    access: &mut dyn TableAccess,
+    session: &mut Session,
+    name: &str,
+    if_not_exists: bool,
+    query: &SelectStmt,
+) -> SqlResult<Outcome> {
+    if let Some((db, _)) = name.split_once('.') {
+        if !db.contains('#')
+            && !db.eq_ignore_ascii_case("information_schema")
+            && !access.database_exists(db)
+        {
+            return Err(MysqlError::new(1049, "42000", format!("Unknown database '{}'", db)));
+        }
+    }
+    if access.schema(name).is_some() {
+        if if_not_exists {
+            return Ok(Outcome::ok_empty());
+        }
+        return Err(MysqlError::new(1050, "42S01", format!("Table '{}' already exists", name)));
+    }
+    let resolved = resolve_select(access, session, query, &HashMap::new())?;
+    let out = exec_select_query(access, session, &resolved, &HashMap::new())?;
+    let Outcome::Rows { columns, rows } = out else {
+        return Err(MysqlError::new(1105, "HY000", "query did not return rows"));
+    };
+    if columns.is_empty() {
+        return Err(MysqlError::new(1113, "42000", "A table must have at least 1 column"));
+    }
+    let mut cols: Vec<Column> = Vec::with_capacity(columns.len());
+    for (i, c) in columns.iter().enumerate() {
+        let mut nc = Column::new(&c.name, c.ty);
+        nc.type_name = c.type_name.clone();
+        nc.nullable = true;
+        let _ = i;
+        cols.push(nc);
+    }
+    access.create_table(TableSchema::new(name, cols))?;
+    if !rows.is_empty() {
+        access.insert(name, rows)?;
+    }
     Ok(Outcome::ok_empty())
 }
 
@@ -716,6 +772,7 @@ pub(crate) fn exec_alter_table(
     add_foreign_keys: &[ForeignKey],
     drop_foreign_keys: &[String],
     column_ops: &[AlterColumnOp],
+    table_comment: Option<&str>,
 ) -> SqlResult<Outcome> {
     access.touch(table)?;
     let mut schema = require_schema(&*access, table, session)?;
@@ -814,6 +871,9 @@ pub(crate) fn exec_alter_table(
         let rows: Vec<Vec<Value>> = access.scan(table)?.into_iter().map(|r| r.values).collect();
         validate_rows_for_fk(access, session, &schema, &child_q, &rows, &new_fks)?;
         fks.extend(new_fks);
+    }
+    if let Some(c) = table_comment {
+        schema.comment = c.to_string();
     }
     schema.foreign_keys = fks;
     schema.name = table.to_string();
@@ -1030,10 +1090,40 @@ pub(crate) fn exec_show_create_view(
     })
 }
 
+fn escape_comment(s: &str) -> String {
+    let mut out = String::new();
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\0' => out.push_str("\\0"),
+            '\'' => out.push_str("''"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn default_literal(v: &Value) -> String {
+    match v {
+        Value::Null => "NULL".to_string(),
+        other => {
+            let txt = other.to_text().unwrap_or_default();
+            format!("'{}'", txt.replace('\\', "\\\\").replace('\'', "''"))
+        }
+    }
+}
+
 pub(crate) fn render_create_table(schema: &TableSchema) -> String {
     let mut parts = Vec::new();
     for c in &schema.columns {
-        let mut s = format!("`{}` {}", c.name, c.ty.sql_name());
+        let ty = if c.type_name.is_empty() {
+            c.ty.sql_name()
+        } else {
+            c.type_name.clone()
+        };
+        let mut s = format!("`{}` {}", c.name, ty);
         if !c.nullable {
             s.push_str(" NOT NULL");
         }
@@ -1042,7 +1132,12 @@ pub(crate) fn render_create_table(schema: &TableSchema) -> String {
         }
         if let Some(d) = &c.default {
             s.push_str(" DEFAULT ");
-            s.push_str(&literal_sql(d));
+            s.push_str(&default_literal(d));
+        }
+        if !c.comment.is_empty() {
+            s.push_str(" COMMENT '");
+            s.push_str(&escape_comment(&c.comment));
+            s.push('\'');
         }
         parts.push(s);
     }
@@ -1055,6 +1150,19 @@ pub(crate) fn render_create_table(schema: &TableSchema) -> String {
     if !keys.is_empty() {
         parts.push(format!("PRIMARY KEY ({})", keys.join(",")));
     }
+    let mut secondary: Vec<(String, bool, String)> = Vec::new();
+    for idx in &schema.indexes {
+        let cols: Vec<String> = idx
+            .columns
+            .iter()
+            .filter_map(|i| schema.columns.get(*i))
+            .map(|c| format!("`{}`", c.name))
+            .collect();
+        if cols.is_empty() {
+            continue;
+        }
+        secondary.push((idx.name.clone(), idx.unique, cols.join(",")));
+    }
     for (gi, group) in schema.uniques.iter().enumerate() {
         let cols: Vec<String> = group
             .iter()
@@ -1064,19 +1172,31 @@ pub(crate) fn render_create_table(schema: &TableSchema) -> String {
         if cols.is_empty() {
             continue;
         }
-        parts.push(format!("UNIQUE KEY `uk_{}` ({})", gi + 1, cols.join(",")));
-    }
-    for idx in &schema.indexes {
-        let cols: Vec<String> = idx
-            .columns
-            .iter()
-            .filter_map(|i| schema.columns.get(*i))
-            .map(|c| format!("`{}`", c.name))
-            .collect();
-        if idx.unique {
-            parts.push(format!("UNIQUE KEY `{}` ({})", idx.name, cols.join(",")));
+        let dup = schema.indexes.iter().any(|idx| {
+            idx.unique
+                && idx.columns.len() == group.len()
+                && idx.columns.iter().all(|c| group.contains(c))
+        });
+        if dup {
+            continue;
+        }
+        let name = if group.len() == 1 {
+            schema
+                .columns
+                .get(group[0])
+                .map(|c| c.name.clone())
+                .unwrap_or_else(|| format!("uk_{}", gi + 1))
         } else {
-            parts.push(format!("KEY `{}` ({})", idx.name, cols.join(",")));
+            format!("uk_{}", gi + 1)
+        };
+        secondary.push((name, true, cols.join(",")));
+    }
+    secondary.sort_by_key(|x| x.0.to_ascii_lowercase());
+    for (name, unique, cols) in secondary {
+        if unique {
+            parts.push(format!("UNIQUE KEY `{}` ({})", name, cols));
+        } else {
+            parts.push(format!("KEY `{}` ({})", name, cols));
         }
     }
     for fk in &schema.foreign_keys {
@@ -1090,11 +1210,17 @@ pub(crate) fn render_create_table(schema: &TableSchema) -> String {
             fk.on_update.as_sql(),
         ));
     }
-    format!(
-        "CREATE TABLE `{}` (\n  {}\n) ENGINE=InnoDB DEFAULT CHARSET=utf8",
+    let mut out = format!(
+        "CREATE TABLE `{}` (\n  {}\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin",
         schema.name,
         parts.join(",\n  ")
-    )
+    );
+    if !schema.comment.is_empty() {
+        out.push_str(" COMMENT='");
+        out.push_str(&escape_comment(&schema.comment));
+        out.push('\'');
+    }
+    out
 }
 
 pub(crate) fn show_warnings_columns() -> Vec<Column> {
@@ -1135,9 +1261,14 @@ pub(crate) fn describe_outcome(schema: &TableSchema) -> Outcome {
             } else {
                 ""
             };
+            let typ = if c.type_name.is_empty() {
+                c.ty.sql_name()
+            } else {
+                c.type_name.clone()
+            };
             vec![
                 Value::Str(c.name.clone()),
-                Value::Str(c.ty.sql_name()),
+                Value::Str(typ),
                 Value::Str(if c.nullable { "YES" } else { "NO" }.to_string()),
                 Value::Str(key.to_string()),
                 c.default.clone().unwrap_or(Value::Null),
@@ -1151,6 +1282,62 @@ pub(crate) fn describe_outcome(schema: &TableSchema) -> Outcome {
     }
 }
 
+pub(crate) fn show_full_columns_outcome(schema: &TableSchema) -> Outcome {
+    let columns = vec![
+        Column::new("Field", DataType::VarChar(64)),
+        Column::new("Type", DataType::VarChar(64)),
+        Column::new("Collation", DataType::VarChar(64)),
+        Column::new("Null", DataType::VarChar(3)),
+        Column::new("Key", DataType::VarChar(3)),
+        Column::new("Default", DataType::VarChar(255)),
+        Column::new("Extra", DataType::VarChar(30)),
+        Column::new("Privileges", DataType::VarChar(80)),
+        Column::new("Comment", DataType::VarChar(255)),
+    ];
+    let rows = schema
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(idx, c)| {
+            let explicit_unique = schema
+                .indexes
+                .iter()
+                .any(|i| i.unique && i.columns.len() == 1 && i.columns[0] == idx);
+            let explicit_indexed = schema.indexes.iter().any(|i| i.columns.contains(&idx));
+            let key = if c.primary_key || schema.column_is_unique(idx) {
+                if c.primary_key { "PRI" } else { "UNI" }
+            } else if explicit_unique {
+                "UNI"
+            } else if schema.column_is_part_of_multi_unique(idx) || explicit_indexed {
+                "MUL"
+            } else {
+                ""
+            };
+            let typ = if c.type_name.is_empty() {
+                c.ty.sql_name()
+            } else {
+                c.type_name.clone()
+            };
+            let coll = match c.ty {
+                DataType::VarChar(_) | DataType::Text => Value::Str("utf8mb4_0900_bin".to_string()),
+                _ => Value::Null,
+            };
+            vec![
+                Value::Str(c.name.clone()),
+                Value::Str(typ),
+                coll,
+                Value::Str(if c.nullable { "YES" } else { "NO" }.to_string()),
+                Value::Str(key.to_string()),
+                c.default.clone().unwrap_or(Value::Null),
+                Value::Str(if c.auto_increment { "auto_increment" } else { "" }.to_string()),
+                Value::Str(String::new()),
+                Value::Str(c.comment.clone()),
+            ]
+        })
+        .collect();
+    Outcome::Rows { columns, rows }
+}
+
 pub(crate) fn show_index_outcome(schema: &TableSchema) -> Outcome {
     let columns = vec![
         Column::new("Table", DataType::VarChar(64)),
@@ -1160,45 +1347,46 @@ pub(crate) fn show_index_outcome(schema: &TableSchema) -> Outcome {
         Column::new("Column_name", DataType::VarChar(64)),
         Column::new("Collation", DataType::VarChar(1)),
         Column::new("Cardinality", DataType::BigInt),
+        Column::new("Sub_part", DataType::BigInt),
+        Column::new("Packed", DataType::VarChar(10)),
+        Column::new("Null", DataType::VarChar(3)),
         Column::new("Index_type", DataType::VarChar(16)),
+        Column::new("Comment", DataType::VarChar(255)),
+        Column::new("Index_comment", DataType::VarChar(255)),
+        Column::new("Visible", DataType::VarChar(3)),
+        Column::new("Expression", DataType::VarChar(255)),
     ];
     let mut rows = Vec::new();
+    let row = |label: &str, non_unique: i64, seq: usize, col: usize, idx_type: &str| -> Vec<Value> {
+        let c = schema.columns.get(col);
+        let name = c.map(|c| c.name.clone()).unwrap_or_default();
+        let nullable = c.map(|c| c.nullable).unwrap_or(true);
+        vec![
+            Value::Str(schema.name.clone()),
+            Value::Int(non_unique),
+            Value::Str(label.to_string()),
+            Value::Int(seq as i64 + 1),
+            Value::Str(name),
+            Value::Str("A".to_string()),
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Str(if nullable { "YES" } else { "" }.to_string()),
+            Value::Str(idx_type.to_string()),
+            Value::Str(String::new()),
+            Value::Str(String::new()),
+            Value::Str("YES".to_string()),
+            Value::Null,
+        ]
+    };
     for (label, group) in schema.constraint_groups() {
         for (seq, col) in group.iter().enumerate() {
-            let name = schema
-                .columns
-                .get(*col)
-                .map(|c| c.name.clone())
-                .unwrap_or_default();
-            rows.push(vec![
-                Value::Str(schema.name.clone()),
-                Value::Int(0),
-                Value::Str(label.clone()),
-                Value::Int(seq as i64 + 1),
-                Value::Str(name),
-                Value::Str("A".to_string()),
-                Value::Null,
-                Value::Str("HASH".to_string()),
-            ]);
+            rows.push(row(&label, 0, seq, *col, "BTREE"));
         }
     }
     for idx in &schema.indexes {
         for (seq, col) in idx.columns.iter().enumerate() {
-            let name = schema
-                .columns
-                .get(*col)
-                .map(|c| c.name.clone())
-                .unwrap_or_default();
-            rows.push(vec![
-                Value::Str(schema.name.clone()),
-                Value::Int(if idx.unique { 0 } else { 1 }),
-                Value::Str(idx.name.clone()),
-                Value::Int(seq as i64 + 1),
-                Value::Str(name),
-                Value::Str("A".to_string()),
-                Value::Null,
-                Value::Str("BTREE".to_string()),
-            ]);
+            rows.push(row(&idx.name, if idx.unique { 0 } else { 1 }, seq, *col, "BTREE"));
         }
     }
     Outcome::Rows { columns, rows }

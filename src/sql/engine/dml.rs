@@ -17,7 +17,15 @@ pub(crate) fn exec_insert(
         Some(names) => {
             let mut out = Vec::with_capacity(names.len());
             for n in names {
-                out.push(find_column(cols, n).ok_or_else(|| unknown_column(n))?);
+                let idx = find_column(cols, n).ok_or_else(|| unknown_column(n))?;
+                if out.contains(&idx) {
+                    return Err(MysqlError::new(
+                        1110,
+                        "42000",
+                        format!("Column '{}' specified twice", n),
+                    ));
+                }
+                out.push(idx);
             }
             out
         }
@@ -128,6 +136,151 @@ pub(crate) fn exec_insert(
             Ok(Outcome::ok(affected, 0))
         }
     }
+}
+
+fn substitute_values_args(e: &Expr, incoming: &[Value], cols: &[Column]) -> Expr {
+    match e {
+        Expr::Func(n, args) if n.eq_ignore_ascii_case("VALUES") && args.len() == 1 => {
+            if let Expr::Col(cname) = &args[0] {
+                if let Some(idx) = find_column(cols, cname) {
+                    return Expr::Lit(incoming.get(idx).cloned().unwrap_or(Value::Null));
+                }
+            }
+            e.clone()
+        }
+        Expr::Func(n, args) => Expr::Func(
+            n.clone(),
+            args.iter()
+                .map(|a| substitute_values_args(a, incoming, cols))
+                .collect(),
+        ),
+        Expr::Bin(l, op, r) => Expr::Bin(
+            Box::new(substitute_values_args(l, incoming, cols)),
+            *op,
+            Box::new(substitute_values_args(r, incoming, cols)),
+        ),
+        Expr::Not(x) => Expr::Not(Box::new(substitute_values_args(x, incoming, cols))),
+        Expr::Neg(x) => Expr::Neg(Box::new(substitute_values_args(x, incoming, cols))),
+        Expr::IsNull(x, n) => Expr::IsNull(Box::new(substitute_values_args(x, incoming, cols)), *n),
+        Expr::Cast(x, ty) => Expr::Cast(Box::new(substitute_values_args(x, incoming, cols)), *ty),
+        Expr::Case { operand, whens, default } => Expr::Case {
+            operand: operand.as_ref().map(|o| Box::new(substitute_values_args(o, incoming, cols))),
+            whens: whens
+                .iter()
+                .map(|(c, v)| (substitute_values_args(c, incoming, cols), substitute_values_args(v, incoming, cols)))
+                .collect(),
+            default: default.as_ref().map(|d| Box::new(substitute_values_args(d, incoming, cols))),
+        },
+        other => other.clone(),
+    }
+}
+
+pub(crate) fn exec_insert_on_dup(
+    access: &mut dyn TableAccess,
+    session: &mut Session,
+    table_name: &str,
+    columns: &Option<Vec<String>>,
+    rows: &[Vec<Expr>],
+    updates: &[(String, Expr)],
+) -> SqlResult<Outcome> {
+    access.touch(table_name)?;
+    let schema = require_schema(&*access, table_name, session)?;
+    let cols = qualified_schema_columns(&schema, table_name);
+    let indices: Vec<usize> = match columns {
+        Some(names) => {
+            let mut out = Vec::with_capacity(names.len());
+            for n in names {
+                out.push(find_column(&schema.columns, n).ok_or_else(|| unknown_column(n))?);
+            }
+            out
+        }
+        None => (0..schema.columns.len()).collect(),
+    };
+    let mut affected = 0u64;
+    let mut last_insert_id = 0u64;
+    for row_exprs in rows {
+        // Evaluate incoming row values for VALUES(col) and conflict lookup.
+        let mut incoming: Vec<Value> = schema
+            .columns
+            .iter()
+            .map(|c| c.default.clone().unwrap_or(Value::Null))
+            .collect();
+        for (expr, idx) in row_exprs.iter().zip(indices.iter()) {
+            let v = eval_expr(access, expr, &cols, &incoming, session)?;
+            incoming[*idx] = coerce_value(v, &cols[*idx])?;
+        }
+        match exec_insert(
+            access,
+            session,
+            table_name,
+            columns,
+            std::slice::from_ref(row_exprs),
+        ) {
+            Ok(Outcome::Ok { affected: a, last_insert_id: lid, .. }) => {
+                affected += a;
+                if lid != 0 {
+                    last_insert_id = lid;
+                }
+            }
+            Ok(_) => {}
+            Err(e) if e.code == 1062 || e.code == 1586 || e.code == 1022 => {
+                let pk_cols: Vec<usize> = schema
+                    .columns
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| c.primary_key)
+                    .map(|(i, _)| i)
+                    .collect();
+                let mut groups: Vec<Vec<usize>> = Vec::new();
+                if !pk_cols.is_empty() {
+                    groups.push(pk_cols);
+                }
+                for g in &schema.uniques {
+                    groups.push(g.clone());
+                }
+                for idx in &schema.indexes {
+                    if idx.unique {
+                        groups.push(idx.columns.clone());
+                    }
+                }
+                let mut existing: Option<(RowId, Vec<Value>)> = None;
+                for g in &groups {
+                    if g.is_empty() || g.iter().any(|i| incoming.get(*i).map(|v| v.is_null()).unwrap_or(true)) {
+                        continue;
+                    }
+                    let key: Vec<Value> = g.iter().map(|i| incoming[*i].clone()).collect();
+                    if let Some(id) = access.lookup_unique(table_name, g, &key)? {
+                        if let Some(r) = access.get_row(table_name, id)? {
+                            existing = Some((id, r.values));
+                            break;
+                        }
+                    }
+                }
+                let Some((row_id, old_vals)) = existing else {
+                    return Err(e);
+                };
+                let mut new_vals = old_vals.clone();
+                for (col_name, expr) in updates {
+                    let idx = find_column(&cols, col_name).ok_or_else(|| unknown_column(col_name))?;
+                    let expr2 = substitute_values_args(expr, &incoming, &schema.columns);
+                    let v = eval_expr(access, &expr2, &cols, &new_vals, session)?;
+                    new_vals[idx] = coerce_value(v, &cols[idx])?;
+                }
+                let patch: Vec<(usize, Value)> = new_vals
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, v)| old_vals.get(*i) != Some(*v))
+                    .map(|(i, v)| (i, v.clone()))
+                    .collect();
+                if !patch.is_empty() {
+                    access.update(table_name, &[(row_id, patch)])?;
+                    affected += 2;
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(Outcome::ok(affected, last_insert_id))
 }
 
 pub(crate) fn qualified_schema_columns(schema: &TableSchema, table_name: &str) -> Vec<Column> {

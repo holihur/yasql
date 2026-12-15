@@ -8,6 +8,22 @@ pub fn parse(sql: &str) -> SqlResult<Stmt> {
     parse_with_params(sql).map(|(stmt, _)| stmt)
 }
 
+/// Parse a single SQL expression (used for expression-valued ORDER BY keys).
+pub fn parse_expr_sql(sql: &str) -> SqlResult<Expr> {
+    let toks = tokenize(sql);
+    let mut p = Parser {
+        toks,
+        pos: 0,
+        params: 0,
+        routine_mode: false,
+    };
+    let e = p.parse_expr()?;
+    if !p.at_end() {
+        return Err(p.syntax_near("end of expression"));
+    }
+    Ok(e)
+}
+
 /// Parse a statement that may contain `?` placeholders; returns the statement
 /// and the number of placeholders found (in order of appearance).
 pub fn parse_with_params(sql: &str) -> SqlResult<(Stmt, u32)> {
@@ -381,7 +397,7 @@ impl Parser {
                 self.advance();
                 self.parse_insert()
             }
-            "SELECT" | "WITH" => {
+            "SELECT" | "WITH" | "VALUES" => {
                 let sel = self.parse_select()?;
                 Ok(Stmt::Select(sel))
             }
@@ -401,6 +417,7 @@ impl Parser {
                 self.advance();
                 Ok(Stmt::Describe {
                     name: self.parse_column_name()?,
+                    full: false,
                 })
             }
             "USE" => {
@@ -505,18 +522,20 @@ impl Parser {
             "CALL" => {
                 self.advance();
                 let name = self.parse_column_name()?;
-                self.expect_sym("(")?;
                 let mut args = Vec::new();
-                if !self.at_sym(")") {
-                    loop {
-                        args.push(self.parse_expr()?);
-                        if self.eat_sym(",") {
-                            continue;
+                if self.at_sym("(") {
+                    self.advance();
+                    if !self.at_sym(")") {
+                        loop {
+                            args.push(self.parse_expr()?);
+                            if self.eat_sym(",") {
+                                continue;
+                            }
+                            break;
                         }
-                        break;
                     }
+                    self.expect_sym(")")?;
                 }
-                self.expect_sym(")")?;
                 Ok(Stmt::Call { name, args })
             }
             "COMMIT" | "ROLLBACK" => {
@@ -827,6 +846,21 @@ impl Parser {
                     like,
                 });
             }
+            if self.eat_word("AS") || self.is_word("SELECT") {
+                let query = if self.at_sym("(") {
+                    self.advance();
+                    let q = self.parse_select()?;
+                    self.expect_sym(")")?;
+                    q
+                } else {
+                    self.parse_select()?
+                };
+                return Ok(Stmt::CreateTableAs {
+                    name,
+                    if_not_exists,
+                    query: Box::new(query),
+                });
+            }
             self.expect_sym("(")?;
             let mut columns: Vec<Column> = Vec::new();
             let mut uniques: Vec<Vec<String>> = Vec::new();
@@ -865,9 +899,20 @@ impl Parser {
                 self.expect_sym(")")?;
                 break;
             }
-            // table options (ENGINE=..., DEFAULT CHARSET=..., COMMENT=...) are ignored
+            // table options (ENGINE=..., DEFAULT CHARSET=..., COMMENT=...)
+            let mut comment = String::new();
             while !self.at_end() && !self.at_sym(";") {
-                self.advance();
+                if self.eat_word("COMMENT") {
+                    let _ = self.eat_sym("=");
+                    if let Some(Tok::Str(c)) = self.peek().cloned() {
+                        self.advance();
+                        comment = c;
+                        continue;
+                    }
+                    comment = self.parse_string_literal()?;
+                } else {
+                    self.advance();
+                }
             }
             if columns.is_empty() {
                 return Err(MysqlError::syntax("a table must have at least one column"));
@@ -879,6 +924,7 @@ impl Parser {
                 uniques,
                 indexes,
                 foreign_keys,
+                comment,
             })
         } else if self.eat_any_word(&["DATABASE", "SCHEMA"]) {
             let if_not_exists = if self.eat_word("IF") {
@@ -1379,8 +1425,12 @@ impl Parser {
         let mut add_foreign_keys = Vec::new();
         let mut drop_foreign_keys = Vec::new();
         let mut column_ops = Vec::new();
+        let mut table_comment: Option<String> = None;
         loop {
-            if self.eat_word("ADD") {
+            if self.eat_word("COMMENT") {
+                let _ = self.eat_sym("=");
+                table_comment = Some(self.parse_string_literal()?);
+            } else if self.eat_word("ADD") {
                 let mut cname: Option<String> = None;
                 if self.eat_word("CONSTRAINT")
                     && matches!(self.peek(), Some(Tok::Word(_)) | Some(Tok::QuotedIdent(_)))
@@ -1441,7 +1491,11 @@ impl Parser {
             self.drain();
             break;
         }
-        if add_foreign_keys.is_empty() && drop_foreign_keys.is_empty() && column_ops.is_empty() {
+        if add_foreign_keys.is_empty()
+            && drop_foreign_keys.is_empty()
+            && column_ops.is_empty()
+            && table_comment.is_none()
+        {
             return Ok(Stmt::Noop {
                 kind: "ALTER".to_string(),
             });
@@ -1451,6 +1505,7 @@ impl Parser {
             add_foreign_keys,
             drop_foreign_keys,
             column_ops,
+            comment: table_comment,
         })
     }
 
@@ -1491,8 +1546,9 @@ impl Parser {
 
     fn parse_column_def(&mut self) -> SqlResult<(Column, Option<ForeignKey>)> {
         let name = self.ident()?;
-        let ty = self.parse_data_type()?;
+        let (ty, type_name) = self.parse_data_type_named()?;
         let mut col = Column::new(&name, ty);
+        col.type_name = type_name;
         let mut inline_fk: Option<ForeignKey> = None;
         loop {
             if self.is_word("NOT") && self.peek_at(1).map(|t| tok_is_word(t, "NULL")).unwrap_or(false)
@@ -1529,7 +1585,7 @@ impl Parser {
             } else if self.eat_any_word(&["UNSIGNED", "SIGNED", "ZEROFILL", "VISIBLE", "INVISIBLE"]) {
                 // ignored modifiers
             } else if self.eat_word("COMMENT") {
-                self.parse_string_literal()?;
+                col.comment = self.parse_string_literal()?;
             } else if self.eat_word("COLLATE") {
                 self.ident()?;
             } else if self.eat_word("CHARACTER") {
@@ -1578,8 +1634,9 @@ impl Parser {
         }
         if self.eat_word("CHAR") || self.eat_word("NCHAR") {
             if self.eat_sym("(") {
-                let _ = self.parse_u64()?;
+                let n = self.parse_u64()?;
                 self.expect_sym(")")?;
+                return Ok(DataType::VarChar(n as u32));
             }
             return Ok(DataType::VarChar(255));
         }
@@ -1594,14 +1651,17 @@ impl Parser {
     }
 
     fn parse_data_type(&mut self) -> SqlResult<DataType> {
+        Ok(self.parse_data_type_named()?.0)
+    }
+
+    fn parse_data_type_named(&mut self) -> SqlResult<(DataType, String)> {
         let word = match self.advance() {
             Some(Tok::Word(w)) => w.to_ascii_uppercase(),
             _ => return Err(self.syntax_near("a column type")),
         };
         let mut base = match word.as_str() {
-            "INT" | "INTEGER" | "MEDIUMINT" | "SMALLINT" | "TINYINT" | "INT4" | "INT2" | "BOOL" | "BOOLEAN" => {
-                DataType::Int
-            }
+            "INT" | "INTEGER" | "MEDIUMINT" | "SMALLINT" | "TINYINT" | "INT4" | "INT2"
+            | "BOOL" | "BOOLEAN" => DataType::Int,
             "BIGINT" | "INT8" => DataType::BigInt,
             "DOUBLE" | "FLOAT" | "REAL" => DataType::Double,
             "DECIMAL" | "NUMERIC" | "FIXED" => DataType::Decimal {
@@ -1625,18 +1685,20 @@ impl Parser {
                 )))
             }
         };
-
-        // optional precision / scale / enum values: (n), (p, s), ('a','b')
+        let mut args_str: Vec<String> = Vec::new();
+        let mut nums: Vec<u32> = Vec::new();
         if self.eat_sym("(") {
-            let mut nums: Vec<u32> = Vec::new();
             loop {
                 match self.advance() {
                     Some(Tok::Num(n)) => {
                         if let Ok(v) = n.parse::<u32>() {
                             nums.push(v);
                         }
+                        args_str.push(n);
                     }
-                    Some(Tok::Str(_)) => {}
+                    Some(Tok::Str(s)) => {
+                        args_str.push(format!("'{}'", s.replace('\'', "''")));
+                    }
                     Some(Tok::Sym(s)) if s == ")" => break,
                     Some(Tok::Sym(s)) if s == "," => {}
                     _ => return Err(self.syntax_near("a type length")),
@@ -1650,19 +1712,92 @@ impl Parser {
                 }
                 DataType::Decimal { .. } => {
                     let precision = nums.first().copied().unwrap_or(10).clamp(1, 65) as u8;
-                    let scale = nums.get(1).copied().unwrap_or(0).min(precision as u32) as u8;
+                    let scale = nums
+                        .get(1)
+                        .copied()
+                        .unwrap_or(0)
+                        .min(precision as u32) as u8;
                     base = DataType::Decimal { precision, scale };
                 }
-                DataType::Text | DataType::Blob => {
-                    // TEXT(n) / BLOB(n) are ignored
-                }
+                DataType::Text | DataType::Blob => {}
                 _ => {}
             }
         }
-
-        // trailing type modifiers
-        self.eat_any_word(&["UNSIGNED", "SIGNED", "ZEROFILL"]);
-        Ok(base)
+        let mut unsigned = false;
+        let mut zerofill = false;
+        loop {
+            if self.eat_word("UNSIGNED") {
+                unsigned = true;
+            } else if self.eat_word("ZEROFILL") {
+                zerofill = true;
+            } else if self.eat_word("SIGNED") {
+            } else {
+                break;
+            }
+        }
+        let argtxt = args_str.join(",");
+        let lower = word.to_ascii_lowercase();
+        let mut disp = match word.as_str() {
+            "INT" | "INTEGER" => "int".to_string(),
+            "MEDIUMINT" => "mediumint".to_string(),
+            "SMALLINT" => "smallint".to_string(),
+            "TINYINT" => {
+                if argtxt.is_empty() {
+                    "tinyint".to_string()
+                } else {
+                    format!("tinyint({})", argtxt)
+                }
+            }
+            "INT4" => "int".to_string(),
+            "INT2" => "smallint".to_string(),
+            "BIGINT" | "INT8" => "bigint".to_string(),
+            "BOOL" | "BOOLEAN" => "tinyint(1)".to_string(),
+            "FLOAT" | "REAL" => "float".to_string(),
+            "DOUBLE" => "double".to_string(),
+            "DECIMAL" | "NUMERIC" | "FIXED" => {
+                let p = nums.first().copied().unwrap_or(10);
+                let s = nums.get(1).copied().unwrap_or(0).min(p);
+                format!("decimal({},{})", p, s)
+            }
+            "VARCHAR" | "NVARCHAR" => {
+                let n = nums.first().copied().unwrap_or(255);
+                format!("varchar({})", n.min(65535))
+            }
+            "CHAR" | "CHARACTER" | "NCHAR" => {
+                let n = nums.first().copied().unwrap_or(1);
+                format!("char({})", n.min(255))
+            }
+            "ENUM" | "SET" => format!("{}({})", lower, argtxt),
+            "BIT" => {
+                if argtxt.is_empty() {
+                    "bit".to_string()
+                } else {
+                    format!("bit({})", argtxt)
+                }
+            }
+            "DATETIME" | "TIMESTAMP" | "TIME" => {
+                if args_str.is_empty() {
+                    lower
+                } else {
+                    format!("{}({})", lower, argtxt)
+                }
+            }
+            "BLOB" | "TINYBLOB" | "MEDIUMBLOB" | "LONGBLOB" | "BINARY" | "VARBINARY" => {
+                if (word == "BINARY" || word == "VARBINARY") && !argtxt.is_empty() {
+                    format!("{}({})", lower, argtxt)
+                } else {
+                    lower
+                }
+            }
+            _ => lower,
+        };
+        if unsigned {
+            disp.push_str(" unsigned");
+        }
+        if zerofill {
+            disp.push_str(" zerofill");
+        }
+        Ok((base, disp))
     }
 
     fn parse_insert(&mut self) -> SqlResult<Stmt> {
@@ -1694,12 +1829,13 @@ impl Parser {
                 columns: Some(cols),
                 rows: vec![vals],
             })
-        } else if self.is_word("SELECT") {
-            Err(MysqlError::new(
-                1235,
-                "42000",
-                "INSERT ... SELECT is not supported by yasql",
-            ))
+        } else if self.is_word("SELECT") || self.is_word("WITH") {
+            let query = self.parse_select()?;
+            Ok(Stmt::InsertSelect {
+                table,
+                columns: None,
+                query: Box::new(query),
+            })
         } else {
             Err(self.syntax_near("VALUES"))
         }
@@ -1708,6 +1844,28 @@ impl Parser {
     fn parse_insert_values(&mut self, table: String, columns: Option<Vec<String>>) -> SqlResult<Stmt> {
         if self.eat_word("VALUES") || self.eat_word("VALUE") {
             self.parse_value_tuples(table, columns)
+        } else if self.is_word("SELECT") || self.is_word("WITH") {
+            let query = self.parse_select()?;
+            Ok(Stmt::InsertSelect {
+                table,
+                columns,
+                query: Box::new(query),
+            })
+        } else if self.at_sym("(") {
+            // INSERT INTO t (a,b) (SELECT ...) not common; try select in parens
+            let save = self.pos;
+            self.advance();
+            if self.is_word("SELECT") || self.is_word("WITH") {
+                let query = self.parse_select()?;
+                self.expect_sym(")")?;
+                return Ok(Stmt::InsertSelect {
+                    table,
+                    columns,
+                    query: Box::new(query),
+                });
+            }
+            self.pos = save;
+            Err(self.syntax_near("VALUES"))
         } else {
             Err(self.syntax_near("VALUES"))
         }
@@ -1733,6 +1891,31 @@ impl Parser {
                 continue;
             }
             break;
+        }
+        if self.is_word("ON") {
+            self.advance();
+            self.expect_word("DUPLICATE")?;
+            self.expect_word("KEY")?;
+            self.expect_word("UPDATE")?;
+            let mut updates = Vec::new();
+            loop {
+                let col = self.ident()?;
+                if !self.eat_sym("=") && !self.eat_sym(":=") {
+                    return Err(self.syntax_near("="));
+                }
+                let expr = self.parse_expr()?;
+                updates.push((col, expr));
+                if self.eat_sym(",") {
+                    continue;
+                }
+                break;
+            }
+            return Ok(Stmt::InsertOnDup {
+                table,
+                columns,
+                rows,
+                updates,
+            });
         }
         Ok(Stmt::Insert {
             table,
@@ -1863,7 +2046,10 @@ impl Parser {
                 items: Vec::new(),
                 distinct: false,
                 table: None,
+                derived: None,
+                values: None,
                 table_alias: None,
+                table_alias_cols: Vec::new(),
                 joins: Vec::new(),
                 filter: None,
                 order,
@@ -1949,7 +2135,56 @@ impl Parser {
             self.expect_sym(")")?;
             return Ok(sel);
         }
+        if self.is_word("VALUES") {
+            return self.parse_values_select_core();
+        }
         self.parse_select_core()
+    }
+
+    fn parse_values_select_core(&mut self) -> SqlResult<SelectStmt> {
+        self.expect_word("VALUES")?;
+        let mut rows = Vec::new();
+        loop {
+            self.eat_word("ROW");
+            self.expect_sym("(")?;
+            let mut vals = Vec::new();
+            if !self.at_sym(")") {
+                loop {
+                    vals.push(self.parse_expr()?);
+                    if self.eat_sym(",") {
+                        continue;
+                    }
+                    break;
+                }
+            }
+            self.expect_sym(")")?;
+            rows.push(vals);
+            if self.eat_sym(",") {
+                continue;
+            }
+            break;
+        }
+        Ok(SelectStmt {
+            ctes: Vec::new(),
+            set_ops: Vec::new(),
+            left_branch: None,
+            items: vec![SelectItem::Star],
+            distinct: false,
+            table: None,
+            derived: None,
+            values: Some(rows),
+            table_alias: None,
+            table_alias_cols: Vec::new(),
+            joins: Vec::new(),
+            filter: None,
+            order: Vec::new(),
+            limit: None,
+            offset: 0,
+            group_by: Vec::new(),
+            having: None,
+            into: None,
+            lock: None,
+        })
     }
 
     fn parse_select_core(&mut self) -> SqlResult<SelectStmt> {
@@ -1999,15 +2234,33 @@ impl Parser {
         };
 
         let mut table_alias = None;
+        let mut table_alias_cols = Vec::new();
         let mut joins = Vec::new();
-        let table = if self.eat_word("FROM") {
-            let name = self.parse_column_name()?;
-            table_alias = self.parse_alias()?;
-            joins = self.parse_joins()?;
-            Some(name)
-        } else {
-            None
-        };
+        let mut derived: Option<Box<SelectStmt>> = None;
+        let values: Option<Vec<Vec<Expr>>> = None;
+        let mut stored_table = None;
+        if self.eat_word("FROM") {
+            if self.at_sym("(") {
+                self.advance();
+                let sub = self.parse_select()?;
+                self.expect_sym(")")?;
+                derived = Some(Box::new(sub));
+                table_alias = self.parse_alias()?;
+                if self.at_sym("(") {
+                    table_alias_cols = self.parse_ident_list()?;
+                }
+                joins = self.parse_joins()?;
+            } else {
+                let name = self.parse_column_name()?;
+                table_alias = self.parse_alias()?;
+                if self.at_sym("(") {
+                    table_alias_cols = self.parse_ident_list()?;
+                }
+                joins = self.parse_joins()?;
+                stored_table = Some(name);
+            }
+        }
+        let table = stored_table;
 
         let filter = if self.eat_word("WHERE") {
             Some(self.parse_expr()?)
@@ -2045,7 +2298,10 @@ impl Parser {
             items,
             distinct,
             table,
+            derived,
+            values,
             table_alias,
+            table_alias_cols,
             joins,
             filter,
             order: Vec::new(),
@@ -2063,6 +2319,19 @@ impl Parser {
     fn parse_joins(&mut self) -> SqlResult<Vec<JoinClause>> {
         let mut joins = Vec::new();
         loop {
+            if self.eat_sym(",") {
+                let table = self.parse_column_name()?;
+                let alias = self.parse_alias()?;
+                joins.push(JoinClause {
+                    kind: JoinKind::Inner,
+                    natural: false,
+                    table,
+                    alias,
+                    on: None,
+                    using: None,
+                });
+                continue;
+            }
             let natural = self.eat_word("NATURAL");
             let kind = if self.eat_word("JOIN") {
                 JoinKind::Inner
@@ -2252,14 +2521,12 @@ impl Parser {
     }
 
     fn parse_order_item(&mut self) -> SqlResult<(String, bool)> {
-        let name = match self.peek() {
-            Some(Tok::Num(n)) => {
-                let n = n.clone();
-                self.advance();
-                n
-            }
-            Some(Tok::Word(_)) | Some(Tok::QuotedIdent(_)) => self.parse_column_name()?,
-            _ => return Err(self.syntax_near("an ORDER BY column")),
+        let start = self.pos;
+        let e = self.parse_expr()?;
+        let name = match &e {
+            Expr::Lit(Value::Int(n)) => n.to_string(),
+            Expr::Col(s) => s.clone(),
+            _ => format!("__expr:{}", render_tokens(&self.toks[start..self.pos])),
         };
         let asc = if self.eat_word("ASC") {
             true
@@ -2419,16 +2686,27 @@ impl Parser {
         }
         if self.is_word("TRANSACTION") {
             self.advance();
-            if self.eat_word("ISOLATION") {
-                self.expect_word("LEVEL")?;
-                let level = self.parse_isolation_phrase()?;
-                self.drain();
-                return Ok(Stmt::SetIsolation {
-                    global: false,
-                    level,
-                });
+            let mut level: Option<String> = None;
+            let mut read_only: Option<bool> = None;
+            loop {
+                if self.eat_word("ISOLATION") {
+                    self.expect_word("LEVEL")?;
+                    level = Some(self.parse_isolation_phrase()?);
+                } else if self.eat_word("READ") {
+                    if self.eat_word("ONLY") {
+                        read_only = Some(true);
+                    } else if self.eat_word("WRITE") {
+                        read_only = Some(false);
+                    }
+                } else {
+                    break;
+                }
+                self.eat_sym(",");
             }
             self.drain();
+            if level.is_some() || read_only.is_some() {
+                return Ok(Stmt::SetTransaction { level, read_only });
+            }
             return Ok(Stmt::Noop {
                 kind: "SET TRANSACTION".to_string(),
             });
@@ -2616,9 +2894,27 @@ impl Parser {
         }
 
         if is_system {
+            let var_name = name.clone().unwrap_or_default();
+            if !self.eat_sym("=") && !self.eat_sym(":=") {
+                self.drain();
+                return Ok(Stmt::Noop {
+                    kind: format!("SET {}", var_name),
+                });
+            }
+            let value = if self.is_word("DEFAULT") {
+                self.advance();
+                Expr::Lit(Value::Null)
+            } else if self.eat_word("ON") || self.eat_word("TRUE") {
+                Expr::Lit(Value::Int(1))
+            } else if self.eat_word("OFF") || self.eat_word("FALSE") {
+                Expr::Lit(Value::Int(0))
+            } else {
+                self.parse_expr()?
+            };
             self.drain();
-            return Ok(Stmt::Noop {
-                kind: "SET".to_string(),
+            return Ok(Stmt::SetSystemVar {
+                name: var_name,
+                value,
             });
         }
 
@@ -2640,6 +2936,31 @@ impl Parser {
     fn parse_show(&mut self) -> SqlResult<Stmt> {
         let full = self.eat_word("FULL");
         self.eat_any_word(&["EXTENDED", "GLOBAL", "SESSION", "LOCAL", "STORAGE"]);
+        if self.is_word("TABLE")
+            && matches!(self.peek_at(1), Some(Tok::Word(w)) if w.eq_ignore_ascii_case("STATUS"))
+        {
+            self.advance();
+            self.advance();
+            let db = if self.eat_word("FROM") || self.eat_word("IN") {
+                Some(self.parse_column_name()?)
+            } else {
+                None
+            };
+            let like = if self.eat_word("LIKE") {
+                Some(self.parse_string_literal()?)
+            } else {
+                None
+            };
+            let filter = if self.eat_word("WHERE") {
+                Some(self.parse_expr()?)
+            } else {
+                None
+            };
+            return Ok(Stmt::ShowTableStatus { db, like, filter });
+        }
+        if self.eat_word("PLUGINS") {
+            return Ok(Stmt::ShowPlugins);
+        }
         if self.eat_word("TABLES") {
             let db = if self.eat_word("FROM") || self.eat_word("IN") {
                 Some(self.parse_column_name()?)
@@ -2672,7 +2993,7 @@ impl Parser {
                 None
             };
             Ok(Stmt::ShowStatus { like })
-        } else if self.eat_word("INDEX") || self.eat_word("KEYS") {
+        } else if self.eat_word("INDEX") || self.eat_word("INDEXES") || self.eat_word("KEYS") {
             if !self.eat_word("FROM") && !self.eat_word("IN") {
                 return Err(self.syntax_near("FROM"));
             }
@@ -2704,12 +3025,16 @@ impl Parser {
             } else if self.eat_word("WHERE") {
                 self.parse_expr()?;
             }
-            Ok(Stmt::Describe { name })
+            Ok(Stmt::Describe { name, full })
         } else if self.eat_word("CREATE") {
             if self.eat_word("VIEW") {
                 Ok(Stmt::ShowCreateView {
                     name: self.parse_column_name()?,
                 })
+            } else if self.eat_word("DATABASE") || self.eat_word("SCHEMA") {
+                let _ = self.eat_word("IF");
+                let name = self.parse_column_name()?;
+                Ok(Stmt::ShowCreateDatabase { name })
             } else {
                 self.expect_word("TABLE")?;
                 Ok(Stmt::ShowCreateTable {
@@ -2754,6 +3079,15 @@ impl Parser {
             if self.eat_word("OR") || self.eat_sym("||") {
                 let right = self.parse_and()?;
                 left = Expr::Bin(Box::new(left), BinOp::Or, Box::new(right));
+            } else if self.eat_word("XOR") {
+                let right = self.parse_and()?;
+                left = Expr::Func("__XOR".to_string(), vec![left, right]);
+            } else if self.eat_sym("|") {
+                let right = self.parse_and()?;
+                left = Expr::Func("__BIT_OR".to_string(), vec![left, right]);
+            } else if self.eat_sym("^") {
+                let right = self.parse_and()?;
+                left = Expr::Func("__BIT_XOR".to_string(), vec![left, right]);
             } else {
                 return Ok(left);
             }
@@ -2766,6 +3100,9 @@ impl Parser {
             if self.eat_word("AND") || self.eat_sym("&&") {
                 let right = self.parse_not()?;
                 left = Expr::Bin(Box::new(left), BinOp::And, Box::new(right));
+            } else if self.eat_sym("&") {
+                let right = self.parse_not()?;
+                left = Expr::Func("__BIT_AND".to_string(), vec![left, right]);
             } else {
                 return Ok(left);
             }
@@ -2783,7 +3120,10 @@ impl Parser {
     fn parse_cmp(&mut self) -> SqlResult<Expr> {
         let mut left = self.parse_add()?;
         loop {
-            if self.eat_sym("=") || self.eat_sym("==") {
+            if self.eat_sym("<=>") {
+                let right = self.parse_add()?;
+                left = Expr::Func("__NULLSAFE_EQ".to_string(), vec![left, right]);
+            } else if self.eat_sym("=") || self.eat_sym("==") {
                 let right = self.parse_add()?;
                 left = Expr::Bin(Box::new(left), BinOp::Eq, Box::new(right));
             } else if self.eat_sym("<>") || self.eat_sym("!=") {
@@ -2826,7 +3166,20 @@ impl Parser {
             } else if self.is_word("LIKE") {
                 self.advance();
                 let pat = self.parse_add()?;
-                left = Expr::Like(Box::new(left), Box::new(pat), false);
+                if self.eat_word("ESCAPE") {
+                    let esc = self.parse_add()?;
+                    left = Expr::Func(
+                        "LIKE_ESCAPE".to_string(),
+                        vec![
+                            left,
+                            pat,
+                            esc,
+                            Expr::Lit(Value::Int(0)),
+                        ],
+                    );
+                } else {
+                    left = Expr::Like(Box::new(left), Box::new(pat), false);
+                }
             } else if self.is_word("IN") {
                 self.advance();
                 left = self.parse_in_tail(left, false)?;
@@ -2844,7 +3197,20 @@ impl Parser {
                 self.advance();
                 if self.eat_word("LIKE") {
                     let pat = self.parse_add()?;
-                    left = Expr::Like(Box::new(left), Box::new(pat), true);
+                    if self.eat_word("ESCAPE") {
+                        let esc = self.parse_add()?;
+                        left = Expr::Func(
+                            "LIKE_ESCAPE".to_string(),
+                            vec![
+                                left,
+                                pat,
+                                esc,
+                                Expr::Lit(Value::Int(1)),
+                            ],
+                        );
+                    } else {
+                        left = Expr::Like(Box::new(left), Box::new(pat), true);
+                    }
                 } else if self.eat_word("IN") {
                     left = self.parse_in_tail(left, true)?;
                 } else {
@@ -2919,9 +3285,18 @@ impl Parser {
             } else if self.eat_sym("/") {
                 let right = self.parse_unary()?;
                 left = Expr::Bin(Box::new(left), BinOp::Div, Box::new(right));
-            } else if self.eat_sym("%") {
+            } else if self.eat_sym("%") || self.eat_word("MOD") {
                 let right = self.parse_unary()?;
                 left = Expr::Bin(Box::new(left), BinOp::Mod, Box::new(right));
+            } else if self.eat_word("DIV") {
+                let right = self.parse_unary()?;
+                left = Expr::Func("__INT_DIV".to_string(), vec![left, right]);
+            } else if self.eat_sym("<<") {
+                let right = self.parse_unary()?;
+                left = Expr::Func("__SHL".to_string(), vec![left, right]);
+            } else if self.eat_sym(">>") {
+                let right = self.parse_unary()?;
+                left = Expr::Func("__SHR".to_string(), vec![left, right]);
             } else {
                 return Ok(left);
             }
@@ -2939,6 +3314,14 @@ impl Parser {
         if self.eat_sym("!") {
             let inner = self.parse_unary()?;
             return Ok(Expr::Not(Box::new(inner)));
+        }
+        if self.eat_sym("~") {
+            let inner = self.parse_unary()?;
+            return Ok(Expr::Func("__BIT_NOT".to_string(), vec![inner]));
+        }
+        if self.eat_word("BINARY") {
+            let inner = self.parse_unary()?;
+            return Ok(Expr::Func("__BINARY".to_string(), vec![inner]));
         }
         self.parse_primary()
     }
@@ -2960,6 +3343,18 @@ impl Parser {
                     return Ok(Expr::Subquery(Box::new(sub)));
                 }
                 let e = self.parse_expr()?;
+                if self.eat_sym(",") {
+                    let mut items = vec![e];
+                    loop {
+                        items.push(self.parse_expr()?);
+                        if self.eat_sym(",") {
+                            continue;
+                        }
+                        break;
+                    }
+                    self.expect_sym(")")?;
+                    return Ok(Expr::Row(items));
+                }
                 self.expect_sym(")")?;
                 Ok(e)
             }
@@ -2977,12 +3372,23 @@ impl Parser {
                         }
                     }
                 }
-                if w.eq_ignore_ascii_case("_binary") {
+                if w.starts_with('_') && w.len() > 1 {
                     if let Some(Tok::Str(s)) = self.peek().cloned() {
                         self.advance();
-                        return Ok(Expr::Lit(Value::Bytes(
-                            crate::types::encode_blob_string(&s),
-                        )));
+                        if w.eq_ignore_ascii_case("_binary") {
+                            return Ok(Expr::Lit(Value::Bytes(
+                                crate::types::encode_blob_string(&s),
+                            )));
+                        }
+                        return Ok(Expr::Lit(Value::Str(s)));
+                    }
+                    if let Some(Tok::Word(h)) = self.peek().cloned() {
+                        if (h.starts_with("0x") || h.starts_with("0X")) && h.len() > 2 {
+                            self.advance();
+                            if let Some(bytes) = decode_hex(&h[2..]) {
+                                return Ok(Expr::Lit(Value::Bytes(bytes)));
+                            }
+                        }
                     }
                 }
                 if w.eq_ignore_ascii_case("CASE") {
@@ -3029,6 +3435,133 @@ impl Parser {
                     self.expect_sym(")")?;
                     return Ok(Expr::Cast(Box::new(inner), ty));
                 }
+                if w.eq_ignore_ascii_case("CONVERT") && self.at_sym("(") {
+                    self.advance();
+                    let inner = self.parse_expr()?;
+                    if self.eat_word("USING") {
+                        let _charset = self.ident()?;
+                        self.expect_sym(")")?;
+                        return Ok(Expr::Cast(Box::new(inner), DataType::VarChar(65535)));
+                    }
+                    self.expect_sym(",")?;
+                    let ty = self.parse_cast_type()?;
+                    self.expect_sym(")")?;
+                    return Ok(Expr::Cast(Box::new(inner), ty));
+                }
+                if w.eq_ignore_ascii_case("TRIM") && self.at_sym("(") {
+                    self.advance();
+                    let mode = if self.eat_word("BOTH") {
+                        "BOTH"
+                    } else if self.eat_word("LEADING") {
+                        "LEADING"
+                    } else if self.eat_word("TRAILING") {
+                        "TRAILING"
+                    } else {
+                        ""
+                    };
+                    if !mode.is_empty() {
+                        if self.eat_word("FROM") {
+                            let s = self.parse_expr()?;
+                            self.expect_sym(")")?;
+                            return Ok(Expr::Func(
+                                "TRIM_EXT".to_string(),
+                                vec![
+                                    Expr::Lit(Value::Str("BOTH".to_string())),
+                                    Expr::Lit(Value::Str(" ".to_string())),
+                                    s,
+                                ],
+                            ));
+                        }
+                        let rem = self.parse_expr()?;
+                        self.expect_word("FROM")?;
+                        let s = self.parse_expr()?;
+                        self.expect_sym(")")?;
+                        return Ok(Expr::Func(
+                            "TRIM_EXT".to_string(),
+                            vec![Expr::Lit(Value::Str(mode.to_string())), rem, s],
+                        ));
+                    }
+                    let first = self.parse_expr()?;
+                    if self.eat_word("FROM") {
+                        let s = self.parse_expr()?;
+                        self.expect_sym(")")?;
+                        return Ok(Expr::Func(
+                            "TRIM_EXT".to_string(),
+                            vec![
+                                Expr::Lit(Value::Str("BOTH".to_string())),
+                                first,
+                                s,
+                            ],
+                        ));
+                    }
+                    self.expect_sym(")")?;
+                    let func = Expr::Func("TRIM".to_string(), vec![first]);
+                    if self.eat_word("OVER") {
+                        return self.parse_window_spec(func);
+                    }
+                    return Ok(func);
+                }
+                if w.eq_ignore_ascii_case("TIMESTAMPDIFF") && self.at_sym("(") {
+                    self.advance();
+                    let unit = match self.advance() {
+                        Some(Tok::Word(u)) => u.to_ascii_uppercase(),
+                        _ => return Err(self.syntax_near("an interval unit")),
+                    };
+                    self.expect_sym(",")?;
+                    let a = self.parse_expr()?;
+                    self.expect_sym(",")?;
+                    let b = self.parse_expr()?;
+                    self.expect_sym(")")?;
+                    return Ok(Expr::Func(
+                        "TIMESTAMPDIFF".to_string(),
+                        vec![Expr::Lit(Value::Str(unit)), a, b],
+                    ));
+                }
+                if w.eq_ignore_ascii_case("TIMESTAMPADD") && self.at_sym("(") {
+                    self.advance();
+                    let unit = match self.advance() {
+                        Some(Tok::Word(u)) => u.to_ascii_uppercase(),
+                        _ => return Err(self.syntax_near("an interval unit")),
+                    };
+                    self.expect_sym(",")?;
+                    let n = self.parse_expr()?;
+                    self.expect_sym(",")?;
+                    let d = self.parse_expr()?;
+                    self.expect_sym(")")?;
+                    return Ok(Expr::Func(
+                        "TIMESTAMPADD".to_string(),
+                        vec![Expr::Lit(Value::Str(unit)), n, d],
+                    ));
+                }
+                if w.eq_ignore_ascii_case("EXTRACT") && self.at_sym("(") {
+                    self.advance();
+                    let unit = match self.advance() {
+                        Some(Tok::Word(u)) => u.to_ascii_uppercase(),
+                        _ => return Err(self.syntax_near("an interval unit")),
+                    };
+                    self.expect_word("FROM")?;
+                    let inner = self.parse_expr()?;
+                    self.expect_sym(")")?;
+                    return Ok(Expr::Func(
+                        "EXTRACT".to_string(),
+                        vec![Expr::Lit(Value::Str(unit)), inner],
+                    ));
+                }
+                if self.at_sym("{") {
+                    // ODBC escape syntax not supported
+                }
+                if (w.eq_ignore_ascii_case("DATE")
+                    || w.eq_ignore_ascii_case("TIME")
+                    || w.eq_ignore_ascii_case("TIMESTAMP"))
+                    && matches!(self.peek(), Some(Tok::Str(_)))
+                {
+                    if let Some(Tok::Str(s)) = self.advance() {
+                        return Ok(Expr::Func(
+                            w.to_ascii_uppercase(),
+                            vec![Expr::Lit(Value::Str(s))],
+                        ));
+                    }
+                }
                 if w.eq_ignore_ascii_case("NULL") {
                     return Ok(Expr::Lit(Value::Null));
                 }
@@ -3064,6 +3597,21 @@ impl Parser {
                         w.trim_start_matches('@').to_ascii_lowercase(),
                     ));
                 }
+                let bare_fn = match w.to_ascii_uppercase().as_str() {
+                    "CURRENT_USER" => Some("CURRENT_USER"),
+                    "CURRENT_DATE" => Some("CURRENT_DATE"),
+                    "CURRENT_TIME" => Some("CURRENT_TIME"),
+                    "CURRENT_TIMESTAMP" => Some("CURRENT_TIMESTAMP"),
+                    "LOCALTIME" => Some("LOCALTIME"),
+                    "LOCALTIMESTAMP" => Some("LOCALTIMESTAMP"),
+                    "CURRENT_SCHEMA" => Some("CURRENT_SCHEMA"),
+                    _ => None,
+                };
+                if let Some(fname) = bare_fn {
+                    if !self.at_sym("(") {
+                        return Ok(Expr::Func(fname.to_string(), Vec::new()));
+                    }
+                }
                 // EXISTS (SELECT ...) is an operator, not a function call
                 if w.eq_ignore_ascii_case("EXISTS") && self.at_sym("(") {
                     self.advance();
@@ -3075,6 +3623,118 @@ impl Parser {
                     ));
                 }
 
+                if w.eq_ignore_ascii_case("GROUP_CONCAT") && self.at_sym("(") {
+                    self.advance();
+                    let mut gargs: Vec<Expr> = Vec::new();
+                    if self.eat_word("DISTINCT") {
+                        gargs.push(Expr::Func("__GC_DISTINCT".to_string(), Vec::new()));
+                    }
+                    loop {
+                        if self.is_word("ORDER") || self.is_word("SEPARATOR") || self.at_sym(")") {
+                            break;
+                        }
+                        gargs.push(self.parse_expr()?);
+                        if self.eat_sym(",") {
+                            continue;
+                        }
+                        break;
+                    }
+                    if self.eat_word("ORDER") {
+                        self.expect_word("BY")?;
+                        let mut items = Vec::new();
+                        loop {
+                            let e = self.parse_expr()?;
+                            let asc = if self.eat_word("ASC") {
+                                true
+                            } else {
+                                !self.eat_word("DESC")
+                            };
+                            items.push(Expr::Func(
+                                "__GC_ORD_ITEM".to_string(),
+                                vec![e, Expr::Lit(Value::Int(asc as i64))],
+                            ));
+                            if self.eat_sym(",") {
+                                continue;
+                            }
+                            break;
+                        }
+                        gargs.push(Expr::Func("__GC_ORDER".to_string(), items));
+                    }
+                    if self.eat_word("SEPARATOR") {
+                        let sep = self.parse_string_literal()?;
+                        gargs.push(Expr::Func(
+                            "__GC_SEP".to_string(),
+                            vec![Expr::Lit(Value::Str(sep))],
+                        ));
+                    }
+                    self.expect_sym(")")?;
+                    let func = Expr::Func("GROUP_CONCAT".to_string(), gargs);
+                    if self.eat_word("OVER") {
+                        return self.parse_window_spec(func);
+                    }
+                    return Ok(func);
+                }
+                if (w.eq_ignore_ascii_case("CHAR") || w.eq_ignore_ascii_case("CHARSET")) && self.at_sym("(") {
+                    self.advance();
+                    let mut args = Vec::new();
+                    if !self.at_sym(")") {
+                        loop {
+                            args.push(self.parse_expr()?);
+                            if self.eat_sym(",") {
+                                continue;
+                            }
+                            break;
+                        }
+                    }
+                    if self.eat_word("USING") {
+                        let _ = self.ident()?;
+                        if self.eat_sym(",") {
+                            while !self.at_sym(")") && !self.at_end() {
+                                args.push(self.parse_expr()?);
+                                if !self.eat_sym(",") {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    self.expect_sym(")")?;
+                    let func = Expr::Func(w.to_ascii_uppercase(), args);
+                    if self.eat_word("OVER") {
+                        return self.parse_window_spec(func);
+                    }
+                    return Ok(func);
+                }
+                if (w.eq_ignore_ascii_case("SUBSTRING")
+                    || w.eq_ignore_ascii_case("SUBSTR")
+                    || w.eq_ignore_ascii_case("MID"))
+                    && self.at_sym("(")
+                {
+                    self.advance();
+                    let s = self.parse_expr()?;
+                    if self.eat_word("FROM") {
+                        let start = self.parse_expr()?;
+                        let mut args = vec![s, start];
+                        if self.eat_word("FOR") {
+                            args.push(self.parse_expr()?);
+                        }
+                        self.expect_sym(")")?;
+                        let func = Expr::Func("SUBSTRING".to_string(), args);
+                        if self.eat_word("OVER") {
+                            return self.parse_window_spec(func);
+                        }
+                        return Ok(func);
+                    }
+                    let mut args = vec![s];
+                    while self.eat_sym(",") {
+                        args.push(self.parse_expr()?);
+                    }
+                    self.expect_sym(")")?;
+                    let func = Expr::Func("SUBSTRING".to_string(), args);
+                    if self.eat_word("OVER") {
+                        return self.parse_window_spec(func);
+                    }
+                    return Ok(func);
+                }
                 // function call first: some function names are also reserved
                 // words (LEFT, RIGHT, ...) but `<name>(` is unambiguous
                 if self.at_sym("(") {
@@ -3318,7 +3978,10 @@ mod tests {
             }
             other => panic!("JOIN must parse, got {:?}", other),
         }
-        assert!(parse("SELECT * FROM a, b").is_err());
+        match parse("SELECT * FROM a, b") {
+            Ok(Stmt::Select(sel)) => assert_eq!(sel.joins.len(), 1),
+            other => panic!("comma join must parse, got {:?}", other),
+        }
         // GROUP BY and compound queries parse
         match parse("SELECT a, COUNT(*) FROM t GROUP BY a") {
             Ok(Stmt::Select(sel)) => assert_eq!(sel.group_by.len(), 1),

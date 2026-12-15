@@ -12,6 +12,9 @@ pub(crate) fn expr_resolves_in_cols(e: &Expr, cols: &[Column]) -> bool {
                 }
             }
             Expr::Lit(_) | Expr::Param(_) | Expr::UserVar(_) => {}
+            Expr::Row(_) => {
+                *out = false;
+            }
             Expr::Star | Expr::Subquery(_) | Expr::InSubquery { .. } | Expr::Window { .. } => {
                 *out = false;
             }
@@ -241,19 +244,52 @@ pub(crate) fn load_joined_sources(
     virtuals: &VirtualMap,
 ) -> SqlResult<(Vec<Column>, Vec<Vec<Value>>)> {
     let all_inner = sel.joins.iter().all(|j| j.kind == JoinKind::Inner);
-    let base = sel
-        .table
-        .clone()
-        .ok_or_else(|| MysqlError::syntax("missing FROM"))?;
+    let base = sel.table.clone().unwrap_or_default();
     let mut vt_opt = lookup_virtual(virtuals, &base).cloned();
-    if vt_opt.is_none() {
+    if vt_opt.is_none() && sel.derived.is_none() {
         vt_opt = materialize_view(access, session, &base, virtuals)?;
     }
     let base_qualifier = sel
         .table_alias
         .clone()
         .unwrap_or_else(|| split_table(&base).1.to_string());
-    let (mut cols, base_rows): (Vec<Column>, Vec<StoredRow>) = if let Some(vt) = vt_opt {
+    let (mut cols, base_rows): (Vec<Column>, Vec<StoredRow>) = if let Some(sub) = sel.derived.as_deref() {
+        let resolved = resolve_select(access, session, sub, virtuals)?;
+        let out = exec_select_query(access, session, &resolved, virtuals)?;
+        let Outcome::Rows { columns, rows } = out else {
+            return Err(MysqlError::new(1105, "HY000", "derived table did not return rows"));
+        };
+        let mut cols = columns;
+        if !sel.table_alias_cols.is_empty() && sel.table_alias_cols.len() == cols.len() {
+            for (c, n) in cols.iter_mut().zip(sel.table_alias_cols.iter()) {
+                c.name = n.clone();
+            }
+        }
+        for c in &mut cols {
+            c.qualifier = base_qualifier.clone();
+        }
+        let stored: Vec<StoredRow> = rows
+            .into_iter()
+            .enumerate()
+            .map(|(i, v)| StoredRow::new(i as u64, v))
+            .collect();
+        let base_where = if all_inner {
+            conjuncts_matching_cols(&sel.filter, &cols)
+        } else {
+            None
+        };
+        if let Some(wf) = &base_where {
+            let mut kept = Vec::with_capacity(stored.len());
+            for r in stored {
+                if eval_bool(access, wf, &cols, &r.values, session)? {
+                    kept.push(r);
+                }
+            }
+            (cols, kept)
+        } else {
+            (cols, stored)
+        }
+    } else if let Some(vt) = vt_opt {
         let mut cols = vt.columns;
         for c in &mut cols {
             c.qualifier = base_qualifier.clone();
@@ -514,6 +550,14 @@ pub(crate) fn load_joined_sources(
             .cloned()
             .chain(right_cols.iter().cloned())
             .collect();
+        // Push any WHERE conjuncts that become evaluable once this join's
+        // columns are present. This keeps large multi-table inner joins from
+        // materializing an unbounded intermediate cross product.
+        let step_filter = if all_inner {
+            conjuncts_matching_cols(&sel.filter, &on_cols)
+        } else {
+            None
+        };
         let null_left = vec![Value::Null; cols.len()];
         let null_right = vec![Value::Null; right_cols.len()];
         let combine = |left: &[Value], right: &[Value]| -> Vec<Value> {
@@ -626,6 +670,24 @@ pub(crate) fn load_joined_sources(
                         true
                     };
                     if keep {
+                        let combined = {
+                            let mut c = Vec::with_capacity(on_cols.len());
+                            c.extend_from_slice(left);
+                            c.extend_from_slice(&right.values);
+                            c
+                        };
+                        if let Some(sf) = &step_filter {
+                            if !eval_bool(access, sf, &on_cols, &combined, session)? {
+                                continue;
+                            }
+                        }
+                        if next.len() >= 500_000 {
+                            return Err(MysqlError::new(
+                                1105,
+                                "HY000",
+                                "join intermediate result exceeds memory safety limit",
+                            ));
+                        }
                         next.push(combine(left, &right.values));
                         matched = true;
                     }
@@ -649,6 +711,24 @@ pub(crate) fn load_joined_sources(
                         true
                     };
                     if keep {
+                        let combined = {
+                            let mut c = Vec::with_capacity(on_cols.len());
+                            c.extend_from_slice(left);
+                            c.extend_from_slice(&right.values);
+                            c
+                        };
+                        if let Some(sf) = &step_filter {
+                            if !eval_bool(access, sf, &on_cols, &combined, session)? {
+                                continue;
+                            }
+                        }
+                        if next.len() >= 500_000 {
+                            return Err(MysqlError::new(
+                                1105,
+                                "HY000",
+                                "join intermediate result exceeds memory safety limit",
+                            ));
+                        }
                         next.push(combine(left, &right.values));
                         matched = true;
                         right_matched[ri] = true;

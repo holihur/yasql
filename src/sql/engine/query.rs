@@ -141,6 +141,12 @@ pub(crate) fn plan_projection(
 pub(crate) fn validate_expr(e: &Expr, cols: &[Column]) -> SqlResult<()> {
     match e {
         Expr::Lit(_) | Expr::Star => Ok(()),
+        Expr::Row(items) => {
+            for it in items {
+                validate_expr(it, cols)?;
+            }
+            Ok(())
+        }
         Expr::Col(name) => match resolve_column(cols, name) {
             Ok(_) => Ok(()),
             Err(e) if e.code == 1054 => {
@@ -848,6 +854,7 @@ pub(crate) fn expr_contains_window(e: &Expr) -> bool {
     match e {
         Expr::Window { .. } => true,
         Expr::Lit(_) | Expr::Col(_) | Expr::Star | Expr::Param(_) | Expr::UserVar(_) | Expr::Subquery(_) => false,
+        Expr::Row(items) => items.iter().any(expr_contains_window),
         Expr::Bin(l, _, r) => expr_contains_window(l) || expr_contains_window(r),
         Expr::Not(x) | Expr::Neg(x) | Expr::IsNull(x, _) | Expr::Cast(x, _) => {
             expr_contains_window(x)
@@ -931,6 +938,11 @@ pub(crate) fn collect_windows(e: &Expr, out: &mut Vec<Expr>) {
             }
         }
         Expr::InSubquery { lhs, .. } => collect_windows(lhs, out),
+        Expr::Row(items) => {
+            for it in items {
+                collect_windows(it, out);
+            }
+        }
         Expr::Lit(_) | Expr::Col(_) | Expr::Star | Expr::Param(_) | Expr::UserVar(_) | Expr::Subquery(_) => {}
     }
 }
@@ -1286,6 +1298,40 @@ where
                     "ROW_NUMBER" => Value::Int((pos + 1) as i64),
                     "RANK" => Value::Int(rank[pos]),
                     "DENSE_RANK" => Value::Int(dense[pos]),
+                    "PERCENT_RANK" => {
+                        if len <= 1 {
+                            Value::Double(0.0)
+                        } else {
+                            Value::Double((rank[pos] - 1) as f64 / (len - 1) as f64)
+                        }
+                    }
+                    "CUME_DIST" => {
+                        if len == 0 {
+                            Value::Double(0.0)
+                        } else {
+                            Value::Double((peer_end[pos] + 1) as f64 / len as f64)
+                        }
+                    }
+                    "NTILE" => {
+                        let n = if let Some(e) = fargs.first() {
+                            eval(e, ri)?.as_i64().unwrap_or(1).max(1) as usize
+                        } else {
+                            1
+                        };
+                        let base = len / n;
+                        let rem = len % n;
+                        let mut bucket = 1usize;
+                        let mut cur = 0usize;
+                        for b in 1..=n {
+                            let size = base + if b <= rem { 1 } else { 0 };
+                            if pos < cur + size {
+                                bucket = b;
+                                break;
+                            }
+                            cur += size;
+                        }
+                        Value::Int(bucket as i64)
+                    }
                     "LEAD" | "LAG" => {
                         let offset = if fargs.len() >= 2 {
                             eval(&fargs[1], ri)?.as_i64().unwrap_or(1).max(0) as isize
@@ -1365,6 +1411,64 @@ where
                                 }
                             }
                             Value::Int(n)
+                        }
+                    }
+                    "BIT_AND" | "BIT_OR" | "BIT_XOR" => {
+                        let (_, e) = window_agg_arg(&fname, fargs)?;
+                        let mut acc: u64 = if fname == "BIT_AND" { u64::MAX } else { 0 };
+                        let mut any = false;
+                        if lo <= hi {
+                            for p in lo..=hi {
+                                let tr = okv[p as usize].0;
+                                let v = eval(e, tr)?;
+                                if v.is_null() {
+                                    continue;
+                                }
+                                any = true;
+                                let x = v.as_i64().unwrap_or(0) as u64;
+                                match fname.as_str() {
+                                    "BIT_AND" => acc &= x,
+                                    "BIT_OR" => acc |= x,
+                                    _ => acc ^= x,
+                                }
+                            }
+                        }
+                        if !any && fname != "BIT_AND" {
+                            Value::Int(0)
+                        } else {
+                            Value::Int(acc as i64)
+                        }
+                    }
+                    "STDDEV" | "STDDEV_POP" | "STDDEV_SAMP" | "VARIANCE" | "VAR_POP"
+                    | "VAR_SAMP" => {
+                        let (_, e) = window_agg_arg(&fname, fargs)?;
+                        let mut vals = Vec::new();
+                        if lo <= hi {
+                            for p in lo..=hi {
+                                let tr = okv[p as usize].0;
+                                let v = eval(e, tr)?;
+                                if let Some(f) = v.as_f64() {
+                                    vals.push(f);
+                                }
+                            }
+                        }
+                        if vals.is_empty() {
+                            Value::Null
+                        } else {
+                            let n = vals.len() as f64;
+                            let mean = vals.iter().sum::<f64>() / n;
+                            let sq: f64 = vals.iter().map(|x| (x - mean) * (x - mean)).sum();
+                            let sample = matches!(fname.as_str(), "STDDEV_SAMP" | "VAR_SAMP" | "STDDEV");
+                            if sample && vals.len() < 2 {
+                                Value::Null
+                            } else {
+                                let var = if sample { sq / (n - 1.0) } else { sq / n };
+                                if fname.contains("STDDEV") {
+                                    Value::Double(var.sqrt())
+                                } else {
+                                    Value::Double(var)
+                                }
+                            }
                         }
                     }
                     "SUM" | "AVG" | "MIN" | "MAX" => {
@@ -1672,12 +1776,21 @@ pub(crate) fn cmp_for_sort(a: &Value, b: &Value) -> Ordering {
 }
 
 pub(crate) fn order_key_value(
+    access: &mut dyn TableAccess,
+    session: &mut Session,
     name: &str,
     out_cols: &[Column],
     out_row: &[Value],
     src_cols: &[Column],
     src_row: &[Value],
 ) -> SqlResult<Value> {
+    if let Some(expr_sql) = name.strip_prefix("__expr:") {
+        let e = crate::sql::parser::parse_expr_sql(expr_sql)?;
+        if let Ok(v) = eval_expr(access, &e, src_cols, src_row, session) {
+            return Ok(v);
+        }
+        return eval_expr(access, &e, out_cols, out_row, session);
+    }
     if let Ok(n) = name.parse::<usize>() {
         if n >= 1 && n <= out_row.len() {
             return Ok(out_row[n - 1].clone());

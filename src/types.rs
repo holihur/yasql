@@ -191,37 +191,126 @@ fn rescale_decimal(digits: i128, from: u8, to: u8) -> Option<i128> {
 
 /// Parse `YYYY-MM-DD[ HH:MM:SS]` / `HH:MM:SS` into `(y, m, d, h, mi, s)`.
 pub fn parse_datetime_parts(s: &str) -> Option<(i64, u32, u32, u32, u32, u32)> {
-    let s = s.trim();
-    if s.is_empty() {
+    fn valid(y: i64, m: u32, d: u32) -> bool {
+        if !(1..=12).contains(&m) || d < 1 || y < 0 {
+            return false;
+        }
+        let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+        let dim = match m {
+            1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+            4 | 6 | 9 | 11 => 30,
+            2 => {
+                if leap {
+                    29
+                } else {
+                    28
+                }
+            }
+            _ => 0,
+        };
+        d <= dim
+    }
+    fn two(s: &str) -> Option<u32> {
+        s.parse::<u32>().ok()
+    }
+    fn compact(dp: &str) -> Option<(i64, u32, u32, u32, u32, u32)> {
+        if !dp.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        let n = dp.len();
+        let parse_yy = |v: &str| -> Option<i64> {
+            let yy: i64 = v.parse().ok()?;
+            Some(if yy >= 70 { 1900 + yy } else { 2000 + yy })
+        };
+        let res = match n {
+            5 | 6 => {
+                let yy = parse_yy(&dp[0..2])?;
+                let m = two(&dp[2..4])?;
+                let d = two(&dp[4..])?;
+                (yy, m, d, 0, 0, 0)
+            }
+            7 => {
+                let yy = parse_yy(&dp[0..2])?;
+                let m = two(&dp[2..4])?;
+                let d = two(&dp[4..6])?;
+                let hh = two(&dp[6..7])?;
+                (yy, m, d, hh, 0, 0)
+            }
+            8 => {
+                let y: i64 = dp[0..4].parse().ok()?;
+                let m = two(&dp[4..6])?;
+                let d = two(&dp[6..8])?;
+                (y, m, d, 0, 0, 0)
+            }
+            9..=12 => {
+                let yy = parse_yy(&dp[0..2])?;
+                let m = two(&dp[2..4])?;
+                let d = two(&dp[4..6])?;
+                let rest = &dp[6..];
+                let hh = if rest.len() >= 2 { two(&rest[0..2])? } else if rest.len() == 1 { two(rest)? } else { 0 };
+                let mi = if rest.len() >= 4 {
+                    two(&rest[2..4])?
+                } else if rest.len() == 3 {
+                    two(&rest[2..3])?
+                } else {
+                    0
+                };
+                let ss = if rest.len() >= 6 {
+                    two(&rest[4..6])?
+                } else if rest.len() == 5 {
+                    two(&rest[4..5])?
+                } else {
+                    0
+                };
+                (yy, m, d, hh, mi, ss)
+            }
+            14 => {
+                let y: i64 = dp[0..4].parse().ok()?;
+                let m = two(&dp[4..6])?;
+                let d = two(&dp[6..8])?;
+                let hh = two(&dp[8..10])?;
+                let mi = two(&dp[10..12])?;
+                let ss = two(&dp[12..14])?;
+                (y, m, d, hh, mi, ss)
+            }
+            _ => return None,
+        };
+        if !valid(res.0, res.1, res.2) || res.3 > 23 || res.4 > 59 || res.5 > 59 {
+            return None;
+        }
+        Some(res)
+    }
+
+    let raw = s.trim();
+    if raw.is_empty() {
         return None;
     }
-    // Compact numeric date/datetime literals: YYYYMMDD / YYYYMMDDHHMMSS.
-    if !s.contains('-') && !s.contains(':') && s.chars().all(|c| c.is_ascii_digit()) {
-        if s.len() == 8 {
-            let y: i64 = s[0..4].parse().ok()?;
-            let m: u32 = s[4..6].parse().ok()?;
-            let d: u32 = s[6..8].parse().ok()?;
-            if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
-                return None;
-            }
-            return Some((y, m, d, 0, 0, 0));
+    // Numeric/compact date forms, including a numeric string followed by a
+    // fractional/extra part (e.g. 20200101123456.123456, 00200101.02.03).
+    let compact_prefix = if let Some(pos) = raw.find('.') {
+        let pre = &raw[..pos];
+        let post = &raw[pos + 1..];
+        if !pre.is_empty()
+            && pre.chars().all(|c| c.is_ascii_digit())
+            && post.chars().all(|c| c.is_ascii_digit() || c == '.' || c == '-')
+        {
+            Some(pre)
+        } else {
+            None
         }
-        if s.len() == 14 {
-            let y: i64 = s[0..4].parse().ok()?;
-            let m: u32 = s[4..6].parse().ok()?;
-            let d: u32 = s[6..8].parse().ok()?;
-            let hh: u32 = s[8..10].parse().ok()?;
-            let mi: u32 = s[10..12].parse().ok()?;
-            let ss: u32 = s[12..14].parse().ok()?;
-            if !(1..=12).contains(&m) || !(1..=31).contains(&d) || hh > 23 || mi > 59 || ss > 59 {
-                return None;
-            }
-            return Some((y, m, d, hh, mi, ss));
+    } else if raw.chars().all(|c| c.is_ascii_digit()) {
+        Some(raw)
+    } else {
+        None
+    };
+    if let Some(pre) = compact_prefix {
+        if let Some(p) = compact(pre) {
+            return Some(p);
         }
     }
     // time-only literal
-    if !s.contains('-') && !s.contains('/') {
-        let mut s_time = s;
+    if !raw.contains('-') && !raw.contains('/') {
+        let mut s_time = raw;
         if let Some(st) = s_time.strip_suffix(['Z', 'z']) {
             s_time = st;
         }
@@ -234,29 +323,29 @@ pub fn parse_datetime_parts(s: &str) -> Option<(i64, u32, u32, u32, u32, u32)> {
             .transpose()
             .ok()?
             .unwrap_or(0);
-        if hh > 838 {
+        if hh > 838 || mi > 59 || ss > 59 {
             return None;
         }
-        return Some((0, 1, 1, hh, mi.min(59), ss.min(59)));
+        return Some((0, 1, 1, hh, mi, ss));
     }
-    let (date_part, time_part) = match s.split_once([' ', 'T']) {
+    let (date_part, time_part) = match raw.split_once([' ', 'T']) {
         Some((d, t)) => (d, Some(t)),
-        None => (s, None),
+        None => (raw, None),
     };
     let date_part = date_part.trim_end_matches(['Z', 'z']);
     let mut dp = date_part.split(['-', '/']);
-    let y: i64 = dp.next()?.parse().ok()?;
+    let mut y: i64 = dp.next()?.parse().ok()?;
+    if date_part.split(['-', '/']).next().map(|v| v.len()).unwrap_or(0) <= 2 {
+        y = if y >= 70 { 1900 + y } else { 2000 + y };
+    }
     let m: u32 = dp.next().map(|v| v.parse()).transpose().ok()?.unwrap_or(1);
     let d: u32 = dp.next().map(|v| v.parse()).transpose().ok()?.unwrap_or(1);
-    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+    if !valid(y, m, d) {
         return None;
     }
     let (mut hh, mut mi, mut ss) = (0u32, 0u32, 0u32);
     if let Some(t) = time_part {
         let mut t = t.trim();
-        // ISO-8601/RFC3339 date/datetime literals may carry a trailing zone
-        // designator (Z) or numeric offset. yasql stores wall-clock values, so
-        // accept and strip it like MySQL's string-to-datetime coercion.
         if let Some(stripped) = t.strip_suffix(['Z', 'z']) {
             t = stripped;
         } else if let Some(pos) = t.rfind(['+', '-']) {
@@ -282,8 +371,11 @@ pub fn parse_datetime_parts(s: &str) -> Option<(i64, u32, u32, u32, u32, u32)> {
             .transpose()
             .ok()?
             .unwrap_or(0);
+        if hh > 23 || mi > 59 || ss > 59 {
+            return None;
+        }
     }
-    Some((y, m, d, hh.min(23), mi.min(59), ss.min(59)))
+    Some((y, m, d, hh, mi, ss))
 }
 
 pub fn format_parts(p: (i64, u32, u32, u32, u32, u32)) -> String {
@@ -298,13 +390,42 @@ pub fn normalize_date(s: &str) -> Option<String> {
     Some(format!("{:04}-{:02}-{:02}", p.0, p.1, p.2))
 }
 
+fn frac_suffix(s: &str) -> String {
+    // Only preserve fractional seconds when a time component is present.
+    let pos = match s.rfind('.') {
+        Some(p) => p,
+        None => return String::new(),
+    };
+    if !s[..pos].contains(':') {
+        return String::new();
+    }
+    let digits: String = s[pos + 1..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .take(6)
+        .collect();
+    let trimmed = digits.trim_end_matches('0');
+    if trimmed.is_empty() {
+        String::new()
+    } else {
+        format!(".{}", trimmed)
+    }
+}
+
 pub fn normalize_datetime(s: &str) -> Option<String> {
-    parse_datetime_parts(s).map(format_parts)
+    let p = parse_datetime_parts(s)?;
+    Some(format!("{}{}", format_parts(p), frac_suffix(s)))
 }
 
 pub fn normalize_time(s: &str) -> Option<String> {
     let p = parse_datetime_parts(s)?;
-    Some(format!("{:02}:{:02}:{:02}", p.3, p.4, p.5))
+    Some(format!(
+        "{:02}:{:02}:{:02}{}",
+        p.3,
+        p.4,
+        p.5,
+        frac_suffix(s)
+    ))
 }
 
 pub fn format_double(d: f64) -> String {
@@ -417,6 +538,10 @@ pub struct Column {
     /// is created).
     pub unique: bool,
     pub default: Option<Value>,
+    /// Declared SQL type spelling for SHOW CREATE/DESCRIBE/information_schema.
+    pub type_name: String,
+    /// Column COMMENT text.
+    pub comment: String,
     /// Runtime-only: column is an original USING/NATURAL column kept for
     /// qualified references; hidden from SELECT * and unqualified lookup.
     pub merged_away: bool,
@@ -433,6 +558,8 @@ impl Column {
             primary_key: false,
             unique: false,
             default: None,
+            type_name: String::new(),
+            comment: String::new(),
             merged_away: false,
         }
     }
@@ -447,6 +574,8 @@ impl Column {
             primary_key: false,
             unique: false,
             default: None,
+            type_name: String::new(),
+            comment: String::new(),
             merged_away: false,
         }
     }

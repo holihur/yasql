@@ -626,6 +626,8 @@ impl Writer {
             }
             None => self.u8(0),
         }
+        self.str(&c.type_name);
+        self.str(&c.comment);
     }
 
     fn grant(&mut self, g: &Grant) {
@@ -688,6 +690,7 @@ impl Writer {
             self.u8(fk.on_delete.as_u8());
             self.u8(fk.on_update.as_u8());
         }
+        self.str(&s.comment);
         self.u32(s.indexes.len() as u32);
         for idx in &s.indexes {
             self.str(&idx.name);
@@ -803,6 +806,8 @@ impl<'a> Reader<'a> {
         } else {
             None
         };
+        let type_name = self.str()?;
+        let comment = self.str()?;
         Ok(Column {
             qualifier: String::new(),
             name,
@@ -812,6 +817,8 @@ impl<'a> Reader<'a> {
             primary_key: flags & 0b100 != 0,
             unique: flags & 0b1000 != 0,
             default,
+            type_name,
+            comment,
             merged_away: false,
         })
     }
@@ -931,6 +938,7 @@ impl<'a> Reader<'a> {
                 on_update,
             });
         }
+        let comment = self.str()?;
         let nidx = self.u32()? as usize;
         if nidx > 1024 {
             return Err(corruption("implausible index count"));
@@ -956,7 +964,8 @@ impl<'a> Reader<'a> {
         Ok(TableSchema::new(&name, columns)
             .with_uniques(uniques)
             .with_foreign_keys(fks)
-            .with_indexes(indexes))
+            .with_indexes(indexes)
+            .with_comment(comment))
     }
 }
 

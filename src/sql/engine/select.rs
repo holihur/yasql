@@ -108,6 +108,12 @@ impl GroupCheck<'_> {
                 Ok(())
             }
             Expr::InSubquery { lhs, .. } => self.check(lhs),
+            Expr::Row(items) => {
+                for it in items {
+                    self.check(it)?;
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -166,7 +172,7 @@ pub(crate) fn validate_only_full_group_by(
         check.check(h)?;
     }
     for (name, _) in &sel.order {
-        if name.parse::<usize>().is_ok() {
+        if name.starts_with("__expr:") || name.parse::<usize>().is_ok() {
             continue;
         }
         // Output aliases are allowed in ORDER BY.
@@ -273,7 +279,75 @@ pub(crate) fn exec_select_single(
     let mut locked_table: Option<String> = None;
     let (src_cols, src_rows): (Vec<Column>, Vec<StoredRow>) = match virtual_source {
         Some(source) => source,
-        None => match &sel.table {
+        None => {
+            if let Some(rows_exprs) = &sel.values {
+                let ncols = rows_exprs.first().map(|r| r.len()).unwrap_or(0);
+                let mut cols = Vec::with_capacity(ncols);
+                for i in 0..ncols {
+                    let ty = rows_exprs
+                        .first()
+                        .and_then(|r| r.get(i))
+                        .map(|e| infer_type(e, &[]))
+                        .unwrap_or(DataType::VarChar(255));
+                    cols.push(Column::new(&format!("column_{}", i), ty));
+                }
+                let mut stored = Vec::with_capacity(rows_exprs.len());
+                for (ri, r) in rows_exprs.iter().enumerate() {
+                    if r.len() != ncols {
+                        return Err(MysqlError::new(
+                            1136,
+                            "21S01",
+                            "Column count doesn't match value count",
+                        ));
+                    }
+                    let mut vals = Vec::with_capacity(ncols);
+                    for e in r {
+                        vals.push(eval_expr(access, e, &[], &[], session)?);
+                    }
+                    stored.push(StoredRow::new(ri as u64, vals));
+                }
+                (cols, stored)
+            } else if let Some(sub) = sel.derived.as_deref() {
+                if sel.joins.is_empty() {
+                    let resolved = resolve_select(access, session, sub, virtuals)?;
+                    let out = exec_select_query(access, session, &resolved, virtuals)?;
+                    let Outcome::Rows { columns, rows } = out else {
+                        return Err(MysqlError::new(1105, "HY000", "derived table did not return rows"));
+                    };
+                    let alias = sel.table_alias.clone().unwrap_or_else(|| "derived".to_string());
+                    let mut cols = columns;
+                    if !sel.table_alias_cols.is_empty() {
+                        if sel.table_alias_cols.len() != cols.len() {
+                            return Err(MysqlError::new(
+                                1136,
+                                "21S01",
+                                "Column count doesn't match value count",
+                            ));
+                        }
+                        for (c, n) in cols.iter_mut().zip(sel.table_alias_cols.iter()) {
+                            c.name = n.clone();
+                        }
+                    }
+                    for c in &mut cols {
+                        c.qualifier = alias.clone();
+                    }
+                    let stored = rows
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, v)| StoredRow::new(i as u64, v))
+                        .collect();
+                    (cols, stored)
+                } else {
+                    let (cols, rows) = load_joined_sources(access, session, sel, virtuals)?;
+                    let stored = rows
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, values)| StoredRow::new(i as u64, values))
+                        .collect();
+                    (cols, stored)
+                }
+            } else {
+                match &sel.table {
         Some(name) if sel.joins.is_empty() => {
             let logical = split_table(name).1.to_string();
             access.touch(name)?;
@@ -324,6 +398,14 @@ pub(crate) fn exec_select_single(
             let meta = plan_meta(&plan, &schema, sel, &sel.filter, rows_est);
             let schema_ncols = schema.columns.len();
             let mut cols: Vec<Column> = schema.columns;
+            if !sel.table_alias_cols.is_empty() {
+                if sel.table_alias_cols.len() != cols.len() {
+                    return Err(MysqlError::new(1136, "21S01", "Column count doesn't match value count"));
+                }
+                for (c, n) in cols.iter_mut().zip(sel.table_alias_cols.iter()) {
+                    c.name = n.clone();
+                }
+            }
             for c in &mut cols {
                 c.qualifier = qualifier.clone();
             }
@@ -555,17 +637,22 @@ pub(crate) fn exec_select_single(
             (cols, stored)
         }
         None => (Vec::new(), vec![StoredRow::new(0, Vec::new())]),
-        },
+                }
+            }
+        }
     };
 
-    let (mut out_cols, proj, dyn_cols) = plan_projection(&src_cols, sel.table.is_some(), &sel.items)?;
+    let (mut out_cols, proj, dyn_cols) = plan_projection(&src_cols, sel.table.is_some() || sel.derived.is_some() || sel.values.is_some(), &sel.items)?;
     refine_output_types(access, session, sel, &mut out_cols);
     if let Some(f) = &sel.filter {
         validate_expr(f, &src_cols)?;
     }
 
-    // ORDER BY targets may be output ordinals, output columns or source columns.
+    // ORDER BY targets may be output ordinals, output columns, source columns or expressions.
     for (name, _) in &sel.order {
+        if name.starts_with("__expr:") {
+            continue;
+        }
         let is_ordinal = name
             .parse::<usize>()
             .map(|n| n >= 1 && n <= out_cols.len())
@@ -698,9 +785,14 @@ pub(crate) fn exec_select_single(
         enum OrdSrc {
             Out(usize),
             Src(usize),
+            Expr(Expr),
         }
         let mut ord_srcs: Vec<OrdSrc> = Vec::with_capacity(sel.order.len());
         for (name, _) in &sel.order {
+            if let Some(expr_sql) = name.strip_prefix("__expr:") {
+                ord_srcs.push(OrdSrc::Expr(crate::sql::parser::parse_expr_sql(expr_sql)?));
+                continue;
+            }
             let src = if let Ok(n) = name.parse::<usize>() {
                 if n >= 1 && n <= proj.len() {
                     OrdSrc::Out(n - 1)
@@ -740,6 +832,9 @@ pub(crate) fn exec_select_single(
                             eval_with_windows(access, e, &src_cols, &row.values, session, wm)?
                         }
                     },
+                    OrdSrc::Expr(e) => {
+                        eval_with_windows(access, e, &src_cols, &row.values, session, wm)?
+                    }
                 };
                 row_keys.push(v);
             }
@@ -921,6 +1016,8 @@ pub(crate) fn exec_select_single(
             let mut row_keys = Vec::with_capacity(sel.order.len());
             for (name, _) in &sel.order {
                 row_keys.push(order_key_value(
+                    access,
+                    session,
                     name,
                     &out_cols,
                     out_row,

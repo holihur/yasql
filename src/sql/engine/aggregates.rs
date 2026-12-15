@@ -4,6 +4,8 @@ pub(crate) fn is_aggregate_name(name: &str) -> bool {
     matches!(
         name.to_ascii_uppercase().as_str(),
         "COUNT" | "SUM" | "AVG" | "MIN" | "MAX" | "ANY_VALUE"
+            | "STDDEV" | "STDDEV_POP" | "STDDEV_SAMP" | "VARIANCE" | "VAR_POP"
+            | "VAR_SAMP" | "BIT_AND" | "BIT_OR" | "BIT_XOR" | "GROUP_CONCAT"
     )
 }
 
@@ -77,6 +79,11 @@ pub(crate) fn collect_aggs(e: &Expr, out: &mut Vec<Expr>) {
             }
             for (e, _) in order_by {
                 collect_aggs(e, out);
+            }
+        }
+        Expr::Row(items) => {
+            for it in items {
+                collect_aggs(it, out);
             }
         }
         Expr::Subquery(_) | Expr::Lit(_) | Expr::Col(_) | Expr::Star | Expr::Param(_) | Expr::UserVar(_) => {}
@@ -163,6 +170,7 @@ pub(crate) fn substitute_aggs(e: &Expr, aggs: &HashMap<String, Value>) -> Expr {
             sub: sub.clone(),
             negated: *negated,
         },
+        Expr::Row(items) => Expr::Row(items.iter().map(|it| substitute_aggs(it, aggs)).collect()),
         other => other.clone(),
     }
 }
@@ -216,12 +224,23 @@ pub(crate) fn compute_aggregate(
         "COUNT" => match args.as_slice() {
             [Expr::Star] => Ok(Value::Int(idxs.len() as i64)),
             [Expr::Func(f, inner)] if f == "__DISTINCT" => {
-                let e = inner.first().unwrap_or(&Expr::Star);
+                if inner.iter().any(|e| matches!(e, Expr::Star)) {
+                    return Ok(Value::Int(idxs.len() as i64));
+                }
                 let mut seen = HashSet::new();
                 for i in idxs {
-                    let v = eval_expr(access, e, cols, &rows[*i].values, session)?;
-                    if !v.is_null() {
-                        seen.insert(dedup_key(&v));
+                    let mut parts = Vec::with_capacity(inner.len());
+                    let mut has_null = false;
+                    for e in inner {
+                        let v = eval_expr(access, e, cols, &rows[*i].values, session)?;
+                        if v.is_null() {
+                            has_null = true;
+                            break;
+                        }
+                        parts.push(dedup_key(&v));
+                    }
+                    if !has_null {
+                        seen.insert(parts.join("|"));
                     }
                 }
                 Ok(Value::Int(seen.len() as i64))
@@ -305,6 +324,140 @@ pub(crate) fn compute_aggregate(
                     let sum: f64 = values.iter().filter_map(|v| v.as_f64()).sum();
                     Ok(Value::Double(sum / values.len() as f64))
                 }
+            }
+        }
+        "STDDEV" | "STDDEV_POP" | "STDDEV_SAMP" | "VARIANCE" | "VAR_POP"
+        | "VAR_SAMP" => {
+            let e = match args.first() {
+                Some(Expr::Func(f, inner)) if f == "__DISTINCT" => {
+                    inner.first().unwrap_or(&Expr::Star)
+                }
+                Some(e) => e,
+                None => return Err(MysqlError::new(1305, "42000", format!("{}() expects one argument", name))),
+            };
+            let mut vals = Vec::new();
+            for i in idxs {
+                let v = eval_expr(access, e, cols, &rows[*i].values, session)?;
+                if let Some(f) = v.as_f64() {
+                    vals.push(f);
+                }
+            }
+            if vals.is_empty() {
+                return Ok(Value::Null);
+            }
+            let n = vals.len() as f64;
+            let mean = vals.iter().sum::<f64>() / n;
+            let sq: f64 = vals.iter().map(|x| (x - mean) * (x - mean)).sum();
+            let sample = matches!(name.as_str(), "STDDEV_SAMP" | "VAR_SAMP" | "STDDEV");
+            let variance = if sample {
+                if vals.len() < 2 {
+                    return Ok(Value::Null);
+                }
+                sq / (n - 1.0)
+            } else {
+                sq / n
+            };
+            if name.contains("STDDEV") {
+                Ok(Value::Double(variance.sqrt()))
+            } else {
+                Ok(Value::Double(variance))
+            }
+        }
+        "BIT_AND" | "BIT_OR" | "BIT_XOR" => {
+            let e = match args.first() {
+                Some(Expr::Func(f, inner)) if f == "__DISTINCT" => {
+                    inner.first().unwrap_or(&Expr::Star)
+                }
+                Some(e) => e,
+                None => return Ok(Value::Null),
+            };
+            let mut acc: u64 = if name == "BIT_AND" { u64::MAX } else { 0 };
+            let mut any = false;
+            for i in idxs {
+                let v = eval_expr(access, e, cols, &rows[*i].values, session)?;
+                if v.is_null() {
+                    continue;
+                }
+                any = true;
+                let x = v.as_i64().unwrap_or(0) as u64;
+                match name.as_str() {
+                    "BIT_AND" => acc &= x,
+                    "BIT_OR" => acc |= x,
+                    _ => acc ^= x,
+                }
+            }
+            if !any && name != "BIT_AND" {
+                return Ok(Value::Int(0));
+            }
+            Ok(Value::Int(acc as i64))
+        }
+        "GROUP_CONCAT" => {
+            let mut distinct = false;
+            let mut sep = ",".to_string();
+            let mut order_exprs: Vec<(Expr, bool)> = Vec::new();
+            let mut val_exprs: Vec<&Expr> = Vec::new();
+            for a in args {
+                match a {
+                    Expr::Func(n, inner) if n == "__GC_DISTINCT" => distinct = true,
+                    Expr::Func(n, inner) if n == "__GC_SEP" => {
+                        if let Some(Expr::Lit(Value::Str(s))) = inner.first() {
+                            sep = s.clone();
+                        }
+                    }
+                    Expr::Func(n, inner) if n == "__GC_ORDER" => {
+                        for it in inner {
+                            if let Expr::Func(m, pair) = it {
+                                if m == "__GC_ORD_ITEM" && pair.len() == 2 {
+                                    let asc = matches!(pair.get(1), Some(Expr::Lit(Value::Int(v))) if *v != 0);
+                                    order_exprs.push((pair[0].clone(), asc));
+                                }
+                            }
+                        }
+                    }
+                    other => val_exprs.push(other),
+                }
+            }
+            let mut items: Vec<(Vec<Value>, String)> = Vec::new();
+            let mut seen = HashSet::new();
+            for i in idxs {
+                let row_vals = &rows[*i].values;
+                let mut has_null = false;
+                let mut text = String::new();
+                for e in &val_exprs {
+                    let v = eval_expr(access, e, cols, row_vals, session)?;
+                    if v.is_null() {
+                        has_null = true;
+                        break;
+                    }
+                    text.push_str(&v.to_text().unwrap_or_default());
+                }
+                if has_null {
+                    continue;
+                }
+                if distinct && !seen.insert(text.clone()) {
+                    continue;
+                }
+                let mut keys = Vec::new();
+                for (oe, _) in &order_exprs {
+                    keys.push(eval_expr(access, oe, cols, row_vals, session)?);
+                }
+                items.push((keys, text));
+            }
+            if !order_exprs.is_empty() {
+                items.sort_by(|a, b| {
+                    for (k, (_, asc)) in order_exprs.iter().enumerate() {
+                        let o = cmp_for_sort(&a.0[k], &b.0[k]);
+                        if o != Ordering::Equal {
+                            return if *asc { o } else { o.reverse() };
+                        }
+                    }
+                    Ordering::Equal
+                });
+            }
+            if items.is_empty() {
+                Ok(Value::Null)
+            } else {
+                Ok(Value::Str(items.into_iter().map(|(_, s)| s).collect::<Vec<_>>().join(&sep)))
             }
         }
         "ANY_VALUE" => {

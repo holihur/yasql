@@ -156,7 +156,20 @@ where
         items,
         distinct: sel.distinct,
         table: sel.table.clone(),
+        derived: match &sel.derived {
+            Some(d) => Some(Box::new(map_select_exprs(d, f)?)),
+            None => None,
+        },
+        values: match &sel.values {
+            Some(vs) => Some(
+                vs.iter()
+                    .map(|r| r.iter().map(&mut *f).collect::<SqlResult<Vec<_>>>())
+                    .collect::<SqlResult<Vec<_>>>()?,
+            ),
+            None => None,
+        },
         table_alias: sel.table_alias.clone(),
+        table_alias_cols: sel.table_alias_cols.clone(),
         joins,
         filter: match &sel.filter {
             Some(e) => Some(f(e)?),
