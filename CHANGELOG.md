@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+### 索引、优化器/EXPLAIN 与 ONLY_FULL_GROUP_BY
+- 索引 DDL：`CREATE [UNIQUE] INDEX name ON table (cols...)` / `DROP INDEX name ON table`；
+  支持普通、唯一、复合索引（列名解析 1072、重名 1061、唯一索引建索引查重 1062、
+  DROP 缺失 1091、被外键引用的唯一索引禁止删除 1553）；`SHOW INDEX` 与
+  `information_schema.statistics/columns` 输出显式索引（BTREE）与约束索引（HASH）；
+  `TableSchema.indexes` 随 WAL `CreateTable`/`AlterTable` 与快照 `YSNAP005` 持久化。
+- 存储与优化器：TableIndex 增加通用二级有序索引（复合约束 + 显式索引，
+  `Vec<KeyPart> -> RowId -> MVCC present 历史`），插入/更新/删除/GC 全路径维护；
+  代价选择 `const`（唯一/主键完整等值）→ `ref`（最长等值前缀）→ `range`（范围或
+  等值前缀+范围，支持 BETWEEN/AND 合并）→ `ALL`，读取后应用残余谓词（索引条件
+  下推）；`EXPLAIN` 输出 ref/range/const/ALL、命中 key、估算 rows 与 Extra
+  `Using index condition`/`Using where`；修复旧 `lookup_range`/复合主键单列误用
+  索引问题。
+- `rows_scanned` 口径统一：唯一等值 1、索引等值/范围按匹配行数、全表过滤按检查
+  行数（get_row 不再重复计数）。
+- `ONLY_FULL_GROUP_BY`：Session `sql_mode` 默认 `ONLY_FULL_GROUP_BY`；
+  `SELECT @@sql_mode`/`SET [SESSION|@@session] sql_mode`/`SET sql_mode=DEFAULT`
+  支持；分组查询 SELECT/HAVING/ORDER BY 非分组列返回 `ERROR 1055`，主键函数依赖
+  与分组列表达式放行；清空 sql_mode 可关闭恢复组内第一行。
+- 新增引擎/WAL/wire 单测与真实 mysql-connector `tests/indexes_interop.py` +
+  `tests/indexes_test.sh`（56 项），接入 CI；`examples/loadgen.rs` 为热点读列
+  `w` 创建二级索引，混合压测 ~2200 QPS / p99 ~29ms（load gate 通过）；官方
+  mysql-test 子集解除两个 CREATE INDEX 用例 skip（28 通过 / 3 skip = 9.7%）；
+  测试总数 162。
+
 ### 外键约束与级联
 - DDL：`CREATE TABLE` 表级/列级 `[CONSTRAINT] FOREIGN KEY ... REFERENCES ...`
   （复合键、省略引用列默认父表主键、未命名自动 `<table>_ibfk_N`）、
@@ -21,7 +46,7 @@
   `indexed_range` 只匹配单列唯一键）。
 - 新增 2 个引擎单测、1 个 WAL 重放/快照恢复单测、1 个 wire 测试、
   `tests/foreign_keys_interop.py` + `tests/foreign_keys_test.sh`（32+12 项真实
-  mysql-connector + WAL kill -9 重启），接入 CI；测试总数 159。
+  mysql-connector + WAL kill -9 重启），接入 CI；测试总数 162。
 
 ### JOIN 与相关子查询
 - JOIN：支持 `RIGHT [OUTER] JOIN`、`NATURAL [LEFT|RIGHT] [OUTER] JOIN`、
@@ -37,7 +62,7 @@
   `1052`；DML 列补上表限定符以支持相关引用；动态结果列类型按值修正。
 - 新增引擎单测 `right_natural_and_using_joins`、`correlated_subqueries`、wire 协议测试
   与 `tests/joins_interop.py` + `tests/joins_subquery_test.sh`（36 项真实 mysql-connector
-  检查），接入 CI；测试总数 159。
+  检查），接入 CI；测试总数 162。
 
 ### 视图、触发器、存储过程/函数与用户变量
 - 视图：`CREATE [OR REPLACE] VIEW [(cols)] AS SELECT ...`、`DROP VIEW [IF EXISTS]`、

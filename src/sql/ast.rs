@@ -179,6 +179,16 @@ pub enum Stmt {
         add_foreign_keys: Vec<ForeignKey>,
         drop_foreign_keys: Vec<String>,
     },
+    CreateIndex {
+        name: String,
+        table: String,
+        columns: Vec<String>,
+        unique: bool,
+    },
+    DropIndex {
+        name: String,
+        table: String,
+    },
     DropTable {
         names: Vec<String>,
         if_exists: bool,
@@ -286,6 +296,10 @@ pub enum Stmt {
     SetUserVar {
         name: String,
         expr: Expr,
+    },
+    SetSystemVar {
+        name: String,
+        value: Expr,
     },
     SetLocal {
         name: String,

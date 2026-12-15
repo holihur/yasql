@@ -182,6 +182,33 @@ impl Txn {
     pub fn row_by_id(&self, table: &str, id: RowId) -> Option<StoredRow> {
         self.state.row_by_id(table, id)
     }
+    pub fn lookup_index_eq(
+        &self,
+        table: &str,
+        cols: &[usize],
+        values: &[Value],
+    ) -> Option<Vec<RowId>> {
+        self.state
+            .lookup_index_eq_at(table, cols, values, self.state.current_ts())
+    }
+
+    pub fn lookup_index_range(
+        &self,
+        table: &str,
+        cols: &[usize],
+        prefix_values: &[Value],
+        lo: Option<(&Value, bool)>,
+        hi: Option<(&Value, bool)>,
+    ) -> Option<Vec<RowId>> {
+        self.state.lookup_index_range_at(
+            table,
+            cols,
+            prefix_values,
+            lo,
+            hi,
+            self.state.current_ts(),
+        )
+    }
 
     pub fn lookup_range(
         &self,
@@ -348,6 +375,26 @@ pub trait TableAccess {
         lo: Option<(&Value, bool)>,
         hi: Option<(&Value, bool)>,
     ) -> SqlResult<Option<Vec<RowId>>>;
+    fn lookup_index_eq(
+        &self,
+        table: &str,
+        cols: &[usize],
+        values: &[Value],
+    ) -> SqlResult<Option<Vec<RowId>>> {
+        let _ = (table, cols, values);
+        Ok(None)
+    }
+    fn lookup_index_range(
+        &self,
+        table: &str,
+        cols: &[usize],
+        prefix_values: &[Value],
+        lo: Option<(&Value, bool)>,
+        hi: Option<(&Value, bool)>,
+    ) -> SqlResult<Option<Vec<RowId>>> {
+        let _ = (table, cols, prefix_values, lo, hi);
+        Ok(None)
+    }
     fn stats(&self) -> Vec<(String, u64)>;
     fn databases(&self) -> Vec<String>;
 
@@ -544,6 +591,36 @@ impl TableAccess for StoreAccess<'_> {
         hi: Option<(&Value, bool)>,
     ) -> SqlResult<Option<Vec<RowId>>> {
         self.storage.lookup_range(&self.qual(table), col, lo, hi)
+    }
+
+    fn lookup_index_eq(
+        &self,
+        table: &str,
+        cols: &[usize],
+        values: &[Value],
+    ) -> SqlResult<Option<Vec<RowId>>> {
+        let ts = self.storage.current_ts();
+        self.storage
+            .lookup_index_eq_at(&self.qual(table), cols, values, ts)
+    }
+
+    fn lookup_index_range(
+        &self,
+        table: &str,
+        cols: &[usize],
+        prefix_values: &[Value],
+        lo: Option<(&Value, bool)>,
+        hi: Option<(&Value, bool)>,
+    ) -> SqlResult<Option<Vec<RowId>>> {
+        let ts = self.storage.current_ts();
+        self.storage.lookup_index_range_at(
+            &self.qual(table),
+            cols,
+            prefix_values,
+            lo,
+            hi,
+            ts,
+        )
     }
 
     fn stats(&self) -> Vec<(String, u64)> {
@@ -940,6 +1017,32 @@ impl TableAccess for TxnAccess<'_> {
         hi: Option<(&Value, bool)>,
     ) -> SqlResult<Option<Vec<RowId>>> {
         Ok(self.txn.lookup_range(&self.qual(table), col, lo, hi))
+    }
+
+    fn lookup_index_eq(
+        &self,
+        table: &str,
+        cols: &[usize],
+        values: &[Value],
+    ) -> SqlResult<Option<Vec<RowId>>> {
+        Ok(self.txn.lookup_index_eq(&self.qual(table), cols, values))
+    }
+
+    fn lookup_index_range(
+        &self,
+        table: &str,
+        cols: &[usize],
+        prefix_values: &[Value],
+        lo: Option<(&Value, bool)>,
+        hi: Option<(&Value, bool)>,
+    ) -> SqlResult<Option<Vec<RowId>>> {
+        Ok(self.txn.lookup_index_range(
+            &self.qual(table),
+            cols,
+            prefix_values,
+            lo,
+            hi,
+        ))
     }
 
     fn stats(&self) -> Vec<(String, u64)> {

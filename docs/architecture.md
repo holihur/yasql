@@ -73,8 +73,9 @@ WAL 记录类型：`CreateTable`、`DropTable`、`Truncate`、`Insert`（显式 
 `CreateView`/`ReplaceView`/`DropView`、`CreateTrigger`/`DropTrigger`、
 `CreateRoutine`/`DropRoutine`、`AlterTable`（`ALTER TABLE` 更新表 schema，如外键）。
 `TableSchema` 随表保存 `foreign_keys`（列、引用表/列、ON DELETE/UPDATE 动作）。
-快照格式为 `YSNAP004`，头部带 `commit_ts`，快照 body 同样以 `WalRecord` 帧保存表
-数据与上述目录对象；重启后提交时间戳继续单调递增。
+快照格式为 `YSNAP005`，头部带 `commit_ts`，快照 body 同样以 `WalRecord` 帧保存表
+数据与上述目录对象（含 `TableSchema.indexes` 显式索引定义）；重启后提交时间戳继续
+单调递增。
 
 ### 持久性保证
 
@@ -94,11 +95,19 @@ WAL 记录类型：`CreateTable`、`DropTable`、`Truncate`、`Insert`（显式 
 - 行：`RowId -> BTreeMap<Ts, Option<Vec<Value>>>`（`None` 为墓碑）；
 - 唯一键哈希索引：`key -> BTreeMap<Ts, Option<RowId>>`；
 - 单列唯一键有序索引（范围查询）：`key -> BTreeMap<Ts, Option<RowId>>`；
+- 通用二级有序索引（复合约束 + 显式 `CREATE INDEX`）：
+  `Vec<KeyPart> -> RowId -> BTreeMap<Ts, bool>`，支持左前缀等值、复合键范围与
+  NULL 键，随插入/更新/删除按提交时间戳维护并在 GC 中裁剪；显式索引 DDL 通过
+  `AlterTable(TableSchema)` 记录持久化并重建该表索引；
 - `TRUNCATE` 记录时间戳，旧快照仍能看到截断前的行。
+- 读路径：优化器基于 WHERE 简单合取谓词（`= < <= > >=`、`BETWEEN`、AND）按索引
+  左前缀选择 `const`/`ref`/`range`/`ALL`，索引只作为候选行过滤，残余谓词在引擎层
+  继续求值；`rows_scanned` 对唯一等值计 1、索引等值/范围计匹配行数、全表过滤计
+  实际检查行数。
 - 目录对象（视图 `views`、触发器 `triggers` + 创建顺序 `trigger_order`、存储过程/
-  函数 `routines`、表级外键 `foreign_keys`）保存在 `State` 内，DDL 以独立 WAL
-  记录提交（不允许放进 `Txn`），随 WAL 重放与快照 checkpoint 持久化；触发器按
-  表名/时机/事件查找。
+  函数 `routines`、表级外键 `foreign_keys`、表级显式索引 `indexes`）保存在 `State`
+  内，DDL 以独立 WAL 记录提交（不允许放进 `Txn`），随 WAL 重放与快照 checkpoint
+  持久化；触发器按表名/时机/事件查找。
 - 外键级联/约束在引擎层用 `TableAccess` 完成（父/子表扫描、`all_tables`
   查找引用约束、递归深度保护 32）；涉及外键的表上自动提交 DML 在隐式事务中执行，
   保证级联失败整条语句回滚，显式事务中失败语句回滚暂存变更。

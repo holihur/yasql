@@ -62,6 +62,9 @@ jobs:
       - name: Foreign keys + cascade actions + WAL restart drill
         run: tests/foreign_keys_test.sh 3387
 
+      - name: Indexes, optimizer/EXPLAIN + ONLY_FULL_GROUP_BY
+        run: tests/indexes_test.sh 3388
+
       - name: mysql-test format subset
         run: tests/mtr_subset.sh 3340
 

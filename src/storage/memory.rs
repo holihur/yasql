@@ -93,8 +93,45 @@ impl Storage for MemoryStorage {
     }
 
     fn get_row(&self, table: &str, id: RowId) -> SqlResult<Option<StoredRow>> {
-        self.scanned.fetch_add(1, Ordering::Relaxed);
         Ok(self.read().row_by_id(table, id))
+    }
+    fn lookup_index_eq_at(
+        &self,
+        table: &str,
+        cols: &[usize],
+        values: &[Value],
+        snapshot: u64,
+    ) -> SqlResult<Option<Vec<RowId>>> {
+        let ids = self
+            .read()
+            .lookup_index_eq_at(table, cols, values, snapshot);
+        if let Some(ids) = &ids {
+            self.scanned.fetch_add(ids.len() as u64, Ordering::Relaxed);
+        }
+        Ok(ids)
+    }
+
+    fn lookup_index_range_at(
+        &self,
+        table: &str,
+        cols: &[usize],
+        prefix_values: &[Value],
+        lo: Option<(&Value, bool)>,
+        hi: Option<(&Value, bool)>,
+        snapshot: u64,
+    ) -> SqlResult<Option<Vec<RowId>>> {
+        let ids = self.read().lookup_index_range_at(
+            table,
+            cols,
+            prefix_values,
+            lo,
+            hi,
+            snapshot,
+        );
+        if let Some(ids) = &ids {
+            self.scanned.fetch_add(ids.len() as u64, Ordering::Relaxed);
+        }
+        Ok(ids)
     }
 
     fn rows_scanned(&self) -> u64 {
@@ -233,7 +270,6 @@ impl Storage for MemoryStorage {
     }
 
     fn get_row_at(&self, table: &str, id: RowId, snapshot: u64) -> SqlResult<Option<StoredRow>> {
-        self.scanned.fetch_add(1, Ordering::Relaxed);
         Ok(self.read().row_by_id_at(table, id, snapshot))
     }
 

@@ -1490,6 +1490,98 @@ fn foreign_keys_over_the_wire() {
     c.query("DROP TABLE cr, fr");
 }
 
+
+#[test]
+fn indexes_and_only_full_group_by_over_the_wire() {
+    let addr = boot();
+    let mut c = Client::connect(addr, "root", "");
+    c.query("CREATE TABLE wi (id INT PRIMARY KEY, a INT, b INT, c VARCHAR(8))");
+    let mut vals = Vec::new();
+    for i in 1..=20 {
+        vals.push(format!("({}, {}, {}, 'u{}')", i, i % 4, i, i));
+    }
+    c.query(&format!("INSERT INTO wi VALUES {}", vals.join(",")));
+    c.query("CREATE INDEX wi_a ON wi (a)");
+    c.query("CREATE INDEX wi_ab ON wi (a, b)");
+    c.query("CREATE UNIQUE INDEX wi_c ON wi (c)");
+
+    // SHOW INDEX / information_schema.statistics
+    let r = c.query("SELECT INDEX_NAME, NON_UNIQUE, COLUMN_NAME, INDEX_TYPE FROM information_schema.statistics WHERE TABLE_NAME='wi' AND INDEX_NAME='wi_ab' ORDER BY SEQ_IN_INDEX");
+    assert_eq!(
+        r.rows(),
+        &vec![
+            vec![
+                Some("wi_ab".to_string()),
+                Some("1".to_string()),
+                Some("a".to_string()),
+                Some("BTREE".to_string()),
+            ],
+            vec![
+                Some("wi_ab".to_string()),
+                Some("1".to_string()),
+                Some("b".to_string()),
+                Some("BTREE".to_string()),
+            ],
+        ]
+    );
+
+    // EXPLAIN: ref, composite range, const, full scan
+    // (note: `KEY_NAME` is not a column; use SHOW INDEX directly)
+    let r = c.query("EXPLAIN SELECT * FROM wi WHERE a = 2");
+    assert_eq!(r.rows()[0][3].as_deref(), Some("ref"));
+    assert_eq!(r.rows()[0][5].as_deref(), Some("wi_a"));
+    assert_eq!(r.rows()[0][6].as_deref(), Some("5"));
+    let r = c.query("EXPLAIN SELECT * FROM wi WHERE a = 2 AND b > 10 AND b <= 18");
+    assert_eq!(r.rows()[0][3].as_deref(), Some("range"));
+    assert_eq!(r.rows()[0][5].as_deref(), Some("wi_ab"));
+    let r = c.query("EXPLAIN SELECT * FROM wi WHERE c = 'u10'");
+    assert_eq!(r.rows()[0][3].as_deref(), Some("const"));
+    assert_eq!(r.rows()[0][5].as_deref(), Some("wi_c"));
+    let r = c.query("EXPLAIN SELECT * FROM wi WHERE b + 0 = 10");
+    assert_eq!(r.rows()[0][3].as_deref(), Some("ALL"));
+
+    let r = c.query("SELECT id FROM wi WHERE a = 2 ORDER BY id");
+    assert_eq!(r.rows().len(), 5);
+    let r = c.query("SELECT id FROM wi WHERE a = 2 AND b > 10 AND b <= 18 ORDER BY id");
+    assert_eq!(
+        r.rows(),
+        &vec![
+            vec![Some("14".to_string())],
+            vec![Some("18".to_string())],
+        ]
+    );
+    let r = c.query("SELECT id FROM wi WHERE c = 'u10'");
+    assert_eq!(r.rows(), &vec![vec![Some("10".to_string())]]);
+
+    assert_eq!(c.query("INSERT INTO wi VALUES (21, 1, 21, 'u1')").err().0, 1062);
+    assert_eq!(c.query("CREATE INDEX wi_a ON wi (b)").err().0, 1061);
+    assert_eq!(c.query("CREATE INDEX bad ON wi (nope)").err().0, 1072);
+    assert_eq!(c.query("DROP INDEX nope ON wi").err().0, 1091);
+
+    // ONLY_FULL_GROUP_BY default / disable / re-enable
+    assert_eq!(c.query("SELECT a, b, COUNT(*) FROM wi GROUP BY a").err().0, 1055);
+    let r = c.query("SELECT @@sql_mode");
+    assert!(r.rows()[0][0].as_deref().unwrap().contains("ONLY_FULL_GROUP_BY"));
+    let r = c.query("SELECT a, COUNT(*) FROM wi GROUP BY a ORDER BY a");
+    assert_eq!(r.rows().len(), 4);
+    let r = c.query("SELECT id, a FROM wi GROUP BY id ORDER BY id LIMIT 1");
+    assert_eq!(r.rows(), &vec![vec![Some("1".to_string()), Some("1".to_string())]]);
+    c.query("SET SESSION sql_mode = ''");
+    let r = c.query("SELECT a, b, COUNT(*) FROM wi GROUP BY a");
+    assert_eq!(r.rows().len(), 4);
+    c.query("SET @@session.sql_mode = 'ONLY_FULL_GROUP_BY'");
+    assert_eq!(c.query("SELECT a, b, COUNT(*) FROM wi GROUP BY a").err().0, 1055);
+
+    c.query("DROP INDEX wi_a ON wi");
+    let r = c.query("EXPLAIN SELECT * FROM wi WHERE a = 2");
+    assert_eq!(r.rows()[0][3].as_deref(), Some("ref"));
+    assert_eq!(r.rows()[0][5].as_deref(), Some("wi_ab"));
+    c.query("DROP INDEX wi_ab ON wi");
+    c.query("DROP INDEX wi_c ON wi");
+    let r = c.query("EXPLAIN SELECT * FROM wi WHERE a = 2");
+    assert_eq!(r.rows()[0][3].as_deref(), Some("ALL"));
+}
+
 #[test]
 fn large_result_set_is_split_into_valid_packets() {
     // 500 rows is well under MAX_PACKET_SIZE, but it proves row framing works

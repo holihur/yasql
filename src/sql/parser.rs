@@ -690,11 +690,22 @@ impl Parser {
                 kind: format!("CREATE DATABASE {}", db),
             })
         } else if self.is_word("INDEX") || self.is_word("UNIQUE") {
-            Err(MysqlError::new(
-                1235,
-                "42000",
-                "CREATE INDEX is not supported by yasql",
-            ))
+            let unique = self.eat_word("UNIQUE");
+            self.expect_word("INDEX")?;
+            let name = self.ident()?;
+            if self.eat_word("USING") {
+                self.advance();
+            }
+            self.expect_word("ON")?;
+            let table = self.parse_column_name()?;
+            let columns = self.parse_ident_list()?;
+            self.drain();
+            Ok(Stmt::CreateIndex {
+                name,
+                table,
+                columns,
+                unique,
+            })
         } else {
             Err(self.syntax_near("TABLE"))
         }
@@ -908,12 +919,12 @@ impl Parser {
             Ok(Stmt::Noop {
                 kind: format!("DROP DATABASE {}", db),
             })
-        } else if self.is_word("INDEX") {
-            Err(MysqlError::new(
-                1235,
-                "42000",
-                "DROP INDEX is not supported by yasql",
-            ))
+        } else if self.eat_word("INDEX") {
+            let name = self.ident()?;
+            self.expect_word("ON")?;
+            let table = self.parse_column_name()?;
+            self.drain();
+            Ok(Stmt::DropIndex { name, table })
         } else {
             Err(self.syntax_near("TABLE"))
         }
@@ -2118,6 +2129,26 @@ impl Parser {
             };
             self.drain();
             return Ok(Stmt::SetAutocommit(on));
+        }
+
+        if name.as_deref() == Some("sql_mode") {
+            if !self.eat_sym("=") && !self.eat_sym(":=") {
+                self.drain();
+                return Ok(Stmt::Noop {
+                    kind: "SET sql_mode".to_string(),
+                });
+            }
+            let value = if self.is_word("DEFAULT") {
+                self.advance();
+                Expr::Lit(Value::Str("ONLY_FULL_GROUP_BY".to_string()))
+            } else {
+                self.parse_expr()?
+            };
+            self.drain();
+            return Ok(Stmt::SetSystemVar {
+                name: "sql_mode".to_string(),
+                value,
+            });
         }
 
         if is_system {

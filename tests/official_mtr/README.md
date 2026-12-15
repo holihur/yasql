@@ -10,9 +10,9 @@
 - 选取标准：纯 SQL、单连接、不依赖 binlog/复制/系统表；由
   `tests/mtr_official.py` 用真实 MySQL 协议连接执行，输出逐行 diff 官方
   `.result`。`tests/mtr_subset.sh` 把该子集作为发布门禁。
-- `SKIP.txt` 逐条列出未支持特性对应的用例与理由（5 / 31 = 16%，≤20% 门槛）。
-  跳过原因：CREATE [UNIQUE] INDEX（2 例）、REPLACE INTO/CHECK TABLE、
-  UNIX_TIMESTAMP/SET time_zone、DATETIME 减法数值格式等。
+- `SKIP.txt` 逐条列出未支持特性对应的用例与理由（3 / 31 ≈ 9.7%，≤20% 门槛）。
+  跳过原因：REPLACE INTO/CHECK TABLE、UNIX_TIMESTAMP/SET time_zone、
+  DATETIME 减法数值格式等。
 
 注意：`innodb_bug39438.test` 依赖 `SHOW TABLE STATUS`，本引擎尚未实现，故未纳入
 本子集（未列入 skip 计数）。

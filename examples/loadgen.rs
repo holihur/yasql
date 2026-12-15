@@ -243,6 +243,10 @@ fn main() {
         let mut c = Conn::connect(&args.host, args.port).expect("connect for setup");
         c.query("CREATE TABLE IF NOT EXISTS load (id INT PRIMARY KEY AUTO_INCREMENT, w INT, v VARCHAR(32))")
             .expect("create table");
+        // The hot reader predicate filters by w; the secondary index lets the
+        // optimizer use a ref/range access path instead of a full scan.
+        c.query("CREATE INDEX idx_load_w ON load (w)")
+            .expect("create load index");
         // shared counter row: every 10th writer statement is an UPDATE that
         // increments it; the final value must equal the number of updates.
         c.query("DROP TABLE IF EXISTS ctr").expect("drop ctr");

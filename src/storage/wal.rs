@@ -40,11 +40,12 @@ use super::{
     TriggerDef,
     ViewDef,
 };
+use crate::storage::IndexDef;
 use crate::types::{Column, DataType, FkAction, ForeignKey, MysqlError, SqlResult, Value};
 
 pub const WAL_NAME: &str = "wal.log";
 pub const SNAPSHOT_NAME: &str = "snapshot.dat";
-const SNAPSHOT_MAGIC: &[u8; 8] = b"YSNAP004";
+const SNAPSHOT_MAGIC: &[u8; 8] = b"YSNAP005";
 const RECORD_MAGIC: [u8; 4] = *b"YWAL";
 const FRAME_HEADER: usize = 12; // magic + len + crc
 const MAX_RECORD: usize = 64 * 1024 * 1024;
@@ -602,6 +603,15 @@ impl Writer {
             self.u8(fk.on_delete.as_u8());
             self.u8(fk.on_update.as_u8());
         }
+        self.u32(s.indexes.len() as u32);
+        for idx in &s.indexes {
+            self.str(&idx.name);
+            self.u8(idx.unique as u8);
+            self.u32(idx.columns.len() as u32);
+            for c in &idx.columns {
+                self.u32(*c as u32);
+            }
+        }
     }
 }
 
@@ -788,9 +798,32 @@ impl<'a> Reader<'a> {
                 on_update,
             });
         }
+        let nidx = self.u32()? as usize;
+        if nidx > 1024 {
+            return Err(corruption("implausible index count"));
+        }
+        let mut indexes = Vec::with_capacity(nidx);
+        for _ in 0..nidx {
+            let idx_name = self.str()?;
+            let unique = self.u8()? != 0;
+            let ncols = self.u32()? as usize;
+            if ncols > 256 {
+                return Err(corruption("implausible index column count"));
+            }
+            let mut cols = Vec::with_capacity(ncols);
+            for _ in 0..ncols {
+                cols.push(self.u32()? as usize);
+            }
+            indexes.push(IndexDef {
+                name: idx_name,
+                columns: cols,
+                unique,
+            });
+        }
         Ok(TableSchema::new(&name, columns)
             .with_uniques(uniques)
-            .with_foreign_keys(fks))
+            .with_foreign_keys(fks)
+            .with_indexes(indexes))
     }
 }
 
@@ -2015,9 +2048,6 @@ impl Storage for WalStorage {
     }
 
     fn get_row(&self, table: &str, id: RowId) -> SqlResult<Option<StoredRow>> {
-        self.inner
-            .scanned
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(self
             .inner
             .state
@@ -2105,15 +2135,55 @@ impl Storage for WalStorage {
     }
 
     fn get_row_at(&self, table: &str, id: RowId, snapshot: u64) -> SqlResult<Option<StoredRow>> {
-        self.inner
-            .scanned
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(self
             .inner
             .state
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .row_by_id_at(table, id, snapshot))
+    }
+    fn lookup_index_eq_at(
+        &self,
+        table: &str,
+        cols: &[usize],
+        values: &[Value],
+        snapshot: u64,
+    ) -> SqlResult<Option<Vec<RowId>>> {
+        let ids = self
+            .inner
+            .state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .lookup_index_eq_at(table, cols, values, snapshot);
+        if let Some(ids) = &ids {
+            self.inner
+                .scanned
+                .fetch_add(ids.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(ids)
+    }
+
+    fn lookup_index_range_at(
+        &self,
+        table: &str,
+        cols: &[usize],
+        prefix_values: &[Value],
+        lo: Option<(&Value, bool)>,
+        hi: Option<(&Value, bool)>,
+        snapshot: u64,
+    ) -> SqlResult<Option<Vec<RowId>>> {
+        let ids = self
+            .inner
+            .state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .lookup_index_range_at(table, cols, prefix_values, lo, hi, snapshot);
+        if let Some(ids) = &ids {
+            self.inner
+                .scanned
+                .fetch_add(ids.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(ids)
     }
 
     fn lookup_range_at(
@@ -2774,6 +2844,106 @@ mod tests {
             execute_sql(&storage, &mut session, "DROP TABLE fad").unwrap();
             execute_sql(&storage, &mut session, "DROP TABLE fc").unwrap();
             execute_sql(&storage, &mut session, "DROP TABLE fp").unwrap();
+        }
+    }
+
+    #[test]
+    fn indexes_survive_replay_and_checkpoint() {
+        use crate::sql::engine::{execute_sql, Outcome, Session};
+        let dir = TempDir::new("indexes");
+        {
+            let storage = open(&dir);
+            let mut session = Session::new(1, "root");
+            execute_sql(
+                &storage,
+                &mut session,
+                "CREATE TABLE ix (id INT PRIMARY KEY, a INT, b INT, c VARCHAR(8))",
+            )
+            .unwrap();
+            let mut vals = Vec::new();
+            for i in 1..=50 {
+                vals.push(format!("({}, {}, {}, 'u{}')", i, i % 5, i, i));
+            }
+            execute_sql(
+                &storage,
+                &mut session,
+                &format!("INSERT INTO ix VALUES {}", vals.join(",")),
+            )
+            .unwrap();
+            execute_sql(&storage, &mut session, "CREATE INDEX idx_a ON ix (a)").unwrap();
+            execute_sql(&storage, &mut session, "CREATE UNIQUE INDEX idx_c ON ix (c)").unwrap();
+            std::mem::forget(storage);
+        }
+        {
+            let storage = open(&dir);
+            let mut session = Session::new(2, "root");
+            let sch = storage.schema("yasql.ix").expect("ix survived");
+            assert_eq!(sch.indexes.len(), 2);
+            assert_eq!(sch.indexes[0].name, "idx_a");
+            assert_eq!(sch.indexes[1].name, "idx_c");
+            assert!(sch.indexes[1].unique);
+            let rows = match execute_sql(&storage, &mut session, "SELECT id FROM ix WHERE a = 2 ORDER BY id").unwrap() {
+                Outcome::Rows { rows, .. } => rows,
+                other => panic!("unexpected {:?}", other),
+            };
+            assert_eq!(rows.len(), 10);
+            let rows = match execute_sql(&storage, &mut session, "SELECT id FROM ix WHERE c = 'u25'").unwrap() {
+                Outcome::Rows { rows, .. } => rows,
+                other => panic!("unexpected {:?}", other),
+            };
+            assert_eq!(rows, vec![vec![Value::Int(25)]]);
+            let err = execute_sql(&storage, &mut session, "INSERT INTO ix VALUES (51, 1, 51, 'u25')").unwrap_err();
+            assert_eq!(err.code, 1062);
+            execute_sql(&storage, &mut session, "CREATE INDEX idx_ab ON ix (a, b)").unwrap();
+            execute_sql(&storage, &mut session, "DROP INDEX idx_a ON ix").unwrap();
+            std::mem::forget(storage);
+        }
+        {
+            let storage = open(&dir);
+            let mut session = Session::new(3, "root");
+            let sch = storage.schema("yasql.ix").expect("ix survived");
+            assert_eq!(sch.indexes.len(), 2);
+            assert_eq!(sch.indexes[0].name, "idx_c");
+            assert_eq!(sch.indexes[1].name, "idx_ab");
+            let rows = match execute_sql(
+                &storage,
+                &mut session,
+                "SELECT id FROM ix WHERE a = 2 AND b > 20 ORDER BY id",
+            )
+            .unwrap()
+            {
+                Outcome::Rows { rows, .. } => rows,
+                other => panic!("unexpected {:?}", other),
+            };
+            assert_eq!(
+                rows,
+                vec![
+                    vec![Value::Int(22)],
+                    vec![Value::Int(27)],
+                    vec![Value::Int(32)],
+                    vec![Value::Int(37)],
+                    vec![Value::Int(42)],
+                    vec![Value::Int(47)],
+                ]
+            );
+            execute_sql(&storage, &mut session, "UPDATE ix SET a = 9 WHERE id = 2").unwrap();
+            execute_sql(&storage, &mut session, "DELETE FROM ix WHERE id = 7").unwrap();
+            let rows = match execute_sql(&storage, &mut session, "SELECT id FROM ix WHERE a = 9").unwrap() {
+                Outcome::Rows { rows, .. } => rows,
+                other => panic!("unexpected {:?}", other),
+            };
+            assert_eq!(rows, vec![vec![Value::Int(2)]]);
+            storage.checkpoint().unwrap();
+            std::mem::forget(storage);
+        }
+        {
+            let storage = open(&dir);
+            let mut session = Session::new(4, "root");
+            assert_eq!(storage.schema("yasql.ix").unwrap().indexes.len(), 2);
+            let err = execute_sql(&storage, &mut session, "INSERT INTO ix VALUES (52, 1, 52, 'u1')").unwrap_err();
+            assert_eq!(err.code, 1062);
+            execute_sql(&storage, &mut session, "DROP INDEX idx_ab ON ix").unwrap();
+            execute_sql(&storage, &mut session, "DROP INDEX idx_c ON ix").unwrap();
         }
     }
 

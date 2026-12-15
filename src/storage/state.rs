@@ -48,10 +48,110 @@ impl MemTable {
 /// single-column unique group.
 type KeyHist = BTreeMap<Ts, Option<RowId>>;
 
+type SecondaryRowHist = BTreeMap<RowId, BTreeMap<Ts, bool>>;
+type SecondaryMap = BTreeMap<Vec<KeyPart>, SecondaryRowHist>;
+
 #[derive(Debug, Clone, Default)]
 struct TableIndex {
     groups: Vec<HashMap<Vec<KeyPart>, KeyHist>>,
     ranges: Vec<BTreeMap<KeyPart, KeyHist>>,
+    /// Ordered secondary indexes (composite constraints + explicit indexes).
+    secondary: Vec<SecondaryMap>,
+}
+
+fn index_key(row: &[Value], cols: &[usize]) -> Vec<KeyPart> {
+    cols.iter()
+        .map(|c| super::key_part(row.get(*c).unwrap_or(&Value::Null)))
+        .collect()
+}
+
+fn hist_at_bool(hist: &BTreeMap<Ts, bool>, snap: Ts) -> bool {
+    hist.range(..=snap).next_back().map(|(_, v)| *v).unwrap_or(false)
+}
+
+fn prune_bool_hist(hist: &mut BTreeMap<Ts, bool>, min: Ts) {
+    if hist.len() > 1 {
+        let keep = hist.range(..=min).next_back().map(|(k, _)| *k);
+        let remove: Vec<Ts> = hist
+            .keys()
+            .copied()
+            .filter(|t| *t < min && Some(*t) != keep)
+            .collect();
+        for t in remove {
+            hist.remove(&t);
+        }
+    }
+}
+
+fn has_secondary_specs(schema: &TableSchema) -> bool {
+    if !schema.indexes.is_empty() {
+        return true;
+    }
+    if schema.uniques.iter().any(|g| g.len() > 1) {
+        return true;
+    }
+    schema.columns.iter().filter(|c| c.primary_key).count() > 1
+}
+
+fn secondary_specs(schema: &TableSchema) -> Vec<Vec<usize>> {
+    let mut out: Vec<Vec<usize>> = schema
+        .constraint_groups()
+        .into_iter()
+        .filter(|(_, cols)| cols.len() > 1)
+        .map(|(_, cols)| cols)
+        .collect();
+    for idx in &schema.indexes {
+        out.push(idx.columns.clone());
+    }
+    out
+}
+
+fn build_table_index(
+    schema: &TableSchema,
+    rows: &[(RowId, Vec<Value>)],
+    ts: Ts,
+) -> (Vec<Vec<usize>>, TableIndex) {
+    let unique_cols: Vec<Vec<usize>> = schema
+        .unique_groups()
+        .into_iter()
+        .map(|(_, cols)| cols)
+        .collect();
+    let lookup_cols: Vec<Vec<usize>> = secondary_specs(schema);
+    let groups = unique_cols.len();
+    let mut ti = TableIndex {
+        groups: vec![HashMap::new(); groups],
+        ranges: vec![BTreeMap::new(); groups],
+        secondary: vec![BTreeMap::new(); lookup_cols.len()],
+    };
+    for (id, values) in rows {
+        for (gi, cols) in unique_cols.iter().enumerate() {
+            if let Some(key) = unique_key(values, cols) {
+                ti.groups[gi]
+                    .entry(key)
+                    .or_default()
+                    .insert(ts, Some(*id));
+            }
+            if cols.len() == 1 {
+                let part = super::key_part(values.get(cols[0]).unwrap_or(&Value::Null));
+                if part != KeyPart::Null {
+                    ti.ranges[gi]
+                        .entry(part)
+                        .or_default()
+                        .insert(ts, Some(*id));
+                }
+            }
+        }
+        for (si, cols) in lookup_cols.iter().enumerate() {
+            let key = index_key(values, cols);
+            ti.secondary[si]
+                .entry(key)
+                .or_default()
+                .entry(*id)
+                .or_default()
+                .insert(ts, true);
+        }
+    }
+    (unique_cols, ti)
 }
 
 type UpdateCandidates = (Vec<(RowId, Vec<Value>)>, BTreeSet<RowId>);
@@ -153,11 +253,41 @@ impl State {
 
     pub fn alter_table_schema(&mut self, schema: TableSchema) -> SqlResult<()> {
         let k = key_dir(&schema.name);
-        let t = self
-            .tables
-            .get_mut(&k)
-            .ok_or_else(|| table_not_found("yasql", &schema.name))?;
-        t.schema = schema;
+        let (index_changed, rows, ts, new_unique_cols) = {
+            let t = self
+                .tables
+                .get(&k)
+                .ok_or_else(|| table_not_found("yasql", &schema.name))?;
+            let index_changed = t.schema.indexes != schema.indexes
+                || t.schema.uniques != schema.uniques
+                || t.schema.columns.len() != schema.columns.len();
+            let ts = self.commit_ts;
+            let rows: Vec<(RowId, Vec<Value>)> = if index_changed {
+                t.rows
+                    .iter()
+                    .filter_map(|(id, hist)| hist_at(hist, ts).map(|v| (*id, v)))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let new_unique_cols = schema
+                .unique_groups()
+                .into_iter()
+                .map(|(_, cols)| cols)
+                .collect::<Vec<_>>();
+            (index_changed, rows, ts, new_unique_cols)
+        };
+        if index_changed {
+            let (u, ti) = build_table_index(&schema, &rows, ts);
+            self.indexes.insert(k.clone(), ti);
+            let t = self.tables.get_mut(&k).unwrap();
+            t.unique_cols = u;
+            t.schema = schema;
+        } else {
+            let t = self.tables.get_mut(&k).unwrap();
+            t.unique_cols = new_unique_cols;
+            t.schema = schema;
+        }
         Ok(())
     }
 
@@ -191,12 +321,7 @@ impl State {
                 format!("Table '{}' already exists", schema.name),
             ));
         }
-        let unique_cols: Vec<Vec<usize>> = schema
-            .unique_groups()
-            .into_iter()
-            .map(|(_, cols)| cols)
-            .collect();
-        let groups = unique_cols.len();
+        let (unique_cols, ti) = build_table_index(&schema, &[], 0);
         self.tables.insert(
             k.clone(),
             MemTable {
@@ -208,13 +333,7 @@ impl State {
                 unique_cols,
             },
         );
-        self.indexes.insert(
-            k,
-            TableIndex {
-                groups: vec![HashMap::new(); groups],
-                ranges: vec![BTreeMap::new(); groups],
-            },
-        );
+        self.indexes.insert(k, ti);
         Ok(())
     }
 
@@ -565,6 +684,139 @@ impl State {
         self.lookup_range_at(table, col, lo, hi, self.commit_ts)
     }
 
+    /// Secondary-index equality lookup over a leading prefix of `index_cols`.
+    pub fn lookup_index_eq_at(
+        &self,
+        table: &str,
+        index_cols: &[usize],
+        values: &[Value],
+        snap: Ts,
+    ) -> Option<Vec<RowId>> {
+        if values.is_empty() || values.iter().any(|v| v.is_null()) {
+            return Some(Vec::new());
+        }
+        let k = key_dir(table);
+        let t = self.tables.get(&k)?;
+        let index = self.indexes.get(&k)?;
+        let specs = secondary_specs(&t.schema);
+        let pos = specs
+            .iter()
+            .position(|cols| cols.as_slice() == index_cols)?;
+        let map = index.secondary.get(pos)?;
+        let prefix: Vec<KeyPart> = values.iter().map(super::key_part).collect();
+        let mut out = Vec::new();
+        for (key, rowhist) in map.range(prefix.clone()..) {
+            if !key.starts_with(&prefix) {
+                break;
+            }
+            for (rid, hist) in rowhist {
+                if hist_at_bool(hist, snap) && t.visible_at(*rid, snap).is_some() {
+                    out.push(*rid);
+                }
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        Some(out)
+    }
+
+    /// Secondary-index range lookup over an index after an equality prefix.
+    pub fn lookup_index_range_at(
+        &self,
+        table: &str,
+        index_cols: &[usize],
+        prefix_values: &[Value],
+        lo: Option<(&Value, bool)>,
+        hi: Option<(&Value, bool)>,
+        snap: Ts,
+    ) -> Option<Vec<RowId>> {
+        if prefix_values.len() >= index_cols.len() {
+            return Some(Vec::new());
+        }
+        if prefix_values.iter().any(|v| v.is_null()) {
+            return Some(Vec::new());
+        }
+        let k = key_dir(table);
+        let t = self.tables.get(&k)?;
+        let index = self.indexes.get(&k)?;
+        let specs = secondary_specs(&t.schema);
+        let pos = specs
+            .iter()
+            .position(|cols| cols.as_slice() == index_cols)?;
+        let map = index.secondary.get(pos)?;
+        let prefix: Vec<KeyPart> = prefix_values.iter().map(super::key_part).collect();
+        let lo_part = lo.map(|(v, inc)| (super::key_part(v), inc));
+        let hi_part = hi.map(|(v, inc)| (super::key_part(v), inc));
+        let in_range = |kp: &KeyPart| -> bool {
+            if let Some((ref lv, inc)) = lo_part {
+                if *kp < *lv || (!inc && *kp == *lv) {
+                    return false;
+                }
+            }
+            if let Some((ref hv, inc)) = hi_part {
+                if *kp > *hv || (!inc && *kp == *hv) {
+                    return false;
+                }
+            }
+            true
+        };
+        let mut out = Vec::new();
+        if prefix.is_empty() && index_cols.len() == 1 {
+            use std::ops::Bound;
+            let start = match lo_part {
+                Some((ref v, true)) => Bound::Included(vec![v.clone()]),
+                Some((ref v, false)) => Bound::Excluded(vec![v.clone()]),
+                None => Bound::Unbounded,
+            };
+            let end = match hi_part {
+                Some((ref v, true)) => Bound::Included(vec![v.clone()]),
+                Some((ref v, false)) => Bound::Excluded(vec![v.clone()]),
+                None => Bound::Unbounded,
+            };
+            for (_key, rowhist) in map.range((start, end)) {
+                for (rid, hist) in rowhist {
+                    if hist_at_bool(hist, snap) && t.visible_at(*rid, snap).is_some() {
+                        out.push(*rid);
+                    }
+                }
+            }
+        } else if prefix.is_empty() {
+            for (key, rowhist) in map.iter() {
+                let Some(kp) = key.first() else {
+                    continue;
+                };
+                if !in_range(kp) {
+                    continue;
+                }
+                for (rid, hist) in rowhist {
+                    if hist_at_bool(hist, snap) && t.visible_at(*rid, snap).is_some() {
+                        out.push(*rid);
+                    }
+                }
+            }
+        } else {
+            for (key, rowhist) in map.range(prefix.clone()..) {
+                if !key.starts_with(&prefix) {
+                    break;
+                }
+                let Some(kp) = key.get(prefix.len()) else {
+                    continue;
+                };
+                if !in_range(kp) {
+                    continue;
+                }
+                for (rid, hist) in rowhist {
+                    if hist_at_bool(hist, snap) && t.visible_at(*rid, snap).is_some() {
+                        out.push(*rid);
+                    }
+                }
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        Some(out)
+    }
+
     /// Append rows with freshly assigned ids.
     pub fn insert(&mut self, table: &str, rows: Vec<Vec<Value>>) -> SqlResult<InsertOutcome> {
         let start = self
@@ -592,11 +844,24 @@ impl State {
             .unique_cols
             .clone();
         let snap = self.commit_ts;
+        let sec_cols: Vec<Vec<usize>> = {
+            let schema_ref = &self
+                .tables
+                .get(&k)
+                .ok_or_else(|| table_not_found("yasql", table))?
+                .schema;
+            if has_secondary_specs(schema_ref) {
+                secondary_specs(schema_ref)
+            } else {
+                Vec::new()
+            }
+        };
 
         let mut stale: Vec<(usize, Vec<KeyPart>)> = Vec::new();
         let mut index_entries: Vec<(usize, Vec<KeyPart>, RowId)> = Vec::new();
         let mut range_entries: Vec<(usize, KeyPart, RowId)> = Vec::new();
         let mut range_stale: Vec<(usize, KeyPart)> = Vec::new();
+        let mut sec_entries: Vec<(usize, bool, Vec<KeyPart>, RowId)> = Vec::new();
 
         {
             let t = self
@@ -644,6 +909,16 @@ impl State {
                         }
                     }
                 }
+                for (si, cols) in sec_cols.iter().enumerate() {
+                    let old_key = old.as_ref().map(|r| index_key(r, cols));
+                    let new_key = index_key(&values, cols);
+                    if old_key.as_ref() != Some(&new_key) {
+                        if let Some(ok) = old_key {
+                            sec_entries.push((si, false, ok, id));
+                        }
+                        sec_entries.push((si, true, new_key, id));
+                    }
+                }
                 t.rows.entry(id).or_default().insert(ts, Some(values));
             }
         }
@@ -666,6 +941,15 @@ impl State {
             for (gi, key, id) in range_entries {
                 if let Some(m) = index.ranges.get_mut(gi) {
                     m.entry(key).or_default().insert(ts, Some(id));
+                }
+            }
+            for (si, present, key, id) in sec_entries {
+                if let Some(m) = index.secondary.get_mut(si) {
+                    m.entry(key)
+                        .or_default()
+                        .entry(id)
+                        .or_default()
+                        .insert(ts, present);
                 }
             }
         }
@@ -824,11 +1108,25 @@ impl State {
             .unique_cols
             .clone();
         let snap = self.commit_ts;
+        let sec_cols: Vec<Vec<usize>> = {
+            let schema_ref = &self
+                .tables
+                .get(&k)
+                .ok_or_else(|| table_not_found("yasql", table))?
+                .schema;
+            if has_secondary_specs(schema_ref) {
+                secondary_specs(schema_ref)
+            } else {
+                Vec::new()
+            }
+        };
 
         let mut stale: Vec<(usize, Vec<KeyPart>)> = Vec::new();
         let mut stale_ranges: Vec<(usize, KeyPart)> = Vec::new();
         let mut fresh: Vec<(usize, Vec<KeyPart>, RowId)> = Vec::new();
         let mut fresh_ranges: Vec<(usize, KeyPart, RowId)> = Vec::new();
+        let mut sec_stale: Vec<(usize, Vec<KeyPart>, RowId)> = Vec::new();
+        let mut sec_fresh: Vec<(usize, Vec<KeyPart>, RowId)> = Vec::new();
         let mut staged: Vec<(RowId, Vec<Value>)> = Vec::new();
 
         {
@@ -871,6 +1169,14 @@ impl State {
                         }
                     }
                 }
+                for (si, cols) in sec_cols.iter().enumerate() {
+                    let old_key = index_key(&old, cols);
+                    let new_key = index_key(&new_row, cols);
+                    if old_key != new_key {
+                        sec_stale.push((si, old_key, *id));
+                        sec_fresh.push((si, new_key, *id));
+                    }
+                }
                 staged.push((*id, new_row));
             }
         }
@@ -905,6 +1211,24 @@ impl State {
                     m.entry(key).or_default().insert(ts, Some(id));
                 }
             }
+            for (si, key, id) in sec_stale {
+                if let Some(m) = index.secondary.get_mut(si) {
+                    m.entry(key)
+                        .or_default()
+                        .entry(id)
+                        .or_default()
+                        .insert(ts, false);
+                }
+            }
+            for (si, key, id) in sec_fresh {
+                if let Some(m) = index.secondary.get_mut(si) {
+                    m.entry(key)
+                        .or_default()
+                        .entry(id)
+                        .or_default()
+                        .insert(ts, true);
+                }
+            }
         }
         self.gc_if_needed();
         Ok(affected)
@@ -924,8 +1248,21 @@ impl State {
             .unique_cols
             .clone();
         let snap = self.commit_ts;
+        let sec_cols: Vec<Vec<usize>> = {
+            let schema_ref = &self
+                .tables
+                .get(&k)
+                .ok_or_else(|| table_not_found("yasql", table))?
+                .schema;
+            if has_secondary_specs(schema_ref) {
+                secondary_specs(schema_ref)
+            } else {
+                Vec::new()
+            }
+        };
         let mut removed: Vec<(usize, Vec<KeyPart>)> = Vec::new();
         let mut removed_ranges: Vec<(usize, KeyPart)> = Vec::new();
+        let mut removed_sec: Vec<(usize, Vec<KeyPart>, RowId)> = Vec::new();
         let mut staged: Vec<RowId> = Vec::new();
         {
             let t = self
@@ -947,6 +1284,9 @@ impl State {
                             removed_ranges.push((gi, part));
                         }
                     }
+                }
+                for (si, cols) in sec_cols.iter().enumerate() {
+                    removed_sec.push((si, index_key(&row, cols), *id));
                 }
                 staged.push(*id);
             }
@@ -970,6 +1310,15 @@ impl State {
             for (gi, key) in removed_ranges {
                 if let Some(m) = index.ranges.get_mut(gi) {
                     m.entry(key).or_default().insert(ts, None);
+                }
+            }
+            for (si, key, id) in removed_sec {
+                if let Some(m) = index.secondary.get_mut(si) {
+                    m.entry(key)
+                        .or_default()
+                        .entry(id)
+                        .or_default()
+                        .insert(ts, false);
                 }
             }
         }
@@ -1106,6 +1455,15 @@ impl State {
                     prune_hist(h, min);
                 }
                 m.retain(|_, h| !h.is_empty());
+            }
+            for m in &mut idx.secondary {
+                for rh in m.values_mut() {
+                    for h in rh.values_mut() {
+                        prune_bool_hist(h, min);
+                    }
+                    rh.retain(|_, h| !h.is_empty());
+                }
+                m.retain(|_, rh| !rh.is_empty());
             }
         }
         self.last_gc_ts = self.commit_ts;

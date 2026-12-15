@@ -63,10 +63,10 @@ mysql --ssl -h 127.0.0.1 -P 3306 -u root -e "status" | grep -i cipher
   `BASE TABLE` / `VIEW`。视图转义的 `db.view` 名称按当前库过滤。
 - `information_schema` 为只读虚拟库（`SELECT ... FROM information_schema.<view>`），
   实现的视图：
-  - `tables`（含 `VIEW` 行）、`columns`（含 `COLUMN_KEY=MUL`）、`schemata`、
-    `views`、`triggers`、`routines`、`statistics`、`table_constraints`、
-    `key_column_usage`、`referential_constraints`、`events`（固定空表；其余返回
-    `ERROR 1146`）。
+  - `tables`（含 `VIEW` 行）、`columns`（含 `COLUMN_KEY=PRI/UNI/MUL`）、`schemata`、
+    `views`、`triggers`、`routines`、`statistics`（约束 `HASH` + 显式索引 `BTREE`、
+    `NON_UNIQUE`/`INDEX_NAME` 等）、`table_constraints`、`key_column_usage`、
+    `referential_constraints`、`events`（固定空表；其余返回 `ERROR 1146`）。
 - 视图定义、触发器、存储过程/函数存放在目录中并按当前会话库限定；`CREATE DATABASE`
   / `DROP DATABASE` 接受为 no-op（库由表名前缀隐式存在）。
 
@@ -88,6 +88,11 @@ mysql --ssl -h 127.0.0.1 -P 3306 -u root -e "status" | grep -i cipher
 | Parent row FK violation | 1451 / 23000 | `RESTRICT`/`NO ACTION` 阻止删除/更新父行 |
 | Drop referenced table | 3730 / HY000 | 被外键引用的表不能单独删除 |
 | Truncate referenced table | 1701 / 42000 | 被外键引用的表不能 TRUNCATE |
+| GROUP BY violation | 1055 / 42000 | ONLY_FULL_GROUP_BY 下非分组列 |
+| Duplicate key name | 1061 / 42000 | CREATE INDEX 名称重复 |
+| Key column doesn't exist | 1072 / 42000 | 索引/外键引用未知列 |
+| Can't DROP index | 1091 / 42000 | DROP INDEX/外键约束不存在 |
+| Index needed by FK | 1553 / HY000 | 删除被外键引用的唯一索引 |
 | Unsupported feature | 1235 / 42000 | 方言边界内的不支持语句 |
 | Too many connections | 1040 / 08004 | 超过 `--max-connections` |
 | Access denied | 1045 / 28000 | 认证失败 |

@@ -52,8 +52,13 @@ cargo build --release
   `LAST_VALUE`/`NTH_VALUE` 与窗口聚合，`ROWS`/`RANGE` 帧）、真正的
   `DECIMAL`/`DATE`/`DATETIME`/`TIME` 类型。
 - **约束与索引**：`PRIMARY KEY`/`UNIQUE`（含复合、NULL 不冲突）1062、`NOT NULL` 1048、
-  自增列融合分配；主键/单列唯一键哈希等值 + 有序范围索引；`EXPLAIN`、`SHOW INDEX`、
-  `SHOW STATUS(rows_scanned)`。
+  自增列融合分配；`CREATE [UNIQUE] INDEX`/`DROP INDEX`（普通/唯一/复合索引，持久化到
+  schema/WAL/快照），主键/唯一键哈希等值 + 有序范围索引 + 二级复合有序索引；基础代价
+  优化器选择 `const`/`ref`/`range`/`ALL` 访问路径并做索引条件下推，`EXPLAIN` 展示
+  `possible_keys`/`key`/`rows`/`Extra`，`SHOW INDEX`/`information_schema.statistics`
+  可见；`rows_scanned` 口径：唯一等值 1、索引等值/范围按匹配行数、全表扫描按检查行数；
+  `ONLY_FULL_GROUP_BY` 默认开启（非分组列 `1055`，`SET sql_mode` 可关闭，主键函数依赖
+  放行）。
 - **协议与客户端**：Handshake v10、`mysql_native_password`、文本/二进制结果集、
   多语句、预处理语句 AST 级参数绑定（`sql/bind.rs`）、rustls TLS 1.2/1.3、
   多库隔离（`db.table`）与 `information_schema` 只读视图。
@@ -68,7 +73,7 @@ cargo build --release
 - **并发与压测**：单 applier 组提交（~250µs 聚合窗口、批内一次 fsync）、全表扫描
   谓词下推（`FastPred` + `scan_filtered_at`）、`ORDER BY ... LIMIT` top-K。
   8 写 16 读 × 1000（写者混入 10% 并发 UPDATE 共享计数器，结束校验无丢失更新；
-  WAL，本机 2 vCPU / fdatasync ~2.25ms）实测 **~2240 QPS、p99 ~30ms、0 错误**；
+  WAL，本机 2 vCPU / fdatasync ~2.25ms，loadgen 为热点读谓词 `w` 建二级索引）实测 **~2200 QPS、p99 ~29ms、0 错误**；
   门禁 `tests/load.sh` 要求 QPS ≥ 2000、p99 ≤ 60ms 且 `verify updates=800 counter=800 ok`。
 
 ## 文档
@@ -80,7 +85,7 @@ cargo build --release
 | [`docs/protocol.md`](docs/protocol.md) | 协议支持矩阵、认证、TLS、预处理参数绑定、多库与 `information_schema`、错误码 |
 | [`docs/operations.md`](docs/operations.md) | CLI 选项、配置文件、日志、优雅关闭/信号、备份恢复、Docker 部署、压测基线 |
 | [`docs/concurrency.md`](docs/concurrency.md) | 并发模型、组提交/MVCC、压测历史与本机 10k QPS 不可达的硬件推导、后续路线 |
-| [`docs/testing.md`](docs/testing.md) | 159 项测试清单、门禁脚本（含 TLS、视图/触发器/存储程序与 JOIN/子查询/外键 WAL 重启、Docker 卷持久化）、自撰 mtr 套件与 MySQL 官方 mysql-test 子集、CI |
+| [`docs/testing.md`](docs/testing.md) | 162 项测试清单、门禁脚本（含 TLS、视图/触发器/存储程序、JOIN/子查询、外键、索引/优化器 WAL 重启、Docker 卷持久化）、自撰 mtr 套件与 MySQL 官方 mysql-test 子集、CI |
 | [`CHANGELOG.md`](CHANGELOG.md) | 版本变更记录 |
 
 ## 状态与限制
@@ -89,10 +94,10 @@ cargo build --release
 教学实验；**不是高并发 OLTP，不应以"生产数据库"宣称**。
 
 - 写由单个 applier 串行提交；没有隔离级别配置、表锁/行锁、死锁检测。
-- 非唯一列查询是全表扫描（`CREATE INDEX` 未实现）；结果集一次性在内存构包。
+- 索引支持等值/范围/左前缀复合查询与索引条件下推，但仍是单机内存索引（无覆盖索引、无 join 索引嵌套循环优化）；结果集一次性在内存构包。
 - `mysql-test` 门禁含两套：自撰 mtr 形态回归套件（`tests/mtr/`，34 例）与从
   MySQL 8.0.46 `mysql-test` 套件 vendored 的官方子集（`tests/official_mtr/`，
-  31 例：26 通过、5 skip 16% 并逐条给出理由，diff 官方 `.result`）；见
+  31 例：28 通过、3 skip 9.7% 并逐条给出理由，diff 官方 `.result`）；见
   [`docs/testing.md`](docs/testing.md#mysql-test-子集)。
 - 本机 10k QPS 不可达的硬件推导与后续结构性路线（流式扫描、二级索引、
   `Arc<State>` 快照读、表级/行级锁）见 [`docs/concurrency.md`](docs/concurrency.md)。
@@ -102,7 +107,7 @@ cargo build --release
 ## 测试
 
 ```bash
-cargo test                           # 159 项单元/集成/并发/协议/fuzz 测试
+cargo test                           # 162 项单元/集成/并发/协议/fuzz 测试
 tests/recovery_drill.sh 3307         # WAL 崩溃恢复演练（3 轮，12/12）
 tests/kill9_load.sh 3370             # 并发 kill -9 持久性（7/7）
 tests/interop.sh 3306                # 真实 mysql/mariadb 客户端（23/23）
@@ -112,6 +117,7 @@ tests/tls_test.sh 3332               # TLS 握手（mysql 客户端 + rustls）
 tests/schema_objects_test.sh 3385    # 视图/触发器/存储程序 + WAL kill -9 重启
 tests/joins_subquery_test.sh 3386    # RIGHT/NATURAL/USING JOIN + 相关子查询真实客户端
 tests/foreign_keys_test.sh 3387      # 外键 DDL/级联/错误码 + WAL kill -9 重启
+tests/indexes_test.sh 3388           # 索引/优化器/EXPLAIN/rows_scanned/ONLY_FULL_GROUP_BY
 tests/dump_roundtrip.sh 3350 3351    # mysqldump 往返（5/5）
 tests/load.sh 3360                   # 8 写 16 读压测门禁
 python3 tests/driver_interop.py 3306        # mysql-connector

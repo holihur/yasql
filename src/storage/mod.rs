@@ -34,6 +34,13 @@ pub type RowId = u64;
 
 /// Table definition as known to the storage layer.
 #[derive(Debug, Clone, PartialEq)]
+pub struct IndexDef {
+    pub name: String,
+    pub columns: Vec<usize>,
+    pub unique: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct TableSchema {
     pub name: String,
     pub columns: Vec<Column>,
@@ -42,6 +49,8 @@ pub struct TableSchema {
     /// flags instead of being duplicated here.
     pub uniques: Vec<Vec<usize>>,
     pub foreign_keys: Vec<ForeignKey>,
+    /// Explicit indexes (CREATE INDEX / CREATE UNIQUE INDEX), in creation order.
+    pub indexes: Vec<IndexDef>,
 }
 
 impl TableSchema {
@@ -51,6 +60,7 @@ impl TableSchema {
             columns,
             uniques: Vec::new(),
             foreign_keys: Vec::new(),
+            indexes: Vec::new(),
         }
     }
 
@@ -64,8 +74,13 @@ impl TableSchema {
         self
     }
 
-    /// Every enforced key, primary key first: `(label, column indices)`.
-    pub fn unique_groups(&self) -> Vec<(String, Vec<usize>)> {
+    pub fn with_indexes(mut self, indexes: Vec<IndexDef>) -> TableSchema {
+        self.indexes = indexes;
+        self
+    }
+
+    /// Primary key + UNIQUE constraints declared in the table definition.
+    pub fn constraint_groups(&self) -> Vec<(String, Vec<usize>)> {
         let mut out = Vec::new();
         let pk: Vec<usize> = self
             .columns
@@ -88,6 +103,32 @@ impl TableSchema {
                 .map(|c| c.name.clone())
                 .unwrap_or_else(|| format!("uk_{}", i + 1));
             out.push((label, group.clone()));
+        }
+        out
+    }
+
+    /// Every enforced unique key: declared constraints plus explicit UNIQUE
+    /// indexes. Used by unique validation/index maintenance.
+    pub fn unique_groups(&self) -> Vec<(String, Vec<usize>)> {
+        let mut out = self.constraint_groups();
+        for idx in &self.indexes {
+            if idx.unique {
+                out.push((idx.name.clone(), idx.columns.clone()));
+            }
+        }
+        out
+    }
+
+    /// Every index usable by the optimizer: constraints first, then explicit
+    /// indexes. `(name, columns, unique)`.
+    pub fn lookup_indexes(&self) -> Vec<(String, Vec<usize>, bool)> {
+        let mut out: Vec<(String, Vec<usize>, bool)> = self
+            .constraint_groups()
+            .into_iter()
+            .map(|(name, cols)| (name, cols, true))
+            .collect();
+        for idx in &self.indexes {
+            out.push((idx.name.clone(), idx.columns.clone(), idx.unique));
         }
         out
     }
@@ -503,6 +544,30 @@ pub trait Storage: Send + Sync {
     ) -> SqlResult<Option<Vec<RowId>>> {
         let _ = snapshot;
         self.lookup_range(table, col, lo, hi)
+    }
+
+    fn lookup_index_eq_at(
+        &self,
+        table: &str,
+        cols: &[usize],
+        values: &[Value],
+        snapshot: u64,
+    ) -> SqlResult<Option<Vec<RowId>>> {
+        let _ = (table, cols, values, snapshot);
+        Ok(None)
+    }
+
+    fn lookup_index_range_at(
+        &self,
+        table: &str,
+        cols: &[usize],
+        prefix_values: &[Value],
+        lo: Option<(&Value, bool)>,
+        hi: Option<(&Value, bool)>,
+        snapshot: u64,
+    ) -> SqlResult<Option<Vec<RowId>>> {
+        let _ = (table, cols, prefix_values, lo, hi, snapshot);
+        Ok(None)
     }
 
     /// Track an active snapshot so GC keeps versions it can still see.

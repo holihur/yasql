@@ -7,6 +7,7 @@
 | `CREATE TABLE [IF NOT EXISTS] name (...)` | 列定义、`NOT NULL`、`DEFAULT`、`AUTO_INCREMENT`、`PRIMARY KEY`、表级 `PRIMARY KEY (...)`、`UNIQUE`、列级/表级 `[CONSTRAINT name] FOREIGN KEY (cols) REFERENCES parent [(cols)] [ON DELETE/UPDATE action]`；表选项（`ENGINE=`、`CHARSET=` 等）解析后忽略 |
 | `DROP TABLE [IF EXISTS] name [, name ...]` | 支持一次删除多张表（被外键引用且未同时删除子表时返回 `ERROR 3730`） |
 | `ALTER TABLE t ADD [CONSTRAINT name] FOREIGN KEY (cols) REFERENCES parent [(cols)] [ON DELETE/UPDATE action]` / `ALTER TABLE t DROP FOREIGN KEY|CONSTRAINT name` | 列级 `REFERENCES`、复合外键；`ADD` 会校验现有子表行（孤儿行返回 `1452`），`DROP` 不存在返回 `1091`；其它 `ALTER TABLE` 形态接受为 no-op |
+| `CREATE [UNIQUE] INDEX name ON t (col [, col ...])` / `DROP INDEX name ON t` | 普通/唯一/复合索引（`USING BTREE` 解析忽略）；唯一索引创建时校验现有行重复（`1062`），重名 `1061`、未知列 `1072`、删除不存在 `1091`、删除被外键引用的唯一索引 `1553`；索引随 `ALTER TABLE` schema 记录与快照持久化 |
 | `TRUNCATE TABLE name` | 清空行并把自增计数复位（MVCC 下记时间戳，旧快照仍可见截断前行）；被外键引用的表返回 `ERROR 1701` |
 | `CREATE [OR REPLACE] VIEW name [(cols)] AS SELECT ...` / `DROP VIEW [IF EXISTS] name [, ...]` / `SHOW CREATE VIEW name` | 视图在执行查询时展开；支持嵌套视图、列别名、`OR REPLACE`；重复创建 `1050`、删除不存在 `1051`、列数不一致 `1353`、循环引用 `1462` |
 | `CREATE TRIGGER name {BEFORE|AFTER} {INSERT|UPDATE|DELETE} ON t FOR EACH ROW body` / `DROP TRIGGER [IF EXISTS] name` | 行级触发器；单个语句或 `BEGIN ... END` 复合体；`OLD.col`/`NEW.col`、`SET NEW.col = ...`；同一表同一时机/事件多个触发器按创建顺序执行；重复 `1359`、不存在 `1360`、AFTER 里 `SET NEW` `1362`、INSERT 用 OLD/DELETE 用 NEW `1363` |
@@ -26,8 +27,8 @@
 | `SELECT ... FOR UPDATE [NOWAIT|SKIP LOCKED]` / `LOCK IN SHARE MODE` | 解析后忽略：引擎用 MVCC 快照读，没有行/表锁 |
 | `SHOW TABLES [LIKE 'p%']`、`SHOW DATABASES`、`SHOW VARIABLES [LIKE ...]`、`SHOW WARNINGS`、`SHOW CREATE TABLE t`、`SHOW COLUMNS FROM t`、`SHOW FULL TABLES` | |
 | `DESCRIBE t` / `DESC t` / `EXPLAIN t` | 输出 `Field/Type/Null/Key/Default/Extra` |
-| `EXPLAIN SELECT ...` | 单行查询计划：`type=const`（唯一键等值）、`type=range`（唯一键范围）或 `type=ALL`（全表扫描） |
-| `SHOW INDEX FROM t` | 主键/唯一键的索引元数据 |
+| `EXPLAIN SELECT ...` | 单行查询计划：`type=const`（唯一/主键完整等值）、`ref`（索引左前缀等值）、`range`（索引范围/等值前缀+范围）或 `ALL`（全表扫描）；`possible_keys`/`key`、命中索引、扫描估计 `rows`、`Extra`（`Using index` / `Using index condition` / `Using where`） |
+| `SHOW INDEX FROM t` | 主键/唯一约束（`HASH`）与显式索引（`BTREE`）的索引元数据；`information_schema.statistics` 同步展示 |
 | `ANALYZE/CHECK/OPTIMIZE/REPAIR TABLE t [, t2 ...]` | 返回 MySQL 形态的 `Table/Op/Msg_type/Msg_text` 结果行（`status\tOK`，`OPTIMIZE` 附带 note 行） |
 | `SHOW STATUS [LIKE 'p%']` | 引擎指标：`tables`、`rows`、`bytes`、`wal_bytes`/`wal_syncs`/`wal_records`、`rows_scanned` 等 |
 | `SELECT ... FROM information_schema.*` | 只读虚拟视图（`tables` 含 `VIEW` 行、`views`、`triggers`、`routines` 等），见 [`protocol.md`](protocol.md#多库与-information_schema) |
@@ -164,21 +165,25 @@ ROLLBACK;                                -- 丢弃；或者 COMMIT 落库
 
 ## 不支持项（明确边界）
 
-- **SQL 方言边界**：`CREATE INDEX`、命名 `WINDOW` 子句、`FULL`/`STRAIGHT_JOIN`/
-  `LATERAL` JOIN、`MATCH FULL/PARTIAL` 与 `ON DELETE/UPDATE SET DEFAULT` 返回
-  `ERROR 1235`（未知函数为 `ERROR 1305`）；窗口函数只能出现
-  在 SELECT 列表（WHERE/HAVING/GROUP BY 返回 `ERROR 3593`），`ORDER BY` 仅支持
-  列名/别名/序号。
-- **JOIN 限制**：支持 `INNER`/`LEFT`/`RIGHT`/`NATURAL`/`USING`，没有优化器
-  （嵌套循环执行），也没有索引下推；`GROUP BY` 未开启 `ONLY_FULL_GROUP_BY`，
-  非分组列取组内第一行。
+- **SQL 方言边界**：命名 `WINDOW` 子句、`FULL`/`STRAIGHT_JOIN`/`LATERAL` JOIN、
+  `MATCH FULL/PARTIAL` 与 `ON DELETE/UPDATE SET DEFAULT` 返回 `ERROR 1235`
+  （未知函数为 `ERROR 1305`）；窗口函数只能出现在 SELECT 列表
+  （WHERE/HAVING/GROUP BY 返回 `ERROR 3593`），`ORDER BY` 仅支持列名/别名/序号。
+- **JOIN 限制**：支持 `INNER`/`LEFT`/`RIGHT`/`NATURAL`/`USING`，但 JOIN 仍为嵌套
+  循环执行（无 join 顺序/索引嵌套循环优化）；单表查询有基础代价索引选择与索引条件
+  下推。
 - **相关子查询**：逐外层行执行（不做去关联/物化优化），结果正确但大表上可能较慢；
   相关子查询引用的外层列在运行时解析。
-- **索引**：只有主键/单列唯一键有索引（哈希等值 + 有序范围）；复合唯一键只做唯一
-  性校验，不能用于查询加速；普通列没有索引（`CREATE INDEX` 未实现），
-  `WHERE` 里的非唯一谓词仍是全表扫描，也没有优化器/代价模型。`SHOW STATUS` 的
-  `rows_scanned` 统计实际检查的行数（全表过滤扫描按被检查行数累加，索引等值与
-  范围按查找/返回行数累加）。
+- **索引与优化器**：主键/唯一约束（含复合）用于唯一性校验与等值/范围访问；显式
+  `CREATE [UNIQUE] INDEX` 支持单列/复合普通/唯一索引、左前缀等值/范围与复合查询，
+  基础代价选择优先完整唯一等值（`const`）→ 最长匹配前缀等值（`ref`）→ 前缀+范围
+  （`range`）→ 全表扫描（`ALL`），并在读取后应用残余谓词（索引条件下推）。
+  `SHOW STATUS(rows_scanned)` 统一口径：唯一等值 1、索引等值/范围按匹配行数、
+  全表过滤按实际检查行数。无覆盖索引/索引合并/直方图/join 优化器。
+- **GROUP BY / ONLY_FULL_GROUP_BY**：默认启用 `ONLY_FULL_GROUP_BY`，SELECT/HAVING/
+  ORDER BY 中非聚合列必须出现在 `GROUP BY` 中或函数依赖于分组主键，否则返回
+  `ERROR 1055`；`SELECT @@sql_mode` 可见默认 `ONLY_FULL_GROUP_BY`，通过
+  `SET [SESSION] sql_mode = ''`（或去掉该模式）可关闭并恢复"组内第一行"的旧行为。
 - **多库**：表按 `db.table` 前缀隔离（`USE`/限定名/`SHOW DATABASES`/`information_schema`
   过滤均生效），但没有独立的库元数据/权限，`CREATE DATABASE`/`DROP DATABASE` 为 no-op。
 - **隔离级别**：固定快照隔离/可重复读近似；没有隔离级别配置、行锁、死锁检测；
