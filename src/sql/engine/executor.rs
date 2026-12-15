@@ -1417,6 +1417,9 @@ pub(crate) fn execute_with(
             Ok(out)
         }
         Stmt::ShowCreateTable { name } => {
+            if access.view(name).is_some() {
+                return exec_show_create_view(access, session, name);
+            }
             let schema = require_schema(&*access, name, session)?;
             Ok(Outcome::Rows {
                 columns: vec![

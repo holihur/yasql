@@ -669,7 +669,18 @@ pub(crate) fn dedup_key(v: &Value) -> String {
         Value::Null => "n:".to_string(),
         Value::Int(i) => format!("i:{}", i),
         Value::Double(d) => format!("d:{}", d.to_bits()),
-        Value::Decimal(digits, scale) => format!("m{}:{}", scale, digits),
+        Value::Decimal(digits, scale) => {
+            let mut d = *digits;
+            let mut s = *scale;
+            while s > 0 && d % 10 == 0 {
+                d /= 10;
+                s -= 1;
+            }
+            if d == 0 {
+                s = 0;
+            }
+            format!("m{}:{}", s, d)
+        }
         Value::Str(s) => format!("s:{}", s),
         Value::Bytes(b) => {
             let mut out = String::with_capacity(4 + b.len() * 2);
@@ -2433,6 +2444,28 @@ fn eval_extra_scalar_fn(
             }
             Ok(Some(Value::Str(serde_json::to_string(&serde_json::Value::Array(arr)).unwrap_or_default())))
         }
+        "__CAST_UNSIGNED" => {
+            let v = av!(0)?;
+            if v.is_null() {
+                return Ok(Some(Value::Null));
+            }
+            let n: i128 = match &v {
+                Value::Int(i) => *i as i128,
+                Value::Double(d) => *d as i128,
+                Value::Decimal(d, s) => crate::types::decimal_f64(*d, *s).trunc() as i128,
+                Value::Str(s) => s.trim().parse::<f64>().unwrap_or(0.0).trunc() as i128,
+                Value::Bytes(b) => String::from_utf8_lossy(b).trim().parse::<f64>().unwrap_or(0.0).trunc() as i128,
+                Value::Null => 0,
+            };
+            let out = if n < 0 {
+                n + (1i128 << 64)
+            } else if n >= (1i128 << 64) {
+                n % (1i128 << 64)
+            } else {
+                n
+            };
+            Ok(Some(Value::Decimal(out, 0)))
+        }
         "__CAST_BINARY_LEN" => {
             let v = av!(0)?;
             let n = av!(1)?.as_i64().unwrap_or(0).max(0) as usize;
@@ -2693,6 +2726,9 @@ fn eval_extra_scalar_fn(
             let p = match date_parts_of(&v) {
                 Some(p) => p,
                 None => {
+                    if matches!(upper, "DAYNAME" | "MONTHNAME") {
+                        return Ok(Some(Value::Null));
+                    }
                     if let Some(t) = v.to_text() {
                         if t.starts_with("0000-00-00")
                             || t == "0"
@@ -3762,6 +3798,7 @@ pub fn infer_type(e: &Expr, cols: &[Column]) -> DataType {
                 "DATE" => return DataType::Date,
                 "__CAST_TIME_FSP" => return DataType::Time,
                 "__CAST_BINARY_LEN" => return DataType::Blob,
+                "__CAST_UNSIGNED" => return DataType::Decimal { precision: 20, scale: 0 },
                 "JSON_TYPE" | "JSON_EXTRACT" | "JSON_UNQUOTE" | "JSON_QUOTE" | "JSON_OBJECT"
                 | "JSON_ARRAY" | "JSON_KEYS" | "JSON_PRETTY" => return DataType::VarChar(1024),
                 "JSON_VALID" | "JSON_CONTAINS" | "JSON_OVERLAPS" | "JSON_LENGTH"

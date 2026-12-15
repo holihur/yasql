@@ -3835,6 +3835,14 @@ impl Parser {
                             vec![inner, Expr::Lit(Value::Int(n as i64))],
                         ));
                     }
+                    if self.eat_word("UNSIGNED") {
+                        self.eat_word("INTEGER");
+                        self.expect_sym(")")?;
+                        return Ok(Expr::Func(
+                            "__CAST_UNSIGNED".to_string(),
+                            vec![inner],
+                        ));
+                    }
                     let ty = self.parse_cast_type()?;
                     self.expect_sym(")")?;
                     return Ok(Expr::Cast(Box::new(inner), ty));
@@ -3883,6 +3891,14 @@ impl Parser {
                         return Ok(Expr::Func(
                             "__CAST_BINARY_LEN".to_string(),
                             vec![inner, Expr::Lit(Value::Int(n as i64))],
+                        ));
+                    }
+                    if self.eat_word("UNSIGNED") {
+                        self.eat_word("INTEGER");
+                        self.expect_sym(")")?;
+                        return Ok(Expr::Func(
+                            "__CAST_UNSIGNED".to_string(),
+                            vec![inner],
                         ));
                     }
                     let ty = self.parse_cast_type()?;

@@ -1499,7 +1499,7 @@ pub(crate) fn exec_show_create_view(
             Value::Str(logical.to_string()),
             Value::Str(create),
             Value::Str("utf8mb4".to_string()),
-            Value::Str("utf8mb4_general_ci".to_string()),
+            Value::Str("utf8mb4_0900_bin".to_string()),
         ]],
     })
 }
