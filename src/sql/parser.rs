@@ -27,6 +27,18 @@ pub fn parse_expr_sql(sql: &str) -> SqlResult<Expr> {
 /// Parse a statement that may contain `?` placeholders; returns the statement
 /// and the number of placeholders found (in order of appearance).
 pub fn parse_with_params(sql: &str) -> SqlResult<(Stmt, u32)> {
+    let trimmed = sql.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix("/*M!")
+        .or_else(|| trimmed.strip_prefix("/*!"))
+    {
+        if let Some(inner) = rest.strip_suffix("*/") {
+            let inner = inner.trim_start_matches(|c: char| c.is_ascii_digit()).trim();
+            if !inner.is_empty() {
+                return parse_with_params(inner);
+            }
+        }
+    }
     let toks = tokenize(sql);
     let mut p = Parser {
         toks,
@@ -1786,7 +1798,8 @@ impl Parser {
             },
             "VARCHAR" | "CHAR" | "CHARACTER" | "NVARCHAR" | "NCHAR" => DataType::VarChar(255),
             "TEXT" | "TINYTEXT" | "MEDIUMTEXT" | "LONGTEXT" | "JSON" | "GEOMETRY"
-            | "ENUM" | "SET" | "BIT" => DataType::Text,
+            | "ENUM" | "SET" => DataType::Text,
+            "BIT" => DataType::Int,
             "BLOB" | "TINYBLOB" | "MEDIUMBLOB" | "LONGBLOB" | "BINARY" | "VARBINARY" => {
                 DataType::Blob
             }
@@ -2632,6 +2645,20 @@ impl Parser {
     }
 
     fn parse_window_spec(&mut self, func: Expr) -> SqlResult<Expr> {
+        if let Expr::Func(fname, fargs) = &func {
+            let is_distinct = fargs.iter().any(|a| {
+                matches!(a, Expr::Func(n, _) if n.eq_ignore_ascii_case("__DISTINCT"))
+            });
+            if is_distinct
+                && !matches!(fname.to_ascii_uppercase().as_str(), "MIN" | "MAX")
+            {
+                return Err(MysqlError::new(
+                    1235,
+                    "42000",
+                    "This version of MySQL doesn't yet support '<window function>(DISTINCT ..)' (errno 1235) (sqlstate 42000)",
+                ));
+            }
+        }
         self.expect_sym("(")?;
         let mut partition_by = Vec::new();
         if self.eat_word("PARTITION") {
@@ -2948,6 +2975,36 @@ impl Parser {
     /// local assignment (ignored outside routines); all other SET forms are
     /// accepted and ignored.
     fn parse_set(&mut self) -> SqlResult<Stmt> {
+        if self.eat_word("NAMES") {
+            let charset = match self.advance() {
+                Some(Tok::Str(s)) => s,
+                Some(Tok::Word(w)) => w,
+                _ => return Err(self.syntax_near("a character set")),
+            };
+            let mut collation = None;
+            if self.eat_word("COLLATE") {
+                if let Some(Tok::Word(w)) = self.advance() {
+                    collation = Some(w);
+                }
+            }
+            self.drain();
+            return Ok(Stmt::SetNames { charset, collation });
+        }
+        if (self.is_word("CHARACTER") && matches!(self.peek_at(1), Some(Tok::Word(w)) if w.eq_ignore_ascii_case("SET")))
+            || self.is_word("CHARSET")
+        {
+            self.advance();
+            if self.is_word("SET") {
+                self.advance();
+            }
+            let charset = match self.advance() {
+                Some(Tok::Str(s)) => s,
+                Some(Tok::Word(w)) => w,
+                _ => return Err(self.syntax_near("a character set")),
+            };
+            self.drain();
+            return Ok(Stmt::SetCharacterSet { charset });
+        }
         if (self.is_word("SESSION") || self.is_word("GLOBAL"))
             && matches!(self.peek_at(1), Some(Tok::Word(w)) if w.eq_ignore_ascii_case("TRANSACTION"))
         {
@@ -3052,6 +3109,27 @@ impl Parser {
                     ));
                 }
                 let expr = self.parse_expr()?;
+                if self.eat_sym(",") {
+                    let mut items = vec![(format!("@{}", name), expr)];
+                    loop {
+                        let raw = match self.advance() {
+                            Some(Tok::Word(w)) => w,
+                            Some(Tok::QuotedIdent(q)) => q,
+                            _ => return Err(self.syntax_near("a variable name")),
+                        };
+                        if !self.eat_sym("=") && !self.eat_sym(":=") {
+                            return Err(self.syntax_near("="));
+                        }
+                        let v = self.parse_set_value()?;
+                        items.push((raw.to_ascii_lowercase(), v));
+                        if self.eat_sym(",") {
+                            continue;
+                        }
+                        break;
+                    }
+                    self.drain();
+                    return Ok(Stmt::SetMultiple { items });
+                }
                 self.drain();
                 return Ok(Stmt::SetUserVar { name, expr });
             }
@@ -3068,7 +3146,7 @@ impl Parser {
         }
 
         let mut name: Option<String> = None;
-        let mut is_system = scoped;
+        let mut is_system = scoped || !self.routine_mode;
         match self.peek().cloned() {
             Some(Tok::Word(ref w)) if w.starts_with("@@") => {
                 is_system = true;
@@ -3113,6 +3191,19 @@ impl Parser {
         if !global_scope && name.as_deref() == Some("default_password_lifetime") {
             return Err(MysqlError::new(1229, "HY000", "Variable 'default_password_lifetime' is a GLOBAL variable"));
         }
+        if !global_scope
+            && (scoped || name.as_deref() == Some("innodb_adaptive_hash_index"))
+            && matches!(
+                name.as_deref(),
+                Some("innodb_autoinc_lock_mode") | Some("innodb_adaptive_hash_index")
+            )
+        {
+            return Err(MysqlError::new(
+                1229,
+                "HY000",
+                format!("Variable '{}' is a GLOBAL variable", name.as_deref().unwrap_or("")),
+            ));
+        }
         if name.as_deref() == Some("autocommit") {
             if !self.eat_sym("=") {
                 self.eat_sym(":=");
@@ -3145,6 +3236,12 @@ impl Parser {
                     });
                 }
             };
+            if self.at_sym(",") {
+                return self.parse_set_system_rest(
+                    "autocommit".to_string(),
+                    Expr::Lit(Value::Int(on as i64)),
+                );
+            }
             self.drain();
             return Ok(Stmt::SetAutocommit(on));
         }
@@ -3214,6 +3311,9 @@ impl Parser {
             } else {
                 self.parse_expr()?
             };
+            if self.at_sym(",") {
+                return self.parse_set_system_rest(var_name, value);
+            }
             self.drain();
             return Ok(Stmt::SetSystemVar {
                 name: var_name,
@@ -3239,6 +3339,9 @@ impl Parser {
             } else {
                 self.parse_expr()?
             };
+            if self.at_sym(",") {
+                return self.parse_set_system_rest(var_name, value);
+            }
             self.drain();
             return Ok(Stmt::SetSystemVar {
                 name: var_name,
@@ -3259,6 +3362,43 @@ impl Parser {
         Ok(Stmt::Noop {
             kind: "SET".to_string(),
         })
+    }
+
+    fn parse_set_value(&mut self) -> SqlResult<Expr> {
+        if self.is_word("DEFAULT") {
+            self.advance();
+            return Ok(Expr::Lit(Value::Null));
+        }
+        if self.eat_word("ON") || self.eat_word("TRUE") {
+            return Ok(Expr::Lit(Value::Int(1)));
+        }
+        if self.eat_word("OFF") || self.eat_word("FALSE") {
+            return Ok(Expr::Lit(Value::Int(0)));
+        }
+        self.parse_expr()
+    }
+
+    fn parse_set_system_rest(&mut self, first_name: String, first_value: Expr) -> SqlResult<Stmt> {
+        let mut items = vec![(first_name, first_value)];
+        while self.eat_sym(",") {
+            let raw = match self.advance() {
+                Some(Tok::Word(w)) => w,
+                Some(Tok::QuotedIdent(q)) => q,
+                _ => return Err(self.syntax_near("a variable name")),
+            };
+            if !self.eat_sym("=") && !self.eat_sym(":=") {
+                return Err(self.syntax_near("="));
+            }
+            let val = self.parse_set_value()?;
+            items.push((raw.to_ascii_lowercase(), val));
+        }
+        self.drain();
+        if items.len() == 1 {
+            let (n, v) = items.pop().unwrap();
+            Ok(Stmt::SetSystemVar { name: n, value: v })
+        } else {
+            Ok(Stmt::SetMultiple { items })
+        }
     }
 
     fn parse_show(&mut self) -> SqlResult<Stmt> {
@@ -4068,13 +4208,7 @@ impl Parser {
                         raw.push('.');
                         raw.push_str(&part);
                     }
-                    let mut name = raw.trim_start_matches('@').to_ascii_lowercase();
-                    if let Some(rest) = name.strip_prefix("session.") {
-                        name = rest.to_string();
-                    } else if let Some(rest) = name.strip_prefix("global.") {
-                        name = rest.to_string();
-                    }
-                    return Ok(Expr::Func(format!("@@{}", name), Vec::new()));
+                    return Ok(Expr::Func(raw, Vec::new()));
                 }
                 if w.starts_with('@') {
                     return Ok(Expr::UserVar(
@@ -4229,6 +4363,9 @@ impl Parser {
                             if self.eat_sym("*") {
                                 args.push(Expr::Star);
                             } else if self.eat_word("DISTINCT") {
+                                if self.at_sym("*") {
+                                    return Err(self.syntax_near("an expression"));
+                                }
                                 // COUNT(DISTINCT x): keep the marker for the
                                 // aggregate evaluator
                                 let inner = self.parse_expr()?;
@@ -4414,10 +4551,16 @@ fn number_value(n: &str) -> Value {
     } else {
         match n.parse::<i64>() {
             Ok(i) => Value::Int(i),
-            Err(_) => match n.parse::<f64>() {
-                Ok(d) => Value::Double(d),
-                Err(_) => Value::Str(n.to_string()),
-            },
+            Err(_) => {
+                if let Some(d) = crate::types::parse_decimal(&Value::Str(n.to_string()), 0) {
+                    Value::Decimal(d, 0)
+                } else {
+                    match n.parse::<f64>() {
+                        Ok(d) => Value::Double(d),
+                        Err(_) => Value::Str(n.to_string()),
+                    }
+                }
+            }
         }
     }
 }
@@ -4652,7 +4795,10 @@ mod tests {
         assert!(matches!(p("SHOW COLUMNS FROM t"), Stmt::Describe { .. }));
         assert!(matches!(p("DESCRIBE t"), Stmt::Describe { .. }));
         assert!(matches!(p("USE mydb"), Stmt::Use { .. }));
-        assert!(matches!(p("SET NAMES utf8mb4"), Stmt::Noop { .. }));
+        assert!(matches!(
+            p("SET NAMES utf8mb4"),
+            Stmt::SetNames { ref charset, .. } if charset == "utf8mb4"
+        ));
         assert!(matches!(p("BEGIN"), Stmt::Begin));
         assert!(matches!(p("COMMIT"), Stmt::Commit));
         assert!(matches!(p("ROLLBACK"), Stmt::Rollback));

@@ -2830,3 +2830,72 @@
     }
 
 
+
+
+#[test]
+fn gms_round14_system_vars_numeric_and_window_validation() {
+    let mut db = Db::new();
+    db.run("SET @@auto_increment_increment = 100, sql_select_limit = 1");
+    let (_, rows) = db.rows("SELECT @@auto_increment_increment, @@sql_select_limit");
+    assert_eq!(rows, vec![vec![Value::Int(100), Value::Int(1)]]);
+    db.run("SET NAMES 'utf8mb3'");
+    let (_, rows) = db.rows("SELECT @@character_set_client, @@character_set_connection, @@character_set_results");
+    assert_eq!(
+        rows,
+        vec![vec![s("utf8mb3"), s("utf8mb3"), s("utf8mb3")]]
+    );
+    db.run("SET CHARACTER SET utf8");
+    let (_, rows) = db.rows("SELECT @@character_set_client, @@character_set_connection, @@character_set_results");
+    assert_eq!(
+        rows,
+        vec![vec![s("utf8"), s("utf8mb4"), s("utf8")]]
+    );
+    db.run("SET @@autocommit = ON, sql_mode = ''");
+    let (_, rows) = db.rows("SELECT @@autocommit, @@session.sql_mode");
+    assert_eq!(rows, vec![vec![Value::Int(1), s("")]]);
+    db.run("SET sql_mode = ',,,,STRICT_TRANS_TABLES,,,,,NO_AUTO_VALUE_ON_ZERO,,,,NO_ENGINE_SUBSTITUTION,,,,,,'");
+    let (_, rows) = db.rows("SELECT @@sql_mode");
+    assert_eq!(
+        rows,
+        vec![vec![s("NO_AUTO_VALUE_ON_ZERO,STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION")]]
+    );
+    assert_eq!(db.err("SET @@does_not_exist = 100").code, 1193);
+    assert_eq!(db.err("SET @@sql_mode = true").code, 1231);
+    assert_eq!(db.err("SET @@sql_mode = 'NOT_AN_OPTION'").code, 1265);
+    assert_eq!(db.err("SET GLOBAL core_file = true").code, 1238);
+    assert_eq!(db.err("SELECT @@SESSION.innodb_adaptive_hash_index").code, 1229);
+    assert_eq!(db.err("SET @@innodb_autoinc_lock_mode = 1").code, 1238);
+    assert_eq!(db.err("SET SESSION innodb_adaptive_hash_index = ON").code, 1229);
+    db.run("SET @myvar = 123.4");
+    let (_, rows) = db.rows("SELECT @myvar");
+    assert_eq!(rows, vec![vec![s("123.4")]]);
+    db.run("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE, READ ONLY");
+    db.run("SET GLOBAL TRANSACTION READ WRITE, ISOLATION LEVEL READ UNCOMMITTED");
+    let (_, rows) = db.rows("SELECT @@transaction_isolation, @@transaction_read_only");
+    assert_eq!(rows, vec![vec![s("SERIALIZABLE"), Value::Int(1)]]);
+    let (_, rows) = db.rows("SELECT @@global.transaction_isolation, @@global.transaction_read_only");
+    assert_eq!(rows, vec![vec![s("READ-UNCOMMITTED"), Value::Int(0)]]);
+
+    // Exact signed/unsigned decimal comparisons, BIT columns, and casts.
+    let (_, rows) = db.rows("SELECT 9223372036854775807 = 9223372036854775808, 9223372036854775807 < 9223372036854775808");
+    assert_eq!(rows, vec![vec![Value::Int(0), Value::Int(1)]]);
+    let (_, rows) = db.rows("SELECT CAST(CAST(18446744073709551615 AS UNSIGNED) AS SIGNED)");
+    assert_eq!(rows, vec![vec![Value::Int(-1)]]);
+    db.run("CREATE TABLE bit_t (b BIT(1))");
+    db.run("INSERT INTO bit_t VALUES (1)");
+    let (_, rows) = db.rows("SELECT b FROM bit_t");
+    assert_eq!(rows, vec![vec![Value::Int(1)]]);
+    let (cols, rows) = db.rows("SELECT -(-128)");
+    assert_eq!(cols, vec!["-(-128)"]);
+    assert_eq!(rows, vec![vec![Value::Int(128)]]);
+
+    // Window DISTINCT rejection and NTILE argument validation.
+    let e = db.err("SELECT COUNT(DISTINCT v) OVER () FROM (SELECT 1 AS v) t");
+    assert_eq!(e.code, 1235);
+    assert!(e.msg.contains("This version of MySQL doesn't yet support"));
+    db.run("CREATE TABLE nt (i INT)");
+    db.run("INSERT INTO nt VALUES (1),(2)");
+    assert_eq!(db.err("SELECT ntile(0) OVER () FROM nt").code, 1210);
+    let (_, rows) = db.rows("SELECT i, ntile(2) OVER (ORDER BY i) FROM nt ORDER BY i");
+    assert_eq!(rows, vec![vec![Value::Int(1), Value::Int(1)], vec![Value::Int(2), Value::Int(2)]]);
+}

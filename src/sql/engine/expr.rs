@@ -451,11 +451,13 @@ pub fn eval_expr(access: &mut dyn TableAccess, e: &Expr, cols: &[Column], row: &
         Expr::InSubquery { lhs, sub, negated } => {
             eval_in_subquery(access, session, lhs, sub, *negated, cols, row)
         }
-        Expr::UserVar(name) => Ok(session
-            .user_vars
-            .get(name)
-            .cloned()
-            .unwrap_or(Value::Null)),
+        Expr::UserVar(name) => Ok(match session.user_vars.get(name).cloned() {
+            Some(Value::Decimal(digits, scale)) => {
+                Value::Str(crate::types::format_decimal(digits, scale))
+            }
+            Some(v) => v,
+            None => Value::Null,
+        }),
         Expr::Func(name, args) => eval_func(access, name, args, cols, row, session),
         Expr::Window { .. } => Err(MysqlError::new(
             3593,
@@ -505,6 +507,11 @@ pub(crate) fn cast_value(v: Value, ty: &DataType) -> Value {
     }
     match ty {
         DataType::Int | DataType::BigInt => {
+            if let Value::Decimal(d, 0) = &v {
+                if *d >= 0 && *d <= u64::MAX as i128 {
+                    return Value::Int((*d as u64) as i64);
+                }
+            }
             let txt = numeric_text_of(&v);
             Value::Int(parse_i64(&txt).or_else(|| parse_f64(&txt).map(|f| f as i64)).unwrap_or(0))
         }
@@ -911,7 +918,45 @@ pub(crate) fn eval_func(
     row: &[Value],
     session: &mut Session,
 ) -> SqlResult<Value> {
-    let upper = name.to_ascii_uppercase();
+    let lower_name = name.to_ascii_lowercase();
+    if let Some(rest) = lower_name.strip_prefix("@@session.") {
+        if matches!(rest, "innodb_autoinc_lock_mode" | "innodb_adaptive_hash_index") {
+            return Err(MysqlError::new(
+                1229,
+                "HY000",
+                format!("Variable '{}' is a GLOBAL variable", rest),
+            ));
+        }
+    }
+    if let Some(rest) = lower_name.strip_prefix("@@global.") {
+        if rest == "transaction_isolation" || rest == "tx_isolation" {
+            return Ok(session
+                .system_vars
+                .get("global_transaction_isolation")
+                .cloned()
+                .unwrap_or_else(|| Value::Str(session.isolation.as_mysql().to_string())));
+        }
+        if rest == "transaction_read_only" || rest == "tx_read_only" {
+            return Ok(session
+                .system_vars
+                .get("global_transaction_read_only")
+                .cloned()
+                .unwrap_or(Value::Int(0)));
+        }
+    }
+    let mut upper = name.to_ascii_uppercase();
+    if let Some(rest) = upper.strip_prefix("@@SESSION.") {
+        upper = format!("@@{}", rest);
+    } else if let Some(rest) = upper.strip_prefix("@@GLOBAL.") {
+        upper = format!("@@{}", rest);
+    } else if let Some(rest) = upper.strip_prefix("@@LOCAL.") {
+        upper = format!("@@{}", rest);
+    }
+    if let Some(key) = upper.strip_prefix("@@") {
+        if let Some(v) = session.system_vars.get(&key.to_ascii_lowercase()) {
+            return Ok(v.clone());
+        }
+    }
     match upper.as_str() {
         "@@VERSION" => Ok(Value::Str(SERVER_VERSION.to_string())),
         "@@VERSION_COMMENT" => Ok(Value::Str(SERVER_VERSION_COMMENT.to_string())),
@@ -959,6 +1004,7 @@ pub(crate) fn eval_func(
             Ok(Value::Str("x86_64".to_string()))
         }
         "@@DEFAULT_STORAGE_ENGINE" | "@@STORAGE_ENGINE" => Ok(Value::Str("InnoDB".to_string())),
+        "@@MAX_STATEMENT_TIME" => Ok(Value::Double(0.0)),
         "EXISTS" => {
             if let Some(Expr::Subquery(sel)) = args.first() {
                 eval_exists_subquery(access, session, sel, cols, row)
@@ -2460,14 +2506,16 @@ fn eval_extra_scalar_fn(
             if v.is_null() {
                 return Ok(Some(Value::Null));
             }
-            let n: i128 = match &v {
+            let n: i128 = if let Value::Decimal(d, 0) = &v {
+                *d
+            } else { match &v {
                 Value::Int(i) => *i as i128,
                 Value::Double(d) => *d as i128,
                 Value::Decimal(d, s) => crate::types::decimal_f64(*d, *s).trunc() as i128,
-                Value::Str(s) => s.trim().parse::<f64>().unwrap_or(0.0).trunc() as i128,
-                Value::Bytes(b) => String::from_utf8_lossy(b).trim().parse::<f64>().unwrap_or(0.0).trunc() as i128,
+                Value::Str(s) => s.trim().parse::<i128>().or_else(|_| s.trim().parse::<f64>().map(|f| f.trunc() as i128)).unwrap_or(0),
+                Value::Bytes(b) => String::from_utf8_lossy(b).trim().parse::<i128>().or_else(|_| String::from_utf8_lossy(b).trim().parse::<f64>().map(|f| f.trunc() as i128)).unwrap_or(0),
                 Value::Null => 0,
-            };
+            } };
             let out = if n < 0 {
                 n + (1i128 << 64)
             } else if n >= (1i128 << 64) {
@@ -3709,7 +3757,14 @@ pub fn infer_type(e: &Expr, cols: &[Column]) -> DataType {
         }
         Expr::Func(n, _) if n.eq_ignore_ascii_case("LIKE_ESCAPE") => DataType::BigInt,
         Expr::Func(name, args) => {
-            let upper = name.to_ascii_uppercase();
+            let mut upper = name.to_ascii_uppercase();
+            if let Some(rest) = upper.strip_prefix("@@SESSION.") {
+                upper = format!("@@{}", rest);
+            } else if let Some(rest) = upper.strip_prefix("@@GLOBAL.") {
+                upper = format!("@@{}", rest);
+            } else if let Some(rest) = upper.strip_prefix("@@LOCAL.") {
+                upper = format!("@@{}", rest);
+            }
             match upper.as_str() {
                 "COUNT" | "ROW_NUMBER" | "RANK" | "DENSE_RANK" | "NTILE" => return DataType::BigInt,
                 "LENGTH" | "OCTET_LENGTH" | "CHAR_LENGTH" | "CHARACTER_LENGTH" | "ASCII"
@@ -3819,6 +3874,9 @@ pub fn infer_type(e: &Expr, cols: &[Column]) -> DataType {
                 "FROM_BASE64" => return DataType::Blob,
                 _ => {}
             }
+            if upper == "@@MAX_STATEMENT_TIME" {
+                return DataType::Double;
+            }
             if upper == "CONNECTION_ID" || upper.starts_with("@@") {
                 if matches!(
                     upper.as_str(),
@@ -3885,7 +3943,13 @@ pub fn expr_text(e: &Expr) -> String {
         Expr::Row(items) => format!("({})", items.iter().map(expr_text).collect::<Vec<_>>().join(", ")),
         Expr::Col(name) => name.clone(),
         Expr::Star => "*".to_string(),
-        Expr::Neg(inner) => format!("-{}", expr_text(inner)),
+        Expr::Neg(inner) => {
+            if matches!(&**inner, Expr::Neg(_)) {
+                format!("-({})", expr_text(inner))
+            } else {
+                format!("-{}", expr_text(inner))
+            }
+        }
         Expr::Not(inner) => format!("NOT {}", expr_text(inner)),
         Expr::IsNull(inner, negated) => format!(
             "{} IS {}NULL",

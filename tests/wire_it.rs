@@ -2038,3 +2038,32 @@ fn go_mysql_server_compat_fixes_over_the_wire() {
     let (code, _) = c.query("INSERT INTO fkc VALUES (2, 2, 9)").err();
     assert_eq!(code, 1452);
 }
+
+
+#[test]
+fn gms_round14_system_variables_and_window_errors_over_the_wire() {
+    let addr = boot();
+    let mut c = Client::connect(addr, "root", "");
+    c.query("SET @@auto_increment_increment = 100, sql_select_limit = 1");
+    let r = c.query("SELECT @@auto_increment_increment, @@sql_select_limit");
+    assert_eq!(r.rows(), &vec![vec![Some("100".into()), Some("1".into())]]);
+    c.query("SET NAMES 'utf8mb3'");
+    let r = c.query("SELECT @@character_set_client, @@character_set_connection, @@character_set_results");
+    assert_eq!(
+        r.rows(),
+        &vec![vec![Some("utf8mb3".into()), Some("utf8mb3".into()), Some("utf8mb3".into())]]
+    );
+    let (code, _) = c.query("SET @@does_not_exist = 1").err();
+    assert_eq!(code, 1193);
+    let (code, msg) = c.query("SELECT COUNT(DISTINCT v) OVER () FROM (SELECT 1 AS v) t").err();
+    assert_eq!(code, 1235);
+    assert!(msg.contains("This version of MySQL doesn't yet support"));
+    let (code, _) = c.query("SET GLOBAL core_file = true").err();
+    assert_eq!(code, 1238);
+    c.query("CREATE TABLE wt (i INT)");
+    c.query("INSERT INTO wt VALUES (1),(2)");
+    let (code, _) = c.query("SELECT ntile(0) OVER () FROM wt").err();
+    assert_eq!(code, 1210);
+    let r = c.query("SELECT COUNT(CAST(18446744073709551615 AS UNSIGNED))");
+    assert_eq!(r.rows(), &vec![vec![Some("1".into())]]);
+}

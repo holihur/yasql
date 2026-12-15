@@ -983,6 +983,148 @@ pub(crate) fn lock_row_for(
     access.lock_row(session.conn_id, table, row, mode, lock_wait_ms(session))
 }
 
+const SQL_MODES: &[&str] = &[
+    "REAL_AS_FLOAT", "PIPES_AS_CONCAT", "ANSI_QUOTES", "IGNORE_SPACE",
+    "ONLY_FULL_GROUP_BY", "NO_UNSIGNED_SUBTRACTION", "NO_DIR_IN_CREATE",
+    "POSTGRESQL", "ORACLE", "MSSQL", "DB2", "MAXDB", "NO_KEY_OPTIONS",
+    "NO_TABLE_OPTIONS", "NO_FIELD_OPTIONS", "MYSQL323", "MYSQL40", "ANSI",
+    "NO_AUTO_VALUE_ON_ZERO", "NO_BACKSLASH_ESCAPES", "STRICT_TRANS_TABLES",
+    "STRICT_ALL_TABLES", "NO_ZERO_IN_DATE", "NO_ZERO_DATE", "ALLOW_INVALID_DATES",
+    "ERROR_FOR_DIVISION_BY_ZERO", "TRADITIONAL", "NO_AUTO_CREATE_USER",
+    "HIGH_NOT_PRECEDENCE", "NO_ENGINE_SUBSTITUTION", "PAD_CHAR_TO_FULL_LENGTH",
+    "TIME_TRUNCATE_FRACTIONAL",
+];
+
+fn is_known_system_var(key: &str) -> bool {
+    matches!(
+        key,
+        "version" | "version_comment" | "character_set_server" | "character_set_client"
+            | "character_set_connection" | "character_set_results" | "character_set_database"
+            | "character_set_filesystem" | "collation_server" | "collation_connection"
+            | "collation_database" | "max_allowed_packet" | "autocommit" | "sql_mode"
+            | "lower_case_table_names" | "transaction_isolation" | "tx_isolation"
+            | "transaction_read_only" | "innodb_lock_wait_timeout" | "hostname" | "port"
+            | "server_id" | "wait_timeout" | "interactive_timeout" | "net_write_timeout"
+            | "net_read_timeout" | "sql_select_limit" | "time_zone" | "system_time_zone"
+            | "init_connect" | "socket" | "datadir" | "basedir" | "query_cache_size"
+            | "auto_increment_increment" | "sql_auto_is_null" | "sql_safe_updates"
+            | "sql_notes" | "foreign_key_checks" | "unique_checks" | "tx_read_only"
+            | "max_connections" | "net_buffer_length" | "protocol_version" | "server_port"
+            | "have_ssl" | "ssl_cipher" | "version_compile_machine" | "version_compile_os"
+            | "default_storage_engine" | "storage_engine" | "join_complexity_limit"
+            | "delayed_insert_limit" | "default_table_encryption" | "lc_messages"
+            | "cte_max_recursion_depth" | "innodb_autoinc_lock_mode"
+            | "innodb_adaptive_hash_index" | "allow_ddl_in_prepared_statements"
+            | "max_statement_time" | "core_file" | "transaction_alloc_block_size"
+            | "default_week_format" | "div_precision_increment" | "group_concat_max_len"
+            | "max_error_count" | "max_sp_recursion_depth" | "optimizer_switch"
+            | "read_only" | "super_read_only" | "require_row_format"
+            | "default_password_lifetime" | "character_set_charset"
+    )
+}
+
+fn apply_system_var(
+    session: &mut Session,
+    key: &str,
+    value: Option<Value>,
+) -> SqlResult<()> {
+    if matches!(
+        key,
+        "core_file"
+            | "version"
+            | "version_comment"
+            | "have_ssl"
+            | "innodb_autoinc_lock_mode"
+    ) {
+        return Err(MysqlError::new(
+            1238,
+            "HY000",
+            format!("Variable '{}' is a read only variable", key),
+        ));
+    }
+    if !is_known_system_var(key) && !session.system_vars.contains_key(key) {
+        return Err(MysqlError::new(
+            1193,
+            "HY000",
+            format!("Unknown system variable '{}'", key),
+        ));
+    }
+    let Some(v) = value else {
+        if key == "sql_mode" {
+            session.sql_mode = "ONLY_FULL_GROUP_BY".to_string();
+        }
+        session.system_vars.remove(key);
+        return Ok(());
+    };
+    if key == "sql_mode" {
+        if !matches!(v, Value::Str(_)) {
+            return Err(MysqlError::new(
+                1231,
+                "42000",
+                format!("Variable 'sql_mode' can't be set to the value of '{}'", v.to_text().unwrap_or_default()),
+            ));
+        }
+        let Some(text) = v.to_text() else {
+            return Err(MysqlError::new(
+                1231,
+                "42000",
+                "Variable 'sql_mode' can't be set to the value of ''",
+            ));
+        };
+        let mut tokens: Vec<&str> = Vec::new();
+        for raw in text.split(',') {
+            let t = raw.trim();
+            if t.is_empty() { continue; }
+            let up = SQL_MODES.iter().find(|m| m.eq_ignore_ascii_case(t));
+            let Some(canon) = up else {
+                return Err(MysqlError::new(
+                    1265,
+                    "HY000",
+                    format!("Variable 'sql_mode' can't be set to the value of '{}'", text),
+                ));
+            };
+            tokens.push(canon);
+        }
+        tokens.sort_by_key(|t| SQL_MODES.iter().position(|m| m == t).unwrap_or(usize::MAX));
+        tokens.dedup();
+        let joined = tokens.join(",");
+        session.sql_mode = joined.clone();
+        session.system_vars.insert(key.to_string(), Value::Str(joined));
+        return Ok(());
+    }
+    if key == "innodb_adaptive_hash_index" {
+        let ok = match &v {
+            Value::Int(i) => *i == 0 || *i == 1,
+            Value::Double(d) => *d == 0.0 || *d == 1.0,
+            Value::Decimal(d, s) => *d == 0 || *d == 10i128.pow(*s as u32),
+            Value::Str(s) => matches!(s.to_ascii_uppercase().as_str(), "ON" | "OFF" | "TRUE" | "FALSE" | "0" | "1"),
+            _ => false,
+        };
+        if !ok {
+            return Err(MysqlError::new(
+                1231,
+                "42000",
+                format!("Variable 'innodb_adaptive_hash_index' can't be set to the value of '{}'", v.to_text().unwrap_or_default()),
+            ));
+        }
+        let on = v.as_i64().unwrap_or_else(|| if matches!(&v, Value::Str(s) if s.eq_ignore_ascii_case("ON") || s.eq_ignore_ascii_case("TRUE")) { 1 } else { 0 });
+        session.system_vars.insert(key.to_string(), Value::Int(on));
+        return Ok(());
+    }
+    if key == "autocommit" {
+        let on = v.as_i64().unwrap_or(0) != 0;
+        session.autocommit = on;
+        session.system_vars.insert(key.to_string(), Value::Int(on as i64));
+        return Ok(());
+    }
+    if key == "innodb_lock_wait_timeout" {
+        let secs = v.as_i64().unwrap_or(50).max(0) as u64;
+        session.lock_wait_timeout_secs = secs;
+    }
+    session.system_vars.insert(key.to_string(), v);
+    Ok(())
+}
+
 pub(crate) fn execute_with(
     access: &mut dyn TableAccess,
     session: &mut Session,
@@ -1771,23 +1913,61 @@ pub(crate) fn execute_with(
             Ok(Outcome::ok_empty())
         }
         Stmt::SetSystemVar { name, value } => {
-            let v = if matches!(value, Expr::Lit(Value::Null)) {
-                Value::Null
-            } else {
-                eval_expr(access, value, &[], &[], session)?
-            };
             let key = name.to_ascii_lowercase();
-            if key == "sql_mode" {
-                session.sql_mode = v.to_text().unwrap_or_default();
-            } else if key == "innodb_lock_wait_timeout" {
-                let secs = v.as_i64().unwrap_or(50).max(0) as u64;
-                session.lock_wait_timeout_secs = secs;
-            }
-            if matches!(value, Expr::Lit(Value::Null)) {
-                session.system_vars.remove(&key);
+            let is_default = matches!(value, Expr::Lit(Value::Null));
+            let v = if is_default {
+                None
             } else {
-                session.system_vars.insert(key, v);
+                Some(eval_expr(access, value, &[], &[], session)?)
+            };
+            apply_system_var(session, &key, v)?;
+            Ok(Outcome::ok_empty())
+        }
+        Stmt::SetMultiple { items } => {
+            for (name, expr) in items {
+                if name.starts_with('@') && !name.starts_with("@@") {
+                    let v = eval_expr(access, expr, &[], &[], session)?;
+                    session.user_vars.insert(name.trim_start_matches('@').to_string(), v);
+                    continue;
+                }
+                let mut key = name.trim_start_matches('@').to_ascii_lowercase();
+                for prefix in ["session.", "global.", "local."] {
+                    if let Some(rest) = key.strip_prefix(prefix) {
+                        key = rest.to_string();
+                        break;
+                    }
+                }
+                let is_default = matches!(expr, Expr::Lit(Value::Null));
+                let v = if is_default {
+                    None
+                } else {
+                    Some(eval_expr(access, expr, &[], &[], session)?)
+                };
+                apply_system_var(session, &key, v)?;
             }
+            Ok(Outcome::ok_empty())
+        }
+        Stmt::SetNames { charset, collation: _ } => {
+            for key in [
+                "character_set_client",
+                "character_set_connection",
+                "character_set_results",
+            ] {
+                session
+                    .system_vars
+                    .insert(key.to_string(), Value::Str(charset.clone()));
+            }
+            Ok(Outcome::ok_empty())
+        }
+        Stmt::SetCharacterSet { charset } => {
+            for key in ["character_set_client", "character_set_results"] {
+                session
+                    .system_vars
+                    .insert(key.to_string(), Value::Str(charset.clone()));
+            }
+            session
+                .system_vars
+                .insert("character_set_connection".to_string(), Value::Str("utf8mb4".to_string()));
             Ok(Outcome::ok_empty())
         }
         Stmt::SetTransaction { global, level, read_only } => {
@@ -1797,13 +1977,22 @@ pub(crate) fn execute_with(
                 })?;
                 if *global {
                     access.set_global_isolation(lvl)?;
+                    session.system_vars.insert(
+                        "global_transaction_isolation".to_string(),
+                        Value::Str(lvl.as_mysql().to_string()),
+                    );
                 } else {
                     session.isolation = lvl;
                 }
             }
             if let Some(ro) = read_only {
+                let key = if *global {
+                    "global_transaction_read_only"
+                } else {
+                    "transaction_read_only"
+                };
                 session.system_vars.insert(
-                    "transaction_read_only".to_string(),
+                    key.to_string(),
                     Value::Int(if *ro { 1 } else { 0 }),
                 );
             }

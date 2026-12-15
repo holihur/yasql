@@ -468,6 +468,16 @@ pub enum Stmt {
         name: String,
         value: Expr,
     },
+    SetMultiple {
+        items: Vec<(String, Expr)>,
+    },
+    SetNames {
+        charset: String,
+        collation: Option<String>,
+    },
+    SetCharacterSet {
+        charset: String,
+    },
     SetLocal {
         name: String,
         expr: Expr,

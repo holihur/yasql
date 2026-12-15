@@ -740,8 +740,28 @@ pub fn cmp_values(a: &Value, b: &Value) -> Option<Ordering> {
         (Value::Decimal(x, sx), Value::Decimal(y, sy)) => {
             if sx == sy {
                 Some(x.cmp(y))
+            } else if *sx < *sy {
+                let factor = 10i128.checked_pow((*sy - *sx) as u32)?;
+                x.checked_mul(factor).map(|v| v.cmp(y))
             } else {
-                decimal_f64(*x, *sx).partial_cmp(&decimal_f64(*y, *sy))
+                let factor = 10i128.checked_pow((*sx - *sy) as u32)?;
+                y.checked_mul(factor).map(|v| x.cmp(&v))
+            }
+        }
+        (Value::Decimal(x, s), Value::Int(y)) => {
+            let factor = 10i128.checked_pow(*s as u32)?;
+            if let Some(ys) = (*y as i128).checked_mul(factor) {
+                Some(x.cmp(&ys))
+            } else {
+                decimal_f64(*x, *s).partial_cmp(&(*y as f64))
+            }
+        }
+        (Value::Int(x), Value::Decimal(y, s)) => {
+            let factor = 10i128.checked_pow(*s as u32)?;
+            if let Some(xs) = (*x as i128).checked_mul(factor) {
+                Some(xs.cmp(y))
+            } else {
+                (*x as f64).partial_cmp(&decimal_f64(*y, *s))
             }
         }
         (Value::Decimal(x, s), other) => decimal_f64(*x, *s).partial_cmp(&other.as_f64()?),

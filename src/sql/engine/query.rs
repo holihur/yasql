@@ -36,8 +36,10 @@ pub(crate) fn refine_output_types(
             match expr {
                 Expr::UserVar(name) => {
                     if let Some(v) = session.user_vars.get(&name.to_ascii_lowercase()) {
-                        if let Some(ty) = type_of_value(v) {
-                            col.ty = ty;
+                        if !matches!(v, Value::Decimal(..)) {
+                            if let Some(ty) = type_of_value(v) {
+                                col.ty = ty;
+                            }
                         }
                     }
                 }
@@ -1340,9 +1342,28 @@ where
                     }
                     "NTILE" => {
                         let n = if let Some(e) = fargs.first() {
-                            eval(e, ri)?.as_i64().unwrap_or(1).max(1) as usize
+                            match eval(e, ri)? {
+                                Value::Int(i) if i > 0 => i as usize,
+                                Value::Double(d) if d > 0.0 && d <= i64::MAX as f64 => d as usize,
+                                Value::Decimal(d, s)
+                                    if d > 0 && d <= i64::MAX as i128 * 10i128.pow(s as u32) =>
+                                {
+                                    (d / 10i128.pow(s as u32)) as usize
+                                }
+                                _ => {
+                                    return Err(MysqlError::new(
+                                        1210,
+                                        "HY000",
+                                        "Incorrect arguments to ntile",
+                                    ));
+                                }
+                            }
                         } else {
-                            1
+                            return Err(MysqlError::new(
+                                1210,
+                                "HY000",
+                                "Incorrect arguments to ntile",
+                            ));
                         };
                         let base = len / n;
                         let rem = len % n;
