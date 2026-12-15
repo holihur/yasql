@@ -629,6 +629,12 @@ enum Msg {
         auto_col: usize,
         reply: Reply,
     },
+    UpdateChecked {
+        table: String,
+        changes: Vec<(RowId, Vec<(usize, Value)>)>,
+        snapshot_ts: u64,
+        reply: Reply,
+    },
     Allocate {
         table: String,
         count: usize,
@@ -739,6 +745,8 @@ fn flush(inner: &Inner, pending: Vec<Msg>) {
         let state = inner.state.read().unwrap_or_else(|e| e.into_inner());
         let mut next_row: HashMap<String, u64> = HashMap::new();
         let mut next_auto: HashMap<String, i64> = HashMap::new();
+        let mut batch_changed: std::collections::HashSet<(String, RowId)> =
+            std::collections::HashSet::new();
 
         for msg in pending {
             match msg {
@@ -850,6 +858,29 @@ fn flush(inner: &Inner, pending: Vec<Msg>) {
                         }
                     }
                 }
+                Msg::UpdateChecked {
+                    table,
+                    changes,
+                    snapshot_ts,
+                    reply,
+                } => {
+                    let conflict = changes.iter().any(|(id, _)| {
+                        state.row_changed_since(&table, *id, snapshot_ts)
+                            || batch_changed.contains(&(table.clone(), *id))
+                    });
+                    if conflict {
+                        errors.push((reply, Err(super::state::conflict_error())));
+                    } else {
+                        for (id, _) in &changes {
+                            batch_changed.insert((table.clone(), *id));
+                        }
+                        planned.push((
+                            WalRecord::Update { table, changes },
+                            OkVal::Unit,
+                            reply,
+                        ));
+                    }
+                }
                 Msg::Allocate {
                     table,
                     count,
@@ -880,7 +911,22 @@ fn flush(inner: &Inner, pending: Vec<Msg>) {
                         }
                     }
                 }
-                Msg::Op { rec, reply } => planned.push((rec, OkVal::Unit, reply)),
+                Msg::Op { rec, reply } => {
+                    match &rec {
+                        WalRecord::Update { table, changes } => {
+                            for (id, _) in changes {
+                                batch_changed.insert((table.clone(), *id));
+                            }
+                        }
+                        WalRecord::Delete { table, ids } => {
+                            for id in ids {
+                                batch_changed.insert((table.clone(), *id));
+                            }
+                        }
+                        _ => {}
+                    }
+                    planned.push((rec, OkVal::Unit, reply));
+                }
                 Msg::Checkpoint { .. } | Msg::Txn { .. } | Msg::Stop => {}
             }
         }
@@ -1339,6 +1385,28 @@ impl Storage for WalStorage {
         })
     }
 
+    fn update_checked(
+        &self,
+        table: &str,
+        changes: &[(RowId, Vec<(usize, Value)>)],
+        snapshot_ts: u64,
+    ) -> SqlResult<u64> {
+        let (reply, rx) = std::sync::mpsc::sync_channel(1);
+        self.tx
+            .send(Msg::UpdateChecked {
+                table: table.to_string(),
+                changes: changes.to_vec(),
+                snapshot_ts,
+                reply,
+            })
+            .map_err(|_| closed())?;
+        match rx.recv().map_err(|_| closed())? {
+            Ok(OkVal::Count(n)) => Ok(n),
+            Ok(_) => Ok(0),
+            Err(e) => Err(e),
+        }
+    }
+
     fn delete(&self, table: &str, ids: &[RowId]) -> SqlResult<u64> {
         self.submit_op(WalRecord::Delete {
             table: table.to_string(),
@@ -1525,6 +1593,21 @@ impl Storage for WalStorage {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .register_snapshot(ts);
+    }
+
+    fn pin_snapshot(&self) -> u64 {
+        let mut st = self.inner.state.write().unwrap_or_else(|e| e.into_inner());
+        let ts = st.current_ts();
+        st.register_snapshot(ts);
+        ts
+    }
+
+    fn unpin_snapshot(&self, ts: u64) {
+        self.inner
+            .state
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .unregister_snapshot(ts);
     }
 
     fn unregister_snapshot(&self, ts: u64) {

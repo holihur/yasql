@@ -98,17 +98,19 @@ Docker 构建与卷持久化验证由 CI 的 `docker` job 执行（见 [`testing
 ## 性能基线与压测门禁
 
 `tests/load.sh`（默认 **QPS ≥ 2000、p99 ≤ 60ms、0 错误**）跑 8 写 16 读 × 1000 条
-（24000 语句，WAL 引擎）。本机（2 vCPU、ext4、fdatasync ~2.25ms）实测：
+（24000 语句，WAL 引擎）；写者每 10 条夹 1 条 `UPDATE ctr SET n = n + 1 WHERE id = 1`
+（共 800 条并发更新），结束后 loadgen 校验计数器等于更新总数，丢失更新会让门禁失败。
+本机（2 vCPU、ext4、fdatasync ~2.25ms）实测：
 
 | 指标 | 值 |
 | --- | --- |
-| QPS | ~2819 |
-| p50 | ~3.9 ms |
-| p95 | ~18.6 ms |
-| p99 | ~28.0 ms |
+| QPS | ~2240（含 10% UPDATE 共享计数器） |
+| p50 | ~4.0 ms |
+| p95 | ~16.8 ms |
+| p99 | ~29.7 ms |
 | 错误 | 0 |
-| wal_records / wal_syncs | 8001 / ~1500 |
-| rows_scanned（返回的命中行） | ~0.9 M |
+| 无丢失更新校验 | `verify updates=800 counter=800 ok` |
+| wal_records / wal_syncs | ~8001 / ~1500 |
 
 历史：锁内 fsync 303 QPS / p99 306ms → fsync 移出锁 455 / 97ms → 组提交 1555 /
 43.8ms → MVCC + 融合自增插入 + 过滤下推 ~2819 / 28ms。

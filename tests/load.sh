@@ -22,6 +22,7 @@ out=$("$ROOT/target/release/examples/loadgen" --host "$HOST" --port "$PORT" \
 echo "$out"
 [ "$rc" -eq 0 ] || { echo "FAIL: loadgen reported errors"; exit 1; }
 
+echo "$out" | grep -q '^verify .* ok$' || { echo "FAIL: update-loss verification missing or failed"; echo "$out"; exit 1; }
 summary=$(echo "$out" | grep '^summary ')
 qps=$(echo "$summary" | sed -n 's/.*qps=\([0-9.]*\).*/\1/p')
 p99=$(echo "$summary" | sed -n 's/.*p99_us=\([0-9]*\).*/\1/p')

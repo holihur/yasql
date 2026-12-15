@@ -17,7 +17,12 @@
 * **读路径**：等值/范围命中主键或单列唯一键时走索引；全表扫描把简单谓词下推到
   存储层（`scan_filtered_at`）并用编译式谓词（`FastPred`）一次解析列/字面量；
   `ORDER BY ... LIMIT` 用部分选择（top-K），只投影最终保留的行；
-* 辅助读路径优化：无子查询的语句跳过 AST 拷贝；`MemTable` 缓存唯一键列组。
+* 辅助读路径优化：无子查询的语句跳过 AST 拷贝；`MemTable` 缓存唯一键列组；
+* **乐观 UPDATE**：自动提交的单语句 `UPDATE` 固定快照（`pin_snapshot` 防止并发 GC
+  清掉待读版本），存储层校验目标行版本（`update_checked`，WAL applier 批内也会
+  检测同批冲突），冲突返回 1213 并由执行器重试，保证并发自增计数不丢失更新；
+  `examples/loadgen.rs` 的写者每 10 条夹 1 条 `UPDATE ctr SET n = n + 1` 并在结束
+  后校验计数器等于 UPDATE 总数（`verify updates=800 counter=800 ok`）。
 
 ### 实测（2 vCPU 虚拟机、ext4 on /dev/vda3、`fsync` ≈ 2.25 ms）
 

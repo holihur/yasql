@@ -180,3 +180,68 @@ fn wal_live_state_matches_replay_under_concurrency() {
     assert_eq!(rows, live, "replay must reproduce the live state exactly");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Concurrent single-statement autocommit UPDATEs must not lose updates:
+/// every `n = n + 1` is retried optimistically on 1213 conflict so the final
+/// counter equals the total number of UPDATE statements.
+#[test]
+fn concurrent_updates_are_not_lost() {
+    for wal in [false, true] {
+        let dir = temp_dir(if wal { "update-loss-wal" } else { "update-loss-mem" });
+        let storage: Arc<dyn Storage> = if wal {
+            Arc::new(WalStorage::open(&dir).expect("open wal"))
+        } else {
+            Arc::new(MemoryStorage::new())
+        };
+        let mut setup = Session::new(1, "root");
+        engine::execute_sql(
+            storage.as_ref(),
+            &mut setup,
+            "CREATE TABLE ctr (id INT PRIMARY KEY, n INT)",
+        )
+        .unwrap();
+        engine::execute_sql(storage.as_ref(), &mut setup, "INSERT INTO ctr VALUES (1, 0)").unwrap();
+
+        let threads = 8;
+        let per_thread = if wal { 15 } else { 40 };
+        let barrier = Arc::new(Barrier::new(threads));
+        let mut handles = Vec::new();
+        for t in 0..threads {
+            let st = storage.clone();
+            let b = barrier.clone();
+            handles.push(thread::spawn(move || {
+                let mut sess = Session::new(400 + t as u32, "root");
+                b.wait();
+                for _ in 0..per_thread {
+                    engine::execute_sql(
+                        st.as_ref(),
+                        &mut sess,
+                        "UPDATE ctr SET n = n + 1 WHERE id = 1",
+                    )
+                    .unwrap_or_else(|e| panic!("update failed ({:?}): {}", wal, e));
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("worker panicked");
+        }
+        let row = storage
+            .get_row("yasql.ctr", 1)
+            .unwrap()
+            .expect("counter row");
+        assert_eq!(
+            row.values[1],
+            Value::Int((threads * per_thread) as i64),
+            "lost update detected (wal={})",
+            wal
+        );
+        if wal {
+            std::mem::forget(storage);
+        } else {
+            drop(storage);
+        }
+        if wal {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+}

@@ -105,6 +105,15 @@ impl Storage for MemoryStorage {
         self.write().update(table, changes)
     }
 
+    fn update_checked(
+        &self,
+        table: &str,
+        changes: &[(RowId, Vec<(usize, Value)>)],
+        snapshot_ts: u64,
+    ) -> SqlResult<u64> {
+        self.write().update_checked(table, changes, snapshot_ts)
+    }
+
     fn delete(&self, table: &str, ids: &[RowId]) -> SqlResult<u64> {
         self.write().delete(table, ids)
     }
@@ -173,6 +182,17 @@ impl Storage for MemoryStorage {
 
     fn register_snapshot(&self, ts: u64) {
         self.write().register_snapshot(ts);
+    }
+
+    fn pin_snapshot(&self) -> u64 {
+        let mut st = self.write();
+        let ts = st.current_ts();
+        st.register_snapshot(ts);
+        ts
+    }
+
+    fn unpin_snapshot(&self, ts: u64) {
+        self.write().unregister_snapshot(ts);
     }
 
     fn unregister_snapshot(&self, ts: u64) {

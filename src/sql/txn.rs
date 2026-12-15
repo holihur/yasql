@@ -343,6 +343,49 @@ pub trait TableAccess {
     ) -> SqlResult<Option<Vec<RowId>>>;
     fn stats(&self) -> Vec<(String, u64)>;
     fn databases(&self) -> Vec<String>;
+
+    // -- optimistic single-statement snapshot path -------------------------
+    /// Latest committed timestamp (0 when the access has its own fixed
+    /// snapshot or does not track versions).
+    fn current_ts(&self) -> u64 {
+        0
+    }
+    fn scan_at(&self, table: &str, snapshot: u64) -> SqlResult<Vec<StoredRow>> {
+        let _ = snapshot;
+        self.scan(table)
+    }
+    fn lookup_unique_at(
+        &self,
+        table: &str,
+        cols: &[usize],
+        key: &[Value],
+        snapshot: u64,
+    ) -> SqlResult<Option<RowId>> {
+        let _ = snapshot;
+        self.lookup_unique(table, cols, key)
+    }
+    fn get_row_at(&self, table: &str, id: RowId, snapshot: u64) -> SqlResult<Option<StoredRow>> {
+        let _ = snapshot;
+        self.get_row(table, id)
+    }
+    /// Pin a fresh snapshot timestamp for the duration of a statement.
+    fn pin_snapshot(&mut self) -> u64 {
+        0
+    }
+    fn unpin_snapshot(&mut self, ts: u64) {
+        let _ = ts;
+    }
+    /// Apply an update computed from the state at `snapshot`; storage-backed
+    /// access rejects with 1213 when a target row changed since then.
+    fn update_at(
+        &mut self,
+        table: &str,
+        changes: &[(RowId, Vec<(usize, Value)>)],
+        snapshot: u64,
+    ) -> SqlResult<u64> {
+        let _ = snapshot;
+        self.update(table, changes)
+    }
 }
 
 pub struct StoreAccess<'a> {
@@ -468,6 +511,47 @@ impl TableAccess for StoreAccess<'_> {
 
     fn stats(&self) -> Vec<(String, u64)> {
         self.storage.stats()
+    }
+
+    fn current_ts(&self) -> u64 {
+        self.storage.current_ts()
+    }
+
+    fn scan_at(&self, table: &str, snapshot: u64) -> SqlResult<Vec<StoredRow>> {
+        self.storage.scan_at(&self.qual(table), snapshot)
+    }
+
+    fn lookup_unique_at(
+        &self,
+        table: &str,
+        cols: &[usize],
+        key: &[Value],
+        snapshot: u64,
+    ) -> SqlResult<Option<RowId>> {
+        self.storage
+            .lookup_unique_at(&self.qual(table), cols, key, snapshot)
+    }
+
+    fn get_row_at(&self, table: &str, id: RowId, snapshot: u64) -> SqlResult<Option<StoredRow>> {
+        self.storage.get_row_at(&self.qual(table), id, snapshot)
+    }
+
+    fn pin_snapshot(&mut self) -> u64 {
+        self.storage.pin_snapshot()
+    }
+
+    fn unpin_snapshot(&mut self, ts: u64) {
+        self.storage.unpin_snapshot(ts);
+    }
+
+    fn update_at(
+        &mut self,
+        table: &str,
+        changes: &[(RowId, Vec<(usize, Value)>)],
+        snapshot: u64,
+    ) -> SqlResult<u64> {
+        self.storage
+            .update_checked(&self.qual(table), changes, snapshot)
     }
 
     fn databases(&self) -> Vec<String> {

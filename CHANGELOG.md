@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### 并发正确性与 CI
+- 自动提交 `UPDATE` 改为乐观快照 + 版本校验（`update_checked` / `pin_snapshot`），
+  WAL applier 批内检测同批冲突，执行器在 1213 时重试，保证并发自增不丢失更新；
+  `tests/concurrency_it.rs` 增加内存 + WAL 并发更新测试。
+- `examples/loadgen.rs` 写者每 10 条夹 1 条 `UPDATE ctr SET n = n + 1` 并校验计数器
+  等于更新总数；`tests/load.sh` 强制校验该 `verify ... ok` 行。
+- 新增 NOW()/CURDATE() 回归用例（引擎测试 + mtr date_functions 真实客户端）。
+- 移除直接依赖 `libc`：`src/signals.rs` 以 `extern "C"` 直接声明 `signal(2)`，
+  唯一 `unsafe` 仍仅此一处并附安全论证；直接依赖回到白名单。
+- CI：修复 Ubuntu runner 上 MariaDB 客户端 SSL 警告导致 mtr 子集失败的输出差异
+  （`--skip-ssl` + 过滤警告行）；clippy 改为阻断门禁（`-D warnings`）并通过。
+
 ### MVCC
 - 行与唯一/范围索引按提交时间戳版本化；事务在快照上读取（可重复读近似）。
 - 提交时首次提交者胜冲突检测（`ERROR 1213` / SQLSTATE 40001）、最新状态唯一键

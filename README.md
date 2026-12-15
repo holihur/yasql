@@ -58,8 +58,9 @@ cargo build --release
   （checkpoint 后退出码 0）、`mysqldump` 导出导入 round-trip。
 - **并发与压测**：单 applier 组提交（~250µs 聚合窗口、批内一次 fsync）、全表扫描
   谓词下推（`FastPred` + `scan_filtered_at`）、`ORDER BY ... LIMIT` top-K。
-  8 写 16 读 × 1000（WAL，本机 2 vCPU / fdatasync ~2.25ms）实测 **~2819 QPS、
-  p99 ~28ms、0 错误**；门禁 `tests/load.sh` 要求 QPS ≥ 2000、p99 ≤ 60ms。
+  8 写 16 读 × 1000（写者混入 10% 并发 UPDATE 共享计数器，结束校验无丢失更新；
+  WAL，本机 2 vCPU / fdatasync ~2.25ms）实测 **~2240 QPS、p99 ~30ms、0 错误**；
+  门禁 `tests/load.sh` 要求 QPS ≥ 2000、p99 ≤ 60ms 且 `verify updates=800 counter=800 ok`。
 
 ## 文档
 
@@ -70,7 +71,7 @@ cargo build --release
 | [`docs/protocol.md`](docs/protocol.md) | 协议支持矩阵、认证、TLS、预处理参数绑定、多库与 `information_schema`、错误码 |
 | [`docs/operations.md`](docs/operations.md) | CLI 选项、配置文件、日志、优雅关闭/信号、备份恢复、Docker 部署、压测基线 |
 | [`docs/concurrency.md`](docs/concurrency.md) | 并发模型、组提交/MVCC、压测历史与本机 10k QPS 不可达的硬件推导、后续路线 |
-| [`docs/testing.md`](docs/testing.md) | 139 项测试清单、门禁脚本、mtr 形态子集与偏差声明、CI |
+| [`docs/testing.md`](docs/testing.md) | 141 项测试清单、门禁脚本、mtr 形态子集与偏差声明、CI |
 | [`CHANGELOG.md`](CHANGELOG.md) | 版本变更记录 |
 
 ## 状态与限制
@@ -90,7 +91,7 @@ cargo build --release
 ## 测试
 
 ```bash
-cargo test                           # 139 项单元/集成/并发/协议/fuzz 测试
+cargo test                           # 141 项单元/集成/并发/协议/fuzz 测试
 tests/recovery_drill.sh 3307         # WAL 崩溃恢复演练（3 轮，12/12）
 tests/kill9_load.sh 3370             # 并发 kill -9 持久性（7/7）
 tests/interop.sh 3306                # 真实 mysql/mariadb 客户端（23/23）

@@ -102,7 +102,7 @@ fn prune_truncates(truncs: &mut Vec<Ts>, min: Ts) {
     }
 }
 
-fn conflict_error() -> MysqlError {
+pub(crate) fn conflict_error() -> MysqlError {
     MysqlError::new(
         1213,
         "40001",
@@ -568,6 +568,22 @@ impl State {
             }
         }
         Ok((out, skip))
+    }
+
+    /// Apply an update only if none of the target rows changed after
+    /// `snapshot_ts` (optimistic concurrency for autocommit UPDATE).
+    pub fn update_checked(
+        &mut self,
+        table: &str,
+        changes: &[(RowId, Vec<(usize, Value)>)],
+        snapshot_ts: Ts,
+    ) -> SqlResult<u64> {
+        for (id, _) in changes {
+            if self.row_changed_since(table, *id, snapshot_ts) {
+                return Err(conflict_error());
+            }
+        }
+        self.update(table, changes)
     }
 
     pub fn update(
@@ -1534,6 +1550,34 @@ mod tests {
         // after release, old versions are pruned
         s.unregister_snapshot(ts1);
         assert_eq!(s.scan("u").unwrap()[0].values[1], int(99));
+    }
+
+    #[test]
+    fn update_checked_rejects_stale_snapshot() {
+        let mut s = State::new();
+        let mut id = Column::new("id", DataType::Int);
+        id.primary_key = true;
+        s.create_table(TableSchema::new(
+            "ctr",
+            vec![id, Column::new("n", DataType::Int)],
+        ))
+        .unwrap();
+        s.insert("ctr", vec![vec![int(1), int(0)]]).unwrap();
+        let snap = s.current_ts();
+        // another writer commits an update after snap was taken
+        s.update("ctr", &[(1, vec![(1, int(1))])]).unwrap();
+        // a stale writer must be rejected with 1213
+        let err = s
+            .update_checked("ctr", &[(1, vec![(1, int(1))])], snap)
+            .unwrap_err();
+        assert_eq!(err.code, 1213);
+        // a fresh snapshot succeeds
+        let snap2 = s.current_ts();
+        assert_eq!(
+            s.update_checked("ctr", &[(1, vec![(1, int(2))])], snap2)
+                .unwrap(),
+            1
+        );
     }
 
     #[test]

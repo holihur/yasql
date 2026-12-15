@@ -358,6 +358,18 @@ pub trait Storage: Send + Sync {
     /// Apply partial column updates: `(row id, [(column index, value)])`.
     fn update(&self, table: &str, changes: &[(RowId, Vec<(usize, Value)>)]) -> SqlResult<u64>;
 
+    /// Apply an update only if no target row has a version newer than
+    /// `snapshot_ts`; otherwise fail with ERROR 1213 so the caller can retry.
+    fn update_checked(
+        &self,
+        table: &str,
+        changes: &[(RowId, Vec<(usize, Value)>)],
+        snapshot_ts: u64,
+    ) -> SqlResult<u64> {
+        let _ = snapshot_ts;
+        self.update(table, changes)
+    }
+
     fn delete(&self, table: &str, ids: &[RowId]) -> SqlResult<u64>;
 
     /// Reserve `count` consecutive auto-increment values for `table`.
@@ -415,6 +427,17 @@ pub trait Storage: Send + Sync {
 
     /// Track an active snapshot so GC keeps versions it can still see.
     fn register_snapshot(&self, ts: u64) {
+        let _ = ts;
+    }
+
+    /// Atomically read the current timestamp and pin it as an active snapshot
+    /// so a concurrent GC cannot prune the versions a statement is about to
+    /// read (used by optimistic single-statement UPDATE).
+    fn pin_snapshot(&self) -> u64 {
+        self.current_ts()
+    }
+
+    fn unpin_snapshot(&self, ts: u64) {
         let _ = ts;
     }
 

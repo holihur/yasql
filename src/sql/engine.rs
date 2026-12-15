@@ -1726,46 +1726,67 @@ fn exec_update(
         validate_expr(f, cols)?;
     }
 
-    let source_rows = match indexed_equality(&schema, filter) {
-        Some((_, idx, value)) => match access.lookup_unique(table_name, &[idx], &[value])? {
-            Some(id) => access.get_row(table_name, id)?.into_iter().collect(),
-            None => Vec::new(),
-        },
-        None => access.scan(table_name)?,
-    };
+    // Optimistic concurrency: read at a snapshot, then let storage reject the
+    // write with 1213 if a target row changed meanwhile; retry on conflict so
+    // concurrent `UPDATE ... SET c = c + 1` never loses updates.
+    const MAX_RETRIES: usize = 512;
+    let mut attempt = 0usize;
+    loop {
+        // Pin the snapshot so a concurrent GC keeps the versions we read.
+        let snap = access.pin_snapshot();
+        let result = (|| -> SqlResult<u64> {
+            let source_rows = match indexed_equality(&schema, filter) {
+                Some((_, idx, value)) => {
+                    match access.lookup_unique_at(table_name, &[idx], &[value], snap)? {
+                        Some(id) => access.get_row_at(table_name, id, snap)?.into_iter().collect(),
+                        None => Vec::new(),
+                    }
+                }
+                None => access.scan_at(table_name, snap)?,
+            };
 
-    let mut changes: Vec<(RowId, Vec<(usize, Value)>)> = Vec::new();
-    for stored in source_rows {
-        let matches = match filter {
-            Some(f) => eval_bool(f, cols, &stored.values, session)?,
-            None => true,
-        };
-        if !matches {
-            continue;
-        }
-        let mut new_row = stored.values.clone();
-        for (idx, expr) in &targets {
-            let v = eval_expr(expr, cols, &stored.values, session)?;
-            new_row[*idx] = coerce_value(v, &cols[*idx])?;
-        }
-        for (i, c) in cols.iter().enumerate() {
-            if !c.nullable && new_row[i].is_null() && !c.auto_increment {
-                return Err(MysqlError::new(
-                    1048,
-                    "23000",
-                    format!("Column '{}' cannot be null", c.name),
-                ));
+            let mut changes: Vec<(RowId, Vec<(usize, Value)>)> = Vec::new();
+            for stored in source_rows {
+                let matches = match filter {
+                    Some(f) => eval_bool(f, cols, &stored.values, session)?,
+                    None => true,
+                };
+                if !matches {
+                    continue;
+                }
+                let mut new_row = stored.values.clone();
+                for (idx, expr) in &targets {
+                    let v = eval_expr(expr, cols, &stored.values, session)?;
+                    new_row[*idx] = coerce_value(v, &cols[*idx])?;
+                }
+                for (i, c) in cols.iter().enumerate() {
+                    if !c.nullable && new_row[i].is_null() && !c.auto_increment {
+                        return Err(MysqlError::new(
+                            1048,
+                            "23000",
+                            format!("Column '{}' cannot be null", c.name),
+                        ));
+                    }
+                }
+                let patch: Vec<(usize, Value)> = targets
+                    .iter()
+                    .map(|(idx, _)| (*idx, new_row[*idx].clone()))
+                    .collect();
+                changes.push((stored.id, patch));
             }
-        }
-        let patch: Vec<(usize, Value)> = targets
-            .iter()
-            .map(|(idx, _)| (*idx, new_row[*idx].clone()))
-            .collect();
-        changes.push((stored.id, patch));
-    }
 
-    let affected = access.update(table_name, &changes)?;
-    Ok(Outcome::ok(affected, 0))
+            access.update_at(table_name, &changes, snap)
+        })();
+        access.unpin_snapshot(snap);
+        match result {
+            Ok(affected) => return Ok(Outcome::ok(affected, 0)),
+            Err(e) if e.code == 1213 && attempt + 1 < MAX_RETRIES => {
+                attempt += 1;
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 fn exec_delete(

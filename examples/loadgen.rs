@@ -116,6 +116,53 @@ impl Conn {
             )),
         }
     }
+
+    /// Run one COM_QUERY and return the first column of the first row (as
+    /// text) when the response is a result set.
+    fn query_value(&mut self, sql: &str) -> std::io::Result<Option<String>> {
+        self.seq = 0;
+        let mut p = vec![0x03u8];
+        p.extend_from_slice(sql.as_bytes());
+        self.write_packet(&p)?;
+
+        let first = self.read_packet()?;
+        match first.first() {
+            Some(0x00) => Ok(None),
+            Some(0xff) => Err(std::io::Error::other(format!(
+                "query error: {}",
+                String::from_utf8_lossy(&first[3..])
+            ))),
+            Some(_) => {
+                let mut pos = 0usize;
+                let n = lenenc_int(&first, &mut pos).unwrap_or(0) as usize;
+                for _ in 0..n {
+                    let _ = self.read_packet()?;
+                }
+                let _ = self.read_packet()?; // EOF after columns
+                let mut value: Option<String> = None;
+                loop {
+                    let p = self.read_packet()?;
+                    match p.first() {
+                        Some(0xfe) if p.len() < 9 => break,
+                        Some(0xff) => return Err(std::io::Error::other("row error")),
+                        _ => {
+                            if value.is_none() {
+                                let mut p0 = 0usize;
+                                let len = lenenc_int(&p, &mut p0).unwrap_or(0) as usize;
+                                let bytes = p.get(p0..p0 + len).unwrap_or(&[]);
+                                value = Some(String::from_utf8_lossy(bytes).into_owned());
+                            }
+                        }
+                    }
+                }
+                Ok(value)
+            }
+            None => Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "empty response",
+            )),
+        }
+    }
 }
 
 fn lenenc_int(buf: &[u8], pos: &mut usize) -> Option<u64> {
@@ -196,6 +243,12 @@ fn main() {
         let mut c = Conn::connect(&args.host, args.port).expect("connect for setup");
         c.query("CREATE TABLE IF NOT EXISTS load (id INT PRIMARY KEY AUTO_INCREMENT, w INT, v VARCHAR(32))")
             .expect("create table");
+        // shared counter row: every 10th writer statement is an UPDATE that
+        // increments it; the final value must equal the number of updates.
+        c.query("DROP TABLE IF EXISTS ctr").expect("drop ctr");
+        c.query("CREATE TABLE ctr (id INT PRIMARY KEY, n INT)")
+            .expect("create ctr");
+        c.query("INSERT INTO ctr VALUES (1, 0)").expect("seed ctr");
     }
 
     let started = Instant::now();
@@ -219,7 +272,11 @@ fn main() {
             };
             let mut mine = Vec::with_capacity(ops as usize);
             for i in 0..ops {
-                let sql = format!("INSERT INTO load (w, v) VALUES ({}, 'row-{}')", w, i);
+                let sql = if i % 10 == 9 {
+                    "UPDATE ctr SET n = n + 1 WHERE id = 1".to_string()
+                } else {
+                    format!("INSERT INTO load (w, v) VALUES ({}, 'row-{}')", w, i)
+                };
                 let t = Instant::now();
                 let ok = c.query(&sql).is_ok();
                 mine.push(t.elapsed().as_micros());
@@ -289,7 +346,45 @@ fn main() {
         all.last().copied().unwrap_or(0)
     );
 
-    if errs > 0 {
+    // No lost updates: the counter equals the number of UPDATE statements
+    // issued by all writers (each was `SET n = n + 1` under contention).
+    let per_writer_updates = (0..args.ops).filter(|i| i % 10 == 9).count() as u64;
+    let expected_updates = args.writers * per_writer_updates;
+    let mut verify_err = false;
+    if args.writers > 0 {
+        let mut vc = match Conn::connect(&args.host, args.port) {
+            Ok(c) => c,
+            Err(_) => {
+                eprintln!("loadgen: verify connection failed");
+                std::process::exit(1);
+            }
+        };
+        let counter = match vc.query_value("SELECT n FROM ctr WHERE id = 1") {
+            Ok(Some(v)) => v.parse::<u64>().unwrap_or(u64::MAX),
+            Ok(None) => {
+                eprintln!("loadgen: counter row missing");
+                verify_err = true;
+                0
+            }
+            Err(e) => {
+                eprintln!("loadgen: counter query failed: {}", e);
+                verify_err = true;
+                0
+            }
+        };
+        let ok = !verify_err && counter == expected_updates;
+        println!(
+            "verify updates={} counter={} {}",
+            expected_updates,
+            counter,
+            if ok { "ok" } else { "FAILED" }
+        );
+        if !ok {
+            verify_err = true;
+        }
+    }
+
+    if verify_err || errs > 0 {
         eprintln!("loadgen: {} statement(s) failed", errs);
         std::process::exit(1);
     }

@@ -2,14 +2,14 @@
 
 ## 测试清单
 
-`cargo test` 共 **139** 项：
+`cargo test` 共 **141** 项：
 
 | 测试 | 内容 |
 | --- | --- |
-| lib 单元测试（101） | 存储 conformance/恢复/撕裂尾部/幂等重放/自增、MVCC 快照与 GC、事务提交/冲突、SQL 解析与执行（聚合/JOIN/子查询/函数/类型/DECIMAL/日期）、索引与 EXPLAIN、绑定参数、协议编解码、TLS 等 |
+| lib 单元测试（102） | 存储 conformance/恢复/撕裂尾部/幂等重放/自增、MVCC 快照与 GC、事务提交/冲突、SQL 解析与执行（聚合/JOIN/子查询/函数/类型/DECIMAL/日期）、索引与 EXPLAIN、绑定参数、协议编解码、TLS 等 |
 | `src/main.rs`（6） | CLI 参数、配置文件默认值与 CLI 覆盖 |
 | `tests/wire_it.rs`（12） | 手写 std 客户端的协议级集成测试：握手、查询、错误、预处理、`autocommit=0` 回滚、TLS、多语句等 |
-| `tests/concurrency_it.rs`（3） | 并发不变量：唯一键唯一赢家、自增唯一、读一致 |
+| `tests/concurrency_it.rs`（4） | 并发不变量：唯一键唯一赢家、自增唯一、读一致、并发 UPDATE 无丢失更新（内存 + WAL） |
 | `tests/fuzz_it.rs`（17） | 确定性 fuzz 目标（解析/绑定/二进制参数/协议/WAL 解码等，种子可复现） |
 
 脚本与真实驱动门禁（脚本自行启动/关闭实例，退出码非 0 即失败）：
@@ -22,7 +22,7 @@
 | `tests/mtr_subset.sh 3340` | mtr 形态用例（33 例）diff `.result` | 33/33，skip 0 |
 | `tests/shutdown_test.sh 3331` | `SHUTDOWN` / SIGTERM 优雅关闭、退出码 0、checkpoint 后重启一致 | 13/13 |
 | `tests/dump_roundtrip.sh 3350 3351` | mysqldump 导出 → 新实例导入 → 逐行比对 | 5/5 |
-| `tests/load.sh 3360` | 8 写 16 读 × 1000：0 错误，QPS ≥ 2000，p99 ≤ 60ms | PASS（~2819 / ~28ms） |
+| `tests/load.sh 3360` | 8 写 16 读 × 1000（写者混入 10% UPDATE 共享计数器）：0 错误、无丢失更新、QPS ≥ 2000、p99 ≤ 60ms | PASS（~2240 / ~30ms，verify updates=800 counter=800 ok） |
 | `python3 tests/driver_interop.py <port>` | mysql-connector-python：文本 + 预处理二进制协议、错误恢复 | 全过 |
 | `python3 tests/sqlalchemy_interop.py <port>` | SQLAlchemy：DDL、事务/回滚、反射、DECIMAL/Numeric | 全过 |
 
