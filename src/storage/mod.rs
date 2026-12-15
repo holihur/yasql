@@ -311,6 +311,61 @@ pub trait Storage: Send + Sync {
     /// Reserve `count` consecutive auto-increment values for `table`.
     fn allocate_auto_ids(&self, table: &str, count: usize) -> SqlResult<Vec<i64>>;
 
+    // -- MVCC snapshot reads ------------------------------------------------
+    /// Latest committed timestamp (0 for engines without versions).
+    fn current_ts(&self) -> u64 {
+        0
+    }
+
+    fn scan_at(&self, table: &str, snapshot: u64) -> SqlResult<Vec<StoredRow>> {
+        let _ = snapshot;
+        self.scan(table)
+    }
+
+    fn lookup_unique_at(
+        &self,
+        table: &str,
+        cols: &[usize],
+        key: &[Value],
+        snapshot: u64,
+    ) -> SqlResult<Option<RowId>> {
+        let _ = snapshot;
+        self.lookup_unique(table, cols, key)
+    }
+
+    fn get_row_at(&self, table: &str, id: RowId, snapshot: u64) -> SqlResult<Option<StoredRow>> {
+        let _ = snapshot;
+        self.get_row(table, id)
+    }
+
+    fn lookup_range_at(
+        &self,
+        table: &str,
+        col: usize,
+        lo: Option<(&Value, bool)>,
+        hi: Option<(&Value, bool)>,
+        snapshot: u64,
+    ) -> SqlResult<Option<Vec<RowId>>> {
+        let _ = snapshot;
+        self.lookup_range(table, col, lo, hi)
+    }
+
+    /// Track an active snapshot so GC keeps versions it can still see.
+    fn register_snapshot(&self, ts: u64) {
+        let _ = ts;
+    }
+
+    fn unregister_snapshot(&self, ts: u64) {
+        let _ = ts;
+    }
+
+    /// Atomically commit a transaction with first-committer-wins conflict
+    /// detection. The default falls back to `apply_txn` without MVCC checks.
+    fn commit_txn(&self, commits: &[TableCommit], snapshot_ts: u64) -> SqlResult<()> {
+        let _ = snapshot_ts;
+        self.apply_txn(commits)
+    }
+
     /// Insert rows under explicit row ids (used by transaction commit so that
     /// the engine and the log agree on identity).
     fn insert_with_ids(&self, table: &str, rows: Vec<(RowId, Vec<Value>)>) -> SqlResult<u64>;

@@ -1,50 +1,120 @@
-//! In-memory table state shared by the volatile and the WAL-backed engines.
+//! In-memory MVCC table state shared by the volatile and the WAL-backed engines.
 //!
-//! Keeping the state transitions in one place guarantees that replaying a log
-//! produces exactly the state the live engine had, which is what makes the
-//! persistent engine's recovery trustworthy.
-//!
-//! Unique/primary keys maintain a hash index per constraint group, so point
-//! lookups (`WHERE id = ...`) do not scan the table.
+//! Every committed mutation is stamped with a monotonically increasing commit
+//! timestamp (`Ts`). Rows and unique-key index entries are versioned
+//! (`ts -> Option<..>`): a reader with snapshot `s` sees the newest version
+//! with `ts <= s`, and a `None` version is a tombstone. Transactions read at a
+//! snapshot timestamp and commit with first-committer-wins conflict detection.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::{
     duplicate_error, table_not_found, unique_key, value_i64, InsertOutcome, KeyPart, RowId,
-    StoredRow, TableSchema,
+    StoredRow, TableCommit, TableSchema,
 };
 use crate::types::{MysqlError, SqlResult, Value};
+
+pub type Ts = u64;
 
 #[derive(Debug, Clone)]
 pub(crate) struct MemTable {
     pub schema: TableSchema,
-    pub rows: BTreeMap<RowId, Vec<Value>>,
+    /// row id -> (commit ts -> Some(values) insert/update, None tombstone)
+    pub rows: BTreeMap<RowId, BTreeMap<Ts, Option<Vec<Value>>>>,
     pub next_row_id: RowId,
     pub next_auto: i64,
+    /// commit timestamps of TRUNCATE operations, ascending
+    pub truncates: Vec<Ts>,
 }
 
-/// One hash map per unique group (primary key first), mapping the key tuple to
-/// the row id.
+impl MemTable {
+    fn visible_at(&self, id: RowId, snap: Ts) -> Option<&Vec<Value>> {
+        let hist = self.rows.get(&id)?;
+        let (ts, ver) = hist.range(..=snap).next_back()?;
+        let values = ver.as_ref()?;
+        if let Some(&trunc_ts) = self.truncates.iter().rev().find(|&&t| t <= snap) {
+            if *ts <= trunc_ts {
+                return None;
+            }
+        }
+        Some(values)
+    }
+}
+
+/// One versioned hash map per unique group and one versioned ordered map per
+/// single-column unique group.
 #[derive(Debug, Clone, Default)]
 struct TableIndex {
-    groups: Vec<HashMap<Vec<KeyPart>, RowId>>,
-    /// Ordered map per single-column unique group, for range scans.
-    ranges: Vec<BTreeMap<KeyPart, RowId>>,
+    groups: Vec<HashMap<Vec<KeyPart>, BTreeMap<Ts, Option<RowId>>>>,
+    ranges: Vec<BTreeMap<KeyPart, BTreeMap<Ts, Option<RowId>>>>,
 }
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct State {
     pub tables: BTreeMap<String, MemTable>,
     indexes: BTreeMap<String, TableIndex>,
+    pub commit_ts: Ts,
+    active_snapshots: BTreeMap<Ts, usize>,
+    last_gc_ts: Ts,
 }
 
 pub(crate) fn key_dir(name: &str) -> String {
     name.to_ascii_lowercase()
 }
 
+fn hist_at<T: Clone>(hist: &BTreeMap<Ts, Option<T>>, snap: Ts) -> Option<T> {
+    hist.range(..=snap).next_back().and_then(|(_, v)| v.clone())
+}
+
+/// Keep every entry newer than `min` plus the newest entry at/before `min`.
+fn prune_hist<T>(hist: &mut BTreeMap<Ts, Option<T>>, min: Ts) {
+    if hist.len() > 1 {
+        let keep = hist.range(..=min).next_back().map(|(k, _)| *k);
+        let remove: Vec<Ts> = hist
+            .keys()
+            .copied()
+            .filter(|t| *t < min && Some(*t) != keep)
+            .collect();
+        for t in remove {
+            hist.remove(&t);
+        }
+    }
+    if hist.len() == 1 {
+        if let Some((&k, v)) = hist.iter().next() {
+            if k <= min && v.is_none() {
+                hist.clear();
+            }
+        }
+    }
+}
+
+fn prune_truncates(truncs: &mut Vec<Ts>, min: Ts) {
+    if let Some(pos) = truncs.iter().rposition(|&t| t <= min) {
+        let keep = truncs[pos];
+        truncs.retain(|&t| t >= keep);
+    }
+}
+
+fn conflict_error() -> MysqlError {
+    MysqlError::new(
+        1213,
+        "40001",
+        "Transaction conflict: row was modified by another transaction; try restarting transaction",
+    )
+}
+
 impl State {
     pub fn new() -> State {
         State::default()
+    }
+
+    pub fn current_ts(&self) -> Ts {
+        self.commit_ts
+    }
+
+    fn next_ts(&mut self) -> Ts {
+        self.commit_ts += 1;
+        self.commit_ts
     }
 
     pub fn list_tables(&self) -> Vec<TableSchema> {
@@ -65,12 +135,6 @@ impl State {
             .ok_or_else(|| table_not_found("yasql", table))
     }
 
-    fn table_mut(&mut self, table: &str) -> SqlResult<&mut MemTable> {
-        self.tables
-            .get_mut(&key_dir(table))
-            .ok_or_else(|| table_not_found("yasql", table))
-    }
-
     pub fn create_table(&mut self, schema: TableSchema) -> SqlResult<()> {
         let k = key_dir(&schema.name);
         if self.tables.contains_key(&k) {
@@ -88,6 +152,7 @@ impl State {
                 rows: BTreeMap::new(),
                 next_row_id: 1,
                 next_auto: 1,
+                truncates: Vec::new(),
             },
         );
         self.indexes.insert(
@@ -112,43 +177,59 @@ impl State {
         }
     }
 
+    /// Truncate marks a commit timestamp after which all earlier rows are
+    /// invisible. Old snapshots keep seeing the pre-truncate rows.
     pub fn truncate(&mut self, table: &str) -> SqlResult<()> {
         let k = key_dir(table);
-        let t = self.table_mut(table)?;
-        t.rows.clear();
-        t.next_auto = 1;
-        if let Some(idx) = self.indexes.get_mut(&k) {
-            for group in &mut idx.groups {
-                group.clear();
-            }
-            for range in &mut idx.ranges {
-                range.clear();
-            }
+        if !self.tables.contains_key(&k) {
+            return Err(table_not_found("yasql", table));
         }
+        let ts = self.next_ts();
+        {
+            let t = self.tables.get_mut(&k).unwrap();
+            t.truncates.push(ts);
+            t.next_auto = 1;
+        }
+        self.gc_if_needed();
         Ok(())
     }
 
-    pub fn scan(&self, table: &str) -> SqlResult<Vec<StoredRow>> {
+    pub fn scan_at(&self, table: &str, snap: Ts) -> SqlResult<Vec<StoredRow>> {
         let t = self.table(table)?;
-        Ok(t
-            .rows
-            .iter()
-            .map(|(id, values)| StoredRow::new(*id, values.clone()))
-            .collect())
+        let mut out = Vec::new();
+        for &id in t.rows.keys() {
+            if let Some(values) = t.visible_at(id, snap) {
+                out.push(StoredRow::new(id, values.clone()));
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn scan(&self, table: &str) -> SqlResult<Vec<StoredRow>> {
+        self.scan_at(table, self.commit_ts)
+    }
+
+    pub fn row_by_id_at(&self, table: &str, id: RowId, snap: Ts) -> Option<StoredRow> {
+        let t = self.tables.get(&key_dir(table))?;
+        t.visible_at(id, snap).map(|values| StoredRow::new(id, values.clone()))
     }
 
     pub fn row_by_id(&self, table: &str, id: RowId) -> Option<StoredRow> {
-        self.tables
-            .get(&key_dir(table))
-            .and_then(|t| t.rows.get(&id))
-            .map(|values| StoredRow::new(id, values.clone()))
+        self.row_by_id_at(table, id, self.commit_ts)
     }
 
-    /// Index-backed point lookup on a unique/primary key.
-    pub fn lookup_unique(&self, table: &str, cols: &[usize], values: &[Value]) -> Option<RowId> {
+    /// Index-backed point lookup on a unique/primary key at snapshot `snap`.
+    pub fn lookup_unique_at(
+        &self,
+        table: &str,
+        cols: &[usize],
+        values: &[Value],
+        snap: Ts,
+    ) -> Option<RowId> {
         let k = key_dir(table);
         let schema = self.schema(table)?;
         let index = self.indexes.get(&k)?;
+        let t = self.tables.get(&k)?;
         for (gi, (_, group)) in schema.unique_groups().iter().enumerate() {
             if group.as_slice() != cols {
                 continue;
@@ -161,23 +242,34 @@ impl State {
                 }
                 parts.push(part);
             }
-            return index.groups.get(gi).and_then(|m| m.get(&parts).copied());
+            let hist = index.groups.get(gi)?.get(&parts)?;
+            let id = hist_at(hist, snap)?;
+            return if t.visible_at(id, snap).is_some() {
+                Some(id)
+            } else {
+                None
+            };
         }
         None
     }
 
-    /// Range scan over a single-column unique/primary key.
-    /// `lo`/`hi` are `(bound, inclusive)` pairs.
-    pub fn lookup_range(
+    pub fn lookup_unique(&self, table: &str, cols: &[usize], values: &[Value]) -> Option<RowId> {
+        self.lookup_unique_at(table, cols, values, self.commit_ts)
+    }
+
+    /// Range scan over a single-column unique/primary key at snapshot `snap`.
+    pub fn lookup_range_at(
         &self,
         table: &str,
         col: usize,
         lo: Option<(&Value, bool)>,
         hi: Option<(&Value, bool)>,
+        snap: Ts,
     ) -> Option<Vec<RowId>> {
         let k = key_dir(table);
         let schema = self.schema(table)?;
         let index = self.indexes.get(&k)?;
+        let t = self.tables.get(&k)?;
         for (gi, (_, group)) in schema.unique_groups().iter().enumerate() {
             if group.as_slice() != [col] {
                 continue;
@@ -197,13 +289,30 @@ impl State {
                 Some(k) => std::ops::Bound::Excluded(k.clone()),
                 None => std::ops::Bound::Unbounded,
             };
-            return Some(map.range((start, end)).map(|(_, id)| *id).collect());
+            let mut out = Vec::new();
+            for (_key, hist) in map.range((start, end)) {
+                if let Some(id) = hist_at(hist, snap) {
+                    if t.visible_at(id, snap).is_some() {
+                        out.push(id);
+                    }
+                }
+            }
+            return Some(out);
         }
         None
     }
 
-    /// Append rows with freshly assigned ids, mirroring MySQL's auto-increment
-    /// semantics (explicit values push the counter forward).
+    pub fn lookup_range(
+        &self,
+        table: &str,
+        col: usize,
+        lo: Option<(&Value, bool)>,
+        hi: Option<(&Value, bool)>,
+    ) -> Option<Vec<RowId>> {
+        self.lookup_range_at(table, col, lo, hi, self.commit_ts)
+    }
+
+    /// Append rows with freshly assigned ids.
     pub fn insert(&mut self, table: &str, rows: Vec<Vec<Value>>) -> SqlResult<InsertOutcome> {
         let start = self
             .next_row_id(table)
@@ -211,85 +320,129 @@ impl State {
         let ids: Vec<RowId> = (start..start + rows.len() as u64).collect();
         self.validate_insert_ids(table, &ids, &rows)?;
         let with_ids: Vec<(RowId, Vec<Value>)> = ids.iter().copied().zip(rows.into_iter()).collect();
-        self.apply_insert(table, with_ids)?;
+        let ts = self.next_ts();
+        self.apply_insert_at(table, with_ids, ts)?;
         Ok(InsertOutcome { row_ids: ids })
     }
 
-    fn apply_insert(&mut self, table: &str, rows: Vec<(RowId, Vec<Value>)>) -> SqlResult<()> {
+    fn apply_insert_at(
+        &mut self,
+        table: &str,
+        rows: Vec<(RowId, Vec<Value>)>,
+        ts: Ts,
+    ) -> SqlResult<()> {
         let k = key_dir(table);
-        let t = self
-            .tables
-            .get_mut(&k)
+        let schema = self
+            .schema(table)
             .ok_or_else(|| table_not_found("yasql", table))?;
-        let auto_idx = t.schema.auto_increment_column();
-        let groups = t.schema.unique_groups();
+        let groups = schema.unique_groups();
+        let snap = self.commit_ts;
 
-        // (group index, key tuple) pairs to register in the index
+        let mut stale: Vec<(usize, Vec<KeyPart>)> = Vec::new();
         let mut index_entries: Vec<(usize, Vec<KeyPart>, RowId)> = Vec::new();
         let mut range_entries: Vec<(usize, KeyPart, RowId)> = Vec::new();
-        for (id, values) in rows {
-            if let Some(explicit) = auto_idx.and_then(|i| values.get(i)) {
-                if let Some(n) = value_i64(explicit) {
-                    if n >= t.next_auto {
-                        t.next_auto = n.saturating_add(1);
-                    }
-                }
-            }
-            if id >= t.next_row_id {
-                t.next_row_id = id + 1;
-            }
-            for (gi, (_, cols)) in groups.iter().enumerate() {
-                if let Some(key) = unique_key(&values, cols) {
-                    index_entries.push((gi, key, id));
-                }
-            }
-            for (gi, (_, cols)) in groups.iter().enumerate() {
-                if cols.len() == 1 {
-                    let part = super::key_part(values.get(cols[0]).unwrap_or(&Value::Null));
-                    if part != KeyPart::Null {
-                        range_entries.push((gi, part, id));
-                    }
-                }
-            }
-            t.rows.insert(id, values);
-        }
+        let mut range_stale: Vec<(usize, KeyPart)> = Vec::new();
 
+        {
+            let t = self
+                .tables
+                .get_mut(&k)
+                .ok_or_else(|| table_not_found("yasql", table))?;
+            let auto_idx = t.schema.auto_increment_column();
+            for (id, values) in rows {
+                let old = t.visible_at(id, snap).cloned();
+                if let Some(explicit) = auto_idx.and_then(|i| values.get(i)) {
+                    if let Some(n) = value_i64(explicit) {
+                        if n >= t.next_auto {
+                            t.next_auto = n.saturating_add(1);
+                        }
+                    }
+                }
+                if id >= t.next_row_id {
+                    t.next_row_id = id + 1;
+                }
+                for (gi, (_, cols)) in groups.iter().enumerate() {
+                    let old_key = old.as_ref().and_then(|r| unique_key(r, cols));
+                    let new_key = unique_key(&values, cols);
+                    if old_key != new_key {
+                        if let Some(ok) = old_key {
+                            stale.push((gi, ok));
+                        }
+                    }
+                    if let Some(nk) = new_key {
+                        index_entries.push((gi, nk, id));
+                    }
+                    if cols.len() == 1 {
+                        let old_part = old.as_ref().map(|r| {
+                            super::key_part(r.get(cols[0]).unwrap_or(&Value::Null))
+                        });
+                        let new_part = super::key_part(values.get(cols[0]).unwrap_or(&Value::Null));
+                        if old_part != Some(new_part.clone()) {
+                            if let Some(op) = old_part {
+                                if op != KeyPart::Null {
+                                    range_stale.push((gi, op));
+                                }
+                            }
+                        }
+                        if new_part != KeyPart::Null {
+                            range_entries.push((gi, new_part, id));
+                        }
+                    }
+                }
+                t.rows.entry(id).or_default().insert(ts, Some(values));
+            }
+        }
         if let Some(index) = self.indexes.get_mut(&k) {
+            for (gi, key) in &stale {
+                if let Some(m) = index.groups.get_mut(*gi) {
+                    m.entry(key.clone()).or_default().insert(ts, None);
+                }
+            }
+            for (gi, key) in &range_stale {
+                if let Some(m) = index.ranges.get_mut(*gi) {
+                    m.entry(key.clone()).or_default().insert(ts, None);
+                }
+            }
             for (gi, key, id) in index_entries {
-                if let Some(map) = index.groups.get_mut(gi) {
-                    map.insert(key, id);
+                if let Some(m) = index.groups.get_mut(gi) {
+                    m.entry(key).or_default().insert(ts, Some(id));
                 }
             }
             for (gi, key, id) in range_entries {
-                if let Some(map) = index.ranges.get_mut(gi) {
-                    map.insert(key, id);
+                if let Some(m) = index.ranges.get_mut(gi) {
+                    m.entry(key).or_default().insert(ts, Some(id));
                 }
             }
         }
+        self.gc_if_needed();
         Ok(())
     }
 
     /// Write rows under explicit ids (durable engines / transaction commit).
-    /// Unique keys are enforced.
     pub fn insert_with_ids(&mut self, table: &str, rows: Vec<(RowId, Vec<Value>)>) -> SqlResult<()> {
         let ids: Vec<RowId> = rows.iter().map(|(id, _)| *id).collect();
         let values: Vec<Vec<Value>> = rows.iter().map(|(_, v)| v.clone()).collect();
         self.validate_insert_ids(table, &ids, &values)?;
-        self.apply_insert(table, rows)
+        let ts = self.next_ts();
+        self.apply_insert_at(table, rows, ts)
     }
 
-    /// Replay path: the log was validated before it was written, so constraints
-    /// must not be re-checked here (a replay may pass through intermediate
-    /// states).
+    /// Replay path: the log was validated before it was written.
     pub fn insert_with_ids_unchecked(
         &mut self,
         table: &str,
         rows: Vec<(RowId, Vec<Value>)>,
     ) -> SqlResult<()> {
-        self.apply_insert(table, rows)
+        let ts = self.next_ts();
+        self.apply_insert_at(table, rows, ts)
     }
 
-    fn validate_insert_ids(&self, table: &str, ids: &[RowId], rows: &[Vec<Value>]) -> SqlResult<()> {
+    fn validate_insert_ids(
+        &self,
+        table: &str,
+        ids: &[RowId],
+        rows: &[Vec<Value>],
+    ) -> SqlResult<()> {
         let schema = self
             .schema(table)
             .ok_or_else(|| table_not_found("yasql", table))?;
@@ -301,8 +454,6 @@ impl State {
         self.check_unique(table, &schema, &candidates, &BTreeSet::new())
     }
 
-    /// Validate an insert without applying it (durable engines must reject a
-    /// mutation before it reaches the log).
     pub fn validate_insert(&self, table: &str, rows: &[Vec<Value>]) -> SqlResult<()> {
         let start = self
             .next_row_id(table)
@@ -311,7 +462,6 @@ impl State {
         self.validate_insert_ids(table, &ids, rows)
     }
 
-    /// Validate an update without applying it.
     pub fn validate_update(
         &self,
         table: &str,
@@ -343,15 +493,18 @@ impl State {
             .tables
             .get(&key_dir(table))
             .ok_or_else(|| table_not_found("yasql", table))?;
+        let ts = self.commit_ts;
 
         for (label, cols) in &groups {
             let mut seen: HashMap<Vec<KeyPart>, RowId> = HashMap::new();
-            for (id, row) in &t.rows {
-                if skip.contains(id) {
+            for &id in t.rows.keys() {
+                if skip.contains(&id) {
                     continue;
                 }
-                if let Some(k) = unique_key(row, cols) {
-                    seen.entry(k).or_insert(*id);
+                if let Some(row) = t.visible_at(id, ts) {
+                    if let Some(k) = unique_key(row, cols) {
+                        seen.entry(k).or_insert(id);
+                    }
                 }
             }
             for (id, row) in candidates {
@@ -372,10 +525,11 @@ impl State {
         changes: &[(RowId, Vec<(usize, Value)>)],
     ) -> SqlResult<(Vec<(RowId, Vec<Value>)>, BTreeSet<RowId>)> {
         let t = self.table(table)?;
+        let ts = self.commit_ts;
         let mut out = Vec::with_capacity(changes.len());
         let mut skip = BTreeSet::new();
         for (id, patch) in changes {
-            if let Some(row) = t.rows.get(id) {
+            if let Some(row) = t.visible_at(*id, ts) {
                 let mut new_row = row.clone();
                 for (idx, value) in patch {
                     if *idx < new_row.len() {
@@ -394,106 +548,187 @@ impl State {
         table: &str,
         changes: &[(RowId, Vec<(usize, Value)>)],
     ) -> SqlResult<u64> {
-        let k = key_dir(table);
         let schema = self
             .schema(table)
             .ok_or_else(|| table_not_found("yasql", table))?;
         let (candidates, skip) = self.update_candidates(table, changes)?;
-        if candidates.is_empty() {
-            return Ok(0);
+        if !candidates.is_empty() {
+            let refs: Vec<(RowId, &[Value])> = candidates
+                .iter()
+                .map(|(id, row)| (*id, row.as_slice()))
+                .collect();
+            self.check_unique(table, &schema, &refs, &skip)?;
         }
-        let refs: Vec<(RowId, &[Value])> = candidates
-            .iter()
-            .map(|(id, row)| (*id, row.as_slice()))
-            .collect();
-        self.check_unique(table, &schema, &refs, &skip)?;
+        let ts = self.next_ts();
+        self.apply_update_at(table, changes, ts)
+    }
 
+    fn apply_update_at(
+        &mut self,
+        table: &str,
+        changes: &[(RowId, Vec<(usize, Value)>)],
+        ts: Ts,
+    ) -> SqlResult<u64> {
+        let k = key_dir(table);
+        let schema = self
+            .schema(table)
+            .ok_or_else(|| table_not_found("yasql", table))?;
         let groups = schema.unique_groups();
+        let snap = self.commit_ts;
+
         let mut stale: Vec<(usize, Vec<KeyPart>)> = Vec::new();
+        let mut stale_ranges: Vec<(usize, KeyPart)> = Vec::new();
         let mut fresh: Vec<(usize, Vec<KeyPart>, RowId)> = Vec::new();
-        for (id, new_row) in &candidates {
-            if let Some(old) = self.table(table)?.rows.get(id) {
-                for (gi, (_, cols)) in groups.iter().enumerate() {
-                    if let Some(k) = unique_key(old, cols) {
-                        stale.push((gi, k));
-                    }
-                    if let Some(k) = unique_key(new_row, cols) {
-                        fresh.push((gi, k, *id));
+        let mut fresh_ranges: Vec<(usize, KeyPart, RowId)> = Vec::new();
+        let mut staged: Vec<(RowId, Vec<Value>)> = Vec::new();
+
+        {
+            let t = self
+                .tables
+                .get(&k)
+                .ok_or_else(|| table_not_found("yasql", table))?;
+            for (id, patch) in changes {
+                let Some(old_ref) = t.visible_at(*id, snap) else {
+                    continue;
+                };
+                let old = old_ref.clone();
+                let mut new_row = old.clone();
+                for (idx, value) in patch {
+                    if *idx < new_row.len() {
+                        new_row[*idx] = value.clone();
                     }
                 }
+                for (gi, (_, cols)) in groups.iter().enumerate() {
+                    let old_key = unique_key(&old, cols);
+                    let new_key = unique_key(&new_row, cols);
+                    if old_key != new_key {
+                        if let Some(ok) = old_key {
+                            stale.push((gi, ok));
+                        }
+                        if let Some(nk) = new_key {
+                            fresh.push((gi, nk, *id));
+                        }
+                    }
+                    if cols.len() == 1 {
+                        let op = super::key_part(old.get(cols[0]).unwrap_or(&Value::Null));
+                        let np = super::key_part(new_row.get(cols[0]).unwrap_or(&Value::Null));
+                        if op != np {
+                            if op != KeyPart::Null {
+                                stale_ranges.push((gi, op));
+                            }
+                            if np != KeyPart::Null {
+                                fresh_ranges.push((gi, np, *id));
+                            }
+                        }
+                    }
+                }
+                staged.push((*id, new_row));
             }
         }
-
-        let mut affected = 0u64;
+        let affected = staged.len() as u64;
         {
             let t = self
                 .tables
                 .get_mut(&k)
                 .ok_or_else(|| table_not_found("yasql", table))?;
-            for (id, new_row) in candidates {
-                if let Some(slot) = t.rows.get_mut(&id) {
-                    *slot = new_row;
-                    affected += 1;
-                }
+            for (id, new_row) in staged {
+                t.rows.entry(id).or_default().insert(ts, Some(new_row));
             }
         }
-
         if let Some(index) = self.indexes.get_mut(&k) {
             for (gi, key) in &stale {
-                if let Some(map) = index.groups.get_mut(*gi) {
-                    map.remove(key);
+                if let Some(m) = index.groups.get_mut(*gi) {
+                    m.entry(key.clone()).or_default().insert(ts, None);
                 }
-                if key.len() == 1 {
-                    if let Some(map) = index.ranges.get_mut(*gi) {
-                        map.remove(&key[0]);
-                    }
+            }
+            for (gi, key) in &stale_ranges {
+                if let Some(m) = index.ranges.get_mut(*gi) {
+                    m.entry(key.clone()).or_default().insert(ts, None);
                 }
             }
             for (gi, key, id) in fresh {
-                if key.len() == 1 {
-                    if let Some(map) = index.ranges.get_mut(gi) {
-                        map.insert(key[0].clone(), id);
-                    }
+                if let Some(m) = index.groups.get_mut(gi) {
+                    m.entry(key).or_default().insert(ts, Some(id));
                 }
-                if let Some(map) = index.groups.get_mut(gi) {
-                    map.insert(key, id);
+            }
+            for (gi, key, id) in fresh_ranges {
+                if let Some(m) = index.ranges.get_mut(gi) {
+                    m.entry(key).or_default().insert(ts, Some(id));
                 }
             }
         }
+        self.gc_if_needed();
         Ok(affected)
     }
 
     pub fn delete(&mut self, table: &str, ids: &[RowId]) -> SqlResult<u64> {
-        let k = key_dir(table);
-        let t = self
-            .tables
-            .get_mut(&k)
+        let schema = self
+            .schema(table)
             .ok_or_else(|| table_not_found("yasql", table))?;
-        let groups = t.schema.unique_groups();
+        let ts = self.next_ts();
+        self.apply_delete_at(table, ids, ts).map(|n| {
+            let _ = &schema;
+            n
+        })
+    }
+
+    fn apply_delete_at(&mut self, table: &str, ids: &[RowId], ts: Ts) -> SqlResult<u64> {
+        let k = key_dir(table);
+        let schema = self
+            .schema(table)
+            .ok_or_else(|| table_not_found("yasql", table))?;
+        let groups = schema.unique_groups();
+        let snap = self.commit_ts;
         let mut removed: Vec<(usize, Vec<KeyPart>)> = Vec::new();
-        let mut affected = 0u64;
-        for id in ids {
-            if let Some(row) = t.rows.remove(id) {
+        let mut removed_ranges: Vec<(usize, KeyPart)> = Vec::new();
+        let mut staged: Vec<RowId> = Vec::new();
+        {
+            let t = self
+                .tables
+                .get(&k)
+                .ok_or_else(|| table_not_found("yasql", table))?;
+            for id in ids {
+                let Some(row_ref) = t.visible_at(*id, snap) else {
+                    continue;
+                };
+                let row = row_ref.clone();
                 for (gi, (_, cols)) in groups.iter().enumerate() {
                     if let Some(key) = unique_key(&row, cols) {
                         removed.push((gi, key));
                     }
+                    if cols.len() == 1 {
+                        let part = super::key_part(row.get(cols[0]).unwrap_or(&Value::Null));
+                        if part != KeyPart::Null {
+                            removed_ranges.push((gi, part));
+                        }
+                    }
                 }
-                affected += 1;
+                staged.push(*id);
+            }
+        }
+        let affected = staged.len() as u64;
+        {
+            let t = self
+                .tables
+                .get_mut(&k)
+                .ok_or_else(|| table_not_found("yasql", table))?;
+            for id in staged {
+                t.rows.entry(id).or_default().insert(ts, None);
             }
         }
         if let Some(index) = self.indexes.get_mut(&k) {
             for (gi, key) in removed {
-                if key.len() == 1 {
-                    if let Some(map) = index.ranges.get_mut(gi) {
-                        map.remove(&key[0]);
-                    }
+                if let Some(m) = index.groups.get_mut(gi) {
+                    m.entry(key).or_default().insert(ts, None);
                 }
-                if let Some(map) = index.groups.get_mut(gi) {
-                    map.remove(&key);
+            }
+            for (gi, key) in removed_ranges {
+                if let Some(m) = index.ranges.get_mut(gi) {
+                    m.entry(key).or_default().insert(ts, None);
                 }
             }
         }
+        self.gc_if_needed();
         Ok(affected)
     }
 
@@ -531,16 +766,263 @@ impl State {
         self.tables.get(&key_dir(table)).map(|t| t.next_row_id)
     }
 
+    /// Latest visible rows as a map (used by unique validation at commit).
+    pub fn visible_rows_map(&self, table: &str) -> BTreeMap<RowId, Vec<Value>> {
+        let mut out = BTreeMap::new();
+        if let Some(t) = self.tables.get(&key_dir(table)) {
+            let ts = self.commit_ts;
+            for &id in t.rows.keys() {
+                if let Some(v) = t.visible_at(id, ts) {
+                    out.insert(id, v.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// True when the row has any version committed after `snapshot_ts`.
+    pub fn row_changed_since(&self, table: &str, id: RowId, snapshot_ts: Ts) -> bool {
+        let Some(t) = self.tables.get(&key_dir(table)) else {
+            return false;
+        };
+        match t.rows.get(&id) {
+            Some(hist) => hist
+                .range((
+                    std::ops::Bound::Excluded(snapshot_ts),
+                    std::ops::Bound::Unbounded,
+                ))
+                .next()
+                .is_some(),
+            None => false,
+        }
+    }
+
     pub fn row_counts(&self) -> (u64, u64, u64) {
         let mut tables = 0u64;
         let mut rows = 0u64;
         let mut bytes = 0u64;
+        let ts = self.commit_ts;
         for t in self.tables.values() {
             tables += 1;
-            rows += t.rows.len() as u64;
-            bytes += t.rows.len() as u64 * t.schema.row_width() as u64;
+            for &id in t.rows.keys() {
+                if t.visible_at(id, ts).is_some() {
+                    rows += 1;
+                    bytes += t.schema.row_width() as u64;
+                }
+            }
         }
         (tables, rows, bytes)
+    }
+
+    // -- snapshot registry / garbage collection ----------------------------
+
+    pub fn register_snapshot(&mut self, ts: Ts) {
+        *self.active_snapshots.entry(ts).or_insert(0) += 1;
+    }
+
+    pub fn unregister_snapshot(&mut self, ts: Ts) {
+        if let Some(count) = self.active_snapshots.get_mut(&ts) {
+            if *count <= 1 {
+                self.active_snapshots.remove(&ts);
+            } else {
+                *count -= 1;
+            }
+        }
+        self.gc();
+    }
+
+    pub fn min_active_snapshot(&self) -> Ts {
+        self.active_snapshots
+            .keys()
+            .next()
+            .copied()
+            .unwrap_or(self.commit_ts)
+    }
+
+    /// Prune versions that no active snapshot can see.
+    pub fn gc(&mut self) {
+        let min = self.min_active_snapshot();
+        for t in self.tables.values_mut() {
+            for hist in t.rows.values_mut() {
+                prune_hist(hist, min);
+            }
+            t.rows.retain(|_, h| !h.is_empty());
+            prune_truncates(&mut t.truncates, min);
+        }
+        for idx in self.indexes.values_mut() {
+            for m in &mut idx.groups {
+                for h in m.values_mut() {
+                    prune_hist(h, min);
+                }
+                m.retain(|_, h| !h.is_empty());
+            }
+            for m in &mut idx.ranges {
+                for h in m.values_mut() {
+                    prune_hist(h, min);
+                }
+                m.retain(|_, h| !h.is_empty());
+            }
+        }
+        self.last_gc_ts = self.commit_ts;
+    }
+
+    pub fn gc_if_needed(&mut self) {
+        if self.active_snapshots.is_empty()
+            && self.commit_ts.saturating_sub(self.last_gc_ts) >= 256
+        {
+            self.gc();
+        }
+    }
+
+    // -- transaction commit planning ---------------------------------------
+
+    /// Validate a transaction commit against the current committed state and
+    /// produce the concrete operations (fresh row ids for inserts).
+    pub fn plan_txn(
+        &self,
+        commits: &[TableCommit],
+        snapshot_ts: Ts,
+    ) -> SqlResult<Vec<super::wal::WalRecord>> {
+        use super::wal::WalRecord;
+        let mut ops: Vec<WalRecord> = Vec::new();
+        for commit in commits {
+            let name = commit.schema.name.clone();
+            if commit.drop {
+                if !self.has_table(&name) {
+                    return Err(MysqlError::new(
+                        1051,
+                        "42S02",
+                        format!("Unknown table '{}'", name),
+                    ));
+                }
+                ops.push(WalRecord::DropTable(name));
+                continue;
+            }
+            if commit.create {
+                if self.has_table(&name) {
+                    return Err(MysqlError::new(
+                        1050,
+                        "42S01",
+                        format!("Table '{}' already exists", name),
+                    ));
+                }
+                ops.push(WalRecord::CreateTable(commit.schema.clone()));
+            } else if !self.has_table(&name) {
+                return Err(table_not_found("yasql", &name));
+            }
+
+            if !commit.create {
+                if let Some(t) = self.tables.get(&key_dir(&name)) {
+                    if let Some(&last_trunc) = t.truncates.last() {
+                        if last_trunc > snapshot_ts
+                            && (!commit.update.is_empty() || !commit.delete.is_empty())
+                        {
+                            return Err(conflict_error());
+                        }
+                    }
+                }
+                for (id, _) in &commit.update {
+                    if self.row_changed_since(&name, *id, snapshot_ts) {
+                        return Err(conflict_error());
+                    }
+                }
+                for id in &commit.delete {
+                    if self.row_changed_since(&name, *id, snapshot_ts) {
+                        return Err(conflict_error());
+                    }
+                }
+            }
+
+            // final-state unique validation + fresh row ids for inserts
+            let mut after: BTreeMap<RowId, Vec<Value>> = if commit.create {
+                BTreeMap::new()
+            } else {
+                self.visible_rows_map(&name)
+            };
+            let mut next_id = if commit.create {
+                1
+            } else {
+                self.next_row_id(&name).unwrap_or(1)
+            };
+            let mut insert_rows: Vec<(RowId, Vec<Value>)> = Vec::new();
+            for (_old, values) in &commit.insert {
+                let rid = next_id;
+                next_id += 1;
+                after.insert(rid, values.clone());
+                insert_rows.push((rid, values.clone()));
+            }
+            for (id, patch) in &commit.update {
+                if let Some(row) = after.get_mut(id) {
+                    for (i, v) in patch {
+                        if *i < row.len() {
+                            row[*i] = v.clone();
+                        }
+                    }
+                }
+            }
+            for id in &commit.delete {
+                after.remove(id);
+            }
+            super::validate_unique_state(&commit.schema, &after)?;
+
+            if !insert_rows.is_empty() {
+                ops.push(WalRecord::Insert {
+                    table: name.clone(),
+                    rows: insert_rows,
+                });
+            }
+            if !commit.update.is_empty() {
+                ops.push(WalRecord::Update {
+                    table: name.clone(),
+                    changes: commit.update.clone(),
+                });
+            }
+            if !commit.delete.is_empty() {
+                ops.push(WalRecord::Delete {
+                    table: name.clone(),
+                    ids: commit.delete.clone(),
+                });
+            }
+        }
+        Ok(ops)
+    }
+
+    /// Apply planned transaction operations at one commit timestamp.
+    pub fn apply_txn_ops(&mut self, ops: &[super::wal::WalRecord]) -> SqlResult<()> {
+        use super::wal::WalRecord;
+        let ts = self.next_ts();
+        for op in ops {
+            match op {
+                WalRecord::CreateTable(schema) => self.create_table(schema.clone())?,
+                WalRecord::DropTable(name) => self.drop_table(name)?,
+                WalRecord::Truncate(name) => {
+                    let k = key_dir(name);
+                    let t = self
+                        .tables
+                        .get_mut(&k)
+                        .ok_or_else(|| table_not_found("yasql", name))?;
+                    t.truncates.push(ts);
+                    t.next_auto = 1;
+                }
+                WalRecord::Insert { table, rows } => {
+                    self.apply_insert_at(table, rows.clone(), ts)?
+                }
+                WalRecord::Update { table, changes } => {
+                    self.apply_update_at(table, changes, ts)?;
+                }
+                WalRecord::Delete { table, ids } => {
+                    self.apply_delete_at(table, ids, ts)?;
+                }
+                WalRecord::AllocateIds { table, first, count } => {
+                    self.set_auto_after(table, *first, *count)?;
+                }
+                WalRecord::Txn(_) => {
+                    return Err(MysqlError::new(1105, "HY000", "nested transaction in WAL"));
+                }
+            }
+        }
+        self.gc_if_needed();
+        Ok(())
     }
 }
 
@@ -569,7 +1051,7 @@ struct BatchSim {
 }
 
 impl State {
-    /// True when `key` exists in the live unique index for exactly `cols`.
+    /// True when `key` exists at the latest committed state for exactly `cols`.
     fn key_exists(&self, table: &str, cols: &[usize], key: &[KeyPart]) -> bool {
         let k = key_dir(table);
         let Some(index) = self.indexes.get(&k) else {
@@ -578,12 +1060,18 @@ impl State {
         let Some(schema) = self.schema(table) else {
             return false;
         };
+        let Some(t) = self.tables.get(&k) else {
+            return false;
+        };
+        let ts = self.commit_ts;
         for (gi, (_, group)) in schema.unique_groups().iter().enumerate() {
             if group.as_slice() == cols {
                 return index
                     .groups
                     .get(gi)
-                    .map(|m| m.contains_key(key))
+                    .and_then(|m| m.get(key))
+                    .and_then(|h| hist_at(h, ts))
+                    .map(|id| t.visible_at(id, ts).is_some())
                     .unwrap_or(false);
             }
         }
@@ -755,6 +1243,9 @@ impl State {
                     if !exists(&mut sims, table) {
                         return Err(table_not_found("yasql", table));
                     }
+                }
+                WalRecord::Txn(_) => {
+                    return Err(MysqlError::new(1105, "HY000", "nested txn record"));
                 }
             }
         }
@@ -951,6 +1442,7 @@ mod tests {
                     WalRecord::AllocateIds { table, first, count } => {
                         scratch.set_auto_after(table, *first, *count)
                     }
+                    WalRecord::Txn(_) => Ok(()),
                 };
                 if let Err(e) = r {
                     seq_err = Some(e.code);
@@ -972,6 +1464,53 @@ mod tests {
                 state = scratch;
             }
         }
+    }
+
+    #[test]
+    fn mvcc_snapshot_reads_and_gc() {
+        let mut s = State::new();
+        let mut id = Column::new("id", DataType::Int);
+        id.primary_key = true;
+        s.create_table(TableSchema::new(
+            "u",
+            vec![id, Column::new("v", DataType::Int)],
+        ))
+        .unwrap();
+        let cols = vec![0usize];
+
+        s.insert("u", vec![vec![int(1), int(10)]]).unwrap();
+        let ts1 = s.current_ts();
+        s.register_snapshot(ts1);
+
+        s.insert("u", vec![vec![int(2), int(20)]]).unwrap();
+        s.update("u", &[(1, vec![(1, int(99))])]).unwrap();
+
+        // the old snapshot still sees the original row, not the new insert
+        let old = s.scan_at("u", ts1).unwrap();
+        assert_eq!(old.len(), 1);
+        assert_eq!(old[0].values[1], int(10));
+        assert_eq!(s.lookup_unique_at("u", &cols, &[int(1)], ts1), Some(1));
+        assert_eq!(s.lookup_unique_at("u", &cols, &[int(2)], ts1), None);
+        assert_eq!(s.lookup_range_at("u", 0, None, None, ts1).unwrap(), vec![1]);
+
+        // latest sees both rows and the updated value
+        let latest = s.scan("u").unwrap();
+        assert_eq!(latest.len(), 2);
+        assert_eq!(latest[0].values[1], int(99));
+        assert_eq!(s.lookup_unique("u", &cols, &[int(2)]), Some(2));
+        assert_eq!(
+            s.lookup_range("u", 0, None, None).unwrap(),
+            vec![1, 2]
+        );
+
+        // GC keeps the version visible to the active snapshot
+        s.gc();
+        assert_eq!(s.scan_at("u", ts1).unwrap()[0].values[1], int(10));
+        assert_eq!(s.lookup_unique_at("u", &cols, &[int(1)], ts1), Some(1));
+
+        // after release, old versions are pruned
+        s.unregister_snapshot(ts1);
+        assert_eq!(s.scan("u").unwrap()[0].values[1], int(99));
     }
 
     #[test]

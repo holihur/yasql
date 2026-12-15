@@ -32,7 +32,9 @@ id	name
   （崩溃安全）两套实现，`--storage` 切换；同一套 conformance 测试约束两者语义。
 - **崩溃安全**：`wal` 引擎每次提交先追加 WAL 并 `fsync`，再改内存；`kill -9`
   后重启数据不丢；尾部半写记录按 magic+长度+CRC32 识别并截断；恢复幂等。
-- **事务**：`BEGIN`/`COMMIT`/`ROLLBACK` 真正生效（写进副本、提交才落库），
+- **事务与 MVCC**：`BEGIN`/`COMMIT`/`ROLLBACK` 真正生效；行与唯一索引按提交时间戳
+  做多版本，事务在快照时间戳上读取（可重复读），提交时做 first-committer-wins
+  写-写冲突检测（`ERROR 1213` / SQLSTATE 40001），旧版本按最老活跃快照自动回收。
   未提交数据对其他连接不可见，回滚后逐行一致。
 - **约束**：主键/唯一键强制唯一（`ERROR 1062`，支持多列唯一键、NULL 不冲突）。
 - **索引**：主键/唯一键维护哈希索引（等值）与有序索引（范围），`WHERE id = ?`、
@@ -337,9 +339,9 @@ ROLLBACK;                                -- 丢弃；或者 COMMIT 落库
 
 - **持久化覆盖**：`wal` 引擎保证单机崩溃不丢已提交数据，但没有压缩、归档、
   增量备份、时间点恢复；`memory` 引擎退出即丢。
-- **事务的边界**：见上节。没有隔离级别配置、行锁/MVCC、死锁检测；
-  并发写靠一把 `RwLock` 串行，跨表 `COMMIT` 在 WAL 里按表逐条记录（提交过程中
-  崩溃可能只应用部分表，后续里程碑改为单条批量记录）。
+- **事务的边界**：MVCC 快照隔离 + 首次提交者胜（写-写冲突返回 1213），
+  没有隔离级别配置、行锁、死锁检测；写仍由单个 applier 串行提交，跨表事务在
+  WAL 中以单条 `Txn` 记录原子落盘。
 - **SQL 方言边界**：`UNION`/`INTERSECT`/`EXCEPT`、窗口函数、CTE（`WITH`）、
   视图、触发器、存储过程、外键、`RIGHT`/`NATURAL` JOIN、`JOIN ... USING`、
   相关子查询、`CREATE INDEX` 均返回 `ERROR 1235`（未知函数为 `ERROR 1305`）。
@@ -404,7 +406,7 @@ tests/
 ## 测试
 
 ```bash
-cargo test                        # 136 个测试：单元 + 引擎 + 事务 + SQL + TLS + fuzz + 协议集成
+cargo test                        # 140 个测试：单元 + 引擎 + 事务 + SQL + TLS + fuzz + 协议集成
 tests/mtr_subset.sh 3340          # mtr 形态套件（33 例，diff .result）
 tests/shutdown_test.sh 3331       # SHUTDOWN 优雅关闭（退出码 0 + checkpoint）
 tests/dump_roundtrip.sh 3350 3351 # mysqldump 导出→新实例导入→逐行比对

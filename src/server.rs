@@ -233,6 +233,7 @@ fn handle_connection(
     let mut next_stmt_id: u32 = 1;
     let multi_statements = client_caps & CAP_MULTI_STATEMENTS != 0;
 
+    let result = (|| -> io::Result<()> {
     loop {
         let packet = match io.read_packet() {
             Ok(p) => p,
@@ -328,6 +329,11 @@ fn handle_connection(
                 io.write_packet(&eof_packet(0, SERVER_STATUS_AUTOCOMMIT))?;
             }
             COM_RESET_CONNECTION => {
+                if let Some(txn) = session.txn.take() {
+                    let ts = txn.snapshot_ts();
+                    txn.rollback();
+                    storage.unregister_snapshot(ts);
+                }
                 session.db.clear();
                 stmts.clear();
                 write_ok(&mut io, session_status(&session))?;
@@ -354,6 +360,12 @@ fn handle_connection(
             }
         }
     }
+    })();
+    if let Some(txn) = session.txn.take() {
+        let ts = txn.snapshot_ts();
+        storage.unregister_snapshot(ts);
+    }
+    result
 }
 
 // -- handshake --------------------------------------------------------------

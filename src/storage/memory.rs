@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use super::state::State;
-use super::{InsertOutcome, RowId, Storage, StorageKind, StoredRow, TableSchema};
+use super::{InsertOutcome, RowId, Storage, StorageKind, StoredRow, TableCommit, TableSchema};
 use crate::types::{SqlResult, Value};
 
 pub struct MemoryStorage {
@@ -117,6 +117,61 @@ impl Storage for MemoryStorage {
         let count = rows.len() as u64;
         self.write().insert_with_ids(table, rows)?;
         Ok(count)
+    }
+
+    fn current_ts(&self) -> u64 {
+        self.read().current_ts()
+    }
+
+    fn scan_at(&self, table: &str, snapshot: u64) -> SqlResult<Vec<StoredRow>> {
+        let rows = self.read().scan_at(table, snapshot)?;
+        self.scanned.fetch_add(rows.len() as u64, Ordering::Relaxed);
+        Ok(rows)
+    }
+
+    fn lookup_unique_at(
+        &self,
+        table: &str,
+        cols: &[usize],
+        key: &[Value],
+        snapshot: u64,
+    ) -> SqlResult<Option<RowId>> {
+        self.scanned.fetch_add(1, Ordering::Relaxed);
+        Ok(self.read().lookup_unique_at(table, cols, key, snapshot))
+    }
+
+    fn get_row_at(&self, table: &str, id: RowId, snapshot: u64) -> SqlResult<Option<StoredRow>> {
+        self.scanned.fetch_add(1, Ordering::Relaxed);
+        Ok(self.read().row_by_id_at(table, id, snapshot))
+    }
+
+    fn lookup_range_at(
+        &self,
+        table: &str,
+        col: usize,
+        lo: Option<(&Value, bool)>,
+        hi: Option<(&Value, bool)>,
+        snapshot: u64,
+    ) -> SqlResult<Option<Vec<RowId>>> {
+        let ids = self.read().lookup_range_at(table, col, lo, hi, snapshot);
+        if let Some(ids) = &ids {
+            self.scanned.fetch_add(ids.len() as u64, Ordering::Relaxed);
+        }
+        Ok(ids)
+    }
+
+    fn register_snapshot(&self, ts: u64) {
+        self.write().register_snapshot(ts);
+    }
+
+    fn unregister_snapshot(&self, ts: u64) {
+        self.write().unregister_snapshot(ts);
+    }
+
+    fn commit_txn(&self, commits: &[TableCommit], snapshot_ts: u64) -> SqlResult<()> {
+        let mut st = self.write();
+        let ops = st.plan_txn(commits, snapshot_ts)?;
+        st.apply_txn_ops(&ops)
     }
 
     fn stats(&self) -> Vec<(String, u64)> {

@@ -24,6 +24,9 @@ pub fn txn_key(name: &str) -> String {
 
 #[derive(Debug, Clone, Default)]
 pub struct Txn {
+    /// Commit timestamp the transaction reads at; versions newer than this are
+    /// invisible to it.
+    snapshot_ts: u64,
     state: State,
     /// Rows as they were when the table was first touched.
     base: BTreeMap<String, BTreeMap<RowId, Vec<Value>>>,
@@ -35,6 +38,17 @@ pub struct Txn {
 impl Txn {
     pub fn new() -> Txn {
         Txn::default()
+    }
+
+    pub fn with_snapshot(snapshot_ts: u64) -> Txn {
+        Txn {
+            snapshot_ts,
+            ..Txn::default()
+        }
+    }
+
+    pub fn snapshot_ts(&self) -> u64 {
+        self.snapshot_ts
     }
 
     pub fn is_empty(&self) -> bool {
@@ -67,7 +81,7 @@ impl Txn {
         let schema = storage
             .schema(name)
             .ok_or_else(|| table_not_found("yasql", name))?;
-        let rows = storage.scan(name)?;
+        let rows = storage.scan_at(name, self.snapshot_ts)?;
         let _ = self.state.drop_table(&k);
         self.state.create_table(schema)?;
         let with_ids: Vec<(RowId, Vec<Value>)> =
@@ -558,7 +572,8 @@ mod tests {
                 vec![vec![Value::Int(1), Value::Str("a".into()), Value::Null]],
             )
             .unwrap();
-        (storage, Txn::new())
+        let snap = storage.current_ts();
+        (storage, Txn::with_snapshot(snap))
     }
 
     #[test]
@@ -618,7 +633,7 @@ mod tests {
         storage.apply_txn(&commits).unwrap();
         assert_eq!(storage.scan("fresh").unwrap().len(), 1);
 
-        let mut txn = Txn::new();
+        let mut txn = Txn::with_snapshot(storage.current_ts());
         txn.touch(&storage, "fresh").unwrap();
         txn.drop_table("fresh").unwrap();
         let commits = txn.commits().unwrap();
@@ -636,7 +651,7 @@ mod tests {
             .unwrap();
         storage.insert("u", vec![vec![Value::Int(1)]]).unwrap();
 
-        let mut txn = Txn::new();
+        let mut txn = Txn::with_snapshot(storage.current_ts());
         txn.touch(&storage, "u").unwrap();
         // duplicate of an existing row, invisible to the transaction snapshot
         storage.insert("u", vec![vec![Value::Int(2)]]).unwrap();

@@ -27,12 +27,21 @@ use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, RwLock};
 
 use super::state::State;
-use super::{table_not_found, InsertOutcome, RowId, Storage, StorageKind, StoredRow, TableSchema};
+use super::{
+    table_not_found,
+    InsertOutcome,
+    RowId,
+    Storage,
+    StorageKind,
+    StoredRow,
+    TableSchema,
+    TableCommit,
+};
 use crate::types::{Column, DataType, MysqlError, SqlResult, Value};
 
 pub const WAL_NAME: &str = "wal.log";
 pub const SNAPSHOT_NAME: &str = "snapshot.dat";
-const SNAPSHOT_MAGIC: &[u8; 8] = b"YSNAP002";
+const SNAPSHOT_MAGIC: &[u8; 8] = b"YSNAP003";
 const RECORD_MAGIC: [u8; 4] = *b"YWAL";
 const FRAME_HEADER: usize = 12; // magic + len + crc
 const MAX_RECORD: usize = 64 * 1024 * 1024;
@@ -84,6 +93,8 @@ pub enum WalRecord {
         first: i64,
         count: u64,
     },
+    /// Atomic transaction commit (all ops share one commit timestamp).
+    Txn(Vec<WalRecord>),
 }
 
 const KIND_CREATE: u8 = 1;
@@ -93,6 +104,7 @@ const KIND_INSERT: u8 = 4;
 const KIND_UPDATE: u8 = 5;
 const KIND_DELETE: u8 = 6;
 const KIND_ALLOCATE: u8 = 7;
+const KIND_TXN: u8 = 8;
 
 impl WalRecord {
     pub fn encode(&self) -> Vec<u8> {
@@ -149,6 +161,13 @@ impl WalRecord {
                 w.i64(*first);
                 w.u64(*count);
             }
+            WalRecord::Txn(ops) => {
+                w.u8(KIND_TXN);
+                w.u32(ops.len() as u32);
+                for op in ops {
+                    w.bytes(&op.encode());
+                }
+            }
         }
         w.finish()
     }
@@ -204,6 +223,18 @@ impl WalRecord {
                 first: r.i64()?,
                 count: r.u64()?,
             },
+            KIND_TXN => {
+                let n = r.u32()? as usize;
+                if n > 4096 {
+                    return Err(corruption("implausible txn op count"));
+                }
+                let mut ops = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let raw = r.bytes()?;
+                    ops.push(WalRecord::decode(&raw)?);
+                }
+                WalRecord::Txn(ops)
+            }
             other => return Err(corruption(format!("unknown record kind {}", other))),
         };
         if r.remaining() != 0 {
@@ -603,6 +634,11 @@ enum Msg {
     Checkpoint {
         reply: std::sync::mpsc::SyncSender<SqlResult<()>>,
     },
+    Txn {
+        commits: Vec<TableCommit>,
+        snapshot_ts: u64,
+        reply: std::sync::mpsc::SyncSender<SqlResult<()>>,
+    },
     Stop,
 }
 
@@ -661,6 +697,10 @@ fn apply_record(state: &mut State, rec: &WalRecord) -> SqlResult<u64> {
         WalRecord::Delete { table, ids } => state.delete(table, ids),
         WalRecord::AllocateIds { table, first, count } => {
             state.set_auto_after(table, *first, *count).map(|_| 0)
+        }
+        WalRecord::Txn(ops) => {
+            state.apply_txn_ops(ops)?;
+            Ok(0)
         }
     }
 }
@@ -774,7 +814,7 @@ fn flush(inner: &Inner, pending: Vec<Msg>) {
                     }
                 }
                 Msg::Op { rec, reply } => planned.push((rec, OkVal::Unit, reply)),
-                Msg::Checkpoint { .. } | Msg::Stop => {}
+                Msg::Checkpoint { .. } | Msg::Txn { .. } | Msg::Stop => {}
             }
         }
 
@@ -869,6 +909,40 @@ fn run_applier(inner: Arc<Inner>, rx: std::sync::mpsc::Receiver<Msg>) {
                     let res = do_checkpoint(&inner);
                     let _ = reply.send(res);
                 }
+                Msg::Txn {
+                    commits,
+                    snapshot_ts,
+                    reply,
+                } => {
+                    flush(&inner, std::mem::take(&mut pending));
+                    let planned = {
+                        let st = inner.state.read().unwrap_or_else(|e| e.into_inner());
+                        st.plan_txn(&commits, snapshot_ts)
+                    };
+                    match planned {
+                        Err(e) => {
+                            let _ = reply.send(Err(e));
+                        }
+                        Ok(ops) => {
+                            let rec = WalRecord::Txn(ops.clone());
+                            match append_batch(&inner.wal, std::slice::from_ref(&rec)) {
+                                Err(e) => {
+                                    let _ = reply.send(Err(e));
+                                }
+                                Ok(()) => {
+                                    let res = {
+                                        let mut st = inner
+                                            .state
+                                            .write()
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        st.apply_txn_ops(&ops)
+                                    };
+                                    let _ = reply.send(res);
+                                }
+                            }
+                        }
+                    }
+                }
                 Msg::Stop => {
                     flush(&inner, std::mem::take(&mut pending));
                     stop = true;
@@ -895,10 +969,17 @@ impl WalStorage {
         let mut snapshot_records = 0u64;
         if snapshot_path.exists() {
             let bytes = fs::read(&snapshot_path)?;
-            if bytes.len() >= SNAPSHOT_MAGIC.len() && &bytes[..8] == SNAPSHOT_MAGIC {
-                let (records, _) = parse_frames(&bytes[8..]);
+            if bytes.len() >= 16 && &bytes[..8] == SNAPSHOT_MAGIC {
+                let saved_ts = u64::from_le_bytes([
+                    bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14],
+                    bytes[15],
+                ]);
+                let (records, _) = parse_frames(&bytes[16..]);
                 for rec in &records {
                     replay_or_fail(&mut state, rec)?;
+                }
+                if saved_ts > state.commit_ts {
+                    state.commit_ts = saved_ts;
                 }
                 snapshot_records = records.len() as u64;
             }
@@ -1027,6 +1108,7 @@ fn apply_replay(state: &mut State, rec: &WalRecord) -> SqlResult<()> {
         WalRecord::Update { table, changes } => state.update(table, changes).map(|_| ()),
         WalRecord::Delete { table, ids } => state.delete(table, ids).map(|_| ()),
         WalRecord::AllocateIds { table, first, count } => state.set_auto_after(table, *first, *count),
+        WalRecord::Txn(ops) => state.apply_txn_ops(ops),
     };
     match outcome {
         // a log written for a table that is already gone is not fatal
@@ -1038,6 +1120,7 @@ fn apply_replay(state: &mut State, rec: &WalRecord) -> SqlResult<()> {
 fn write_snapshot(dir: &Path, state: &State) -> SqlResult<()> {
     let mut buf = Vec::new();
     buf.extend_from_slice(SNAPSHOT_MAGIC);
+    buf.extend_from_slice(&state.current_ts().to_le_bytes());
     for schema in state.list_tables() {
         buf.extend_from_slice(&frame(&WalRecord::CreateTable(schema.clone()).encode()));
         let rows = state.scan(&schema.name)?;
@@ -1239,6 +1322,107 @@ impl Storage for WalStorage {
                 .fetch_add(ids.len() as u64, std::sync::atomic::Ordering::Relaxed);
         }
         Ok(ids)
+    }
+
+    fn current_ts(&self) -> u64 {
+        self.inner
+            .state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .current_ts()
+    }
+
+    fn scan_at(&self, table: &str, snapshot: u64) -> SqlResult<Vec<StoredRow>> {
+        let rows = self
+            .inner
+            .state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .scan_at(table, snapshot)?;
+        self.inner
+            .scanned
+            .fetch_add(rows.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        Ok(rows)
+    }
+
+    fn lookup_unique_at(
+        &self,
+        table: &str,
+        cols: &[usize],
+        key: &[Value],
+        snapshot: u64,
+    ) -> SqlResult<Option<RowId>> {
+        self.inner
+            .scanned
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(self
+            .inner
+            .state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .lookup_unique_at(table, cols, key, snapshot))
+    }
+
+    fn get_row_at(&self, table: &str, id: RowId, snapshot: u64) -> SqlResult<Option<StoredRow>> {
+        self.inner
+            .scanned
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(self
+            .inner
+            .state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .row_by_id_at(table, id, snapshot))
+    }
+
+    fn lookup_range_at(
+        &self,
+        table: &str,
+        col: usize,
+        lo: Option<(&Value, bool)>,
+        hi: Option<(&Value, bool)>,
+        snapshot: u64,
+    ) -> SqlResult<Option<Vec<RowId>>> {
+        let ids = self
+            .inner
+            .state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .lookup_range_at(table, col, lo, hi, snapshot);
+        if let Some(ids) = &ids {
+            self.inner
+                .scanned
+                .fetch_add(ids.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(ids)
+    }
+
+    fn register_snapshot(&self, ts: u64) {
+        self.inner
+            .state
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .register_snapshot(ts);
+    }
+
+    fn unregister_snapshot(&self, ts: u64) {
+        self.inner
+            .state
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .unregister_snapshot(ts);
+    }
+
+    fn commit_txn(&self, commits: &[TableCommit], snapshot_ts: u64) -> SqlResult<()> {
+        let (reply, rx) = std::sync::mpsc::sync_channel(1);
+        self.tx
+            .send(Msg::Txn {
+                commits: commits.to_vec(),
+                snapshot_ts,
+                reply,
+            })
+            .map_err(|_| closed())?;
+        rx.recv().map_err(|_| closed())?
     }
 
     fn stats(&self) -> Vec<(String, u64)> {

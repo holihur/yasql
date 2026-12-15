@@ -910,7 +910,9 @@ pub fn execute(storage: &dyn Storage, session: &mut Session, stmt: &Stmt) -> Sql
         Stmt::Begin => {
             // BEGIN implicitly commits an open transaction (MySQL semantics)
             commit_open(storage, session)?;
-            session.txn = Some(Txn::new());
+            let snap = storage.current_ts();
+            storage.register_snapshot(snap);
+            session.txn = Some(Txn::with_snapshot(snap));
             Ok(Outcome::ok_empty())
         }
         Stmt::Commit => {
@@ -919,7 +921,9 @@ pub fn execute(storage: &dyn Storage, session: &mut Session, stmt: &Stmt) -> Sql
         }
         Stmt::Rollback => {
             if let Some(txn) = session.txn.take() {
+                let snap = txn.snapshot_ts();
                 txn.rollback();
+                storage.unregister_snapshot(snap);
             }
             Ok(Outcome::ok_empty())
         }
@@ -947,7 +951,9 @@ pub fn execute(storage: &dyn Storage, session: &mut Session, stmt: &Stmt) -> Sql
                     | Stmt::Describe { .. }
             );
             if !session.autocommit && is_dml && session.txn.is_none() {
-                session.txn = Some(Txn::new());
+                let snap = storage.current_ts();
+                storage.register_snapshot(snap);
+                session.txn = Some(Txn::with_snapshot(snap));
             }
             // DDL implicitly commits in MySQL, so it never runs inside a txn
             let is_ddl = matches!(
@@ -1233,10 +1239,16 @@ fn run_subquery(
 /// Commit whatever transaction is open, if any.
 fn commit_open(storage: &dyn Storage, session: &mut Session) -> SqlResult<()> {
     if let Some(txn) = session.txn.take() {
-        let commits = txn.commits()?;
-        if !commits.is_empty() {
-            storage.apply_txn(&commits)?;
-        }
+        let snap = txn.snapshot_ts();
+        let result = (|| -> SqlResult<()> {
+            let commits = txn.commits()?;
+            if !commits.is_empty() {
+                storage.commit_txn(&commits, snap)?;
+            }
+            Ok(())
+        })();
+        storage.unregister_snapshot(snap);
+        result?;
     }
     Ok(())
 }
@@ -4337,6 +4349,69 @@ mod tests {
 
         // unknown functions still report 1305
         assert_eq!(db.err("SELECT NOPE(1)").code, 1305);
+    }
+
+    #[test]
+    fn mvcc_snapshot_isolation_and_conflict() {
+        let storage = MemoryStorage::new();
+        let mut a = Session::new(1, "root");
+        let mut b = Session::new(2, "root");
+        let run = |s: &MemoryStorage, sess: &mut Session, sql: &str| execute_sql(s, sess, sql);
+
+        run(&storage, &mut a, "CREATE TABLE m (id INT PRIMARY KEY, v INT)").unwrap();
+        run(&storage, &mut a, "INSERT INTO m VALUES (1, 10)").unwrap();
+
+        // A's transaction takes its snapshot at its first read
+        run(&storage, &mut a, "BEGIN").unwrap();
+        match run(&storage, &mut a, "SELECT v FROM m WHERE id = 1").unwrap() {
+            Outcome::Rows { rows, .. } => assert_eq!(rows[0][0], Value::Int(10)),
+            other => panic!("unexpected {:?}", other),
+        }
+
+        // B changes the row while A is open
+        run(&storage, &mut b, "UPDATE m SET v = 20 WHERE id = 1").unwrap();
+
+        // A still sees the snapshot value; B sees the new value
+        match run(&storage, &mut a, "SELECT v FROM m WHERE id = 1").unwrap() {
+            Outcome::Rows { rows, .. } => assert_eq!(rows[0][0], Value::Int(10), "snapshot read"),
+            other => panic!("unexpected {:?}", other),
+        }
+        match run(&storage, &mut b, "SELECT v FROM m WHERE id = 1").unwrap() {
+            Outcome::Rows { rows, .. } => assert_eq!(rows[0][0], Value::Int(20)),
+            other => panic!("unexpected {:?}", other),
+        }
+
+        // a new row committed by B is invisible to A's snapshot
+        run(&storage, &mut b, "INSERT INTO m VALUES (2, 30)").unwrap();
+        match run(&storage, &mut a, "SELECT id FROM m ORDER BY id").unwrap() {
+            Outcome::Rows { rows, .. } => assert_eq!(rows.len(), 1, "new row invisible to snapshot"),
+            other => panic!("unexpected {:?}", other),
+        }
+
+        // A writes the row that B already changed: first committer wins
+        run(&storage, &mut a, "UPDATE m SET v = 11 WHERE id = 1").unwrap();
+        let err = run(&storage, &mut a, "COMMIT").unwrap_err();
+        assert_eq!(err.code, 1213, "write-write conflict must be reported: {}", err);
+
+        // B's value stays, and a new session sees both rows
+        match run(&storage, &mut b, "SELECT v FROM m WHERE id = 1").unwrap() {
+            Outcome::Rows { rows, .. } => assert_eq!(rows[0][0], Value::Int(20)),
+            other => panic!("unexpected {:?}", other),
+        }
+        let mut c = Session::new(3, "root");
+        match run(&storage, &mut c, "SELECT id FROM m ORDER BY id").unwrap() {
+            Outcome::Rows { rows, .. } => assert_eq!(rows.len(), 2),
+            other => panic!("unexpected {:?}", other),
+        }
+
+        // an insert that duplicates a key committed after the snapshot fails
+        // at COMMIT with 1062
+        run(&storage, &mut a, "BEGIN").unwrap();
+        let _ = run(&storage, &mut a, "SELECT id FROM m").unwrap();
+        run(&storage, &mut b, "INSERT INTO m VALUES (3, 30)").unwrap();
+        run(&storage, &mut a, "INSERT INTO m VALUES (3, 40)").unwrap();
+        let err = run(&storage, &mut a, "COMMIT").unwrap_err();
+        assert_eq!(err.code, 1062, "commit-time unique check: {}", err);
     }
 
     #[test]
