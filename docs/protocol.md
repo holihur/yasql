@@ -15,14 +15,15 @@
 | `SHUTDOWN` / `COM_SHUTDOWN` | ✅ 优雅关闭（见 [`operations.md`](operations.md#优雅关闭与信号)） |
 | `CLIENT_DEPRECATE_EOF` | ❌ 不宣告，始终使用 EOF 包 |
 | 压缩协议、`LOAD DATA LOCAL INFILE`、游标（`COM_STMT_FETCH`）、`COM_FIELD_LIST` | ❌ 返回错误包 |
-| 权限 / 用户体系（单一用户口令） | ❌ |
+| 多用户与 GRANT/REVOKE 权限体系 | ✅（库/表作用域；无角色/列权限） |
 
 ## 认证
 
 - 单用户：`--user`（默认 `root`）、`--password`（默认空，空表示任意密码通过）。
 - `mysql_native_password`：`SHA1(password) XOR SHA1(scramble + SHA1(SHA1(password)))`，
   手写 SHA-1 实现（`src/sha1.rs`），不引入加密库。
-- 没有权限表/多用户/角色。
+- 支持用户目录、`CREATE/DROP USER`、`GRANT/REVOKE/SHOW GRANTS` 与库/表级权限校验；
+  无角色/列级权限，host 部分仅保存展示不参与来源匹配。
 
 ## TLS
 
@@ -55,9 +56,10 @@ mysql --ssl -h 127.0.0.1 -P 3306 -u root -e "status" | grep -i cipher
 
 ## 多库与 information_schema
 
-- 表名以 `db.table` 形式存在（小写归一）；未限定名自动补当前会话库名（默认
-  `yasql`）。`USE db` / `COM_INIT_DB` 切换当前库；`SHOW DATABASES` 列出已有库；
-  `SHOW TABLES` 只列当前库的表。
+- 表名以 `db.table` 形式存在；未限定名自动补当前会话库名（默认 `yasql`）。
+  `USE db` / `COM_INIT_DB` 校验数据库存在与权限（`1049`/`1044`）；`SHOW DATABASES`
+  列出当前用户可见库（含 `information_schema`）；`SHOW TABLES` 只列当前库中当前
+  用户有权限的表/视图。
 - 不同库的同名表互相隔离（独立 schema、数据、索引、自增计数）。
 - `SHOW TABLES` 列出当前库的表与视图；`SHOW FULL TABLES` 第二列区分
   `BASE TABLE` / `VIEW`。视图转义的 `db.view` 名称按当前库过滤。
@@ -67,8 +69,9 @@ mysql --ssl -h 127.0.0.1 -P 3306 -u root -e "status" | grep -i cipher
     `views`、`triggers`、`routines`、`statistics`（约束 `HASH` + 显式索引 `BTREE`、
     `NON_UNIQUE`/`INDEX_NAME` 等）、`table_constraints`、`key_column_usage`、
     `referential_constraints`、`events`（固定空表；其余返回 `ERROR 1146`）。
-- 视图定义、触发器、存储过程/函数存放在目录中并按当前会话库限定；`CREATE DATABASE`
-  / `DROP DATABASE` 接受为 no-op（库由表名前缀隐式存在）。
+- 视图定义、触发器、存储过程/函数存放在目录中并按当前会话库限定。数据库与用户/
+  授权目录随 WAL/快照持久化；`CREATE/DROP DATABASE`、`CREATE/DROP USER`、
+  `GRANT/REVOKE/SHOW GRANTS` 语义与错误码见 [`sql.md`](sql.md#多库与用户权限)。
 
 ## 错误码
 
@@ -93,6 +96,14 @@ mysql --ssl -h 127.0.0.1 -P 3306 -u root -e "status" | grep -i cipher
 | Key column doesn't exist | 1072 / 42000 | 索引/外键引用未知列 |
 | Can't DROP index | 1091 / 42000 | DROP INDEX/外键约束不存在 |
 | Index needed by FK | 1553 / HY000 | 删除被外键引用的唯一索引 |
+| Can't create database | 1007 / HY000 | CREATE DATABASE 已存在 |
+| Can't drop database | 1008 / HY000 | DROP DATABASE 不存在 |
+| Access denied to database | 1044 / 42000 | 用户缺少库级权限（USE/SHOW TABLES/CREATE DATABASE 等） |
+| Unknown database | 1049 / 42000 | USE/连接指定的数据库不存在 |
+| Table command denied | 1142 / 42000 | 用户缺少表级 SELECT/INSERT/UPDATE/DELETE/DDL 权限 |
+| No GRANT OPTION / CREATE USER | 1227 / 42000 | 非授权用户执行 GRANT/REVOKE/CREATE/DROP USER |
+| CREATE/DROP USER failed | 1396 / HY000 | 重复创建用户或删除不存在用户 |
+| No such grant defined | 1141 / 42000 | SHOW GRANTS/REVOKE 的用户不存在或授权不存在 |
 | Unsupported feature | 1235 / 42000 | 方言边界内的不支持语句 |
 | Too many connections | 1040 / 08004 | 超过 `--max-connections` |
 | Access denied | 1045 / 28000 | 认证失败 |

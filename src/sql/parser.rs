@@ -374,7 +374,7 @@ impl Parser {
                 self.advance();
                 self.eat_word("TABLE");
                 Ok(Stmt::Truncate {
-                    name: self.ident()?,
+                    name: self.parse_column_name()?,
                 })
             }
             "INSERT" | "REPLACE" => {
@@ -400,12 +400,20 @@ impl Parser {
             "DESCRIBE" | "DESC" | "EXPLAIN" => {
                 self.advance();
                 Ok(Stmt::Describe {
-                    name: self.ident()?,
+                    name: self.parse_column_name()?,
                 })
             }
             "USE" => {
                 self.advance();
                 Ok(Stmt::Use { db: self.ident()? })
+            }
+            "GRANT" => {
+                self.advance();
+                self.parse_grant(true)
+            }
+            "REVOKE" => {
+                self.advance();
+                self.parse_grant(false)
             }
             "START" => {
                 self.drain();
@@ -572,6 +580,185 @@ impl Parser {
         Ok(out)
     }
 
+    fn parse_account_name(&mut self) -> SqlResult<(String, String)> {
+        let name = match self.advance() {
+            Some(Tok::Word(w)) => w,
+            Some(Tok::Str(s)) => s,
+            Some(Tok::QuotedIdent(s)) => s,
+            _ => return Err(self.syntax_near("user name")),
+        };
+        if let Some((u, h)) = name.split_once('@') {
+            if !u.is_empty() && !h.is_empty() {
+                return Ok((u.to_string(), h.to_string()));
+            }
+        }
+        let host = if self.eat_word("@") || self.eat_sym("@") {
+            match self.advance() {
+                Some(Tok::Word(w)) => w,
+                Some(Tok::Str(s)) => s,
+                Some(Tok::QuotedIdent(s)) => s,
+                _ => return Err(self.syntax_near("host name")),
+            }
+        } else if let Some(Tok::Word(w)) = self.peek().cloned() {
+            if let Some(h) = w.strip_prefix('@') {
+                if !h.is_empty() {
+                    self.advance();
+                    h.to_string()
+                } else {
+                    "%".to_string()
+                }
+            } else {
+                "%".to_string()
+            }
+        } else {
+            "%".to_string()
+        };
+        Ok((name, host))
+    }
+
+    fn parse_create_user(&mut self) -> SqlResult<Stmt> {
+        let if_not_exists = if self.eat_word("IF") {
+            self.expect_word("NOT")?;
+            self.expect_word("EXISTS")?;
+            true
+        } else {
+            false
+        };
+        let (name, host) = self.parse_account_name()?;
+        let mut password = String::new();
+        if self.eat_word("IDENTIFIED") {
+            if self.eat_word("WITH") {
+                self.advance();
+            }
+            if self.eat_word("BY") {
+                self.eat_word("PASSWORD");
+                password = match self.advance() {
+                    Some(Tok::Str(s)) => s,
+                    Some(Tok::Word(w)) => w,
+                    Some(Tok::QuotedIdent(s)) => s,
+                    _ => return Err(self.syntax_near("password")),
+                };
+            }
+        }
+        self.drain();
+        Ok(Stmt::CreateUser {
+            name,
+            host,
+            password,
+            if_not_exists,
+        })
+    }
+
+    fn parse_grant(&mut self, is_grant: bool) -> SqlResult<Stmt> {
+        let mut privileges = Vec::new();
+        loop {
+            if self.eat_word("ALL") {
+                self.eat_word("PRIVILEGES");
+                privileges.push("ALL".to_string());
+            } else if self.eat_word("GRANT") {
+                self.expect_word("OPTION")?;
+                privileges.push("GRANT OPTION".to_string());
+            } else {
+                let first = match self.advance() {
+                    Some(Tok::Word(w)) => w.to_ascii_uppercase(),
+                    Some(Tok::QuotedIdent(w)) => w.to_ascii_uppercase(),
+                    _ => return Err(self.syntax_near("privilege")),
+                };
+                let mut p = first;
+                if matches!(p.as_str(), "CREATE" | "SHOW" | "ALTER" | "DROP")
+                    && self.is_any_word(&["VIEW", "USER", "ROUTINE", "TRIGGER", "EVENT"])
+                {
+                    if let Some(Tok::Word(w)) = self.advance() {
+                        p = format!("{} {}", p, w.to_ascii_uppercase());
+                    }
+                } else if p == "LOCK" && self.eat_word("TABLES") {
+                    p = "LOCK TABLES".to_string();
+                } else if p == "CREATE" && self.eat_word("TEMPORARY") {
+                    self.eat_word("TABLES");
+                    p = "CREATE TEMPORARY TABLES".to_string();
+                }
+                privileges.push(p);
+            }
+            if self.eat_sym(",") {
+                continue;
+            }
+            break;
+        }
+        self.expect_word("ON")?;
+        self.eat_any_word(&["TABLE", "FUNCTION", "PROCEDURE", "GLOBAL", "SESSION"]);
+        let (db, table) = if self.eat_sym("*") {
+            self.expect_sym(".")?;
+            self.expect_sym("*")?;
+            (None, None)
+        } else {
+            let first = match self.advance() {
+                Some(Tok::Word(w)) => w,
+                Some(Tok::QuotedIdent(q)) => q,
+                _ => return Err(self.syntax_near("database name")),
+            };
+            if self.eat_sym(".") {
+                if self.eat_sym("*") {
+                    (Some(first), None)
+                } else {
+                    let second = match self.advance() {
+                        Some(Tok::Word(w)) => w,
+                        Some(Tok::QuotedIdent(q)) => q,
+                        _ => return Err(self.syntax_near("table name")),
+                    };
+                    (Some(first), Some(second))
+                }
+            } else {
+                (Some(first), None)
+            }
+        };
+        if is_grant {
+            self.expect_word("TO")?;
+        } else {
+            self.expect_word("FROM")?;
+        }
+        let (user, host) = self.parse_account_name()?;
+        let mut identified_by = None;
+        if is_grant && self.eat_word("IDENTIFIED") {
+            if self.eat_word("WITH") {
+                self.advance();
+            }
+            self.expect_word("BY")?;
+            let pw = match self.advance() {
+                Some(Tok::Str(s)) => s,
+                Some(Tok::Word(w)) => w,
+                Some(Tok::QuotedIdent(s)) => s,
+                _ => return Err(self.syntax_near("password")),
+            };
+            identified_by = Some(pw);
+        }
+        let mut grant_option = false;
+        if is_grant && self.eat_word("WITH") {
+            self.expect_word("GRANT")?;
+            self.expect_word("OPTION")?;
+            grant_option = true;
+        }
+        self.drain();
+        if is_grant {
+            Ok(Stmt::Grant {
+                privileges,
+                db,
+                table,
+                user,
+                host,
+                grant_option,
+                identified_by,
+            })
+        } else {
+            Ok(Stmt::Revoke {
+                privileges,
+                db,
+                table,
+                user,
+                host,
+            })
+        }
+    }
+
     fn parse_create(&mut self) -> SqlResult<Stmt> {
         let mut or_replace = false;
         if self.eat_word("OR") {
@@ -582,7 +769,7 @@ impl Parser {
         loop {
             if self.is_any_word(&[
                 "TABLE", "DATABASE", "SCHEMA", "INDEX", "UNIQUE", "VIEW", "TRIGGER", "PROCEDURE",
-                "FUNCTION",
+                "FUNCTION", "USER",
             ]) {
                 break;
             }
@@ -610,6 +797,9 @@ impl Parser {
             // Unknown preamble token: consume to avoid a stall.
             self.advance();
         }
+        if self.eat_word("USER") {
+            return self.parse_create_user();
+        }
         if self.eat_word("VIEW") {
             return self.parse_create_view(or_replace);
         }
@@ -627,7 +817,7 @@ impl Parser {
         }
         if self.eat_word("TABLE") {
             let if_not_exists = self.parse_if_not_exists()?;
-            let name = self.ident()?;
+            let name = self.parse_column_name()?;
             self.expect_sym("(")?;
             let mut columns: Vec<Column> = Vec::new();
             let mut uniques: Vec<Vec<String>> = Vec::new();
@@ -680,14 +870,18 @@ impl Parser {
                 foreign_keys,
             })
         } else if self.eat_any_word(&["DATABASE", "SCHEMA"]) {
-            if self.eat_word("IF") {
+            let if_not_exists = if self.eat_word("IF") {
                 self.expect_word("NOT")?;
                 self.expect_word("EXISTS")?;
-            }
+                true
+            } else {
+                false
+            };
             let db = self.ident()?;
             self.drain();
-            Ok(Stmt::Noop {
-                kind: format!("CREATE DATABASE {}", db),
+            Ok(Stmt::CreateDatabase {
+                name: db,
+                if_not_exists,
             })
         } else if self.is_word("INDEX") || self.is_word("UNIQUE") {
             let unique = self.eat_word("UNIQUE");
@@ -865,9 +1059,9 @@ impl Parser {
             } else {
                 false
             };
-            let mut names = vec![self.ident()?];
+            let mut names = vec![self.parse_column_name()?];
             while self.eat_sym(",") {
-                names.push(self.ident()?);
+                names.push(self.parse_column_name()?);
             }
             Ok(Stmt::DropTable { names, if_exists })
         } else if self.eat_word("VIEW") {
@@ -911,14 +1105,35 @@ impl Parser {
                 if_exists,
             })
         } else if self.eat_any_word(&["DATABASE", "SCHEMA"]) {
-            if self.eat_word("IF") {
+            let if_exists = if self.eat_word("IF") {
                 self.expect_word("EXISTS")?;
-            }
+                true
+            } else {
+                false
+            };
             let db = self.ident()?;
             self.drain();
-            Ok(Stmt::Noop {
-                kind: format!("DROP DATABASE {}", db),
+            Ok(Stmt::DropDatabase {
+                name: db,
+                if_exists,
             })
+        } else if self.eat_word("USER") {
+            let if_exists = if self.eat_word("IF") {
+                self.expect_word("EXISTS")?;
+                true
+            } else {
+                false
+            };
+            let mut users = Vec::new();
+            loop {
+                users.push(self.parse_account_name()?);
+                if self.eat_sym(",") {
+                    continue;
+                }
+                break;
+            }
+            self.drain();
+            Ok(Stmt::DropUser { users, if_exists })
         } else if self.eat_word("INDEX") {
             let name = self.ident()?;
             self.expect_word("ON")?;
@@ -1384,7 +1599,7 @@ impl Parser {
     fn parse_insert(&mut self) -> SqlResult<Stmt> {
         self.eat_any_word(&["LOW_PRIORITY", "DELAYED", "HIGH_PRIORITY", "IGNORE"]);
         self.eat_word("INTO");
-        let table = self.ident()?;
+        let table = self.parse_column_name()?;
 
         if self.at_sym("(") {
             let columns = self.parse_ident_list()?;
@@ -1965,7 +2180,7 @@ impl Parser {
 
     fn parse_update(&mut self) -> SqlResult<Stmt> {
         self.eat_any_word(&["LOW_PRIORITY", "IGNORE"]);
-        let table = self.ident()?;
+        let table = self.parse_column_name()?;
         if self.at_sym(",") {
             return Err(MysqlError::new(
                 1235,
@@ -2003,7 +2218,7 @@ impl Parser {
     fn parse_delete(&mut self) -> SqlResult<Stmt> {
         self.eat_any_word(&["LOW_PRIORITY", "QUICK", "IGNORE"]);
         self.expect_word("FROM")?;
-        let table = self.ident()?;
+        let table = self.parse_column_name()?;
         if self.is_word("USING") || self.at_sym(",") {
             return Err(MysqlError::new(
                 1235,
@@ -2210,7 +2425,7 @@ impl Parser {
             if !self.eat_word("FROM") && !self.eat_word("IN") {
                 return Err(self.syntax_near("FROM"));
             }
-            let name = self.ident()?;
+            let name = self.parse_column_name()?;
             if self.eat_word("FROM") || self.eat_word("IN") {
                 self.ident()?;
             }
@@ -2229,7 +2444,7 @@ impl Parser {
             if !self.eat_word("FROM") && !self.eat_word("IN") {
                 return Err(self.syntax_near("FROM"));
             }
-            let name = self.ident()?;
+            let name = self.parse_column_name()?;
             if self.eat_word("FROM") || self.eat_word("IN") {
                 self.ident()?;
             }
@@ -2247,15 +2462,24 @@ impl Parser {
             } else {
                 self.expect_word("TABLE")?;
                 Ok(Stmt::ShowCreateTable {
-                    name: self.ident()?,
+                    name: self.parse_column_name()?,
                 })
             }
         } else if self.eat_word("PROCESSLIST") {
             Ok(Stmt::ShowWarnings)
+        } else if self.eat_word("GRANTS") {
+            let mut user = None;
+            let mut host = None;
+            if self.eat_word("FOR") {
+                let (u, h) = self.parse_account_name()?;
+                user = Some(u);
+                host = Some(h);
+            }
+            self.drain();
+            Ok(Stmt::ShowGrants { user, host })
         } else if self.eat_word("ENGINES")
             || self.eat_word("CHARSET")
             || self.eat_word("COLLATION")
-            || self.eat_word("GRANTS")
         {
             Err(MysqlError::new(
                 1235,

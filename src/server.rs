@@ -248,13 +248,13 @@ fn handle_connection(
     shutdown: Arc<std::sync::atomic::AtomicBool>,
 ) -> io::Result<()> {
     let mut io = PacketIo::new(Conn::plain(stream));
-    let login = match handshake(&mut io, &cfg, conn_id, tls.as_ref())? {
+    let login = match handshake(&mut io, &cfg, conn_id, tls.as_ref(), storage.as_ref())? {
         Some(v) => v,
         None => return Ok(()),
     };
-    let (client_caps, initial_db) = login;
+    let (client_caps, initial_db, login_user) = login;
 
-    let mut session = Session::new(conn_id, &cfg.user);
+    let mut session = Session::new(conn_id, &login_user);
     if let Some(db) = initial_db {
         session.db = db;
     }
@@ -279,8 +279,11 @@ fn handle_connection(
             COM_QUIT => return Ok(()),
             COM_PING => write_ok(&mut io, session_status(&session))?,
             COM_INIT_DB => {
-                session.db = String::from_utf8_lossy(data).to_string();
-                write_ok(&mut io, session_status(&session))?;
+                let db = String::from_utf8_lossy(data).to_string();
+                match engine::use_database(storage.as_ref(), &mut session, &db) {
+                    Ok(()) => write_ok(&mut io, session_status(&session))?,
+                    Err(e) => write_err(&mut io, &e)?,
+                }
             }
             COM_QUERY => {
                 let sql = decode_sql_bytes(data);
@@ -365,6 +368,8 @@ fn handle_connection(
                     storage.unregister_snapshot(ts);
                 }
                 session.db.clear();
+                session.user_vars.clear();
+                session.sql_mode = "ONLY_FULL_GROUP_BY".to_string();
                 stmts.clear();
                 write_ok(&mut io, session_status(&session))?;
             }
@@ -405,7 +410,8 @@ fn handshake(
     cfg: &Config,
     conn_id: u32,
     tls: Option<&Arc<rustls::ServerConfig>>,
-) -> io::Result<Option<(u32, Option<String>)>> {
+    storage: &dyn Storage,
+) -> io::Result<Option<(u32, Option<String>, String)>> {
     io.reset_seq();
     let seed = random_seed();
     io.write_packet(&handshake_packet(
@@ -466,15 +472,29 @@ fn handshake(
         }
     };
 
-    let user_ok = cfg.user.is_empty() || parsed.username.eq_ignore_ascii_case(&cfg.user);
-    let auth_ok = if cfg.password.is_empty() {
-        true
-    } else {
-        let expected = sha1::native_password_scramble(cfg.password.as_bytes(), &seed);
-        constant_time_eq(&expected, &parsed.auth_response)
+    let expected_password: Option<String> =
+        if !cfg.user.is_empty() && parsed.username.eq_ignore_ascii_case(&cfg.user) {
+            Some(cfg.password.clone())
+        } else {
+            storage.get_user(&parsed.username).map(|u| u.password)
+        };
+    let auth_ok = match &expected_password {
+        Some(pw) if pw.is_empty() => {
+            if parsed.auth_response.is_empty() {
+                true
+            } else {
+                let expected = sha1::native_password_scramble(b"", &seed);
+                constant_time_eq(&expected, &parsed.auth_response)
+            }
+        }
+        Some(pw) => {
+            let expected = sha1::native_password_scramble(pw.as_bytes(), &seed);
+            constant_time_eq(&expected, &parsed.auth_response)
+        }
+        None => false,
     };
 
-    if !user_ok || !auth_ok {
+    if expected_password.is_none() || !auth_ok {
         io.write_packet(&err_packet(
             1045,
             "28000",
@@ -487,8 +507,18 @@ fn handshake(
         return Ok(None);
     }
 
+    if let Some(ref db) = parsed.database {
+        if !db.is_empty() {
+            let mut tmp = Session::new(conn_id, &parsed.username);
+            if let Err(e) = engine::use_database(storage, &mut tmp, db) {
+                io.write_packet(&err_packet(e.code, e.state, &e.msg))?;
+                return Ok(None);
+            }
+        }
+    }
+
     io.write_packet(&ok_packet(0, 0, SERVER_STATUS_AUTOCOMMIT, 0, ""))?;
-    Ok(Some((parsed.caps, parsed.database)))
+    Ok(Some((parsed.caps, parsed.database, parsed.username)))
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {

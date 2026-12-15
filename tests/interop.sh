@@ -100,7 +100,7 @@ assert_contains "describe rows" "name	varchar(32)" "$out"
 out=$(M -e "SHOW CREATE TABLE t")
 assert_contains "show create table" "CREATE TABLE \`t\`" "$out"
 
-out=$(M -e "USE shop; SELECT DATABASE()")
+out=$(M -e "CREATE DATABASE IF NOT EXISTS shop; USE shop; SELECT DATABASE()")
 assert_eq "use database" "DATABASE()
 shop" "$out"
 

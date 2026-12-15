@@ -197,6 +197,23 @@ impl InsertOutcome {
 
 /// A stored view definition (query SQL is kept in normalised token form).
 #[derive(Debug, Clone, PartialEq)]
+pub struct Grant {
+    /// `None` means `*` (all databases).
+    pub db: Option<String>,
+    pub table: Option<String>,
+    pub privileges: Vec<String>,
+    pub grant_option: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct UserDef {
+    pub name: String,
+    pub host: String,
+    pub password: String,
+    pub grants: Vec<Grant>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct ViewDef {
     pub name: String,
     pub columns: Vec<String>,
@@ -464,6 +481,17 @@ pub trait Storage: Send + Sync {
         let _ = table;
         None
     }
+
+    // -- databases / users / grants ----------------------------------------
+    fn create_database(&self, name: &str, if_not_exists: bool) -> SqlResult<()>;
+    fn drop_database(&self, name: &str, if_exists: bool) -> SqlResult<()>;
+    fn list_databases(&self) -> Vec<String>;
+    fn database_exists(&self, name: &str) -> bool;
+    fn create_user(&self, user: UserDef) -> SqlResult<()>;
+    fn drop_user(&self, name: &str) -> SqlResult<()>;
+    fn get_user(&self, name: &str) -> Option<UserDef>;
+    fn list_users(&self) -> Vec<UserDef>;
+    fn replace_user(&self, user: UserDef) -> SqlResult<()>;
 
     // -- views / triggers / routines ----------------------------------------
     fn create_view(&self, def: ViewDef) -> SqlResult<()>;

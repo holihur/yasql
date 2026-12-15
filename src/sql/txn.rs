@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::storage::state::State;
 use crate::storage::{
     table_not_found, InsertOutcome, RoutineDef, RowId, Storage, StoredRow, TableCommit,
-    TableSchema, TriggerDef, ViewDef,
+    TableSchema, TriggerDef, UserDef, ViewDef,
 };
 use crate::types::{SqlResult, Value};
 
@@ -398,12 +398,26 @@ pub trait TableAccess {
     fn stats(&self) -> Vec<(String, u64)>;
     fn databases(&self) -> Vec<String>;
 
+    // -- databases / users --------------------------------------------------
+    fn create_database(&mut self, name: &str, if_not_exists: bool) -> SqlResult<()>;
+    fn drop_database(&mut self, name: &str, if_exists: bool) -> SqlResult<()>;
+    fn list_databases(&self) -> Vec<String>;
+    fn database_exists(&self, name: &str) -> bool;
+    fn create_user(&mut self, user: UserDef) -> SqlResult<()>;
+    fn drop_user(&mut self, name: &str) -> SqlResult<()>;
+    fn get_user(&self, name: &str) -> Option<UserDef>;
+    fn list_users(&self) -> Vec<UserDef>;
+    fn replace_user(&mut self, user: UserDef) -> SqlResult<()>;
+
     // -- views / triggers / routines ---------------------------------------
     fn view(&self, table: &str) -> Option<ViewDef>;
     fn create_view(&mut self, def: ViewDef) -> SqlResult<()>;
     fn replace_view(&mut self, def: ViewDef) -> SqlResult<()>;
     fn drop_view(&mut self, name: &str) -> SqlResult<()>;
     fn list_views(&self) -> Vec<ViewDef>;
+    fn all_views(&self) -> Vec<ViewDef> {
+        self.list_views()
+    }
     fn triggers_for_table(&self, table: &str) -> Vec<TriggerDef>;
     fn has_triggers(&self, table: &str) -> bool {
         !self.triggers_for_table(table).is_empty()
@@ -416,10 +430,16 @@ pub trait TableAccess {
         self.list_tables()
     }
     fn list_triggers(&self) -> Vec<TriggerDef>;
+    fn all_triggers(&self) -> Vec<TriggerDef> {
+        self.list_triggers()
+    }
     fn create_trigger(&mut self, def: TriggerDef) -> SqlResult<()>;
     fn drop_trigger(&mut self, name: &str) -> SqlResult<()>;
     fn routine(&self, name: &str, kind: &str) -> Option<RoutineDef>;
     fn list_routines(&self) -> Vec<RoutineDef>;
+    fn all_routines(&self) -> Vec<RoutineDef> {
+        self.list_routines()
+    }
     fn create_routine(&mut self, def: RoutineDef) -> SqlResult<()>;
     fn drop_routine(&mut self, name: &str, kind: &str) -> SqlResult<()>;
 
@@ -540,6 +560,42 @@ impl TableAccess for StoreAccess<'_> {
     fn alter_table(&mut self, mut schema: TableSchema) -> SqlResult<()> {
         schema.name = self.qual(&schema.name);
         self.storage.alter_table(schema)
+    }
+
+    fn create_database(&mut self, name: &str, if_not_exists: bool) -> SqlResult<()> {
+        self.storage.create_database(name, if_not_exists)
+    }
+
+    fn drop_database(&mut self, name: &str, if_exists: bool) -> SqlResult<()> {
+        self.storage.drop_database(name, if_exists)
+    }
+
+    fn list_databases(&self) -> Vec<String> {
+        self.storage.list_databases()
+    }
+
+    fn database_exists(&self, name: &str) -> bool {
+        self.storage.database_exists(name)
+    }
+
+    fn create_user(&mut self, user: UserDef) -> SqlResult<()> {
+        self.storage.create_user(user)
+    }
+
+    fn drop_user(&mut self, name: &str) -> SqlResult<()> {
+        self.storage.drop_user(name)
+    }
+
+    fn get_user(&self, name: &str) -> Option<UserDef> {
+        self.storage.get_user(name)
+    }
+
+    fn list_users(&self) -> Vec<UserDef> {
+        self.storage.list_users()
+    }
+
+    fn replace_user(&mut self, user: UserDef) -> SqlResult<()> {
+        self.storage.replace_user(user)
     }
 
     fn drop_table(&mut self, table: &str) -> SqlResult<()> {
@@ -714,6 +770,10 @@ impl TableAccess for StoreAccess<'_> {
             .collect()
     }
 
+    fn all_views(&self) -> Vec<ViewDef> {
+        self.storage.list_views()
+    }
+
     fn triggers_for_table(&self, table: &str) -> Vec<TriggerDef> {
         self.storage
             .triggers_for_table(&self.qual(table))
@@ -751,6 +811,10 @@ impl TableAccess for StoreAccess<'_> {
             .collect()
     }
 
+    fn all_triggers(&self) -> Vec<TriggerDef> {
+        self.storage.list_triggers()
+    }
+
     fn create_trigger(&mut self, mut def: TriggerDef) -> SqlResult<()> {
         def.name = self.qual(&def.name);
         def.table = self.qual(&def.table);
@@ -778,6 +842,10 @@ impl TableAccess for StoreAccess<'_> {
                 Some(r)
             })
             .collect()
+    }
+
+    fn all_routines(&self) -> Vec<RoutineDef> {
+        self.storage.list_routines()
     }
 
     fn create_routine(&mut self, mut def: RoutineDef) -> SqlResult<()> {
@@ -866,6 +934,42 @@ impl TableAccess for TxnAccess<'_> {
         schema.name = self.qual(&schema.name);
         self.storage.alter_table(schema)
     }
+
+    fn create_database(&mut self, name: &str, if_not_exists: bool) -> SqlResult<()> {
+        self.storage.create_database(name, if_not_exists)
+    }
+
+    fn drop_database(&mut self, name: &str, if_exists: bool) -> SqlResult<()> {
+        self.storage.drop_database(name, if_exists)
+    }
+
+    fn list_databases(&self) -> Vec<String> {
+        self.storage.list_databases()
+    }
+
+    fn database_exists(&self, name: &str) -> bool {
+        self.storage.database_exists(name)
+    }
+
+    fn create_user(&mut self, user: UserDef) -> SqlResult<()> {
+        self.storage.create_user(user)
+    }
+
+    fn drop_user(&mut self, name: &str) -> SqlResult<()> {
+        self.storage.drop_user(name)
+    }
+
+    fn get_user(&self, name: &str) -> Option<UserDef> {
+        self.storage.get_user(name)
+    }
+
+    fn list_users(&self) -> Vec<UserDef> {
+        self.storage.list_users()
+    }
+
+    fn replace_user(&mut self, user: UserDef) -> SqlResult<()> {
+        self.storage.replace_user(user)
+    }
     fn view(&self, table: &str) -> Option<ViewDef> {
         self.storage.get_view(&self.qual(table)).map(|mut v| {
             v.name = Self::logical(&v.name);
@@ -897,6 +1001,10 @@ impl TableAccess for TxnAccess<'_> {
                 Some(v)
             })
             .collect()
+    }
+
+    fn all_views(&self) -> Vec<ViewDef> {
+        self.storage.list_views()
     }
 
     fn triggers_for_table(&self, table: &str) -> Vec<TriggerDef> {
@@ -936,6 +1044,10 @@ impl TableAccess for TxnAccess<'_> {
             .collect()
     }
 
+    fn all_triggers(&self) -> Vec<TriggerDef> {
+        self.storage.list_triggers()
+    }
+
     fn create_trigger(&mut self, mut def: TriggerDef) -> SqlResult<()> {
         def.name = self.qual(&def.name);
         def.table = self.qual(&def.table);
@@ -963,6 +1075,10 @@ impl TableAccess for TxnAccess<'_> {
                 Some(r)
             })
             .collect()
+    }
+
+    fn all_routines(&self) -> Vec<RoutineDef> {
+        self.storage.list_routines()
     }
 
     fn create_routine(&mut self, mut def: RoutineDef) -> SqlResult<()> {

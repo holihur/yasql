@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use super::state::State;
-use super::{InsertOutcome, RoutineDef, RowId, Storage, StorageKind, StoredRow, TableCommit, TableSchema, TriggerDef, ViewDef};
+use super::{InsertOutcome, RoutineDef, RowId, Storage, StorageKind, StoredRow, TableCommit, TableSchema, TriggerDef, UserDef, ViewDef};
 use crate::types::{SqlResult, Value};
 
 pub struct MemoryStorage {
@@ -57,6 +57,42 @@ impl Storage for MemoryStorage {
 
     fn alter_table(&self, schema: TableSchema) -> SqlResult<()> {
         self.write().alter_table_schema(schema)
+    }
+
+    fn create_database(&self, name: &str, if_not_exists: bool) -> SqlResult<()> {
+        self.write().create_database(name, if_not_exists)
+    }
+
+    fn drop_database(&self, name: &str, if_exists: bool) -> SqlResult<()> {
+        self.write().drop_database(name, if_exists)
+    }
+
+    fn list_databases(&self) -> Vec<String> {
+        self.read().list_databases()
+    }
+
+    fn database_exists(&self, name: &str) -> bool {
+        self.read().database_exists(name)
+    }
+
+    fn create_user(&self, user: UserDef) -> SqlResult<()> {
+        self.write().create_user(user)
+    }
+
+    fn drop_user(&self, name: &str) -> SqlResult<()> {
+        self.write().drop_user(name)
+    }
+
+    fn get_user(&self, name: &str) -> Option<UserDef> {
+        self.read().get_user(name)
+    }
+
+    fn list_users(&self) -> Vec<UserDef> {
+        self.read().list_users()
+    }
+
+    fn replace_user(&self, user: UserDef) -> SqlResult<()> {
+        self.write().replace_user(user)
     }
 
     fn drop_table(&self, table: &str) -> SqlResult<()> {

@@ -189,6 +189,44 @@ pub enum Stmt {
         name: String,
         table: String,
     },
+    CreateDatabase {
+        name: String,
+        if_not_exists: bool,
+    },
+    DropDatabase {
+        name: String,
+        if_exists: bool,
+    },
+    CreateUser {
+        name: String,
+        host: String,
+        password: String,
+        if_not_exists: bool,
+    },
+    DropUser {
+        users: Vec<(String, String)>,
+        if_exists: bool,
+    },
+    Grant {
+        privileges: Vec<String>,
+        db: Option<String>,
+        table: Option<String>,
+        user: String,
+        host: String,
+        grant_option: bool,
+        identified_by: Option<String>,
+    },
+    Revoke {
+        privileges: Vec<String>,
+        db: Option<String>,
+        table: Option<String>,
+        user: String,
+        host: String,
+    },
+    ShowGrants {
+        user: Option<String>,
+        host: Option<String>,
+    },
     DropTable {
         names: Vec<String>,
         if_exists: bool,

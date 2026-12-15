@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+### 多库目录与用户权限体系
+- 数据库目录：`CREATE DATABASE [IF NOT EXISTS]` / `DROP DATABASE [IF EXISTS]`
+  显式持久化目录（`1007`/`1008`）；`USE`/`COM_INIT_DB`/初始数据库校验存在与权限
+  （`1049`/`1044`）；DROP 非空库清理该库前缀的表/索引/触发器/视图/存储程序；
+  `SHOW DATABASES` 按权限过滤并含 `information_schema`；`information_schema.schemata/
+  tables/columns/views` 覆盖所有可见数据库；修复 `CREATE/DROP/INSERT/UPDATE/DELETE/
+  DESCRIBE/SHOW ...` 对 `db.table` 限定名的解析（此前 `ident()` 会吞掉库前缀）。
+- 用户与权限：`CREATE USER [IF NOT EXISTS] ... IDENTIFIED BY`、`DROP USER [IF EXISTS]`
+  （`1396`）；`GRANT/REVOKE` 支持 `*.*`/`db.*`/`db.table` 作用域、`ALL` 与
+  SELECT/INSERT/UPDATE/DELETE/CREATE/DROP/ALTER/INDEX/REFERENCES/CREATE VIEW/
+  SHOW VIEW/TRIGGER/CREATE ROUTINE/ALTER ROUTINE/EXECUTE、`WITH GRANT OPTION`；
+  `SHOW GRANTS [FOR ...]`；认证接入握手阶段（身份/口令校验失败 `1045`），执行入口
+  按语句做授权校验（表级 `1142`、库级 `1044`、用户/GRANT 管理 `1227`、授权缺失
+  `1141`、`GRANT` 缺用户 `1410`）；root 为内建超级用户，默认库 `yasql`。
+- 持久化：新增 WAL 记录 `CreateDatabase`/`DropDatabase`/`CreateUser`/`DropUser`/
+  `ReplaceUser`，快照写入数据库集合与用户/授权目录；快照加载从空目录重放确保
+  DROP 后的默认库/用户不会复活；`kill -9` 重启后用户、授权、数据库及其中对象一致。
+- 新增引擎/WAL/wire 单测、`tests/multidb_permissions_interop.py` +
+  `tests/multidb_permissions_test.sh`（真实 mysql-connector + SQLAlchemy + WAL
+  kill -9 重启，47+20 项），接入 CI；测试总数 165。
+
 ### 索引、优化器/EXPLAIN 与 ONLY_FULL_GROUP_BY
 - 索引 DDL：`CREATE [UNIQUE] INDEX name ON table (cols...)` / `DROP INDEX name ON table`；
   支持普通、唯一、复合索引（列名解析 1072、重名 1061、唯一索引建索引查重 1062、
@@ -25,7 +46,7 @@
   `tests/indexes_test.sh`（56 项），接入 CI；`examples/loadgen.rs` 为热点读列
   `w` 创建二级索引，混合压测 ~2200 QPS / p99 ~29ms（load gate 通过）；官方
   mysql-test 子集解除两个 CREATE INDEX 用例 skip（28 通过 / 3 skip = 9.7%）；
-  测试总数 162。
+  测试总数 165。
 
 ### 外键约束与级联
 - DDL：`CREATE TABLE` 表级/列级 `[CONSTRAINT] FOREIGN KEY ... REFERENCES ...`
@@ -46,7 +67,7 @@
   `indexed_range` 只匹配单列唯一键）。
 - 新增 2 个引擎单测、1 个 WAL 重放/快照恢复单测、1 个 wire 测试、
   `tests/foreign_keys_interop.py` + `tests/foreign_keys_test.sh`（32+12 项真实
-  mysql-connector + WAL kill -9 重启），接入 CI；测试总数 162。
+  mysql-connector + WAL kill -9 重启），接入 CI；测试总数 165。
 
 ### JOIN 与相关子查询
 - JOIN：支持 `RIGHT [OUTER] JOIN`、`NATURAL [LEFT|RIGHT] [OUTER] JOIN`、
@@ -62,7 +83,7 @@
   `1052`；DML 列补上表限定符以支持相关引用；动态结果列类型按值修正。
 - 新增引擎单测 `right_natural_and_using_joins`、`correlated_subqueries`、wire 协议测试
   与 `tests/joins_interop.py` + `tests/joins_subquery_test.sh`（36 项真实 mysql-connector
-  检查），接入 CI；测试总数 162。
+  检查），接入 CI；测试总数 165。
 
 ### 视图、触发器、存储过程/函数与用户变量
 - 视图：`CREATE [OR REPLACE] VIEW [(cols)] AS SELECT ...`、`DROP VIEW [IF EXISTS]`、

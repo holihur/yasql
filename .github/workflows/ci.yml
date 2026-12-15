@@ -65,6 +65,9 @@ jobs:
       - name: Indexes, optimizer/EXPLAIN + ONLY_FULL_GROUP_BY
         run: tests/indexes_test.sh 3388
 
+      - name: Databases, users/GRANT/REVOKE + WAL restart drill
+        run: tests/multidb_permissions_test.sh 3389
+
       - name: mysql-test format subset
         run: tests/mtr_subset.sh 3340
 

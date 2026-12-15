@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use crate::sql::ast::*;
 use crate::sql::parser;
 use crate::sql::txn::{StoreAccess, TableAccess, Txn, TxnAccess};
-use crate::storage::{IndexDef, RoutineDef, RowId, Storage, StoredRow, TableSchema, TriggerDef, ViewDef};
+use crate::storage::{Grant, IndexDef, RoutineDef, RowId, Storage, StoredRow, TableSchema, TriggerDef, UserDef, ViewDef};
 use crate::types::*;
 
 pub const SERVER_VERSION: &str = "8.0.0-yasql";
@@ -439,9 +439,22 @@ fn is_information_schema(schema: Option<&str>) -> bool {
 fn information_schema_rows(
     access: &dyn TableAccess,
     schema: &str,
-    db_name: &str,
+    session: &Session,
 ) -> Option<(Vec<Column>, Vec<Vec<Value>>)> {
+    let db_name = session.db_name();
     let schema_name = db_name.to_string();
+    let viewer = if is_superuser(session) {
+        None
+    } else {
+        current_user_def(access, session)
+    };
+    let can_see_db_name = |db: &str| -> bool {
+        is_superuser(session)
+            || viewer
+                .as_ref()
+                .map(|u| user_can_see_db(u, db))
+                .unwrap_or(false)
+    };
     if schema.eq_ignore_ascii_case("tables") {
         let columns = vec![
             Column::new("TABLE_CATALOG", DataType::VarChar(64)),
@@ -452,22 +465,30 @@ fn information_schema_rows(
             Column::new("TABLE_ROWS", DataType::BigInt),
         ];
         let mut rows = Vec::new();
-        for t in access.list_tables() {
-            let (_, name) = split_table(&t.name);
+        for t in access.all_tables() {
+            let (sdb, name) = split_table(&t.name);
+            let sdb = sdb.unwrap_or(db_name);
+            if !can_see_db_name(sdb) {
+                continue;
+            }
             rows.push(vec![
                 Value::Str("def".to_string()),
-                Value::Str(schema_name.clone()),
+                Value::Str(sdb.to_string()),
                 Value::Str(name.to_string()),
                 Value::Str("BASE TABLE".to_string()),
                 Value::Str("InnoDB".to_string()),
                 Value::Int(0),
             ]);
         }
-        for v in access.list_views() {
-            let (_, name) = split_table(&v.name);
+        for v in access.all_views() {
+            let (sdb, name) = split_table(&v.name);
+            let sdb = sdb.unwrap_or(db_name);
+            if !can_see_db_name(sdb) {
+                continue;
+            }
             rows.push(vec![
                 Value::Str("def".to_string()),
-                Value::Str(schema_name.clone()),
+                Value::Str(sdb.to_string()),
                 Value::Str(name.to_string()),
                 Value::Str("VIEW".to_string()),
                 Value::Null,
@@ -491,13 +512,17 @@ fn information_schema_rows(
             Column::new("COLLATION_CONNECTION", DataType::VarChar(32)),
         ];
         let rows = access
-            .list_views()
+            .all_views()
             .into_iter()
-            .map(|v| {
-                let (_, name) = split_table(&v.name);
-                vec![
+            .filter_map(|v| {
+                let (sdb, name) = split_table(&v.name);
+                let sdb = sdb.unwrap_or(db_name);
+                if !can_see_db_name(sdb) {
+                    return None;
+                }
+                Some(vec![
                     Value::Str("def".to_string()),
-                    Value::Str(schema_name.clone()),
+                    Value::Str(sdb.to_string()),
                     Value::Str(name.to_string()),
                     Value::Str(v.query_sql.clone()),
                     Value::Str("NONE".to_string()),
@@ -506,7 +531,7 @@ fn information_schema_rows(
                     Value::Str("DEFINER".to_string()),
                     Value::Str("utf8mb4".to_string()),
                     Value::Str("utf8mb4_general_ci".to_string()),
-                ]
+                ])
             })
             .collect();
         return Some((columns, rows));
@@ -635,8 +660,12 @@ fn information_schema_rows(
         }
 
         let mut rows = Vec::new();
-        for t in access.list_tables() {
-            let (_, name) = split_table(&t.name);
+        for t in access.all_tables() {
+            let (sdb, name) = split_table(&t.name);
+            let sdb = sdb.unwrap_or(db_name);
+            if !can_see_db_name(sdb) {
+                continue;
+            }
             for (i, c) in t.columns.iter().enumerate() {
                 let (data_type, char_len, num_prec, num_scale) = match c.ty {
                     DataType::Int => ("int", Value::Null, Value::Int(10), Value::Int(0)),
@@ -680,7 +709,7 @@ fn information_schema_rows(
                 };
                 rows.push(vec![
                     Value::Str("def".to_string()),
-                    Value::Str(schema_name.clone()),
+                    Value::Str(sdb.to_string()),
                     Value::Str(name.to_string()),
                     Value::Str(c.name.clone()),
                     Value::Int(i as i64 + 1),
@@ -942,15 +971,25 @@ fn information_schema_rows(
             Column::new("DEFAULT_CHARACTER_SET_NAME", DataType::VarChar(32)),
             Column::new("DEFAULT_COLLATION_NAME", DataType::VarChar(32)),
         ];
-        return Some((
-            columns,
-            vec![vec![
-                Value::Str("def".to_string()),
-                Value::Str(schema_name),
-                Value::Str("utf8".to_string()),
-                Value::Str("utf8_general_ci".to_string()),
-            ]],
-        ));
+        let mut dbs = access.list_databases();
+        dbs.push("information_schema".to_string());
+        dbs.sort();
+        dbs.dedup();
+        let rows: Vec<Vec<Value>> = dbs
+            .into_iter()
+            .filter(|db| {
+                db.eq_ignore_ascii_case("information_schema") || can_see_db_name(db)
+            })
+            .map(|db| {
+                vec![
+                    Value::Str("def".to_string()),
+                    Value::Str(db),
+                    Value::Str("utf8".to_string()),
+                    Value::Str("utf8_general_ci".to_string()),
+                ]
+            })
+            .collect();
+        return Some((columns, rows));
     }
 
     None
@@ -1305,6 +1344,336 @@ fn explain_outcome(
     })
 }
 
+pub const ALL_PRIVILEGES: &[&str] = &[
+    "SELECT",
+    "INSERT",
+    "UPDATE",
+    "DELETE",
+    "CREATE",
+    "DROP",
+    "ALTER",
+    "INDEX",
+    "REFERENCES",
+    "CREATE VIEW",
+    "SHOW VIEW",
+    "TRIGGER",
+    "CREATE ROUTINE",
+    "ALTER ROUTINE",
+    "EXECUTE",
+];
+
+pub fn normalize_user_name(name: &str) -> String {
+    name.to_ascii_lowercase()
+}
+
+pub fn current_user_def(access: &dyn TableAccess, session: &Session) -> Option<UserDef> {
+    access.get_user(&session.user)
+}
+
+pub fn is_superuser(session: &Session) -> bool {
+    session.user.eq_ignore_ascii_case("root")
+}
+
+fn grant_matches_scope(g: &Grant, db: Option<&str>, table: Option<&str>) -> bool {
+    let db_ok = match (&g.db, db) {
+        (None, _) => true,
+        (Some(gd), Some(d)) => gd.eq_ignore_ascii_case(d),
+        (Some(_), None) => false,
+    };
+    if !db_ok {
+        return false;
+    }
+    match (&g.table, table) {
+        (None, _) => true,
+        (Some(gt), Some(t)) => gt.eq_ignore_ascii_case(t),
+        (Some(_), None) => false,
+    }
+}
+
+pub fn user_has_privilege(
+    user: &UserDef,
+    privilege: &str,
+    db: Option<&str>,
+    table: Option<&str>,
+) -> bool {
+    for g in &user.grants {
+        if !grant_matches_scope(g, db, table) {
+            continue;
+        }
+        if g.privileges
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case("ALL") || p.eq_ignore_ascii_case(privilege))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn user_has_any_privilege(
+    user: &UserDef,
+    privileges: &[&str],
+    db: Option<&str>,
+    table: Option<&str>,
+) -> bool {
+    privileges
+        .iter()
+        .any(|p| user_has_privilege(user, p, db, table))
+}
+
+pub fn user_can_see_db(user: &UserDef, db: &str) -> bool {
+    user.grants.iter().any(|g| match &g.db {
+        None => true,
+        Some(gd) => gd.eq_ignore_ascii_case(db),
+    })
+}
+
+pub fn user_can_access_table(user: &UserDef, db: &str, table: &str) -> bool {
+    user.grants.iter().any(|g| {
+        grant_matches_scope(g, Some(db), Some(table))
+            && (g.privileges.iter().any(|p| !p.is_empty()) || g.grant_option)
+    })
+}
+
+fn db_denied(user: &str, db: &str) -> MysqlError {
+    MysqlError::new(
+        1044,
+        "42000",
+        format!(
+            "Access denied for user '{}'@'localhost' to database '{}'",
+            user, db
+        ),
+    )
+}
+
+fn table_denied(user: &str, command: &str, table: &str) -> MysqlError {
+    MysqlError::new(
+        1142,
+        "42000",
+        format!(
+            "{} command denied to user '{}'@'localhost' for table '{}'",
+            command, user, table
+        ),
+    )
+}
+
+fn operation_denied(user: &str, what: &str) -> MysqlError {
+    MysqlError::new(
+        1227,
+        "42000",
+        format!(
+            "Access denied; you need (at least one of) the {} privilege(s) for this operation (user '{}'@'localhost')",
+            what, user
+        ),
+    )
+}
+
+fn table_db<'a>(session: &'a Session, table: &'a str) -> (&'a str, &'a str) {
+    match table.split_once('.') {
+        Some((db, t)) => (db, t),
+        None => (session.db_name(), table),
+    }
+}
+
+fn collect_select_tables<'a>(sel: &'a SelectStmt, out: &mut Vec<&'a str>) {
+    if let Some(t) = &sel.table {
+        out.push(t.as_str());
+    }
+    for j in &sel.joins {
+        out.push(j.table.as_str());
+    }
+    for c in &sel.ctes {
+        collect_select_tables(&c.query, out);
+    }
+    for b in &sel.set_ops {
+        collect_select_tables(&b.stmt, out);
+    }
+}
+
+fn authorize(storage: &dyn Storage, session: &Session, stmt: &Stmt) -> SqlResult<()> {
+    if is_superuser(session) {
+        return Ok(());
+    }
+    let user = storage
+        .get_user(&normalize_user_name(&session.user))
+        .unwrap_or(UserDef {
+            name: session.user.clone(),
+            host: "localhost".to_string(),
+            password: String::new(),
+            grants: Vec::new(),
+        });
+    let check_table = |table: &str, privs: &[&str], command: &str| -> SqlResult<()> {
+        let (db, t) = table_db(session, table);
+        if is_information_schema(Some(db)) {
+            return Ok(());
+        }
+        if user_has_any_privilege(&user, privs, Some(db), Some(t)) {
+            Ok(())
+        } else {
+            Err(table_denied(&session.user, command, t))
+        }
+    };
+    match stmt {
+        Stmt::Select(sel) => {
+            let mut tables = Vec::new();
+            collect_select_tables(sel, &mut tables);
+            for t in tables {
+                check_table(t, &["SELECT"], "SELECT")?;
+            }
+            Ok(())
+        }
+        Stmt::Insert { table, .. } => check_table(table, &["INSERT"], "INSERT"),
+        Stmt::Update { table, .. } => check_table(table, &["UPDATE"], "UPDATE"),
+        Stmt::Delete { table, .. } => check_table(table, &["DELETE"], "DELETE"),
+        Stmt::CreateTable { name, .. } => check_table(name, &["CREATE"], "CREATE"),
+        Stmt::AlterTable { table, .. } => check_table(table, &["ALTER"], "ALTER"),
+        Stmt::DropTable { names, .. } => {
+            for n in names {
+                check_table(n, &["DROP"], "DROP")?;
+            }
+            Ok(())
+        }
+        Stmt::Truncate { name } => check_table(name, &["DROP"], "DROP"),
+        Stmt::CreateIndex { table, .. } | Stmt::DropIndex { table, .. } => {
+            check_table(table, &["INDEX"], "INDEX")
+        }
+        Stmt::CreateView { name, .. } => {
+            let (db, t) = table_db(session, name);
+            if user_has_any_privilege(&user, &["CREATE VIEW", "CREATE"], Some(db), Some(t)) {
+                Ok(())
+            } else {
+                Err(table_denied(&session.user, "CREATE VIEW", t))
+            }
+        }
+        Stmt::DropView { names, .. } => {
+            for n in names {
+                check_table(n, &["DROP"], "DROP")?;
+            }
+            Ok(())
+        }
+        Stmt::ShowCreateView { name } => check_table(name, &["SELECT", "SHOW VIEW"], "SHOW"),
+        Stmt::CreateTrigger { table, .. } => {
+            check_table(table, &["TRIGGER", "CREATE"], "TRIGGER")
+        }
+        Stmt::CreateRoutine { name, .. } => {
+            let (db, t) = table_db(session, name);
+            if user_has_any_privilege(&user, &["CREATE ROUTINE", "CREATE"], Some(db), Some(t)) {
+                Ok(())
+            } else {
+                Err(table_denied(&session.user, "CREATE ROUTINE", t))
+            }
+        }
+        Stmt::DropRoutine { name, .. } => {
+            let (db, t) = table_db(session, name);
+            if user_has_any_privilege(
+                &user,
+                &["ALTER ROUTINE", "DROP", "ALTER"],
+                Some(db),
+                Some(t),
+            ) {
+                Ok(())
+            } else {
+                Err(table_denied(&session.user, "ALTER ROUTINE", t))
+            }
+        }
+        Stmt::Call { name, .. } => {
+            let (db, t) = table_db(session, name);
+            if user_has_any_privilege(&user, &["EXECUTE"], Some(db), Some(t)) {
+                Ok(())
+            } else {
+                Err(table_denied(&session.user, "EXECUTE", t))
+            }
+        }
+        Stmt::ShowTables { .. } => {
+            let db = session.db_name();
+            if user_can_see_db(&user, db) {
+                Ok(())
+            } else {
+                Err(db_denied(&session.user, db))
+            }
+        }
+        Stmt::Describe { name }
+        | Stmt::ShowIndex { name }
+        | Stmt::ShowCreateTable { name } => {
+            let (db, t) = table_db(session, name);
+            if user_can_access_table(&user, db, t)
+                || user_has_privilege(&user, "SELECT", Some(db), Some(t))
+            {
+                Ok(())
+            } else {
+                Err(table_denied(&session.user, "SHOW", t))
+            }
+        }
+        Stmt::Use { db } => {
+            if user_can_see_db(&user, db) {
+                Ok(())
+            } else {
+                Err(db_denied(&session.user, db))
+            }
+        }
+        Stmt::CreateDatabase { name, .. } => {
+            if user_has_privilege(&user, "CREATE", Some(name), None) {
+                Ok(())
+            } else {
+                Err(db_denied(&session.user, name))
+            }
+        }
+        Stmt::DropDatabase { name, .. } => {
+            if user_has_privilege(&user, "DROP", Some(name), None) {
+                Ok(())
+            } else {
+                Err(db_denied(&session.user, name))
+            }
+        }
+        Stmt::CreateUser { .. } | Stmt::DropUser { .. } => {
+            if user_has_privilege(&user, "CREATE USER", None, None) {
+                Ok(())
+            } else {
+                Err(operation_denied(&session.user, "CREATE USER"))
+            }
+        }
+        Stmt::Grant { .. } | Stmt::Revoke { .. } => {
+            if user.grants.iter().any(|g| g.grant_option) {
+                Ok(())
+            } else {
+                Err(operation_denied(&session.user, "GRANT OPTION"))
+            }
+        }
+        Stmt::DropTrigger { .. } => {
+            let db = session.db_name();
+            if user_can_see_db(&user, db) {
+                Ok(())
+            } else {
+                Err(db_denied(&session.user, db))
+            }
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Validate/switch current database (used by USE and COM_INIT_DB).
+pub fn use_database(storage: &dyn Storage, session: &mut Session, db: &str) -> SqlResult<()> {
+    if !storage.database_exists(db) {
+        return Err(MysqlError::new(
+            1049,
+            "42000",
+            format!("Unknown database '{}'", db),
+        ));
+    }
+    if !is_superuser(session) {
+        let user = storage.get_user(&normalize_user_name(&session.user));
+        let allowed = user
+            .as_ref()
+            .map(|u| user_can_see_db(u, db))
+            .unwrap_or(false);
+        if !allowed {
+            return Err(db_denied(&session.user, db));
+        }
+    }
+    session.db = db.to_string();
+    Ok(())
+}
+
 fn dml_table_name(stmt: &Stmt) -> Option<&str> {
     match stmt {
         Stmt::Insert { table, .. } | Stmt::Update { table, .. } | Stmt::Delete { table, .. } => {
@@ -1342,6 +1711,7 @@ pub fn execute(storage: &dyn Storage, session: &mut Session, stmt: &Stmt) -> Sql
             Ok(Outcome::ok_empty())
         }
         other => {
+            authorize(storage, session, other)?;
             // With autocommit=0 the driver expects statement changes to stay
             // open until COMMIT/ROLLBACK (ORMs rely on this).
             let is_dml = matches!(
@@ -1379,6 +1749,12 @@ pub fn execute(storage: &dyn Storage, session: &mut Session, stmt: &Stmt) -> Sql
                     | Stmt::DropTrigger { .. }
                     | Stmt::CreateRoutine { .. }
                     | Stmt::DropRoutine { .. }
+                    | Stmt::CreateDatabase { .. }
+                    | Stmt::DropDatabase { .. }
+                    | Stmt::CreateUser { .. }
+                    | Stmt::DropUser { .. }
+                    | Stmt::Grant { .. }
+                    | Stmt::Revoke { .. }
             );
             if is_ddl && session.txn.is_some() {
                 commit_open(storage, session)?;
@@ -2106,6 +2482,52 @@ fn execute_with(
             unique,
         } => exec_create_index(access, session, name, table, columns, *unique),
         Stmt::DropIndex { name, table } => exec_drop_index(access, session, name, table),
+        Stmt::CreateDatabase {
+            name,
+            if_not_exists,
+        } => {
+            access.create_database(name, *if_not_exists)?;
+            Ok(Outcome::ok_empty())
+        }
+        Stmt::DropDatabase { name, if_exists } => {
+            access.drop_database(name, *if_exists)?;
+            Ok(Outcome::ok_empty())
+        }
+        Stmt::CreateUser {
+            name,
+            host,
+            password,
+            if_not_exists,
+        } => exec_create_user(access, name, host, password, *if_not_exists),
+        Stmt::DropUser { users, if_exists } => exec_drop_user(access, users, *if_exists),
+        Stmt::Grant {
+            privileges,
+            db,
+            table,
+            user,
+            host,
+            grant_option,
+            identified_by,
+        } => exec_grant(
+            access,
+            privileges,
+            db,
+            table,
+            user,
+            host,
+            *grant_option,
+            identified_by,
+        ),
+        Stmt::Revoke {
+            privileges,
+            db,
+            table,
+            user,
+            host,
+        } => exec_revoke(access, privileges, db, table, user, host),
+        Stmt::ShowGrants { user, host } => {
+            exec_show_grants(access, session, user.as_deref(), host.as_deref())
+        }
         Stmt::DropTable { names, if_exists } => {
             for name in names {
                 exec_drop_table(access, session, name, *if_exists, names)?;
@@ -2184,14 +2606,33 @@ fn execute_with(
         Stmt::ShowTables { like, full } => {
             exec_show_tables(access, session, like.as_deref(), *full)
         }
-        Stmt::ShowDatabases => Ok(Outcome::Rows {
-            columns: vec![Column::new("Database", DataType::VarChar(64))],
-            rows: access
-                .databases()
+        Stmt::ShowDatabases => {
+            let mut dbs = access.list_databases();
+            dbs.push("information_schema".to_string());
+            dbs.sort();
+            dbs.dedup();
+            let viewer = if is_superuser(session) {
+                None
+            } else {
+                current_user_def(&*access, session)
+            };
+            let rows = dbs
                 .into_iter()
+                .filter(|db| {
+                    is_superuser(session)
+                        || db.eq_ignore_ascii_case("information_schema")
+                        || viewer
+                            .as_ref()
+                            .map(|u| user_can_see_db(u, db))
+                            .unwrap_or(false)
+                })
                 .map(|db| vec![Value::Str(db)])
-                .collect(),
-        }),
+                .collect();
+            Ok(Outcome::Rows {
+                columns: vec![Column::new("Database", DataType::VarChar(64))],
+                rows,
+            })
+        }
         Stmt::ShowWarnings => Ok(Outcome::Rows {
             columns: show_warnings_columns(),
             rows: Vec::new(),
@@ -2241,6 +2682,21 @@ fn execute_with(
             })
         }
         Stmt::Use { db } => {
+            if !access.database_exists(db) {
+                return Err(MysqlError::new(
+                    1049,
+                    "42000",
+                    format!("Unknown database '{}'", db),
+                ));
+            }
+            if !is_superuser(session) {
+                let allowed = current_user_def(&*access, session)
+                    .map(|u| user_can_see_db(&u, db))
+                    .unwrap_or(false);
+                if !allowed {
+                    return Err(db_denied(&session.user, db));
+                }
+            }
             session.db = db.clone();
             Ok(Outcome::ok_empty())
         }
@@ -2855,6 +3311,18 @@ fn exec_create_table(
     unique_names: &[Vec<String>],
     foreign_keys: &[ForeignKey],
 ) -> SqlResult<Outcome> {
+    if let Some((db, _)) = name.split_once('.') {
+        if !db.contains('#')
+            && !db.eq_ignore_ascii_case("information_schema")
+            && !access.database_exists(db)
+        {
+            return Err(MysqlError::new(
+                1049,
+                "42000",
+                format!("Unknown database '{}'", db),
+            ));
+        }
+    }
     if access.schema(name).is_some() {
         if if_not_exists {
             return Ok(Outcome::ok_empty());
@@ -3389,6 +3857,258 @@ fn show_index_outcome(schema: &TableSchema) -> Outcome {
     Outcome::Rows { columns, rows }
 }
 
+
+fn expand_privileges(privs: &[String]) -> (Vec<String>, bool) {
+    let mut out = Vec::new();
+    let mut grant_option = false;
+    for p in privs {
+        let up = p.trim().to_ascii_uppercase();
+        if up == "ALL" || up == "ALL PRIVILEGES" {
+            for ap in ALL_PRIVILEGES {
+                if !out.iter().any(|x: &String| x == ap) {
+                    out.push((*ap).to_string());
+                }
+            }
+        } else if up == "GRANT OPTION" {
+            grant_option = true;
+        } else if !up.is_empty() && !out.iter().any(|x| x.eq_ignore_ascii_case(&up)) {
+            out.push(up);
+        }
+    }
+    out.sort();
+    (out, grant_option)
+}
+
+fn normalize_scope(db: &Option<String>, table: &Option<String>) -> (Option<String>, Option<String>) {
+    (
+        db.as_ref().map(|d| d.to_ascii_lowercase()),
+        table.as_ref().map(|t| t.to_ascii_lowercase()),
+    )
+}
+
+fn exec_create_user(
+    access: &mut dyn TableAccess,
+    name: &str,
+    host: &str,
+    password: &str,
+    if_not_exists: bool,
+) -> SqlResult<Outcome> {
+    if access.get_user(name).is_some() {
+        if if_not_exists {
+            return Ok(Outcome::ok_empty());
+        }
+        return Err(MysqlError::new(
+            1396,
+            "HY000",
+            format!("Operation CREATE USER failed for '{}'@'{}'", name, host),
+        ));
+    }
+    let user = UserDef {
+        name: name.to_string(),
+        host: if host.is_empty() { "%" } else { host }.to_string(),
+        password: password.to_string(),
+        grants: Vec::new(),
+    };
+    access.create_user(user)?;
+    Ok(Outcome::ok_empty())
+}
+
+fn exec_drop_user(
+    access: &mut dyn TableAccess,
+    users: &[(String, String)],
+    if_exists: bool,
+) -> SqlResult<Outcome> {
+    for (name, host) in users {
+        if access.get_user(name).is_none() {
+            if if_exists {
+                continue;
+            }
+            return Err(MysqlError::new(
+                1396,
+                "HY000",
+                format!("Operation DROP USER failed for '{}'@'{}'", name, host),
+            ));
+        }
+        access.drop_user(name)?;
+    }
+    Ok(Outcome::ok_empty())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn exec_grant(
+    access: &mut dyn TableAccess,
+    privileges: &[String],
+    db: &Option<String>,
+    table: &Option<String>,
+    user_name: &str,
+    host: &str,
+    grant_option: bool,
+    identified_by: &Option<String>,
+) -> SqlResult<Outcome> {
+    let mut user = match access.get_user(user_name) {
+        Some(u) => u,
+        None => {
+            if let Some(pw) = identified_by {
+                let u = UserDef {
+                    name: user_name.to_string(),
+                    host: if host.is_empty() { "%" } else { host }.to_string(),
+                    password: pw.clone(),
+                    grants: Vec::new(),
+                };
+                access.create_user(u.clone())?;
+                u
+            } else {
+                return Err(MysqlError::new(
+                    1410,
+                    "HY000",
+                    "You are not allowed to create a user with GRANT",
+                ));
+            }
+        }
+    };
+    if let Some(pw) = identified_by {
+        user.password = pw.clone();
+    }
+    let (privs, extra_go) = expand_privileges(privileges);
+    let go = grant_option || extra_go;
+    let (db, table) = normalize_scope(db, table);
+    if let Some(g) = user
+        .grants
+        .iter_mut()
+        .find(|g| g.db == db && g.table == table)
+    {
+        for p in privs {
+            if !g.privileges.iter().any(|x| x.eq_ignore_ascii_case(&p)) {
+                g.privileges.push(p);
+            }
+        }
+        g.grant_option |= go;
+    } else {
+        user.grants.push(Grant {
+            db,
+            table,
+            privileges: privs,
+            grant_option: go,
+        });
+    }
+    access.replace_user(user)?;
+    Ok(Outcome::ok_empty())
+}
+
+fn exec_revoke(
+    access: &mut dyn TableAccess,
+    privileges: &[String],
+    db: &Option<String>,
+    table: &Option<String>,
+    user_name: &str,
+    host: &str,
+) -> SqlResult<Outcome> {
+    let mut user = access.get_user(user_name).ok_or_else(|| {
+        MysqlError::new(
+            1141,
+            "42000",
+            format!(
+                "There is no such grant defined for user '{}' on host '{}'",
+                user_name, host
+            ),
+        )
+    })?;
+    let all_revoke = privileges
+        .iter()
+        .any(|p| p.eq_ignore_ascii_case("ALL") || p.eq_ignore_ascii_case("ALL PRIVILEGES"));
+    let revoke_go = privileges
+        .iter()
+        .any(|p| p.eq_ignore_ascii_case("GRANT OPTION"));
+    let (revoked, _) = expand_privileges(privileges);
+    let (db, table) = normalize_scope(db, table);
+    let mut kept = Vec::new();
+    for mut g in user.grants.into_iter() {
+        if g.db == db && g.table == table {
+            if all_revoke {
+                g.privileges.clear();
+            } else if !revoked.is_empty() {
+                g.privileges
+                    .retain(|p| !revoked.iter().any(|r| r.eq_ignore_ascii_case(p)));
+            }
+            if revoke_go {
+                g.grant_option = false;
+            }
+            if g.privileges.is_empty() && !g.grant_option {
+                continue;
+            }
+        }
+        kept.push(g);
+    }
+    user.grants = kept;
+    access.replace_user(user)?;
+    Ok(Outcome::ok_empty())
+}
+
+fn exec_show_grants(
+    access: &dyn TableAccess,
+    session: &Session,
+    user: Option<&str>,
+    host: Option<&str>,
+) -> SqlResult<Outcome> {
+    let target_name = user.unwrap_or(&session.user).to_string();
+    let udef = access.get_user(&target_name).ok_or_else(|| {
+        MysqlError::new(
+            1141,
+            "42000",
+            format!(
+                "There is no such grant defined for user '{}' on host '{}'",
+                target_name,
+                host.unwrap_or("%")
+            ),
+        )
+    })?;
+    let show_host = host
+        .map(|h| h.to_string())
+        .filter(|h| !h.is_empty())
+        .unwrap_or_else(|| udef.host.clone());
+    let col_name = format!("Grants for {}@{}", target_name, show_host);
+    let mut rows = Vec::new();
+    if udef.grants.is_empty() {
+        rows.push(vec![Value::Str(format!(
+            "GRANT USAGE ON *.* TO '{}'@'{}'",
+            target_name, show_host
+        ))]);
+    } else {
+        for g in &udef.grants {
+            let priv_text = if g.privileges.iter().any(|p| p.eq_ignore_ascii_case("ALL"))
+                || ALL_PRIVILEGES.iter().all(|ap| {
+                    g.privileges
+                        .iter()
+                        .any(|p| p.eq_ignore_ascii_case(ap))
+                }) {
+                "ALL PRIVILEGES".to_string()
+            } else if g.privileges.is_empty() {
+                "USAGE".to_string()
+            } else {
+                let mut ps = g.privileges.clone();
+                ps.sort();
+                ps.join(", ")
+            };
+            let scope = match (&g.db, &g.table) {
+                (None, _) => "*.*".to_string(),
+                (Some(db), None) => format!("`{}`.*", db),
+                (Some(db), Some(t)) => format!("`{}`.`{}`", db, t),
+            };
+            let mut line = format!(
+                "GRANT {} ON {} TO '{}'@'{}'",
+                priv_text, scope, target_name, show_host
+            );
+            if g.grant_option {
+                line.push_str(" WITH GRANT OPTION");
+            }
+            rows.push(vec![Value::Str(line)]);
+        }
+    }
+    Ok(Outcome::Rows {
+        columns: vec![Column::new(&col_name, DataType::VarChar(1024))],
+        rows,
+    })
+}
 
 // -- trigger / routine helpers ---------------------------------------------
 
@@ -6884,7 +7604,7 @@ fn exec_select_single(
         Some(name) => {
             let (schema, table) = split_table(name);
             if is_information_schema(schema) {
-                let (columns, rows) = information_schema_rows(access, table, session.db_name()).ok_or_else(|| {
+                let (columns, rows) = information_schema_rows(access, table, session).ok_or_else(|| {
                     MysqlError::new(1146, "42S02", format!("Unknown table '{}'", name))
                 })?;
                 let stored = rows
@@ -7767,6 +8487,14 @@ fn exec_show_tables(
         Some(pat) => like_match(n, pat),
         None => true,
     });
+    if !is_superuser(session) {
+        if let Some(u) = current_user_def(access, session) {
+            let db = session.db_name().to_string();
+            entries.retain(|(n, _)| user_can_access_table(&u, &db, n));
+        } else {
+            entries.clear();
+        }
+    }
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     let mut columns = vec![Column::new(&col_name, DataType::VarChar(64))];
     if full {
@@ -7867,7 +8595,7 @@ pub fn prepare_stmt(
                     .clone()
                     .unwrap_or_else(|| table.to_string());
                 let source_columns = if is_information_schema(schema_name) {
-                    information_schema_rows(&access, table, session.db_name())
+                    information_schema_rows(&access, table, session)
                         .ok_or_else(|| {
                             MysqlError::new(1146, "42S02", format!("Unknown table '{}'", name))
                         })?
@@ -7884,7 +8612,7 @@ pub fn prepare_stmt(
                     let (join_schema, join_table) = split_table(&join.table);
                     let qualifier = join.alias.clone().unwrap_or_else(|| join_table.to_string());
                     let source_columns = if is_information_schema(join_schema) {
-                        information_schema_rows(&access, join_table, session.db_name())
+                        information_schema_rows(&access, join_table, session)
                             .ok_or_else(|| {
                                 MysqlError::new(
                                     1146,
@@ -9462,6 +10190,10 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{:?} failed: {}", sql, e))
         }
 
+        fn run_as(&self, session: &mut Session, sql: &str) -> SqlResult<Outcome> {
+            execute_sql(&self.storage, session, sql)
+        }
+
         fn err(&mut self, sql: &str) -> MysqlError {
             match execute_sql(&self.storage, &mut self.session, sql) {
                 Ok(o) => panic!("{:?} unexpectedly succeeded: {:?}", sql, o),
@@ -10049,6 +10781,7 @@ mod tests {
         db.run("CREATE TABLE t (id INT PRIMARY KEY, v VARCHAR(8))");
         db.run("INSERT INTO t VALUES (1, 'yasql')");
 
+        db.run("CREATE DATABASE other");
         db.run("USE other");
         db.run("CREATE TABLE t (id INT PRIMARY KEY, v VARCHAR(8))");
         db.run("INSERT INTO t VALUES (1, 'other')");
@@ -10060,7 +10793,12 @@ mod tests {
         assert_eq!(rows, vec![vec![s("yasql")]]);
 
         let (_, dbs) = db.rows("SHOW DATABASES");
-        assert_eq!(dbs.len(), 2, "both namespaces are visible: {:?}", dbs);
+        assert!(
+            dbs.iter().any(|r| r[0] == s("yasql")) && dbs.iter().any(|r| r[0] == s("other")),
+            "both namespaces are visible: {:?}",
+            dbs
+        );
+        assert!(dbs.iter().any(|r| r[0] == s("information_schema")));
 
         // writes stay in the current database
         db.run("UPDATE t SET v = 'changed'");
@@ -10108,7 +10846,11 @@ mod tests {
         assert_eq!(rows[1][2], s(""));
 
         let (_, rows) = db.rows("SELECT SCHEMA_NAME FROM information_schema.schemata");
-        assert_eq!(rows[0][0], s("yasql"));
+        assert!(
+            rows.iter().any(|r| r[0] == s("yasql")),
+            "yasql must be in schemata: {:?}",
+            rows
+        );
 
         assert_eq!(db.err("SELECT * FROM information_schema.nope").code, 1146);
 
@@ -10664,7 +11406,7 @@ mod tests {
         assert!(rows[0][1].to_text().unwrap().contains("AUTO_INCREMENT"));
 
         let (_, rows) = db.rows("SHOW DATABASES");
-        assert_eq!(rows, vec![vec![s("yasql")]]);
+        assert_eq!(rows, vec![vec![s("information_schema")], vec![s("yasql")]]);
 
         let (_, rows) = db.rows("SHOW VARIABLES LIKE 'version'");
         assert_eq!(rows[0][1], s(SERVER_VERSION));
@@ -10672,7 +11414,8 @@ mod tests {
         let (_, rows) = db.rows("SHOW WARNINGS");
         assert!(rows.is_empty());
 
-        // USE only changes the reported database name
+        // USE changes the reported database name; the database must exist.
+        db.run("CREATE DATABASE shop");
         db.run("USE shop");
         let (colnames, rows) = db.rows("SHOW TABLES");
         assert_eq!(colnames, vec!["Tables_in_shop"]);
@@ -11629,6 +12372,168 @@ mod tests {
         db.run("SET sql_mode = DEFAULT");
         let (_, rows) = db.rows("SELECT @@sql_mode");
         assert!(rows[0][0].to_text().unwrap().contains("ONLY_FULL_GROUP_BY"));
+    }
+
+    #[test]
+    fn databases_users_and_privileges() {
+        let mut db = Db::new();
+
+        // Databases catalog and isolation
+        db.run("CREATE DATABASE app1");
+        assert_eq!(db.err("CREATE DATABASE app1").code, 1007);
+        db.run("CREATE DATABASE IF NOT EXISTS app1");
+        db.run("CREATE DATABASE app2");
+        let (_, rows) = db.rows("SHOW DATABASES");
+        for name in ["app1", "app2", "yasql", "information_schema"] {
+            assert!(
+                rows.iter().any(|r| r[0] == s(name)),
+                "SHOW DATABASES missing {}: {:?}",
+                name,
+                rows
+            );
+        }
+        let (_, rows) = db.rows("SELECT SCHEMA_NAME FROM information_schema.schemata ORDER BY SCHEMA_NAME");
+        assert_eq!(
+            rows,
+            vec![
+                vec![s("app1")],
+                vec![s("app2")],
+                vec![s("information_schema")],
+                vec![s("yasql")],
+            ]
+        );
+        db.run("CREATE TABLE app1.t (id INT PRIMARY KEY, v VARCHAR(8))");
+        db.run("INSERT INTO app1.t VALUES (1, 'app')");
+        db.run("CREATE VIEW app1.v AS SELECT v FROM app1.t");
+        let (_, rows) = db.rows("SELECT TABLE_SCHEMA, TABLE_NAME FROM information_schema.tables WHERE TABLE_SCHEMA = 'app1' ORDER BY TABLE_NAME");
+        assert_eq!(
+            rows,
+            vec![vec![s("app1"), s("t")], vec![s("app1"), s("v")]]
+        );
+        db.run("USE app1");
+        db.run("CREATE TABLE u (id INT PRIMARY KEY, v VARCHAR(8))");
+        db.run("INSERT INTO u VALUES (1, 'current')");
+        let (_, rows) = db.rows("SELECT v FROM t");
+        assert_eq!(rows, vec![vec![s("app")]]);
+        let (_, rows) = db.rows("SELECT v FROM u");
+        assert_eq!(rows, vec![vec![s("current")]]);
+        db.run("USE yasql");
+        db.run("CREATE TABLE t (id INT PRIMARY KEY, v VARCHAR(8))");
+        db.run("INSERT INTO t VALUES (1, 'current')");
+        let (_, rows) = db.rows("SELECT v FROM app1.t");
+        assert_eq!(rows, vec![vec![s("app")]]);
+        assert_eq!(db.err("CREATE TABLE nodb.t (id INT)").code, 1049);
+        db.run("DROP DATABASE app1");
+        assert_eq!(db.err("SELECT * FROM app1.t").code, 1146);
+        assert_eq!(db.err("USE app1").code, 1049);
+        let (_, rows) = db.rows("SELECT COUNT(*) FROM information_schema.tables WHERE TABLE_SCHEMA = 'app1'");
+        assert_eq!(rows[0][0], Value::Int(0));
+        assert_eq!(db.err("DROP DATABASE missing_db").code, 1008);
+        db.run("DROP DATABASE IF EXISTS missing_db");
+        // Dropping a non-empty database removes its tables.
+        db.run("CREATE TABLE app2.x (a INT)");
+        db.run("INSERT INTO app2.x VALUES (1)");
+        db.run("DROP DATABASE app2");
+        assert_eq!(db.err("SELECT * FROM app2.x").code, 1146);
+
+        // Users, authentication data, grants and authorization checks
+        db.run("CREATE USER 'alice'@'localhost' IDENTIFIED BY 'pw123'");
+        assert_eq!(
+            db.err("CREATE USER 'alice'@'localhost' IDENTIFIED BY 'pw123'").code,
+            1396
+        );
+        db.run("CREATE USER IF NOT EXISTS 'alice'@'localhost' IDENTIFIED BY 'pw123'");
+        db.run("CREATE USER 'bob' IDENTIFIED BY 'pw2'");
+        let stored = db.storage.get_user("alice").expect("alice stored");
+        assert_eq!(stored.password, "pw123");
+        assert_eq!(stored.host, "localhost");
+
+        let mut alice = Session::new(2, "alice");
+        macro_rules! alice_err {
+            ($sql:expr) => {
+                db.run_as(&mut alice, $sql).unwrap_err().code
+            };
+        }
+        assert_eq!(alice_err!("SELECT * FROM yasql.t"), 1142);
+        assert_eq!(alice_err!("INSERT INTO yasql.t VALUES (9, 'x')"), 1142);
+        assert_eq!(alice_err!("CREATE DATABASE denied_db"), 1044);
+        assert_eq!(alice_err!("USE yasql"), 1044);
+        assert_eq!(alice_err!("SHOW TABLES"), 1044);
+        let (_, rows) = match db.run_as(&mut alice, "SHOW DATABASES").unwrap() {
+            Outcome::Rows { rows, .. } => (Vec::<String>::new(), rows),
+            other => panic!("unexpected {:?}", other),
+        };
+        assert_eq!(rows, vec![vec![s("information_schema")]]);
+
+        // Table-level grant then database-level ALL
+        db.run("GRANT SELECT ON yasql.t TO 'alice'@'localhost'");
+        let (_, rows) = match db.run_as(&mut alice, "SELECT v FROM yasql.t").unwrap() {
+            Outcome::Rows { rows, .. } => (Vec::<String>::new(), rows),
+            other => panic!("unexpected {:?}", other),
+        };
+        assert_eq!(rows, vec![vec![s("current")]]);
+        assert_eq!(alice_err!("INSERT INTO yasql.t VALUES (2, 'no')"), 1142);
+        db.run("CREATE TABLE yasql.t2 (a INT)");
+        assert_eq!(alice_err!("SELECT * FROM yasql.t2"), 1142);
+        db.run("GRANT ALL ON yasql.* TO 'alice'@'localhost'");
+        match db.run_as(&mut alice, "CREATE TABLE tmp_priv (a INT)").unwrap() {
+            Outcome::Ok { .. } => {}
+            other => panic!("unexpected {:?}", other),
+        }
+        db.run_as(&mut alice, "INSERT INTO tmp_priv VALUES (1)").unwrap();
+        db.run_as(&mut alice, "UPDATE tmp_priv SET a = 2").unwrap();
+        db.run_as(&mut alice, "CREATE INDEX tmp_idx ON tmp_priv (a)").unwrap();
+        db.run_as(&mut alice, "DROP INDEX tmp_idx ON tmp_priv").unwrap();
+        db.run_as(&mut alice, "DELETE FROM tmp_priv").unwrap();
+        db.run_as(&mut alice, "DROP TABLE tmp_priv").unwrap();
+        assert_eq!(alice_err!("GRANT SELECT ON yasql.* TO 'bob'"), 1227);
+        assert_eq!(alice_err!("CREATE USER 'x' IDENTIFIED BY 'y'"), 1227);
+        assert_eq!(alice_err!("DROP USER 'bob'"), 1227);
+        assert_eq!(alice_err!("DROP VIEW otherdb.v"), 1142);
+
+        // Per-database SELECT for bob; SHOW DATABASES visibility and REVOKE
+        db.run("CREATE DATABASE db2");
+        db.run("CREATE TABLE db2.t2 (a INT)");
+        db.run("INSERT INTO db2.t2 VALUES (7)");
+        db.run("GRANT SELECT ON db2.* TO 'bob'@'%'");
+        let mut bob = Session::new(3, "bob");
+        let (_, rows) = match db.run_as(&mut bob, "SHOW DATABASES").unwrap() {
+            Outcome::Rows { rows, .. } => (Vec::<String>::new(), rows),
+            other => panic!("unexpected {:?}", other),
+        };
+        assert_eq!(rows, vec![vec![s("db2")], vec![s("information_schema")]]);
+        match db.run_as(&mut bob, "SELECT a FROM db2.t2").unwrap() {
+            Outcome::Rows { rows, .. } => assert_eq!(rows, vec![vec![Value::Int(7)]]),
+            other => panic!("unexpected {:?}", other),
+        }
+        assert_eq!(
+            db.run_as(&mut bob, "INSERT INTO db2.t2 VALUES (8)").unwrap_err().code,
+            1142
+        );
+        db.run("REVOKE SELECT ON db2.* FROM 'bob'@'%'");
+        assert_eq!(
+            db.run_as(&mut bob, "SELECT a FROM db2.t2").unwrap_err().code,
+            1142
+        );
+
+        // SHOW GRANTS
+        let (_, rows) = db.rows("SHOW GRANTS");
+        assert!(rows[0][0].to_text().unwrap().contains("GRANT ALL PRIVILEGES ON *.* TO 'root'@'localhost' WITH GRANT OPTION"));
+        let (_, rows) = db.rows("SHOW GRANTS FOR 'alice'@'localhost'");
+        let grants_text: Vec<String> = rows
+            .iter()
+            .map(|r| r[0].to_text().unwrap())
+            .collect();
+        assert!(grants_text.iter().any(|g| g.contains("GRANT ALL PRIVILEGES ON `yasql`.* TO 'alice'@'localhost'")));
+        let (_, rows) = db.rows("SHOW GRANTS FOR 'bob'@'%'");
+        assert!(rows[0][0].to_text().unwrap().contains("GRANT USAGE ON *.* TO 'bob'@'%'"));
+
+        // DROP USER
+        db.run("DROP USER 'alice'@'localhost'");
+        assert_eq!(db.err("DROP USER 'alice'@'localhost'").code, 1396);
+        db.run("DROP USER IF EXISTS 'alice'@'localhost'");
+        assert_eq!(alice_err!("SELECT v FROM yasql.t"), 1142);
+        db.run("DROP USER 'bob'@'%'");
     }
 
 }

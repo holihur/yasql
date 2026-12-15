@@ -34,10 +34,14 @@
 | `SELECT ... FROM information_schema.*` | 只读虚拟视图（`tables` 含 `VIEW` 行、`views`、`triggers`、`routines` 等），见 [`protocol.md`](protocol.md#多库与-information_schema) |
 | `SET @user = expr` / `SELECT @user` | 会话级用户变量；未赋值读取为 `NULL`，不跨连接持久化；`SET @x := expr` 同样支持 |
 | `SELECT ... INTO var[, var]` | 顶层 `SELECT ... INTO @user` 或存储程序内 `INTO local`；多行返回 `1172` |
-| `USE db` / `COM_INIT_DB` | 切换当前库（表按 `db.table` 命名空间隔离） |
+| `USE db` / `COM_INIT_DB` | 切换当前库；库不存在 `1049`、无权限 `1044`（表/视图等按 `db.table` 命名空间隔离） |
 | `BEGIN` / `START TRANSACTION`、`COMMIT`、`ROLLBACK` | 真正的事务，见下文 |
 | `SET autocommit = 0|1`（含 `SET @@session.autocommit`） | 关闭后语句进入隐式事务，直到 `COMMIT`/`ROLLBACK`；`SELECT @@autocommit` 反映当前值 |
-| `CREATE DATABASE` / `DROP DATABASE` | 接受但无实际操作（库由 `db.table` 命名空间隐式存在） |
+| `SET [SESSION\|@@session] sql_mode = '...'` / `SELECT @@sql_mode` | 默认 `ONLY_FULL_GROUP_BY`；可清空/移除该模式关闭严格分组检查，`SET sql_mode=DEFAULT` 恢复默认 |
+| `CREATE DATABASE [IF NOT EXISTS] db` / `DROP DATABASE [IF EXISTS] db` | 显式数据库目录；重复创建 `1007`、删除不存在 `1008`；DROP 非空库会清理其中的表/视图/触发器/存储程序；库名随 WAL/快照持久化 |
+| `CREATE USER [IF NOT EXISTS] 'u'[@'h'] [IDENTIFIED [WITH plugin] BY 'pw']` / `DROP USER [IF EXISTS] 'u'[@'h'] [, ...]` | 用户目录与密码认证数据；用户名大小写不敏感，host 记录/展示但连接认证不按来源地址过滤；重复创建/删除不存在 `1396` |
+| `GRANT priv_list ON [*.* \| db.* \| db.table] TO 'u'[@'h'] [WITH GRANT OPTION]` / `REVOKE priv_list ... FROM 'u'[@'h']` | 支持 `ALL [PRIVILEGES]`、`SELECT/INSERT/UPDATE/DELETE/CREATE/DROP/ALTER/INDEX/REFERENCES/CREATE VIEW/SHOW VIEW/TRIGGER/CREATE ROUTINE/ALTER ROUTINE/EXECUTE` 等；`GRANT` 不存在用户（无 `IDENTIFIED BY` 自动创建时）`1410`，无 `GRANT OPTION` `1227`，`REVOKE` 缺失用户 `1141` |
+| `SHOW GRANTS [FOR 'u'[@'h']]` | 输出当前用户或指定用户的 `GRANT ... ON ... TO ...` 行（无授权显示 `GRANT USAGE ON *.*`） |
 | 其它 `SET ...`、`FLUSH ...`、`LOCK/UNLOCK` | 接受但无实际操作 |
 
 ## 列类型
@@ -163,6 +167,32 @@ ROLLBACK;                                -- 丢弃；或者 COMMIT 落库
   `key_column_usage`、`columns`（`COLUMN_KEY=MUL`）可见；外键定义随 `CREATE TABLE`/
   `ALTER TABLE` 记录与快照持久化，`kill -9` 重启后约束与级联语义保持一致。
 
+## 多库与用户权限
+
+- **数据库目录**：`yasql` 默认存在，`information_schema` 为虚拟只读库；`CREATE DATABASE`
+  创建条目（`IF NOT EXISTS` 幂等），`DROP DATABASE` 清理该库所有表、视图、触发器、
+  存储程序与索引（非空库直接删除，不报错；`IF EXISTS` 幂等）。限定名
+  `db.table` 在 `SELECT/INSERT/UPDATE/DELETE/CREATE TABLE/DROP TABLE/ALTER TABLE/
+  CREATE INDEX/视图/存储程序` 中按库寻址；访问不存在的库 `CREATE TABLE` 返回
+  `1049`。跨库元数据可通过 `SHOW DATABASES`、`information_schema.schemata`、
+  `information_schema.tables/columns`（按当前用户可见库过滤）查看。
+- **认证**：握手阶段按用户名查询用户目录（`root` 使用服务启动参数口令），失败统一
+  返回 `1045 Access denied`；`CREATE USER` 新建用户拥有空授权（`SHOW GRANTS` 显示
+  `USAGE`），可凭密码登录但不能访问任何业务库/表。
+- **授权模型**：`GRANT`/`REVOKE` 作用域为全局 `*.*`、库级 `db.*`、表级 `db.table`；
+  授权按作用域从全局到表匹配，`ALL` 展开为全部标准权限；`WITH GRANT OPTION`
+  允许该用户继续 `GRANT/REVOKE`。`root` 为内建超级用户始终拥有全部权限。
+- **错误码**：登录失败 `1045`；数据库不存在 `1049`；无库级权限（`USE`、当前库
+  `SHOW TABLES`、`CREATE/DROP DATABASE` 等）`1044`；表级 `SELECT/INSERT/UPDATE/
+  DELETE/CREATE/DROP/ALTER/INDEX/...` 被拒 `1142`；`CREATE/DROP USER`/无
+  `GRANT OPTION` 的 `GRANT/REVOKE` `1227`；重复用户/删除不存在用户 `1396`；
+  空库/重库 DDL `1008`/`1007`；`SHOW GRANTS` 不存在用户 `1141`。
+- **元数据与持久化**：用户名/口令/授权列表与数据库集合作为目录随 WAL 记录
+  `CreateDatabase`/`DropDatabase`/`CreateUser`/`DropUser`/`ReplaceUser` 与快照
+  `YSNAP005` 持久化，`kill -9` 重启后用户、授权、库及其中对象保持一致。
+- **隔离**：同一表名可存在于不同库且数据/索引/自增计数互不影响；`SHOW TABLES`
+  仅列当前库中当前用户有权限的表/视图。
+
 ## 不支持项（明确边界）
 
 - **SQL 方言边界**：命名 `WINDOW` 子句、`FULL`/`STRAIGHT_JOIN`/`LATERAL` JOIN、
@@ -184,8 +214,10 @@ ROLLBACK;                                -- 丢弃；或者 COMMIT 落库
   ORDER BY 中非聚合列必须出现在 `GROUP BY` 中或函数依赖于分组主键，否则返回
   `ERROR 1055`；`SELECT @@sql_mode` 可见默认 `ONLY_FULL_GROUP_BY`，通过
   `SET [SESSION] sql_mode = ''`（或去掉该模式）可关闭并恢复"组内第一行"的旧行为。
-- **多库**：表按 `db.table` 前缀隔离（`USE`/限定名/`SHOW DATABASES`/`information_schema`
-  过滤均生效），但没有独立的库元数据/权限，`CREATE DATABASE`/`DROP DATABASE` 为 no-op。
+- **多库与权限边界**：已实现显式数据库目录、库级隔离、用户/密码认证与库/表作用域
+  GRANT/REVOKE（内核细节见下节）；未实现角色（ROLE）、列级权限、存储程序 DEFINER
+  权限切换、匿名用户来源 host 匹配；`CREATE USER` 口令以明文保存在目录/WAL/快照中
+  （非生产安全模型）。
 - **隔离级别**：固定快照隔离/可重复读近似；没有隔离级别配置、行锁、死锁检测；
   写由单个 applier 串行提交，跨表事务以单条 `Txn` 记录原子落盘。
 - **持久化覆盖**：`wal` 引擎保证单机崩溃不丢已提交数据，但没有压缩、归档、

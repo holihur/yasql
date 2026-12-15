@@ -64,6 +64,7 @@ cargo build --release
   多库隔离（`db.table`）与 `information_schema` 只读视图。
 - **类型**：`DECIMAL`（i128 定点）、`DATE/DATETIME/TIME`、`BLOB/BINARY/VARBINARY`
   （`Value::Bytes` 原始字节保真、UTF-8 无效字节不损坏；支持 `0x...`/`X'...'` 字面量）。
+- **多库与权限**：显式数据库目录 `CREATE/DROP DATABASE [IF NOT EXISTS|IF EXISTS]`（`1007`/`1008`、`USE` 未知库 `1049`、非空库 DROP 级联清理表/视图/触发器/存储程序、`SHOW DATABASES`/`information_schema.schemata/tables/columns` 按库与权限过滤）；用户与授权 `CREATE USER/DROP USER`（`IDENTIFIED BY`）、`GRANT/REVOKE`（`*.*`/`db.*`/`db.table` 作用域、`SELECT/INSERT/UPDATE/DELETE/CREATE/DROP/ALTER/INDEX/REFERENCES/...` 与 `ALL`、`WITH GRANT OPTION`）、`SHOW GRANTS [FOR user]`；认证失败 `1045`、库权限 `1044`、表级 `1142`、用户/授权管理 `1227`/`1396`/`1141`；数据库/用户/授权目录随 WAL/快照持久化。
 - **外键**：`CREATE TABLE` 表级/列级 `FOREIGN KEY ... REFERENCES`（`CONSTRAINT` 命名、复合键、省略引用列默认父表主键）与 `ALTER TABLE ADD/DROP FOREIGN KEY`；`ON DELETE/UPDATE` 支持 `CASCADE`/`RESTRICT`/`NO ACTION`/`SET NULL`（含多级级联、自引用、非主键唯一列）；DML 约束错误码 `1451`/`1452`，删父表 `3730`、截断被引用表 `1701`；`SHOW CREATE TABLE` 与 `information_schema.referential_constraints/table_constraints/key_column_usage/columns` 元数据；随 WAL/快照持久化。
 - **SQL 对象**：视图（`CREATE [OR REPLACE] VIEW` / `DROP VIEW` / `SHOW CREATE VIEW`，嵌套视图、列别名、`SHOW FULL TABLES` 标 `VIEW`、`information_schema.views`）；触发器（`BEFORE/AFTER INSERT/UPDATE/DELETE FOR EACH ROW`，`OLD/NEW`、`SET NEW`、多触发器按创建顺序、错误回滚语句/隐式事务、`information_schema.triggers`）；存储过程/函数（`CREATE/DROP PROCEDURE/FUNCTION`、`CALL`、`IN/OUT/INOUT`、`BEGIN...END`/`DECLARE`/`SET`/`IF`/`WHILE`/`LEAVE`/`ITERATE`/`RETURN`、`SELECT ... INTO`、`information_schema.routines`）；用户变量 `SET @v = ...` / `SELECT @v`。
 - **SQL 兼容补充**：多表 `DROP TABLE a, b`、`ANALYZE/CHECK/OPTIMIZE/REPAIR TABLE`、`SELECT ... FOR UPDATE [NOWAIT|SKIP LOCKED]`（解析后按 MVCC 快照读执行）、`SLEEP()`、mysqldump 版本化注释（`/*M!...*/` 忽略、`/*!NNNNN ...*/` 按 80000 版本执行）。
@@ -85,7 +86,7 @@ cargo build --release
 | [`docs/protocol.md`](docs/protocol.md) | 协议支持矩阵、认证、TLS、预处理参数绑定、多库与 `information_schema`、错误码 |
 | [`docs/operations.md`](docs/operations.md) | CLI 选项、配置文件、日志、优雅关闭/信号、备份恢复、Docker 部署、压测基线 |
 | [`docs/concurrency.md`](docs/concurrency.md) | 并发模型、组提交/MVCC、压测历史与本机 10k QPS 不可达的硬件推导、后续路线 |
-| [`docs/testing.md`](docs/testing.md) | 162 项测试清单、门禁脚本（含 TLS、视图/触发器/存储程序、JOIN/子查询、外键、索引/优化器 WAL 重启、Docker 卷持久化）、自撰 mtr 套件与 MySQL 官方 mysql-test 子集、CI |
+| [`docs/testing.md`](docs/testing.md) | 165 项测试清单、门禁脚本（含 TLS、视图/触发器/存储程序、JOIN/子查询、外键、索引/优化器、多库/权限 WAL 重启、Docker 卷持久化）、自撰 mtr 套件与 MySQL 官方 mysql-test 子集、CI |
 | [`CHANGELOG.md`](CHANGELOG.md) | 版本变更记录 |
 
 ## 状态与限制
@@ -107,7 +108,7 @@ cargo build --release
 ## 测试
 
 ```bash
-cargo test                           # 162 项单元/集成/并发/协议/fuzz 测试
+cargo test                           # 165 项单元/集成/并发/协议/fuzz 测试
 tests/recovery_drill.sh 3307         # WAL 崩溃恢复演练（3 轮，12/12）
 tests/kill9_load.sh 3370             # 并发 kill -9 持久性（7/7）
 tests/interop.sh 3306                # 真实 mysql/mariadb 客户端（23/23）
@@ -118,6 +119,7 @@ tests/schema_objects_test.sh 3385    # 视图/触发器/存储程序 + WAL kill 
 tests/joins_subquery_test.sh 3386    # RIGHT/NATURAL/USING JOIN + 相关子查询真实客户端
 tests/foreign_keys_test.sh 3387      # 外键 DDL/级联/错误码 + WAL kill -9 重启
 tests/indexes_test.sh 3388           # 索引/优化器/EXPLAIN/rows_scanned/ONLY_FULL_GROUP_BY
+tests/multidb_permissions_test.sh 3389  # 多库目录/用户/权限 + WAL kill -9 重启
 tests/dump_roundtrip.sh 3350 3351    # mysqldump 往返（5/5）
 tests/load.sh 3360                   # 8 写 16 读压测门禁
 python3 tests/driver_interop.py 3306        # mysql-connector

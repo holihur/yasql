@@ -542,6 +542,59 @@ fn cfg_with_password(pw: &str) -> Config {
     }
 }
 
+
+fn auth_error(addr: SocketAddr, user: &str, password: &str, db: Option<&str>) -> Option<(u16, String)> {
+    let stream = TcpStream::connect(addr).ok()?;
+    stream.set_nodelay(true).ok();
+    let mut c = Client {
+        stream,
+        seq: 0,
+        caps: 0,
+        server_caps: 0,
+    };
+    let hs = c.read_packet();
+    let mut pos = 1;
+    let _ = read_nul_bytes(&hs, &mut pos)?;
+    pos += 4;
+    let seed1 = hs[pos..pos + 8].to_vec();
+    pos += 9;
+    let _ = read_u16(&hs, &mut pos)?;
+    pos += 1 + 2 + 2 + 1 + 10;
+    let seed2 = hs[pos..pos + 12].to_vec();
+    let mut seed = seed1;
+    seed.extend_from_slice(&seed2);
+    let auth = yasql::sha1::native_password_scramble(password.as_bytes(), &seed);
+    let mut caps = CAP_PROTOCOL_41 | CAP_SECURE_CONNECTION | CAP_PLUGIN_AUTH;
+    if db.is_some() {
+        caps |= CAP_CONNECT_WITH_DB;
+    }
+    c.caps = caps;
+    let mut p = Vec::new();
+    p.extend_from_slice(&caps.to_le_bytes());
+    p.extend_from_slice(&16_777_216u32.to_le_bytes());
+    p.push(CHARSET_UTF8);
+    p.extend_from_slice(&[0u8; 23]);
+    p.extend_from_slice(user.as_bytes());
+    p.push(0);
+    p.push(auth.len() as u8);
+    p.extend_from_slice(&auth);
+    if let Some(d) = db {
+        p.extend_from_slice(d.as_bytes());
+        p.push(0);
+    }
+    p.extend_from_slice(b"mysql_native_password");
+    p.push(0);
+    c.seq = 1;
+    c.write_packet(&p);
+    let resp = c.read_packet();
+    if resp[0] == 0xff {
+        let code = u16::from_le_bytes([resp[1], resp[2]]);
+        Some((code, String::from_utf8_lossy(&resp[9..]).into_owned()))
+    } else {
+        None
+    }
+}
+
 fn boot() -> SocketAddr {
     let server = start(&Config {
         port: 0,
@@ -616,6 +669,7 @@ fn handshake_and_simple_queries() {
     assert_eq!(all[1].status() & SERVER_MORE_RESULTS_EXISTS, 0);
 
     // COM_INIT_DB + SELECT DATABASE()
+    c.query("CREATE DATABASE shop");
     assert_eq!(c.init_db("shop").ok().0, 0);
     let r = c.query("SELECT DATABASE()");
     assert_eq!(r.rows()[0][0].as_deref(), Some("shop"));
@@ -1580,6 +1634,123 @@ fn indexes_and_only_full_group_by_over_the_wire() {
     c.query("DROP INDEX wi_c ON wi");
     let r = c.query("EXPLAIN SELECT * FROM wi WHERE a = 2");
     assert_eq!(r.rows()[0][3].as_deref(), Some("ALL"));
+}
+
+
+#[test]
+fn databases_users_and_grants_over_the_wire() {
+    let addr = boot();
+    let mut root = Client::connect(addr, "root", "");
+    root.query("CREATE DATABASE wdb");
+    assert_eq!(root.query("CREATE DATABASE wdb").err().0, 1007);
+    root.query("CREATE DATABASE IF NOT EXISTS wdb");
+    root.query("CREATE TABLE wdb.t (id INT PRIMARY KEY, v VARCHAR(8))");
+    root.query("INSERT INTO wdb.t VALUES (1, 'app')");
+    root.query("CREATE TABLE yasql.other (a INT)");
+    assert_eq!(root.query("CREATE TABLE nodb.t (a INT)").err().0, 1049);
+    let r = root.query("SHOW DATABASES");
+    assert!(r.rows().iter().any(|row| row[0].as_deref() == Some("wdb")));
+    assert!(r.rows().iter().any(|row| row[0].as_deref() == Some("information_schema")));
+
+    root.query("CREATE USER 'alice'@'localhost' IDENTIFIED BY 'pw123'");
+    assert_eq!(
+        root.query("CREATE USER 'alice'@'localhost' IDENTIFIED BY 'pw123'")
+            .err()
+            .0,
+        1396
+    );
+    root.query("CREATE USER IF NOT EXISTS 'alice'@'localhost' IDENTIFIED BY 'pw123'");
+    root.query("GRANT SELECT ON wdb.* TO 'alice'@'localhost'");
+
+    assert_eq!(
+        auth_error(addr, "alice", "wrong", None).map(|(c, _)| c),
+        Some(1045)
+    );
+    assert_eq!(
+        auth_error(addr, "alice", "pw123", Some("missing_db")).map(|(c, _)| c),
+        Some(1049)
+    );
+    let mut alice = Client::connect_with(addr, "alice", "pw123", Some("wdb"), 0);
+    let r = alice.query("SELECT v FROM t");
+    assert_eq!(r.rows(), &vec![vec![Some("app".to_string())]]);
+    assert_eq!(alice.query("INSERT INTO t VALUES (2, 'no')").err().0, 1142);
+    assert_eq!(alice.query("USE yasql").err().0, 1044);
+    let r = alice.query("SHOW DATABASES");
+    assert_eq!(
+        r.rows(),
+        &vec![
+            vec![Some("information_schema".to_string())],
+            vec![Some("wdb".to_string())],
+        ]
+    );
+    let r = alice.query("SHOW GRANTS");
+    assert!(r.rows()[0][0]
+        .as_deref()
+        .unwrap()
+        .contains("GRANT SELECT ON `wdb`.* TO 'alice'@'localhost'"));
+
+    root.query("GRANT ALL ON wdb.* TO 'alice'@'localhost'");
+    alice.query("CREATE TABLE t2 (a INT)");
+    alice.query("INSERT INTO t2 VALUES (1)");
+    let r = alice.query("SELECT a FROM t2");
+    assert_eq!(r.rows(), &vec![vec![Some("1".to_string())]]);
+    alice.query("DROP TABLE t2");
+    assert_eq!(alice.query("CREATE USER 'x' IDENTIFIED BY 'y'").err().0, 1227);
+    assert_eq!(alice.query("GRANT SELECT ON wdb.* TO 'root'").err().0, 1227);
+    assert_eq!(alice.query("CREATE DATABASE denied_db").err().0, 1044);
+    root.query("REVOKE INSERT ON wdb.* FROM 'alice'@'localhost'");
+    assert_eq!(alice.query("INSERT INTO t VALUES (3, 'no')").err().0, 1142);
+
+    root.query("CREATE USER 'bob' IDENTIFIED BY 'pw2'");
+    assert_eq!(
+        auth_error(addr, "bob", "wrong", None).map(|(c, _)| c),
+        Some(1045)
+    );
+    let mut bob = Client::connect(addr, "bob", "pw2");
+    let r = bob.query("SHOW GRANTS");
+    assert!(r.rows()[0][0]
+        .as_deref()
+        .unwrap()
+        .contains("GRANT USAGE ON *.* TO 'bob'@'%'"));
+    let r = bob.query("SHOW DATABASES");
+    assert_eq!(r.rows(), &vec![vec![Some("information_schema".to_string())]]);
+    assert_eq!(bob.query("SELECT v FROM wdb.t").err().0, 1142);
+    root.query("GRANT SELECT ON *.* TO 'bob'@'%'");
+    let r = bob.query("SELECT v FROM wdb.t");
+    assert_eq!(r.rows(), &vec![vec![Some("app".to_string())]]);
+    assert_eq!(bob.query("INSERT INTO wdb.t VALUES (4, 'no')").err().0, 1142);
+    root.query("REVOKE SELECT ON *.* FROM 'bob'@'%'");
+    assert_eq!(bob.query("SELECT v FROM wdb.t").err().0, 1142);
+
+    let r = root.query("SHOW GRANTS");
+    assert!(r.rows()[0][0]
+        .as_deref()
+        .unwrap()
+        .contains("GRANT ALL PRIVILEGES ON *.* TO 'root'@'localhost' WITH GRANT OPTION"));
+    let r = root.query("SHOW GRANTS FOR 'alice'@'localhost'");
+    assert!(r.rows().iter().any(|row| row[0]
+        .as_deref()
+        .unwrap()
+        .contains("ON `wdb`.* TO 'alice'@'localhost'")));
+    assert!(r.rows().iter().any(|row| row[0]
+        .as_deref()
+        .unwrap()
+        .contains("SELECT")));
+
+    root.query("DROP USER 'bob'@'%'");
+    assert_eq!(
+        auth_error(addr, "bob", "pw2", None).map(|(c, _)| c),
+        Some(1045)
+    );
+    assert_eq!(root.query("DROP USER 'bob'@'%'").err().0, 1396);
+    root.query("DROP USER IF EXISTS 'bob'@'%'");
+
+    root.query("DROP DATABASE wdb");
+    assert_eq!(alice.query("SELECT v FROM t").err().0, 1146);
+    assert_eq!(root.query("USE wdb").err().0, 1049);
+    assert_eq!(root.query("DROP DATABASE wdb").err().0, 1008);
+    root.query("DROP DATABASE IF EXISTS wdb");
+    root.query("DROP USER 'alice'@'localhost'");
 }
 
 #[test]

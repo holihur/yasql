@@ -246,9 +246,11 @@ def run_test(conn, path):
 def reset_tables(port):
     try:
         conn = mysql.connector.connect(host='127.0.0.1', port=port, user='root',
-                                       password='', database='test', connection_timeout=3)
+                                       password='', connection_timeout=3)
         conn.autocommit = True
         cur = conn.cursor()
+        cur.execute('CREATE DATABASE IF NOT EXISTS test')
+        cur.execute('USE test')
         cur.execute('SHOW DATABASES')
         dbs = [r[0] for r in cur.fetchall()]
         for db in dbs:
@@ -311,8 +313,12 @@ def main():
         reset_tables(port)
         try:
             conn = mysql.connector.connect(host='127.0.0.1', port=port, user='root',
-                                           password='', database='test', connection_timeout=5)
+                                           password='', connection_timeout=5)
             conn.autocommit = True
+            _setup_cur = conn.cursor()
+            _setup_cur.execute('CREATE DATABASE IF NOT EXISTS test')
+            _setup_cur.execute('USE test')
+            _setup_cur.close()
             try:
                 conn._socket.sock.settimeout(5.0)
             except Exception:

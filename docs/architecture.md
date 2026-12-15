@@ -71,11 +71,12 @@ WAL 记录类型：`CreateTable`、`DropTable`、`Truncate`、`Insert`（显式 
 `Update`（row id + 列下标补丁）、`Delete`（row id 列表）、`AllocateIds`（预占自增）、
 `Txn(Vec<WalRecord>)`（整笔事务，共享一个提交时间戳），以及目录对象
 `CreateView`/`ReplaceView`/`DropView`、`CreateTrigger`/`DropTrigger`、
-`CreateRoutine`/`DropRoutine`、`AlterTable`（`ALTER TABLE` 更新表 schema，如外键）。
+`CreateRoutine`/`DropRoutine`、`AlterTable`（`ALTER TABLE` 更新表 schema，如外键）、
+`CreateDatabase`/`DropDatabase`、`CreateUser`/`DropUser`/`ReplaceUser`。
 `TableSchema` 随表保存 `foreign_keys`（列、引用表/列、ON DELETE/UPDATE 动作）。
 快照格式为 `YSNAP005`，头部带 `commit_ts`，快照 body 同样以 `WalRecord` 帧保存表
-数据与上述目录对象（含 `TableSchema.indexes` 显式索引定义）；重启后提交时间戳继续
-单调递增。
+数据、数据库/用户/授权目录与上述目录对象（含 `TableSchema.indexes` 显式索引定义）；
+重启后提交时间戳继续单调递增。
 
 ### 持久性保证
 
@@ -105,9 +106,14 @@ WAL 记录类型：`CreateTable`、`DropTable`、`Truncate`、`Insert`（显式 
   继续求值；`rows_scanned` 对唯一等值计 1、索引等值/范围计匹配行数、全表过滤计
   实际检查行数。
 - 目录对象（视图 `views`、触发器 `triggers` + 创建顺序 `trigger_order`、存储过程/
-  函数 `routines`、表级外键 `foreign_keys`、表级显式索引 `indexes`）保存在 `State`
-  内，DDL 以独立 WAL 记录提交（不允许放进 `Txn`），随 WAL 重放与快照 checkpoint
-  持久化；触发器按表名/时机/事件查找。
+  函数 `routines`、表级外键 `foreign_keys`、表级显式索引 `indexes`、数据库集合
+  `databases`、用户/授权 `users`）保存在 `State` 内，DDL 以独立 WAL 记录提交
+  （不允许放进 `Txn`），随 WAL 重放与快照 checkpoint 持久化；触发器按表名/时机/
+  事件查找。`DROP DATABASE` 清理该库前缀的全部表、索引、触发器、视图与存储程序。
+- 认证/授权：握手阶段从 `State.users` 查询用户口令（`root` 口令由启动参数覆盖），
+  `Session.user` 进入执行层；`execute` 入口按语句目标库/表校验全局/库/表作用域授权
+  （`1044`/`1142`/`1227`），`SHOW DATABASES`/`SHOW TABLES`/`information_schema`
+  按当前用户可见库过滤。
 - 外键级联/约束在引擎层用 `TableAccess` 完成（父/子表扫描、`all_tables`
   查找引用约束、递归深度保护 32）；涉及外键的表上自动提交 DML 在隐式事务中执行，
   保证级联失败整条语句回滚，显式事务中失败语句回滚暂存变更。

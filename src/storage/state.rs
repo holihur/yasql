@@ -9,8 +9,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::{
-    duplicate_error, table_not_found, unique_key, value_i64, InsertOutcome, KeyPart, RoutineDef,
-    RowId, StoredRow, TableCommit, TableSchema, TriggerDef, ViewDef,
+    duplicate_error, table_not_found, unique_key, value_i64, Grant, InsertOutcome, KeyPart,
+    RoutineDef, RowId, StoredRow, TableCommit, TableSchema, TriggerDef, UserDef, ViewDef,
 };
 use crate::types::{MysqlError, SqlResult, Value};
 
@@ -168,6 +168,8 @@ pub(crate) struct State {
     /// Trigger names in creation order (for firing order).
     pub trigger_order: Vec<String>,
     pub routines: BTreeMap<String, RoutineDef>,
+    pub databases: BTreeSet<String>,
+    pub users: BTreeMap<String, UserDef>,
 }
 
 pub(crate) fn routine_key(name: &str, kind: &str) -> String {
@@ -221,7 +223,136 @@ pub(crate) fn conflict_error() -> MysqlError {
 
 impl State {
     pub fn new() -> State {
+        let mut st = State::default();
+        st.databases.insert("yasql".to_string());
+        st.users.insert(
+            "root".to_string(),
+            UserDef {
+                name: "root".to_string(),
+                host: "localhost".to_string(),
+                password: String::new(),
+                grants: vec![Grant {
+                    db: None,
+                    table: None,
+                    privileges: vec!["ALL".to_string()],
+                    grant_option: true,
+                }],
+            },
+        );
+        st
+    }
+
+    pub(crate) fn new_empty() -> State {
         State::default()
+    }
+
+    pub fn list_databases(&self) -> Vec<String> {
+        self.databases.iter().cloned().collect()
+    }
+
+    pub fn database_exists(&self, name: &str) -> bool {
+        self.databases.contains(&key_dir(name))
+    }
+
+    pub fn create_database(&mut self, name: &str, if_not_exists: bool) -> SqlResult<()> {
+        let n = key_dir(name);
+        if self.databases.contains(&n) {
+            if if_not_exists {
+                return Ok(());
+            }
+            return Err(MysqlError::new(
+                1007,
+                "HY000",
+                format!("Can't create database '{}'; database exists", name),
+            ));
+        }
+        self.databases.insert(n);
+        Ok(())
+    }
+
+    pub fn drop_database(&mut self, name: &str, if_exists: bool) -> SqlResult<()> {
+        let n = key_dir(name);
+        if !self.databases.remove(&n) {
+            if if_exists {
+                return Ok(());
+            }
+            return Err(MysqlError::new(
+                1008,
+                "HY000",
+                format!("Can't drop database '{}'; database doesn't exist", name),
+            ));
+        }
+        let prefix = format!("{}.", n);
+        let tables: Vec<String> = self
+            .tables
+            .keys()
+            .filter(|k| k.starts_with(&prefix))
+            .cloned()
+            .collect();
+        for k in &tables {
+            self.tables.remove(k);
+            self.indexes.remove(k);
+        }
+        let removed_triggers: Vec<String> = self
+            .triggers
+            .iter()
+            .filter(|(k, t)| k.starts_with(&prefix) || key_dir(&t.table).starts_with(&prefix))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in &removed_triggers {
+            self.triggers.remove(k);
+            self.trigger_order.retain(|n| n != k);
+        }
+        self.views.retain(|k, _| !k.starts_with(&prefix));
+        self.routines.retain(|k, r| {
+            let lname = key_dir(&r.name);
+            !lname.starts_with(&prefix) && !k.contains(&prefix)
+        });
+        self.triggers
+            .retain(|k, t| !k.starts_with(&prefix) && !key_dir(&t.table).starts_with(&prefix));
+        Ok(())
+    }
+
+    pub fn create_user(&mut self, user: UserDef) -> SqlResult<()> {
+        let k = key_dir(&user.name);
+        if self.users.contains_key(&k) {
+            return Err(MysqlError::new(
+                1396,
+                "HY000",
+                format!(
+                    "Operation CREATE USER failed for '{}'@'{}'",
+                    user.name, user.host
+                ),
+            ));
+        }
+        self.users.insert(k, user);
+        Ok(())
+    }
+
+    pub fn drop_user(&mut self, name: &str) -> SqlResult<()> {
+        let k = key_dir(name);
+        if self.users.remove(&k).is_some() {
+            Ok(())
+        } else {
+            Err(MysqlError::new(
+                1396,
+                "HY000",
+                format!("Operation DROP USER failed for '{}'", name),
+            ))
+        }
+    }
+
+    pub fn get_user(&self, name: &str) -> Option<UserDef> {
+        self.users.get(&key_dir(name)).cloned()
+    }
+
+    pub fn list_users(&self) -> Vec<UserDef> {
+        self.users.values().cloned().collect()
+    }
+
+    pub fn replace_user(&mut self, user: UserDef) -> SqlResult<()> {
+        self.users.insert(key_dir(&user.name), user);
+        Ok(())
     }
 
     pub fn current_ts(&self) -> Ts {
@@ -1628,7 +1759,12 @@ impl State {
                 | WalRecord::DropTrigger { .. }
                 | WalRecord::CreateRoutine { .. }
                 | WalRecord::DropRoutine { .. }
-                | WalRecord::AlterTable { .. } => {
+                | WalRecord::AlterTable { .. }
+                | WalRecord::CreateDatabase { .. }
+                | WalRecord::DropDatabase { .. }
+                | WalRecord::CreateUser(_)
+                | WalRecord::DropUser { .. }
+                | WalRecord::ReplaceUser(_) => {
                     return Err(MysqlError::new(
                         1105,
                         "HY000",
@@ -1725,6 +1861,46 @@ impl State {
                     sim.truncated = false;
                     sim.schema = Some(schema.clone());
                 }
+                WalRecord::CreateDatabase { name } => {
+                    if self.database_exists(name) {
+                        return Err(MysqlError::new(
+                            1007,
+                            "HY000",
+                            format!("Can't create database '{}'; database exists", name),
+                        ));
+                    }
+                }
+                WalRecord::DropDatabase { name } => {
+                    if !self.database_exists(name) {
+                        return Err(MysqlError::new(
+                            1008,
+                            "HY000",
+                            format!("Can't drop database '{}'; database doesn't exist", name),
+                        ));
+                    }
+                }
+                WalRecord::CreateUser(user) => {
+                    if self.get_user(&user.name).is_some() {
+                        return Err(MysqlError::new(
+                            1396,
+                            "HY000",
+                            format!(
+                                "Operation CREATE USER failed for '{}'@'{}'",
+                                user.name, user.host
+                            ),
+                        ));
+                    }
+                }
+                WalRecord::DropUser { name } => {
+                    if self.get_user(name).is_none() {
+                        return Err(MysqlError::new(
+                            1396,
+                            "HY000",
+                            format!("Operation DROP USER failed for '{}'", name),
+                        ));
+                    }
+                }
+                WalRecord::ReplaceUser(_) => {}
                 WalRecord::AlterTable(schema) => {
                     if !exists(&mut sims, &schema.name) {
                         return Err(table_not_found("yasql", &schema.name));

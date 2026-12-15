@@ -29,6 +29,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use super::state::State;
 use super::{
     table_not_found,
+    Grant,
     InsertOutcome,
     RoutineDef,
     RowId,
@@ -38,6 +39,7 @@ use super::{
     TableSchema,
     TableCommit,
     TriggerDef,
+    UserDef,
     ViewDef,
 };
 use crate::storage::IndexDef;
@@ -135,6 +137,17 @@ pub enum WalRecord {
     },
     /// ALTER TABLE schema replacement (currently used for foreign keys).
     AlterTable(TableSchema),
+    CreateDatabase {
+        name: String,
+    },
+    DropDatabase {
+        name: String,
+    },
+    CreateUser(UserDef),
+    DropUser {
+        name: String,
+    },
+    ReplaceUser(UserDef),
 }
 
 const KIND_CREATE: u8 = 1;
@@ -153,6 +166,11 @@ const KIND_DROP_TRIGGER: u8 = 13;
 const KIND_CREATE_ROUTINE: u8 = 14;
 const KIND_DROP_ROUTINE: u8 = 15;
 const KIND_ALTER_TABLE: u8 = 16;
+const KIND_CREATE_DATABASE: u8 = 17;
+const KIND_DROP_DATABASE: u8 = 18;
+const KIND_CREATE_USER: u8 = 19;
+const KIND_DROP_USER: u8 = 20;
+const KIND_REPLACE_USER: u8 = 21;
 
 impl WalRecord {
     pub fn encode(&self) -> Vec<u8> {
@@ -283,6 +301,26 @@ impl WalRecord {
                 w.u8(KIND_ALTER_TABLE);
                 w.schema(schema);
             }
+            WalRecord::CreateDatabase { name } => {
+                w.u8(KIND_CREATE_DATABASE);
+                w.str(name);
+            }
+            WalRecord::DropDatabase { name } => {
+                w.u8(KIND_DROP_DATABASE);
+                w.str(name);
+            }
+            WalRecord::CreateUser(user) => {
+                w.u8(KIND_CREATE_USER);
+                w.user(user);
+            }
+            WalRecord::DropUser { name } => {
+                w.u8(KIND_DROP_USER);
+                w.str(name);
+            }
+            WalRecord::ReplaceUser(user) => {
+                w.u8(KIND_REPLACE_USER);
+                w.user(user);
+            }
         }
         w.finish()
     }
@@ -405,6 +443,11 @@ impl WalRecord {
                 kind: r.str()?,
             },
             KIND_ALTER_TABLE => WalRecord::AlterTable(r.schema()?),
+            KIND_CREATE_DATABASE => WalRecord::CreateDatabase { name: r.str()? },
+            KIND_DROP_DATABASE => WalRecord::DropDatabase { name: r.str()? },
+            KIND_CREATE_USER => WalRecord::CreateUser(r.user()?),
+            KIND_DROP_USER => WalRecord::DropUser { name: r.str()? },
+            KIND_REPLACE_USER => WalRecord::ReplaceUser(r.user()?),
             other => return Err(corruption(format!("unknown record kind {}", other))),
         };
         if r.remaining() != 0 {
@@ -575,6 +618,38 @@ impl Writer {
         }
     }
 
+    fn grant(&mut self, g: &Grant) {
+        match &g.db {
+            Some(db) => {
+                self.u8(1);
+                self.str(db);
+            }
+            None => self.u8(0),
+        }
+        match &g.table {
+            Some(t) => {
+                self.u8(1);
+                self.str(t);
+            }
+            None => self.u8(0),
+        }
+        self.u32(g.privileges.len() as u32);
+        for p in &g.privileges {
+            self.str(p);
+        }
+        self.u8(g.grant_option as u8);
+    }
+
+    fn user(&mut self, u: &UserDef) {
+        self.str(&u.name);
+        self.str(&u.host);
+        self.str(&u.password);
+        self.u32(u.grants.len() as u32);
+        for g in &u.grants {
+            self.grant(g);
+        }
+    }
+
     fn schema(&mut self, s: &TableSchema) {
         self.str(&s.name);
         self.u32(s.columns.len() as u32);
@@ -728,6 +803,54 @@ impl<'a> Reader<'a> {
             unique: flags & 0b1000 != 0,
             default,
             merged_away: false,
+        })
+    }
+
+    fn grant(&mut self) -> SqlResult<Grant> {
+        let db = if self.u8()? != 0 {
+            Some(self.str()?)
+        } else {
+            None
+        };
+        let table = if self.u8()? != 0 {
+            Some(self.str()?)
+        } else {
+            None
+        };
+        let n = self.u32()? as usize;
+        if n > 256 {
+            return Err(corruption("implausible privilege count"));
+        }
+        let mut privileges = Vec::with_capacity(n);
+        for _ in 0..n {
+            privileges.push(self.str()?);
+        }
+        let grant_option = self.u8()? != 0;
+        Ok(Grant {
+            db,
+            table,
+            privileges,
+            grant_option,
+        })
+    }
+
+    fn user(&mut self) -> SqlResult<UserDef> {
+        let name = self.str()?;
+        let host = self.str()?;
+        let password = self.str()?;
+        let n = self.u32()? as usize;
+        if n > 4096 {
+            return Err(corruption("implausible grant count"));
+        }
+        let mut grants = Vec::with_capacity(n);
+        for _ in 0..n {
+            grants.push(self.grant()?);
+        }
+        Ok(UserDef {
+            name,
+            host,
+            password,
+            grants,
         })
     }
 
@@ -1040,6 +1163,11 @@ fn apply_record(state: &mut State, rec: &WalRecord) -> SqlResult<u64> {
             .map(|_| 0),
         WalRecord::DropRoutine { name, kind } => state.drop_routine(name, kind).map(|_| 0),
         WalRecord::AlterTable(schema) => state.alter_table_schema(schema.clone()).map(|_| 0),
+        WalRecord::CreateDatabase { name } => state.create_database(name, false).map(|_| 0),
+        WalRecord::DropDatabase { name } => state.drop_database(name, false).map(|_| 0),
+        WalRecord::CreateUser(user) => state.create_user(user.clone()).map(|_| 0),
+        WalRecord::DropUser { name } => state.drop_user(name).map(|_| 0),
+        WalRecord::ReplaceUser(user) => state.replace_user(user.clone()).map(|_| 0),
     }
 }
 
@@ -1422,12 +1550,14 @@ impl WalStorage {
                     bytes[15],
                 ]);
                 let (records, _) = parse_frames(&bytes[16..]);
+                let mut snap_state = State::new_empty();
                 for rec in &records {
-                    replay_or_fail(&mut state, rec)?;
+                    replay_or_fail(&mut snap_state, rec)?;
                 }
-                if saved_ts > state.commit_ts {
-                    state.commit_ts = saved_ts;
+                if saved_ts > snap_state.commit_ts {
+                    snap_state.commit_ts = saved_ts;
                 }
+                state = snap_state;
                 snapshot_records = records.len() as u64;
             }
         }
@@ -1634,6 +1764,23 @@ fn apply_replay(state: &mut State, rec: &WalRecord) -> SqlResult<()> {
             Ok(())
         }
         WalRecord::AlterTable(schema) => state.alter_table_schema(schema.clone()),
+        WalRecord::CreateDatabase { name } => {
+            let _ = state.create_database(name, true);
+            Ok(())
+        }
+        WalRecord::DropDatabase { name } => {
+            let _ = state.drop_database(name, false);
+            Ok(())
+        }
+        WalRecord::CreateUser(user) => {
+            let _ = state.create_user(user.clone());
+            Ok(())
+        }
+        WalRecord::DropUser { name } => {
+            let _ = state.drop_user(name);
+            Ok(())
+        }
+        WalRecord::ReplaceUser(user) => state.replace_user(user.clone()),
     };
     match outcome {
         // a log written for a table that is already gone is not fatal
@@ -1709,6 +1856,13 @@ fn write_snapshot(dir: &Path, state: &State) -> SqlResult<()> {
         ));
     }
 
+    for db in state.list_databases() {
+        buf.extend_from_slice(&frame(&WalRecord::CreateDatabase { name: db }.encode()));
+    }
+    for user in state.list_users() {
+        buf.extend_from_slice(&frame(&WalRecord::CreateUser(user).encode()));
+    }
+
     let tmp = dir.join("snapshot.tmp");
     let final_path = dir.join(SNAPSHOT_NAME);
     {
@@ -1751,6 +1905,93 @@ impl Storage for WalStorage {
 
     fn alter_table(&self, schema: TableSchema) -> SqlResult<()> {
         self.submit_op(WalRecord::AlterTable(schema)).map(|_| ())
+    }
+
+    fn create_database(&self, name: &str, if_not_exists: bool) -> SqlResult<()> {
+        {
+            let st = self.inner.state.read().unwrap_or_else(|e| e.into_inner());
+            if st.database_exists(name) {
+                if if_not_exists {
+                    return Ok(());
+                }
+                return Err(MysqlError::new(
+                    1007,
+                    "HY000",
+                    format!("Can't create database '{}'; database exists", name),
+                ));
+            }
+        }
+        self.submit_op(WalRecord::CreateDatabase {
+            name: name.to_string(),
+        })
+        .map(|_| ())
+    }
+
+    fn drop_database(&self, name: &str, if_exists: bool) -> SqlResult<()> {
+        {
+            let st = self.inner.state.read().unwrap_or_else(|e| e.into_inner());
+            if !st.database_exists(name) {
+                if if_exists {
+                    return Ok(());
+                }
+                return Err(MysqlError::new(
+                    1008,
+                    "HY000",
+                    format!("Can't drop database '{}'; database doesn't exist", name),
+                ));
+            }
+        }
+        self.submit_op(WalRecord::DropDatabase {
+            name: name.to_string(),
+        })
+        .map(|_| ())
+    }
+
+    fn list_databases(&self) -> Vec<String> {
+        self.inner
+            .state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .list_databases()
+    }
+
+    fn database_exists(&self, name: &str) -> bool {
+        self.inner
+            .state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .database_exists(name)
+    }
+
+    fn create_user(&self, user: UserDef) -> SqlResult<()> {
+        self.submit_op(WalRecord::CreateUser(user)).map(|_| ())
+    }
+
+    fn drop_user(&self, name: &str) -> SqlResult<()> {
+        self.submit_op(WalRecord::DropUser {
+            name: name.to_string(),
+        })
+        .map(|_| ())
+    }
+
+    fn get_user(&self, name: &str) -> Option<UserDef> {
+        self.inner
+            .state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_user(name)
+    }
+
+    fn list_users(&self) -> Vec<UserDef> {
+        self.inner
+            .state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .list_users()
+    }
+
+    fn replace_user(&self, user: UserDef) -> SqlResult<()> {
+        self.submit_op(WalRecord::ReplaceUser(user)).map(|_| ())
     }
 
     fn drop_table(&self, table: &str) -> SqlResult<()> {
@@ -2944,6 +3185,92 @@ mod tests {
             assert_eq!(err.code, 1062);
             execute_sql(&storage, &mut session, "DROP INDEX idx_ab ON ix").unwrap();
             execute_sql(&storage, &mut session, "DROP INDEX idx_c ON ix").unwrap();
+        }
+    }
+
+    #[test]
+    fn databases_users_and_grants_survive_replay_and_checkpoint() {
+        use crate::sql::engine::{execute_sql, Outcome, Session};
+        let dir = TempDir::new("permissions");
+        {
+            let storage = open(&dir);
+            let mut root = Session::new(1, "root");
+            for sql in [
+                "CREATE DATABASE appdb",
+                "CREATE TABLE appdb.t (id INT PRIMARY KEY, v VARCHAR(16))",
+                "INSERT INTO appdb.t VALUES (1, 'hello')",
+                "CREATE USER 'u1'@'localhost' IDENTIFIED BY 'secret'",
+                "GRANT SELECT ON appdb.* TO 'u1'@'localhost'",
+                "CREATE USER 'u2'@'%' IDENTIFIED BY 'pw2'",
+                "GRANT UPDATE ON appdb.t TO 'u2'@'%'",
+            ] {
+                execute_sql(&storage, &mut root, sql).unwrap_or_else(|e| panic!("{}: {}", sql, e));
+            }
+            std::mem::forget(storage);
+        }
+        {
+            let storage = open(&dir);
+            let mut root = Session::new(2, "root");
+            assert!(storage.database_exists("appdb"));
+            let u1 = storage.get_user("u1").expect("u1 survived");
+            assert_eq!(u1.password, "secret");
+            assert_eq!(u1.grants.len(), 1);
+            let mut s1 = Session::new(3, "u1");
+            let rows = match execute_sql(&storage, &mut s1, "SELECT v FROM appdb.t").unwrap() {
+                Outcome::Rows { rows, .. } => rows,
+                other => panic!("unexpected {:?}", other),
+            };
+            assert_eq!(rows, vec![vec![Value::Str("hello".into())]]);
+            let err = execute_sql(&storage, &mut s1, "INSERT INTO appdb.t VALUES (2, 'no')").unwrap_err();
+            assert_eq!(err.code, 1142);
+            let mut s2 = Session::new(4, "u2");
+            execute_sql(&storage, &mut s2, "UPDATE appdb.t SET v = 'changed' WHERE id = 1").unwrap();
+            let err = execute_sql(&storage, &mut s2, "SELECT v FROM appdb.t").unwrap_err();
+            assert_eq!(err.code, 1142);
+            execute_sql(&storage, &mut root, "CREATE DATABASE empty_db").unwrap();
+            execute_sql(&storage, &mut root, "CREATE TABLE appdb.x (a INT)").unwrap();
+            execute_sql(&storage, &mut root, "DROP USER 'u1'@'localhost'").unwrap();
+            execute_sql(&storage, &mut root, "REVOKE UPDATE ON appdb.t FROM 'u2'@'%'").unwrap();
+            std::mem::forget(storage);
+        }
+        {
+            let storage = open(&dir);
+            let mut root = Session::new(5, "root");
+            assert!(storage.get_user("u1").is_none());
+            assert!(storage.database_exists("empty_db"));
+            assert!(storage.schema("appdb.x").is_some());
+            let u2 = storage.get_user("u2").expect("u2 survived");
+            assert!(u2.grants.is_empty());
+            let mut s2 = Session::new(6, "u2");
+            assert_eq!(
+                execute_sql(&storage, &mut s2, "SELECT * FROM appdb.t").unwrap_err().code,
+                1142
+            );
+            execute_sql(&storage, &mut root, "CREATE USER 'u3'@'%' IDENTIFIED BY 'pw3'").unwrap();
+            execute_sql(&storage, &mut root, "GRANT SELECT ON appdb.* TO 'u3'@'%'").unwrap();
+            storage.checkpoint().unwrap();
+            std::mem::forget(storage);
+        }
+        {
+            let storage = open(&dir);
+            let mut root = Session::new(7, "root");
+            assert!(storage.database_exists("appdb"));
+            assert!(storage.database_exists("empty_db"));
+            assert!(storage.schema("appdb.x").is_some());
+            let rows = match execute_sql(&storage, &mut root, "SELECT v FROM appdb.t").unwrap() {
+                Outcome::Rows { rows, .. } => rows,
+                other => panic!("unexpected {:?}", other),
+            };
+            assert_eq!(rows, vec![vec![Value::Str("changed".into())]]);
+            let u3 = storage.get_user("u3").expect("u3 in snapshot");
+            assert_eq!(u3.password, "pw3");
+            let mut s3 = Session::new(8, "u3");
+            execute_sql(&storage, &mut s3, "SELECT v FROM appdb.t").unwrap();
+            execute_sql(&storage, &mut root, "DROP DATABASE appdb").unwrap();
+            assert!(!storage.database_exists("appdb"));
+            assert!(storage.schema("appdb.t").is_none());
+            execute_sql(&storage, &mut root, "DROP USER 'u3'@'%'").unwrap();
+            execute_sql(&storage, &mut root, "DROP DATABASE empty_db").unwrap();
         }
     }
 
