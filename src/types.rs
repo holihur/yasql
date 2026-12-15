@@ -185,7 +185,11 @@ fn rescale_decimal(digits: i128, from: u8, to: u8) -> Option<i128> {
         digits.checked_mul(factor)
     } else {
         let factor = 10i128.checked_pow((from - to) as u32)?;
-        Some(digits / factor)
+        let half = factor / 2;
+        let sign = if digits < 0 { -1 } else { 1 };
+        let abs = digits.unsigned_abs();
+        let rounded = (abs + half as u128) / factor as u128;
+        Some(rounded as i128 * sign)
     }
 }
 

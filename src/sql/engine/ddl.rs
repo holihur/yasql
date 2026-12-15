@@ -820,6 +820,85 @@ pub(crate) fn exec_alter_table(
                     true
                 });
             }
+            AlterColumnOp::AddIndex { name, cols, unique } => {
+                let mut idx_cols = Vec::with_capacity(cols.len());
+                for (cname, prefix) in cols {
+                    let pos = find_column(&schema.columns, cname).ok_or_else(|| {
+                        MysqlError::new(1072, "42000", format!("Key column '{}' doesn't exist in table", cname))
+                    })?;
+                    let col = &schema.columns[pos];
+                    if matches!(col.ty, DataType::Blob | DataType::Text) && prefix.is_none() {
+                        return Err(MysqlError::new(
+                            1176,
+                            "42000",
+                            format!("BLOB/TEXT column '{}' used in key specification without a key length", cname),
+                        ));
+                    }
+                    idx_cols.push(pos);
+                }
+                if schema.indexes.iter().any(|i| i.name.eq_ignore_ascii_case(name)) {
+                    return Err(MysqlError::new(1061, "42000", format!("Duplicate key name '{}'", name)));
+                }
+                if *unique {
+                    let rows = access.scan(table)?;
+                    let mut seen: HashSet<Vec<crate::storage::KeyPart>> = HashSet::new();
+                    for row in &rows {
+                        if let Some(k) = crate::storage::unique_key(&row.values, &idx_cols) {
+                            if seen.contains(&k) {
+                                return Err(crate::storage::duplicate_error(table, name, &row.values, &idx_cols));
+                            }
+                            seen.insert(k);
+                        }
+                    }
+                }
+                schema.indexes.push(IndexDef { name: name.clone(), columns: idx_cols, unique: *unique });
+            }
+            AlterColumnOp::DropIndex(name) => {
+                if let Some(pos) = schema.indexes.iter().position(|i| i.name.eq_ignore_ascii_case(name)) {
+                    schema.indexes.remove(pos);
+                } else {
+                    return Err(MysqlError::new(
+                        1091,
+                        "42000",
+                        format!("Can't DROP '{}'; check that column/key exists", name),
+                    ));
+                }
+            }
+            AlterColumnOp::AddPrimary(cols) => {
+                let mut idx_cols = Vec::new();
+                for (cname, prefix) in cols {
+                    let pos = find_column(&schema.columns, cname).ok_or_else(|| {
+                        MysqlError::new(1072, "42000", format!("Key column '{}' doesn't exist in table", cname))
+                    })?;
+                    if prefix.is_some() {
+                        return Err(MysqlError::new(
+                            1176,
+                            "42000",
+                            format!("BLOB/TEXT column '{}' used in key specification without a key length", cname),
+                        ));
+                    }
+                    idx_cols.push(pos);
+                }
+                let rows = access.scan(table)?;
+                let mut seen: HashSet<Vec<crate::storage::KeyPart>> = HashSet::new();
+                for row in &rows {
+                    if let Some(k) = crate::storage::unique_key(&row.values, &idx_cols) {
+                        if seen.contains(&k) {
+                            return Err(crate::storage::duplicate_error(table, "PRIMARY", &row.values, &idx_cols));
+                        }
+                        seen.insert(k);
+                    }
+                }
+                for i in idx_cols {
+                    schema.columns[i].primary_key = true;
+                    schema.columns[i].nullable = false;
+                }
+            }
+            AlterColumnOp::DropPrimary => {
+                for c in &mut schema.columns {
+                    c.primary_key = false;
+                }
+            }
             AlterColumnOp::Modify(c) => {
                 let pos = find_column(&schema.columns, &c.name).ok_or_else(|| {
                     MysqlError::new(

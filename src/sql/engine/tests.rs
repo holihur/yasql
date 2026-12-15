@@ -2764,7 +2764,7 @@
         assert_eq!(rows[0][2], Value::Int(5));
         assert_eq!(rows[0][3], Value::Int(2));
         assert_eq!(rows[0][4], Value::Int(2));
-        assert_eq!(rows[0][5], Value::Decimal(123, 2));
+        assert_eq!(rows[0][5], s("1.23"));
         assert_eq!(rows[0][6], s("10"));
         assert_eq!(rows[0][7], s("FF"));
         assert_eq!(rows[0][8], s("a,c"));

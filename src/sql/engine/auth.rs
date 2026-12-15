@@ -166,8 +166,10 @@ pub(crate) fn authorize(storage: &dyn Storage, session: &Session, stmt: &Stmt) -
         Stmt::Insert { table, .. }
         | Stmt::InsertSelect { table, .. }
         | Stmt::InsertOnDup { table, .. } => check_table(table, &["INSERT"], "INSERT"),
-        Stmt::Update { table, .. } => check_table(table, &["UPDATE"], "UPDATE"),
-        Stmt::Delete { table, .. } => check_table(table, &["DELETE"], "DELETE"),
+        Stmt::Update { table, .. }
+        | Stmt::UpdateJoin { table, .. } => check_table(table, &["UPDATE"], "UPDATE"),
+        Stmt::Delete { table, .. }
+        | Stmt::DeleteJoin { table, .. } => check_table(table, &["DELETE"], "DELETE"),
         Stmt::CreateTable { name, .. } => check_table(name, &["CREATE"], "CREATE"),
         Stmt::CreateTableLike { name, .. } => check_table(name, &["CREATE"], "CREATE"),
         Stmt::CreateTableAs { name, .. } => check_table(name, &["CREATE"], "CREATE"),

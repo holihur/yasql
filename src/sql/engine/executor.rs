@@ -1161,12 +1161,26 @@ pub(crate) fn execute_with(
             sets,
             filter,
         } => exec_update(access, session, table, sets, filter),
+        Stmt::UpdateJoin {
+            table,
+            alias,
+            joins,
+            sets,
+            filter,
+        } => exec_update_join(access, session, table, alias.as_deref(), joins, sets, filter),
         Stmt::Delete {
             table,
             filter,
             order_by,
             limit,
         } => exec_delete(access, session, table, filter, order_by, *limit),
+        Stmt::DeleteJoin {
+            targets,
+            table,
+            alias,
+            joins,
+            filter,
+        } => exec_delete_join(access, session, targets, table, alias.as_deref(), joins, filter),
         Stmt::ShowTables { db, like, full } => {
             exec_show_tables(access, session, db.as_deref(), like.as_deref(), *full)
         }
@@ -1304,7 +1318,42 @@ pub(crate) fn execute_with(
             columns: show_warnings_columns(),
             rows: Vec::new(),
         }),
-        Stmt::ShowVariables { like } => exec_show_variables(like.as_deref(), &session.sql_mode, session.isolation, session.lock_wait_timeout_secs),
+        Stmt::ShowVariables { like, filter } => {
+            let mut out = exec_show_variables(
+                like.as_deref(),
+                &session.sql_mode,
+                session.isolation,
+                session.lock_wait_timeout_secs,
+            )?;
+            if let Outcome::Rows { rows, .. } = &mut out {
+                for row in rows.iter_mut() {
+                    if let Some(Value::Str(name)) = row.first() {
+                        let key = name.to_ascii_lowercase();
+                        if let Some(v) = session.system_vars.get(&key) {
+                            let txt = match (&key[..], v) {
+                                ("innodb_adaptive_hash_index" | "autocommit", Value::Int(0)) => "OFF".to_string(),
+                                ("innodb_adaptive_hash_index" | "autocommit", Value::Int(_)) => "ON".to_string(),
+                                (_, Value::Null) => String::new(),
+                                (_, val) => val.to_text().unwrap_or_default(),
+                            };
+                            if row.len() > 1 {
+                                row[1] = Value::Str(txt);
+                            }
+                        }
+                    }
+                }
+            }
+            if let (Some(f), Outcome::Rows { columns, rows }) = (filter, &mut out) {
+                let mut kept = Vec::with_capacity(rows.len());
+                for row in rows.drain(..) {
+                    if eval_bool(access, f, columns, &row, session)? {
+                        kept.push(row);
+                    }
+                }
+                *rows = kept;
+            }
+            Ok(out)
+        }
         Stmt::ShowCreateTable { name } => {
             let schema = require_schema(&*access, name, session)?;
             Ok(Outcome::Rows {
@@ -1468,12 +1517,16 @@ pub(crate) fn execute_with(
             }
             Ok(Outcome::ok_empty())
         }
-        Stmt::SetTransaction { level, read_only } => {
+        Stmt::SetTransaction { global, level, read_only } => {
             if let Some(l) = level {
                 let lvl = IsolationLevel::from_mysql(l).ok_or_else(|| {
                     MysqlError::new(1231, "42000", format!("Variable 'transaction_isolation' can't be set to the value of '{}'", l))
                 })?;
-                session.isolation = lvl;
+                if *global {
+                    access.set_global_isolation(lvl)?;
+                } else {
+                    session.isolation = lvl;
+                }
             }
             if let Some(ro) = read_only {
                 session.system_vars.insert(

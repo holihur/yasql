@@ -188,6 +188,14 @@ pub enum AlterColumnOp {
     Add(Column),
     Drop(String),
     Modify(Column),
+    AddIndex {
+        name: String,
+        cols: Vec<(String, Option<u32>)>,
+        unique: bool,
+    },
+    DropIndex(String),
+    AddPrimary(Vec<(String, Option<u32>)>),
+    DropPrimary,
 }
 
 #[derive(Debug, Clone)]
@@ -274,6 +282,7 @@ pub enum Stmt {
         level: String,
     },
     SetTransaction {
+        global: bool,
         level: Option<String>,
         read_only: Option<bool>,
     },
@@ -306,11 +315,25 @@ pub enum Stmt {
         sets: Vec<(String, Expr)>,
         filter: Option<Expr>,
     },
+    UpdateJoin {
+        table: String,
+        alias: Option<String>,
+        joins: Vec<JoinClause>,
+        sets: Vec<(String, Expr)>,
+        filter: Option<Expr>,
+    },
     Delete {
         table: String,
         filter: Option<Expr>,
         order_by: Vec<(String, bool)>,
         limit: Option<u64>,
+    },
+    DeleteJoin {
+        targets: Vec<String>,
+        table: String,
+        alias: Option<String>,
+        joins: Vec<JoinClause>,
+        filter: Option<Expr>,
     },
     /// ANALYZE / CHECK / OPTIMIZE / REPAIR TABLE (metadata-only ops).
     TableMaintenance {
@@ -336,6 +359,7 @@ pub enum Stmt {
     ShowWarnings,
     ShowVariables {
         like: Option<String>,
+        filter: Option<Expr>,
     },
     ShowCreateTable {
         name: String,

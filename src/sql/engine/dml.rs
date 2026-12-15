@@ -296,6 +296,262 @@ pub(crate) fn qualified_schema_columns(schema: &TableSchema, table_name: &str) -
         .collect()
 }
 
+pub(crate) fn exec_delete_join(
+    access: &mut dyn TableAccess,
+    session: &mut Session,
+    targets: &[String],
+    base_table: &str,
+    base_alias: Option<&str>,
+    joins: &[JoinClause],
+    filter: &Option<Expr>,
+) -> SqlResult<Outcome> {
+    let synthetic = SelectStmt {
+        ctes: Vec::new(),
+        set_ops: Vec::new(),
+        left_branch: None,
+        items: vec![SelectItem::Star],
+        distinct: false,
+        table: Some(base_table.to_string()),
+        derived: None,
+        values: None,
+        table_alias: base_alias.map(|s| s.to_string()),
+        table_alias_cols: Vec::new(),
+        joins: joins.to_vec(),
+        filter: filter.clone(),
+        order: Vec::new(),
+        limit: None,
+        offset: 0,
+        group_by: Vec::new(),
+        having: None,
+        into: None,
+        lock: None,
+    };
+    let (cols, rows) = load_joined_sources(access, session, &synthetic, &HashMap::new())?;
+    let mut qualifiers: Vec<(String, String)> = Vec::new();
+    let base_q = base_alias.unwrap_or_else(|| split_table(base_table).1).to_string();
+    let base_full = qualify_table_name(session, base_table);
+    qualifiers.push((base_q.to_ascii_lowercase(), base_full.clone()));
+    for j in joins {
+        let q = j
+            .alias
+            .clone()
+            .unwrap_or_else(|| split_table(&j.table).1.to_string());
+        qualifiers.push((q.to_ascii_lowercase(), qualify_table_name(session, &j.table)));
+    }
+    let targets_lc: Vec<String> = targets.iter().map(|t| t.to_ascii_lowercase()).collect();
+    let mut delete_ids: HashMap<String, Vec<RowId>> = HashMap::new();
+    for (short, full) in &qualifiers {
+        if !targets_lc.iter().any(|t| t == short || t == &full.to_ascii_lowercase()) {
+            continue;
+        }
+        let schema = require_schema(&*access, full, session)?;
+        let pk_cols: Vec<usize> = schema
+            .columns
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.primary_key)
+            .map(|(i, _)| i)
+            .collect();
+        for row in &rows {
+            let mut row_id: Option<RowId> = None;
+            if !pk_cols.is_empty() {
+                let mut key_vals = Vec::new();
+                let mut ok = true;
+                for p in &pk_cols {
+                    let cname = &schema.columns[*p].name;
+                    let found = cols
+                        .iter()
+                        .position(|c| {
+                            c.qualifier.eq_ignore_ascii_case(short)
+                                && c.name.eq_ignore_ascii_case(cname)
+                        })
+                        .or_else(|| cols.iter().position(|c| c.name.eq_ignore_ascii_case(cname)));
+                    match found {
+                        Some(ci) => key_vals.push(row.get(ci).cloned().unwrap_or(Value::Null)),
+                        None => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok && !key_vals.iter().any(|v| v.is_null()) {
+                    row_id = access.lookup_unique(full, &pk_cols, &key_vals)?;
+                }
+            }
+            if let Some(id) = row_id {
+                let entry = delete_ids.entry(full.clone()).or_default();
+                if !entry.contains(&id) {
+                    entry.push(id);
+                }
+            }
+        }
+    }
+    let mut affected = 0u64;
+    for (full, ids) in delete_ids {
+        if !ids.is_empty() {
+            affected += access.delete(&full, &ids)?;
+        }
+    }
+    Ok(Outcome::ok(affected, 0))
+}
+
+pub(crate) fn exec_update_join(
+    access: &mut dyn TableAccess,
+    session: &mut Session,
+    base_table: &str,
+    base_alias: Option<&str>,
+    joins: &[JoinClause],
+    sets: &[(String, Expr)],
+    filter: &Option<Expr>,
+) -> SqlResult<Outcome> {
+    let synthetic = SelectStmt {
+        ctes: Vec::new(),
+        set_ops: Vec::new(),
+        left_branch: None,
+        items: vec![SelectItem::Star],
+        distinct: false,
+        table: Some(base_table.to_string()),
+        derived: None,
+        values: None,
+        table_alias: base_alias.map(|s| s.to_string()),
+        table_alias_cols: Vec::new(),
+        joins: joins.to_vec(),
+        filter: filter.clone(),
+        order: Vec::new(),
+        limit: None,
+        offset: 0,
+        group_by: Vec::new(),
+        having: None,
+        into: None,
+        lock: None,
+    };
+    let (cols, rows) = load_joined_sources(access, session, &synthetic, &HashMap::new())?;
+    // Collect table qualifiers in the join scope.
+    let mut qualifiers: Vec<(String, String)> = Vec::new();
+    let base_q = base_alias.unwrap_or_else(|| split_table(base_table).1).to_string();
+    let base_full = qualify_table_name(session, base_table);
+    qualifiers.push((base_q.to_ascii_lowercase(), base_full.clone()));
+    for j in joins {
+        let q = j
+            .alias
+            .clone()
+            .unwrap_or_else(|| split_table(&j.table).1.to_string());
+        qualifiers.push((q.to_ascii_lowercase(), qualify_table_name(session, &j.table)));
+    }
+    // Resolve update targets to (table qualifier/real table, column index).
+    let mut targets: Vec<(String, String, usize, Expr)> = Vec::new();
+    for (col_name, expr) in sets {
+        let (qopt, cname) = match col_name.split_once('.') {
+            Some((q, c)) => (Some(q.to_ascii_lowercase()), c.to_string()),
+            None => (None, col_name.clone()),
+        };
+        let mut resolved: Option<(String, String, usize)> = None;
+        if let Some(q) = qopt {
+            for (short, full) in &qualifiers {
+                if *short == q {
+                    let schema = require_schema(&*access, full, session)?;
+                    if let Some(idx) = find_column(&schema.columns, &cname) {
+                        resolved = Some((q.clone(), full.clone(), idx));
+                        break;
+                    }
+                }
+            }
+            if resolved.is_none() {
+                // try base table alias / real name directly
+                let full = base_full.clone();
+                let schema = require_schema(&*access, &full, session)?;
+                if let Some(idx) = find_column(&schema.columns, &cname) {
+                    resolved = Some((base_q.to_ascii_lowercase(), full, idx));
+                }
+            }
+        } else {
+            for (short, full) in &qualifiers {
+                let schema = require_schema(&*access, full, session)?;
+                if let Some(idx) = find_column(&schema.columns, &cname) {
+                    resolved = Some((short.clone(), full.clone(), idx));
+                    break;
+                }
+            }
+        }
+        let Some((q, full, idx)) = resolved else {
+            return Err(unknown_column(col_name));
+        };
+        targets.push((q, full, idx, expr.clone()));
+    }
+    // Load schemas for each target table.
+    let mut schemas: HashMap<String, TableSchema> = HashMap::new();
+    for (_, full, _, _) in &targets {
+        if !schemas.contains_key(full) {
+            schemas.insert(full.clone(), require_schema(&*access, full, session)?);
+        }
+    }
+    // Build combined qualified columns used for expression evaluation.
+    let eval_cols: Vec<Column> = cols.clone();
+    // Track patches per (table full, rowid).
+    let mut patches: HashMap<(String, RowId), HashMap<usize, Value>> = HashMap::new();
+    for row in &rows {
+        for (q, full, col_idx, expr) in &targets {
+            let schema = schemas.get(full).unwrap();
+            // Find row id in target table using primary key columns from combined row.
+            let qualifier_short = qualifiers
+                .iter()
+                .find(|(_, f)| f == full)
+                .map(|(s, _)| s.clone())
+                .unwrap_or_else(|| q.clone());
+            let pk_cols: Vec<usize> = schema
+                .columns
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| c.primary_key)
+                .map(|(i, _)| i)
+                .collect();
+            let mut row_id: Option<RowId> = None;
+            if !pk_cols.is_empty() {
+                let mut key_vals = Vec::new();
+                let mut ok = true;
+                for p in &pk_cols {
+                    let cname = &schema.columns[*p].name;
+                    let full_name = format!("{}.{}", qualifier_short, cname);
+                    let alt_name = format!("{}.{}", q, cname);
+                    let found = cols
+                        .iter()
+                        .position(|c| c.qualifier.eq_ignore_ascii_case(&qualifier_short) && c.name.eq_ignore_ascii_case(cname))
+                        .or_else(|| cols.iter().position(|c| c.name.eq_ignore_ascii_case(&full_name)))
+                        .or_else(|| cols.iter().position(|c| c.name.eq_ignore_ascii_case(&alt_name)))
+                        .or_else(|| cols.iter().position(|c| c.name.eq_ignore_ascii_case(cname)));
+                    match found {
+                        Some(ci) => key_vals.push(row.get(ci).cloned().unwrap_or(Value::Null)),
+                        None => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok && !key_vals.iter().any(|v| v.is_null()) {
+                    row_id = access.lookup_unique(full, &pk_cols, &key_vals)?;
+                }
+            }
+            let Some(id) = row_id else {
+                continue;
+            };
+            let v = eval_expr(access, expr, &eval_cols, row, session)?;
+            let coerced = coerce_value(v, &schema.columns[*col_idx])?;
+            patches
+                .entry((full.clone(), id))
+                .or_default()
+                .insert(*col_idx, coerced);
+        }
+    }
+    let mut affected = 0u64;
+    for ((table, id), patch_map) in patches {
+        let patch: Vec<(usize, Value)> = patch_map.into_iter().collect();
+        if !patch.is_empty() {
+            affected += access.update(&table, &[(id, patch)])?;
+        }
+    }
+    Ok(Outcome::ok(affected, 0))
+}
+
 pub(crate) fn exec_update(
     access: &mut dyn TableAccess,
     session: &mut Session,

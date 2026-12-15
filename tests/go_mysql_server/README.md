@@ -33,8 +33,8 @@ yasql，使用真实 MySQL 协议客户端（`mysql-connector-python`）验证�
   `query_error` 208、`generic_error` 46；覆盖 177 个声明；24 个自定义结构/非目标
   声明和 2 个含函数字面量的声明不转换为 QueryTest 形态，列入 inventory 统计）。
 - 产品级门禁（`tests/go_mysql_server_test.sh 3391`，`--mode gate`）：
-  - 启用用例 **2916 条全部通过，0 失败、0 unexpected error**；
-  - manifest 记录 **3285 条 skip/xfail**，逐条包含 category 与具体原因；
+  - 启用用例 **3016 条全部通过，0 失败、0 unexpected error**；
+  - manifest 记录 **3185 条 skip/xfail**，逐条包含 category 与具体原因；
   - 全量 baseline 复跑耗时约 2 分钟，gate 约 1 分钟（内存引擎、真实 socket）。
 - 主要显式边界类别（manifest 中逐条有原因）：
   - `out-of-scope-feature`（610）：当前产品边界外的 GIS/JSON/全文/向量/事件/
@@ -106,7 +106,7 @@ CI 在 `test` job 中运行 `tests/go_mysql_server_test.sh 3391`；`docker` job 
 - CREATE TABLE 支持内联 KEY/INDEX 与 `CREATE TABLE ... LIKE`；
 - ALTER TABLE 支持 ADD/DROP/MODIFY COLUMN，自增列隐含 NOT NULL、DESCRIBE 正确显示 MUL/自动递增与列顺序；
 - 多行 INSERT 自增分配按顺序推进（显式 id 已推进计数器）、UPDATE 多赋值按顺序生效、MAKE_SET/EXPORT_SET 数值四舍五入取整、CHAR/VARCHAR 尾随空格处理；
-- 以上修复均有引擎单测 + 真实协议回归；manifest 更新为 3285 条 skip/xfail，enabled 2916 条全部通过。
+- 以上修复均有引擎单测 + 真实协议回归；manifest 更新为 3185 条 skip/xfail，enabled 3016 条全部通过。
 
 ## 第二轮扩围修复（2026-12-15）
 
@@ -114,4 +114,13 @@ CI 在 `test` job 中运行 `tests/go_mysql_server_test.sh 3391`；`docker` job 
 - 函数/聚合：新增/完善 STR_TO_DATE、TIME_FORMAT、TIMESTAMPDIFF/TIMESTAMPADD、INET_*、SUBSTRING_INDEX、CONV、FORMAT、UUID、MAKE_SET/EXPORT_SET、GROUP_CONCAT（ORDER BY/SEPARATOR/DISTINCT）以及 BIT_AND/OR/XOR、STDDEV/VAR、NTILE/PERCENT_RANK/CUME_DIST 聚合/窗口函数。
 - 查询执行：支持派生表、VALUES/ROW 行构造、行值 IN/比较/空安全等于（<=>`）、复合 ORDER BY 表达式、逗号 JOIN、命名/表达式索引排序与安全连接过滤；修复多表 JOIN 中间结果内存爆炸风险。
 - DML/DDL 元数据：SHOW CREATE TABLE 输出统一 utf8mb4/0900_bin、表/列 COMMENT、声明类型名称（tinyint/mediumint/unsigned/enum/set 等）及按键名排序；SHOW FULL COLUMNS、扩展的 information_schema.tables/columns 和 15 列 SHOW INDEX；CREATE TABLE LIKE/AS SELECT、INSERT ... SELECT、INSERT ... ON DUPLICATE KEY UPDATE、ALTER TABLE COMMENT。
-- 类型/系统变量：CHAR/VARCHAR 空格处理、系统变量会话存储与常用默认值、SHOW VARIABLES/TABLE STATUS/PLUGINS/CREATE DATABASE 等；manifest 更新为 3285 条 skip/xfail，enabled 2916 条全部通过。
+- 类型/系统变量：CHAR/VARCHAR 空格处理、系统变量会话存储与常用默认值、SHOW VARIABLES/TABLE STATUS/PLUGINS/CREATE DATABASE 等；manifest 更新为 3185 条 skip/xfail，enabled 3016 条全部通过。
+
+## 第三轮扩围修复（2026-12-15）
+
+- 增加 `UPDATE ... JOIN` / 多表 `DELETE ... USING ... JOIN` 执行支持，保留目标表/别名并在连接结果行上按主键定位更新/删除；
+- 增加 `ALTER TABLE ADD/DROP INDEX/PRIMARY KEY`，索引前缀/BLOB 键长校验、唯一键重复校验；
+- 支持行值/元组比较、VALUES 派生表与顶层 VALUES、LIKE ESCAPE、位运算/`DIV`/`XOR`、`__NULLSAFE_EQ`、系统变量会话覆盖、SHOW VARIABLES WHERE、SHOW TABLE STATUS/PLUGINS/CREATE DATABASE；
+- 扩展聚合/窗口函数（GROUP_CONCAT、BIT_AND/OR/XOR、STDDEV/VAR、NTILE、PERCENT_RANK/CUME_DIST），完善信息模式表与 SHOW INDEX 15 列元数据；
+- 修正 DECIMAL 缩放四舍五入、数值字面量精度保留、CAST TIME 小数秒、TIMESTAMPDIFF 微秒精度、INET6 IPv4-mapped 语义与日期/时间零值处理；
+- manifest 更新为 3185 条 skip/xfail，enabled 3016 条全部通过。

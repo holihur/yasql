@@ -1212,7 +1212,12 @@ pub(crate) fn eval_scalar_fn(
             };
             let parts = match parse_datetime(&text) {
                 Some(p) => p,
-                None => return Ok(Some(Value::Null)),
+                None => {
+                    if text.starts_with("0000-00-00") {
+                        return Ok(Some(Value::Int(0)));
+                    }
+                    return Ok(Some(Value::Null));
+                }
             };
             let v = match name {
                 "YEAR" => parts.0,
@@ -1446,20 +1451,160 @@ pub(crate) fn eval_scalar_fn(
             Ok(Some(Value::Str(out)))
         }
         "TRUNCATE" => {
+            if args.len() != 2 {
+                return Err(MysqlError::new(
+                    1582,
+                    "42000",
+                    "Incorrect parameter count in the call to native function 'TRUNCATE'",
+                ));
+            }
             let x = arg_value(access, args, 0, cols, row, session)?;
-            if x.is_null() { return Ok(Some(Value::Null)); }
-            let d = arg_value(access, args, 1, cols, row, session)?.as_i64().unwrap_or(0);
-            let xf = x.as_f64().unwrap_or(0.0);
-            if d >= 0 {
-                let scale = d.min(30) as u8;
-                let factor = 10f64.powi(scale as i32);
-                let t = (xf * factor).trunc() / factor;
-                let digits = crate::types::parse_decimal(&Value::Double(t), scale).unwrap_or(0);
-                Ok(Some(Value::Decimal(digits, scale)))
-            } else {
-                let factor = 10f64.powi((-d).min(30) as i32);
-                let t = (xf / factor).trunc() * factor;
-                Ok(Some(Value::Int(t as i64)))
+            let dval = arg_value(access, args, 1, cols, row, session)?;
+            if x.is_null() || dval.is_null() {
+                return Ok(Some(Value::Null));
+            }
+            let precision = match &dval {
+                Value::Int(i) => *i,
+                Value::Double(f) => f.round() as i64,
+                Value::Decimal(d, s) => crate::types::decimal_f64(*d, *s).round() as i64,
+                Value::Str(s) => {
+                    let t = s.trim_start();
+                    let mut end = 0usize;
+                    let bytes = t.as_bytes();
+                    if end < bytes.len() && (bytes[end] == b'-' || bytes[end] == b'+') {
+                        end += 1;
+                    }
+                    while end < bytes.len() && bytes[end].is_ascii_digit() {
+                        end += 1;
+                    }
+                    if end < bytes.len() && bytes[end] == b'.' {
+                        end += 1;
+                        while end < bytes.len() && bytes[end].is_ascii_digit() {
+                            end += 1;
+                        }
+                    }
+                    t[..end].parse::<f64>().map(|f| f.round() as i64).unwrap_or(0)
+                }
+                _ => 0,
+            };
+            match &x {
+                Value::Decimal(digits, scale) => {
+                    let scale = *scale as i64;
+                    if precision >= 0 {
+                        let target = precision.min(scale).min(30) as u32;
+                        let diff = (scale - target as i64).max(0) as i64;
+                        let mut div = 1i128;
+                        for _ in 0..diff.min(38) {
+                            div = div.saturating_mul(10);
+                        }
+                        let t = *digits / div;
+                        if t == 0 {
+                            Ok(Some(Value::Str(crate::types::format_decimal(0, target as u8))))
+                        } else {
+                            Ok(Some(Value::Str(crate::types::format_decimal(t, target as u8))))
+                        }
+                    } else {
+                        let p = (-precision).min(38) as i64;
+                        let mut mul = 1i128;
+                        for _ in 0..p {
+                            mul = mul.saturating_mul(10);
+                        }
+                        let mut val = *digits / mul;
+                        let rem = val % mul;
+                        if rem != 0 {
+                            // trunc toward zero at the requested negative scale
+                            val = (val / mul) * mul;
+                        } else {
+                            val = (val / mul) * mul;
+                        }
+                        let _ = val;
+                        let factor = 10i128.checked_pow(p as u32);
+                        let out = match factor {
+                            Some(f) if f > 0 => {
+                                let scaled = *digits / 10i128.saturating_pow(scale as u32);
+                                let unit = 10i128.saturating_pow(p as u32);
+                                (scaled / unit) * unit
+                            }
+                            _ => 0,
+                        };
+                        Ok(Some(Value::Str(format!("{}", out))))
+                    }
+                }
+                Value::Int(i) => {
+                    if precision >= 0 {
+                        Ok(Some(Value::Int(*i)))
+                    } else {
+                        let p = (-precision).min(30) as u32;
+                        let factor = 10i64.saturating_pow(p);
+                        let out = if factor == 0 { 0 } else { (*i / factor) * factor };
+                        Ok(Some(Value::Int(out)))
+                    }
+                }
+                Value::Str(s) => {
+                    let t = s.trim_start();
+                    let mut end = 0usize;
+                    let bytes = t.as_bytes();
+                    if end < bytes.len() && (bytes[end] == b'-' || bytes[end] == b'+') {
+                        end += 1;
+                    }
+                    let mut seen_dot = false;
+                    while end < bytes.len() {
+                        let c = bytes[end];
+                        if c.is_ascii_digit() {
+                            end += 1;
+                        } else if c == b'.' && !seen_dot {
+                            seen_dot = true;
+                            end += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    let base: f64 = t[..end].parse().unwrap_or(0.0);
+                    let factor = 10f64.powi(precision.clamp(-300, 300) as i32);
+                    let out = if precision >= 0 {
+                        (base * factor).trunc() / factor
+                    } else {
+                        (base / (-factor)).trunc() * (-factor)
+                    };
+                    Ok(Some(Value::Double(out)))
+                }
+                _ => {
+                    let xf = x.as_f64().unwrap_or(0.0);
+                    if xf.abs() >= 1e100 || !xf.is_finite() {
+                        let factor = 10f64.powi(precision.clamp(-300, 300) as i32);
+                        let out = if precision >= 0 {
+                            (xf * factor).trunc() / factor
+                        } else {
+                            (xf / (-factor)).trunc() * (-factor)
+                        };
+                        return Ok(Some(Value::Double(out)));
+                    }
+                    let p = precision;
+                    let scale = p.clamp(0, 30) as usize;
+                    let factor = 10f64.powi(p.clamp(-300, 300) as i32);
+                    let out = if p >= 0 {
+                        (xf * factor).trunc() / factor
+                    } else {
+                        (xf / (-factor)).trunc() * (-factor)
+                    };
+                    if p >= 0 {
+                        let mut text = format!("{:.*}", scale, out);
+                        if text.contains('.') {
+                            while text.ends_with('0') {
+                                text.pop();
+                            }
+                            if text.ends_with('.') {
+                                text.pop();
+                            }
+                        }
+                        if text == "-0" {
+                            text = "0".to_string();
+                        }
+                        Ok(Some(Value::Str(text)))
+                    } else {
+                        Ok(Some(Value::Str(format!("{}", out as i64))))
+                    }
+                }
             }
         }
         "HEX" => {
@@ -1852,7 +1997,9 @@ fn eval_extra_scalar_fn(
                 return Ok(Some(Value::Bytes(ip.octets().to_vec())));
             }
             if let Ok(ip) = txt.parse::<std::net::Ipv4Addr>() {
-                let mut out = vec![0u8; 12];
+                let mut out = vec![0u8; 10];
+                out.push(0xff);
+                out.push(0xff);
                 out.extend_from_slice(&ip.octets());
                 return Ok(Some(Value::Bytes(out)));
             }
@@ -1907,6 +2054,35 @@ fn eval_extra_scalar_fn(
                 zero10 && b[10] == 0 && b[11] == 0
             };
             Ok(Some(Value::Int(prefix as i64)))
+        }
+        "__CAST_TIME_FSP" => {
+            let v = av!(0)?;
+            let fsp = av!(1)?.as_i64().unwrap_or(0).clamp(0, 6) as usize;
+            if v.is_null() {
+                return Ok(Some(Value::Null));
+            }
+            let base = cast_value(v, &DataType::Time);
+            let Value::Str(s) = base else {
+                return Ok(Some(Value::Null));
+            };
+            let neg = s.starts_with('-');
+            let body = s.trim_start_matches('-');
+            let (hms, frac) = match body.split_once('.') {
+                Some((a, b)) => (a, b),
+                None => (body, ""),
+            };
+            if fsp == 0 {
+                return Ok(Some(Value::Str(format!("{}{}", if neg { "-" } else { "" }, hms))));
+            }
+            let padded = format!("{:0<6}", frac);
+            let take = &padded[..fsp];
+            let trimmed = take.trim_end_matches('0');
+            Ok(Some(Value::Str(format!(
+                "{}{}{}",
+                if neg { "-" } else { "" },
+                hms,
+                if trimmed.is_empty() { String::new() } else { format!(".{}", trimmed) }
+            ))))
         }
         "__NULLSAFE_EQ" => {
             let l = args.first();
@@ -2191,14 +2367,37 @@ fn eval_extra_scalar_fn(
             let (Some(pa), Some(pb)) = (date_parts_of(&a), date_parts_of(&b)) else {
                 return Ok(Some(Value::Null));
             };
+            let frac_us = |v: &Value| -> i64 {
+                let Some(t) = v.to_text() else { return 0 };
+                if !t.contains(':') {
+                    return 0;
+                }
+                match t.rsplit_once('.') {
+                    Some((_, f)) => {
+                        let digs: String = f.chars().take(6).collect();
+                        let padded = format!("{:0<6}", digs);
+                        padded.parse::<i64>().unwrap_or(0)
+                    }
+                    None => 0,
+                }
+            };
+            let sign_of = |v: &Value| -> i64 {
+                if v.to_text().map(|t| t.trim_start().starts_with('-')).unwrap_or(false) {
+                    -1
+                } else {
+                    1
+                }
+            };
             let us_a = days_from_civil(pa.0, pa.1, pa.2) * 86_400_000_000
                 + (pa.3 as i64) * 3_600_000_000
                 + (pa.4 as i64) * 60_000_000
-                + (pa.5 as i64) * 1_000_000;
+                + (pa.5 as i64) * 1_000_000
+                + sign_of(&a) * frac_us(&a);
             let us_b = days_from_civil(pb.0, pb.1, pb.2) * 86_400_000_000
                 + (pb.3 as i64) * 3_600_000_000
                 + (pb.4 as i64) * 60_000_000
-                + (pb.5 as i64) * 1_000_000;
+                + (pb.5 as i64) * 1_000_000
+                + sign_of(&b) * frac_us(&b);
             let diff = us_b - us_a;
             let val = match unit.as_str() {
                 "MICROSECOND" => diff,
@@ -2911,7 +3110,9 @@ pub fn infer_type(e: &Expr, cols: &[Column]) -> DataType {
                 | "DAYOFWEEK" | "WEEKDAY" | "YEARWEEK" | "TIME_TO_SEC" | "INET_ATON"
                 | "IS_IPV4" | "IS_IPV6" | "IS_IPV4_COMPAT" | "IS_IPV4_MAPPED"
                 | "BIT_LENGTH" | "FIND_IN_SET" | "STRCMP" | "COERCIBILITY"
-                | "TIMESTAMPDIFF" | "BIT_AND" | "BIT_OR" | "BIT_XOR" => {
+                | "TIMESTAMPDIFF" | "BIT_AND" | "BIT_OR" | "BIT_XOR"
+                | "__NULLSAFE_EQ" | "__XOR" | "__BIT_AND" | "__BIT_OR" | "__BIT_XOR"
+                | "__SHL" | "__SHR" | "__BIT_NOT" | "__INT_DIV" => {
                     return DataType::BigInt
                 }
                 "STDDEV" | "STDDEV_POP" | "STDDEV_SAMP" | "VARIANCE" | "VAR_POP"
@@ -2931,7 +3132,21 @@ pub fn infer_type(e: &Expr, cols: &[Column]) -> DataType {
                 "ABS" => {
                     return args.first().map(|a| infer_type(a, cols)).unwrap_or(DataType::Double)
                 }
-                "TRUNCATE" => return DataType::VarChar(255),
+                "TRUNCATE" => {
+                    return match args.first() {
+                        Some(Expr::Lit(Value::Int(_))) => DataType::BigInt,
+                        Some(Expr::Lit(Value::Str(_))) => DataType::Double,
+                        Some(Expr::Lit(Value::Double(_))) => DataType::Double,
+                        Some(Expr::Lit(Value::Decimal(d, sc))) => {
+                            if crate::types::decimal_f64(*d, *sc).abs() >= 1e100 {
+                                DataType::Double
+                            } else {
+                                DataType::VarChar(255)
+                            }
+                        }
+                        _ => DataType::VarChar(255),
+                    }
+                }
                 "AVG" => return DataType::Double,
                 "SUM" => {
                     return match args.first().map(|a| infer_type(a, cols)) {
@@ -2956,6 +3171,7 @@ pub fn infer_type(e: &Expr, cols: &[Column]) -> DataType {
                     return args.first().map(|a| infer_type(a, cols)).unwrap_or(DataType::VarChar(255))
                 }
                 "DATE" => return DataType::Date,
+                "__CAST_TIME_FSP" => return DataType::Time,
                 "TIME" => return DataType::Time,
                 "FROM_UNIXTIME" | "STR_TO_DATE" => return DataType::VarChar(64),
                 "FROM_BASE64" => return DataType::Blob,

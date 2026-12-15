@@ -1330,6 +1330,29 @@ impl Parser {
         Ok(cols)
     }
 
+    fn parse_index_specs(&mut self) -> SqlResult<Vec<(String, Option<u32>)>> {
+        self.expect_sym("(")?;
+        let mut cols = Vec::new();
+        loop {
+            let name = self.parse_column_name()?;
+            let prefix = if self.eat_sym("(") {
+                let n = self.parse_u64()? as u32;
+                self.expect_sym(")")?;
+                Some(n)
+            } else {
+                None
+            };
+            let _ = self.eat_any_word(&["ASC", "DESC"]);
+            cols.push((name, prefix));
+            if self.eat_sym(",") {
+                continue;
+            }
+            self.expect_sym(")")?;
+            break;
+        }
+        Ok(cols)
+    }
+
     fn parse_table_constraint(
         &mut self,
         columns: &mut Vec<Column>,
@@ -1441,26 +1464,39 @@ impl Parser {
                 if self.eat_word("FOREIGN") {
                     add_foreign_keys.push(self.parse_fk_constraint_tail(cname)?);
                 } else if self.eat_word("KEY") || self.eat_word("INDEX") {
-                    if !self.at_sym("(") {
-                        self.ident()?;
-                    }
-                    if self.at_sym("(") {
-                        let _ = self.parse_index_ident_list()?;
-                    }
+                    let name = if !self.at_sym("(") {
+                        Some(self.ident()?)
+                    } else {
+                        None
+                    };
+                    let cols = self.parse_index_specs()?;
+                    let idx_name = name.unwrap_or_else(|| cols.first().map(|c| c.0.clone()).unwrap_or_default());
                     self.skip_until_top_level(&[","])?;
+                    column_ops.push(AlterColumnOp::AddIndex { name: idx_name, cols, unique: false });
                 } else if self.eat_word("UNIQUE") {
                     self.eat_word("KEY");
                     self.eat_word("INDEX");
-                    if !self.at_sym("(") {
-                        self.ident()?;
-                    }
-                    if self.at_sym("(") {
-                        let _ = self.parse_index_ident_list()?;
-                    }
+                    let name = if !self.at_sym("(") {
+                        Some(self.ident()?)
+                    } else {
+                        None
+                    };
+                    let cols = self.parse_index_specs()?;
+                    let idx_name = name.unwrap_or_else(|| cols.first().map(|c| c.0.clone()).unwrap_or_default());
                     self.skip_until_top_level(&[","])?;
+                    column_ops.push(AlterColumnOp::AddIndex { name: idx_name, cols, unique: true });
+                } else if self.eat_word("PRIMARY") {
+                    self.expect_word("KEY")?;
+                    let cols = self.parse_index_specs()?;
+                    self.skip_until_top_level(&[","])?;
+                    column_ops.push(AlterColumnOp::AddPrimary(cols));
                 } else {
                     self.eat_word("COLUMN");
+                    let has_paren = self.eat_sym("(");
                     let (col, _) = self.parse_column_def()?;
+                    if has_paren {
+                        self.expect_sym(")")?;
+                    }
                     column_ops.push(AlterColumnOp::Add(col));
                 }
             } else if self.eat_word("MODIFY") {
@@ -1474,9 +1510,12 @@ impl Parser {
                 } else if self.eat_word("CONSTRAINT") {
                     drop_foreign_keys.push(self.ident()?);
                 } else if self.eat_word("INDEX") || self.eat_word("KEY") {
-                    self.ident()?;
+                    let name = self.ident()?;
+                    column_ops.push(AlterColumnOp::DropIndex(name));
+                    self.skip_until_top_level(&[","])?;
                 } else if self.eat_word("PRIMARY") {
                     self.expect_word("KEY")?;
+                    column_ops.push(AlterColumnOp::DropPrimary);
                 } else {
                     self.eat_word("COLUMN");
                     let name = self.ident()?;
@@ -2578,17 +2617,12 @@ impl Parser {
     fn parse_update(&mut self) -> SqlResult<Stmt> {
         self.eat_any_word(&["LOW_PRIORITY", "IGNORE"]);
         let table = self.parse_column_name()?;
-        if self.at_sym(",") {
-            return Err(MysqlError::new(
-                1235,
-                "42000",
-                "multi-table UPDATE is not supported by yasql",
-            ));
-        }
+        let alias = self.parse_alias()?;
+        let joins = self.parse_joins()?;
         self.expect_word("SET")?;
         let mut sets = Vec::new();
         loop {
-            let col = self.ident()?;
+            let col = self.parse_column_name()?;
             if !self.eat_sym("=") && !self.eat_sym(":=") {
                 return Err(self.syntax_near("="));
             }
@@ -2604,6 +2638,15 @@ impl Parser {
         } else {
             None
         };
+        if !joins.is_empty() {
+            return Ok(Stmt::UpdateJoin {
+                table,
+                alias,
+                joins,
+                sets,
+                filter,
+            });
+        }
         // ORDER BY / LIMIT on UPDATE are accepted and ignored
         Ok(Stmt::Update {
             table,
@@ -2614,14 +2657,73 @@ impl Parser {
 
     fn parse_delete(&mut self) -> SqlResult<Stmt> {
         self.eat_any_word(&["LOW_PRIORITY", "QUICK", "IGNORE"]);
-        self.expect_word("FROM")?;
-        let table = self.parse_column_name()?;
-        if self.is_word("USING") || self.at_sym(",") {
-            return Err(MysqlError::new(
-                1235,
-                "42000",
-                "multi-table DELETE is not supported by yasql",
-            ));
+        let mut targets: Vec<String> = Vec::new();
+        let mut explicit_targets = false;
+        if !self.is_word("FROM") {
+            explicit_targets = true;
+            loop {
+                targets.push(self.parse_column_name()?);
+                if self.eat_sym(",") {
+                    continue;
+                }
+                break;
+            }
+            self.expect_word("FROM")?;
+        } else {
+            self.expect_word("FROM")?;
+        }
+        let first_table = self.parse_column_name()?;
+        let first_alias = self.parse_alias()?;
+        let mut table = first_table.clone();
+        let mut alias = first_alias.clone();
+        let joins;
+        let using_multi;
+        if self.eat_sym(",") {
+            if targets.is_empty() {
+                targets.push(first_alias.clone().unwrap_or_else(|| split_table_name(&first_table)));
+            }
+            loop {
+                let t = self.parse_column_name()?;
+                let a = self.parse_alias()?;
+                targets.push(a.unwrap_or_else(|| split_table_name(&t)));
+                if self.eat_sym(",") {
+                    continue;
+                }
+                break;
+            }
+            self.expect_word("USING")?;
+            using_multi = true;
+            table = self.parse_column_name()?;
+            alias = self.parse_alias()?;
+            joins = self.parse_joins()?;
+        } else if self.eat_word("USING") {
+            using_multi = true;
+            if targets.is_empty() {
+                targets.push(first_alias.clone().unwrap_or_else(|| split_table_name(&first_table)));
+            }
+            table = self.parse_column_name()?;
+            alias = self.parse_alias()?;
+            joins = self.parse_joins()?;
+        } else {
+            using_multi = false;
+            joins = self.parse_joins()?;
+        }
+        if explicit_targets || using_multi || !joins.is_empty() {
+            if targets.is_empty() {
+                targets.push(alias.clone().unwrap_or_else(|| split_table_name(&table)));
+            }
+            let filter = if self.eat_word("WHERE") {
+                Some(self.parse_expr()?)
+            } else {
+                None
+            };
+            return Ok(Stmt::DeleteJoin {
+                targets,
+                table,
+                alias,
+                joins,
+                filter,
+            });
         }
         let filter = if self.eat_word("WHERE") {
             Some(self.parse_expr()?)
@@ -2678,11 +2780,42 @@ impl Parser {
             let global = self.is_word("GLOBAL");
             self.advance();
             self.advance();
-            self.expect_word("ISOLATION")?;
-            self.expect_word("LEVEL")?;
-            let level = self.parse_isolation_phrase()?;
+            let mut level: Option<String> = None;
+            let mut read_only: Option<bool> = None;
+            loop {
+                if self.eat_word("ISOLATION") {
+                    self.expect_word("LEVEL")?;
+                    level = Some(self.parse_isolation_phrase()?);
+                } else if self.eat_word("READ") {
+                    if self.eat_word("ONLY") {
+                        read_only = Some(true);
+                    } else if self.eat_word("WRITE") {
+                        read_only = Some(false);
+                    }
+                } else {
+                    break;
+                }
+                self.eat_sym(",");
+            }
             self.drain();
-            return Ok(Stmt::SetIsolation { global, level });
+            if let Some(level) = level {
+                if read_only.is_some() {
+                    return Ok(Stmt::SetTransaction {
+                        global,
+                        level: Some(level),
+                        read_only,
+                    });
+                }
+                return Ok(Stmt::SetIsolation { global, level });
+            }
+            if read_only.is_some() {
+                return Ok(Stmt::SetTransaction {
+                    global,
+                    level: None,
+                    read_only,
+                });
+            }
+            return Ok(Stmt::Noop { kind: "SET TRANSACTION".to_string() });
         }
         if self.is_word("TRANSACTION") {
             self.advance();
@@ -2705,7 +2838,7 @@ impl Parser {
             }
             self.drain();
             if level.is_some() || read_only.is_some() {
-                return Ok(Stmt::SetTransaction { level, read_only });
+                return Ok(Stmt::SetTransaction { global: false, level, read_only });
             }
             return Ok(Stmt::Noop {
                 kind: "SET TRANSACTION".to_string(),
@@ -2744,12 +2877,10 @@ impl Parser {
         }
 
         let global_scope = self.eat_word("GLOBAL");
-        if !global_scope {
-            self.eat_any_word(&["SESSION", "LOCAL"]);
-        }
+        let scoped = global_scope || self.eat_any_word(&["SESSION", "LOCAL"]);
 
         let mut name: Option<String> = None;
-        let mut is_system = false;
+        let mut is_system = scoped;
         match self.peek().cloned() {
             Some(Tok::Word(ref w)) if w.starts_with("@@") => {
                 is_system = true;
@@ -3011,7 +3142,12 @@ impl Parser {
             } else {
                 None
             };
-            Ok(Stmt::ShowVariables { like })
+            let filter = if self.eat_word("WHERE") {
+                Some(self.parse_expr()?)
+            } else {
+                None
+            };
+            Ok(Stmt::ShowVariables { like, filter })
         } else if self.eat_word("COLUMNS") || self.eat_word("FIELDS") {
             if !self.eat_word("FROM") && !self.eat_word("IN") {
                 return Err(self.syntax_near("FROM"));
@@ -3431,6 +3567,21 @@ impl Parser {
                     self.advance();
                     let inner = self.parse_expr()?;
                     self.expect_word("AS")?;
+                    if self.is_word("TIME") {
+                        self.advance();
+                        let fsp = if self.eat_sym("(") {
+                            let n = self.parse_u64()?;
+                            self.expect_sym(")")?;
+                            n.min(6)
+                        } else {
+                            0
+                        };
+                        self.expect_sym(")")?;
+                        return Ok(Expr::Func(
+                            "__CAST_TIME_FSP".to_string(),
+                            vec![inner, Expr::Lit(Value::Int(fsp as i64))],
+                        ));
+                    }
                     let ty = self.parse_cast_type()?;
                     self.expect_sym(")")?;
                     return Ok(Expr::Cast(Box::new(inner), ty));
@@ -3444,6 +3595,21 @@ impl Parser {
                         return Ok(Expr::Cast(Box::new(inner), DataType::VarChar(65535)));
                     }
                     self.expect_sym(",")?;
+                    if self.is_word("TIME") {
+                        self.advance();
+                        let fsp = if self.eat_sym("(") {
+                            let n = self.parse_u64()?;
+                            self.expect_sym(")")?;
+                            n.min(6)
+                        } else {
+                            0
+                        };
+                        self.expect_sym(")")?;
+                        return Ok(Expr::Func(
+                            "__CAST_TIME_FSP".to_string(),
+                            vec![inner, Expr::Lit(Value::Int(fsp as i64))],
+                        ));
+                    }
                     let ty = self.parse_cast_type()?;
                     self.expect_sym(")")?;
                     return Ok(Expr::Cast(Box::new(inner), ty));
@@ -3799,6 +3965,13 @@ impl Parser {
     }
 }
 
+fn split_table_name(name: &str) -> String {
+    match name.rsplit_once('.') {
+        Some((_, t)) => t.to_string(),
+        None => name.to_string(),
+    }
+}
+
 fn tok_is_word(t: &Tok, kw: &str) -> bool {
     matches!(t, Tok::Word(w) if w.eq_ignore_ascii_case(kw))
 }
@@ -3836,6 +4009,14 @@ pub fn decode_hex(s: &str) -> Option<Vec<u8>> {
 }
 
 fn number_value(n: &str) -> Value {
+    if n.contains('.') && !n.contains('e') && !n.contains('E') {
+        let frac = n.split_once('.').map(|(_, f)| f.len()).unwrap_or(0);
+        if frac <= 38 {
+            if let Some(d) = crate::types::parse_decimal(&Value::Str(n.to_string()), frac as u8) {
+                return Value::Decimal(d, frac as u8);
+            }
+        }
+    }
     if n.contains('.') || n.contains('e') || n.contains('E') {
         match n.parse::<f64>() {
             Ok(d) => Value::Double(d),
@@ -4072,7 +4253,7 @@ mod tests {
         assert!(matches!(p("SHOW WARNINGS"), Stmt::ShowWarnings));
         assert!(matches!(
             p("SHOW VARIABLES LIKE 'version'"),
-            Stmt::ShowVariables { like: Some(_) }
+            Stmt::ShowVariables { like: Some(_), .. }
         ));
         assert!(matches!(
             p("SHOW CREATE TABLE t"),
