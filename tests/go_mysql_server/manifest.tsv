@@ -695,7 +695,7 @@ function_queries.go:FunctionQueryTests:467	result-mismatch	row[0][0] expected '2
 function_queries.go:FunctionQueryTests:468	result-mismatch	row[0][0] expected '2001-02-03 12:34:56.000000', got '2001-02-03 12:34:56' (canonical ('str', '2001-02-03 12:34:56'))
 function_queries.go:FunctionQueryTests:469	result-mismatch	row[0][0] expected '0000-01-01 00:00:00.000000', got '0000-01-01 00:00:00' (canonical ('str', '0000-01-01 00:00:00'))
 function_queries.go:FunctionQueryTests:47	go-unsupported-expr	expected_err_str_expr
-function_queries.go:FunctionQueryTests:471	result-mismatch	row[0][0] expected '2000-01-01', got '0101-01-01' (canonical ('str', '0101-01-01'))
+function_queries.go:FunctionQueryTests:471	result-mismatch	row[0][0] expected '2000-01-01', got None (canonical ('null', None))
 function_queries.go:FunctionQueryTests:476	unsupported-warning-assertions	warning expectation
 function_queries.go:FunctionQueryTests:477	unsupported-warning-assertions	warning expectation
 function_queries.go:FunctionQueryTests:478	unsupported-warning-assertions	warning expectation
@@ -831,15 +831,11 @@ function_queries.go:FunctionQueryTests:745	unsupported-function:uncompress	unexp
 function_queries.go:FunctionQueryTests:746	unsupported-function:compress	unexpected error 1305: FUNCTION COMPRESS does not exist in yasql
 function_queries.go:FunctionQueryTests:747	unsupported-function:uncompress	unexpected error 1305: FUNCTION UNCOMPRESS does not exist in yasql
 function_queries.go:FunctionQueryTests:748	unsupported-function:uncompressed_length	unexpected error 1305: FUNCTION UNCOMPRESSED_LENGTH does not exist in yasql
-function_queries.go:FunctionQueryTests:749	result-mismatch	row[0][0] expected 0, got 1 (canonical ('num', Decimal('1')))
-function_queries.go:FunctionQueryTests:750	result-mismatch	row[0][0] expected 0, got 1 (canonical ('num', Decimal('1')))
 function_queries.go:FunctionQueryTests:751	unsupported-warning-assertions	warning expectation
 function_queries.go:FunctionQueryTests:754	unsupported-warning-assertions	warning expectation
 function_queries.go:FunctionQueryTests:755	unsupported-warning-assertions	warning expectation
 function_queries.go:FunctionQueryTests:756	unsupported-warning-assertions	warning expectation
 function_queries.go:FunctionQueryTests:757	unsupported-warning-assertions	warning expectation
-function_queries.go:FunctionQueryTests:760	result-mismatch	row[0][0] expected 0, got 1 (canonical ('num', Decimal('1')))
-function_queries.go:FunctionQueryTests:761	result-mismatch	row[0][0] expected 0, got 1 (canonical ('num', Decimal('1')))
 function_queries.go:FunctionQueryTests:762	unsupported-warning-assertions	warning expectation
 function_queries.go:FunctionQueryTests:765	unsupported-warning-assertions	warning expectation
 function_queries.go:FunctionQueryTests:766	unsupported-warning-assertions	warning expectation
@@ -849,11 +845,9 @@ function_queries.go:FunctionQueryTests:771	unsupported-warning-assertions	warnin
 function_queries.go:FunctionQueryTests:772	unsupported-warning-assertions	warning expectation
 function_queries.go:FunctionQueryTests:773	unsupported-warning-assertions	warning expectation
 function_queries.go:FunctionQueryTests:774	unsupported-warning-assertions	warning expectation
-function_queries.go:FunctionQueryTests:776	result-mismatch	row[0][0] expected 0, got 1 (canonical ('num', Decimal('1')))
-function_queries.go:FunctionQueryTests:777	result-mismatch	row[0][0] expected 0, got 1 (canonical ('num', Decimal('1')))
 function_queries.go:FunctionQueryTests:778	unsupported-warning-assertions	warning expectation
-function_queries.go:FunctionQueryTests:781	result-mismatch	row[0][0] expected None, got 'January' (canonical ('str', 'January'))
-function_queries.go:FunctionQueryTests:782	result-mismatch	row[0][0] expected None, got 'January' (canonical ('str', 'January'))
+function_queries.go:FunctionQueryTests:781	result-mismatch	row[0][0] expected None, got '0' (canonical ('str', '0'))
+function_queries.go:FunctionQueryTests:782	result-mismatch	row[0][0] expected None, got '0' (canonical ('str', '0'))
 function_queries.go:FunctionQueryTests:783	unsupported-warning-assertions	warning expectation
 function_queries.go:FunctionQueryTests:784	unsupported-warning-assertions	warning expectation
 function_queries.go:FunctionQueryTests:786	unsupported-warning-assertions	warning expectation
@@ -876,16 +870,14 @@ function_queries.go:FunctionQueryTests:803	unsupported-warning-assertions	warnin
 function_queries.go:FunctionQueryTests:804	unsupported-warning-assertions	warning expectation
 function_queries.go:FunctionQueryTests:805	unsupported-warning-assertions	warning expectation
 function_queries.go:FunctionQueryTests:806	result-mismatch	row[0][0] expected 1, got 0 (canonical ('num', Decimal('0')))
-function_queries.go:FunctionQueryTests:807	result-mismatch	row[0][0] expected 0, got 1 (canonical ('num', Decimal('1')))
-function_queries.go:FunctionQueryTests:808	result-mismatch	row[0][0] expected 0, got 1 (canonical ('num', Decimal('1')))
 function_queries.go:FunctionQueryTests:809	unsupported-warning-assertions	warning expectation
 function_queries.go:FunctionQueryTests:813	unsupported-warning-assertions	warning expectation
 function_queries.go:FunctionQueryTests:814	unsupported-warning-assertions	warning expectation
 function_queries.go:FunctionQueryTests:815	unsupported-warning-assertions	warning expectation
-function_queries.go:FunctionQueryTests:816	result-mismatch	row[0][0] expected '2000-01-01', got datetime.date(101, 1, 1) (canonical ('temporal', '0101-01-01'))
-function_queries.go:FunctionQueryTests:817	result-mismatch	row[0][0] expected '2000-01-01', got datetime.date(101, 1, 1) (canonical ('temporal', '0101-01-01'))
+function_queries.go:FunctionQueryTests:816	result-mismatch	row[0][0] expected '2000-01-01', got None (canonical ('null', None))
+function_queries.go:FunctionQueryTests:817	result-mismatch	row[0][0] expected '2000-01-01', got None (canonical ('null', None))
 function_queries.go:FunctionQueryTests:818	unsupported-warning-assertions	warning expectation
-function_queries.go:FunctionQueryTests:823	unexpected-error	unexpected error: signed integer is greater than maximum
+function_queries.go:FunctionQueryTests:823	result-mismatch	row[0][0] expected '2001-02-03', got None (canonical ('null', None))
 function_queries.go:FunctionQueryTests:825	unsupported-warning-assertions	warning expectation
 function_queries.go:FunctionQueryTests:826	unsupported-warning-assertions	warning expectation
 function_queries.go:FunctionQueryTests:827	unsupported-warning-assertions	warning expectation
@@ -934,31 +926,17 @@ function_queries.go:FunctionQueryTests:886	result-mismatch	row[0][0] expected '2
 function_queries.go:FunctionQueryTests:890	unsupported-warning-assertions	warning expectation
 function_queries.go:FunctionQueryTests:892	unsupported-warning-assertions	warning expectation
 function_queries.go:FunctionQueryTests:9	unsupported-warning-assertions	warning expectation
-function_queries.go:FunctionQueryTests:900	result-mismatch	row[0][0] expected 0, got 1 (canonical ('num', Decimal('1')))
-function_queries.go:FunctionQueryTests:901	result-mismatch	row[0][0] expected 0, got 1 (canonical ('num', Decimal('1')))
 function_queries.go:FunctionQueryTests:902	unsupported-warning-assertions	warning expectation
+function_queries.go:FunctionQueryTests:903	result-mismatch	row[0][0] expected 1, got 0 (canonical ('num', Decimal('0')))
+function_queries.go:FunctionQueryTests:904	result-mismatch	row[0][0] expected 1, got 0 (canonical ('num', Decimal('0')))
 function_queries.go:FunctionQueryTests:905	unsupported-warning-assertions	warning expectation
-function_queries.go:FunctionQueryTests:906	result-mismatch	row[0][0] expected 0, got 1 (canonical ('num', Decimal('1')))
-function_queries.go:FunctionQueryTests:907	result-mismatch	row[0][0] expected 0, got 1 (canonical ('num', Decimal('1')))
 function_queries.go:FunctionQueryTests:908	unsupported-warning-assertions	warning expectation
-function_queries.go:FunctionQueryTests:909	result-mismatch	row[0][0] expected 0, got 1 (canonical ('num', Decimal('1')))
-function_queries.go:FunctionQueryTests:910	result-mismatch	row[0][0] expected 0, got 1 (canonical ('num', Decimal('1')))
 function_queries.go:FunctionQueryTests:911	unsupported-warning-assertions	warning expectation
-function_queries.go:FunctionQueryTests:912	result-mismatch	row[0][0] expected 0, got 2000 (canonical ('num', Decimal('2000')))
-function_queries.go:FunctionQueryTests:913	result-mismatch	row[0][0] expected 0, got 2000 (canonical ('num', Decimal('2000')))
 function_queries.go:FunctionQueryTests:914	unsupported-warning-assertions	warning expectation
-function_queries.go:FunctionQueryTests:915	result-mismatch	row[0][0] expected 0, got 200001 (canonical ('num', Decimal('200001')))
-function_queries.go:FunctionQueryTests:916	result-mismatch	row[0][0] expected 0, got 200001 (canonical ('num', Decimal('200001')))
 function_queries.go:FunctionQueryTests:917	unsupported-warning-assertions	warning expectation
 function_queries.go:FunctionQueryTests:920	upstream-skip	upstream Skip=true
-function_queries.go:FunctionQueryTests:921	result-mismatch	row[0][0] expected 0, got 1000000 (canonical ('num', Decimal('1000000')))
-function_queries.go:FunctionQueryTests:922	result-mismatch	row[0][0] expected 0, got 1000000 (canonical ('num', Decimal('1000000')))
 function_queries.go:FunctionQueryTests:923	upstream-skip	upstream Skip=true
-function_queries.go:FunctionQueryTests:924	result-mismatch	row[0][0] expected 0, got 10000 (canonical ('num', Decimal('10000')))
-function_queries.go:FunctionQueryTests:925	result-mismatch	row[0][0] expected 0, got 10000 (canonical ('num', Decimal('10000')))
 function_queries.go:FunctionQueryTests:926	upstream-skip	upstream Skip=true
-function_queries.go:FunctionQueryTests:927	result-mismatch	row[0][0] expected 0, got 100 (canonical ('num', Decimal('100')))
-function_queries.go:FunctionQueryTests:928	result-mismatch	row[0][0] expected 0, got 100 (canonical ('num', Decimal('100')))
 function_queries.go:FunctionQueryTests:929	upstream-skip	upstream Skip=true
 function_queries.go:FunctionQueryTests:932	upstream-skip	upstream Skip=true
 function_queries.go:FunctionQueryTests:935	upstream-skip	upstream Skip=true
@@ -983,9 +961,6 @@ function_queries.go:FunctionQueryTests:986	result-mismatch	row[0][0] expected 'l
 function_queries.go:FunctionQueryTests:989	result-mismatch	row[0][0] expected 'latin1_swedish_ci', got 'utf8mb4_0900_bin' (canonical ('str', 'utf8mb4_0900_bin'))
 function_queries.go:FunctionQueryTests:992	unmapped-expected-error	sql.ErrCannotConvertString
 function_queries.go:FunctionQueryTests:993	unmapped-expected-error	sql.ErrCannotConvertString
-function_queries.go:FunctionQueryTests:994	result-mismatch	row[0][0] expected 0, got 978307200 (canonical ('num', Decimal('978307200')))
-function_queries.go:FunctionQueryTests:995	result-mismatch	row[0][0] expected 0, got 978307200 (canonical ('num', Decimal('978307200')))
-function_queries.go:FunctionQueryTests:999	result-mismatch	row[0][0] expected 0, got 978307200 (canonical ('num', Decimal('978307200')))
 generated_columns.go:BrokenGeneratedColumnTests:0	out-of-scope-feature	out-of-scope:generated-columns
 generated_columns.go:GeneratedColumnTests:0	out-of-scope-feature	out-of-scope:generated-columns
 generated_columns.go:GeneratedColumnTests:1	out-of-scope-feature	out-of-scope:generated-columns
@@ -1278,7 +1253,6 @@ insert_queries.go:InsertScripts:35	expected-error-not-raised	assertion[1] expect
 insert_queries.go:InsertScripts:36	unsupported-warning-assertions	assertion[0] warning expectation
 insert_queries.go:InsertScripts:38	unsupported-warning-assertions	assertion[3] SkipResultsCheck
 insert_queries.go:InsertScripts:39	unsupported-syntax	assertion[0] unexpected error 1064: You have an error in your SQL syntax near 'returning id' | Query=insert into animals (id) values (2) returning id
-insert_queries.go:InsertScripts:4	unsupported-syntax	assertion[0] unexpected error 1064: You have an error in your SQL syntax; expected ) near 'ROW ( 1 , 1 ) )' | Query=INSERT INTO xy (VALUES ROW(1, 1))
 insert_queries.go:InsertScripts:40	upstream-skip	assertion[4] Skip=true
 insert_queries.go:InsertScripts:41	upstream-skip	assertion[4] Skip=true
 insert_queries.go:InsertScripts:42	setup-error	setup[1] errno=1292: Incorrect date value: '0000-00-00' for column 'd' | SQL=insert into t values ('0000-00-00')
@@ -1712,10 +1686,10 @@ queries.go:BrokenQueries:14	unexpected-error	unexpected error 1353: In definitio
 queries.go:BrokenQueries:15	result-mismatch	row count expected 5, got 1; expected=[['myview1', 'YES'], ['myview2', 'YES'], ['myview3', 'NO']] actual=[('myview', 'YES')]
 queries.go:BrokenQueries:16	result-mismatch	row[0][0] expected 'TIME', got None (canonical ('null', None))
 queries.go:BrokenQueries:17	result-mismatch	row[0][0] expected 'BLOB', got None (canonical ('null', None))
-queries.go:BrokenQueries:2	unexpected-error	unexpected error 1066: Not unique table/alias: 'mydb.mytable'
+queries.go:BrokenQueries:2	unexpected-error	unexpected error 1066: Not unique table/alias: 'mytable'
 queries.go:BrokenQueries:20	result-mismatch	row[0][0] expected 'UNSIGNED INTEGER', got 'INTEGER' (canonical ('str', 'INTEGER'))
 queries.go:BrokenQueries:22	result-mismatch	row[0][0] expected 'DECIMAL', got 'DOUBLE' (canonical ('str', 'DOUBLE'))
-queries.go:BrokenQueries:3	unexpected-error	unexpected error 1066: Not unique table/alias: 'mydb.mytable'
+queries.go:BrokenQueries:3	unexpected-error	unexpected error 1066: Not unique table/alias: 'mytable'
 queries.go:BrokenQueries:5	unexpected-error	unexpected error 1054: Unknown column 'k' in 'field list'
 queries.go:BrokenQueries:6	unexpected-error	unexpected error 1353: In definition of view, derived table or common table expression, SELECT list and column names list have different column counts
 queries.go:BrokenQueries:7	unsupported-function:json_table	unexpected error 1305: FUNCTION JSON_TABLE does not exist in yasql
@@ -1746,7 +1720,6 @@ queries.go:DateParseQueries:4	result-mismatch	row[0][0] expected '-001-11-30 09:
 queries.go:DateParseQueries:5	result-mismatch	row[0][0] expected '-001-11-30 09:30:17', got '09:30:17' (canonical ('str', '09:30:17'))
 queries.go:DateParseQueries:8	result-mismatch	row[0][0] expected '-001-11-30 09:30:17', got None (canonical ('null', None))
 queries.go:DateParseQueries:9	result-mismatch	row[0][0] expected '-001-11-30 21:30:17', got '21:30:17' (canonical ('str', '21:30:17'))
-queries.go:ErrorQueries:10	expected-error-not-raised	expected error 'sql.ErrDuplicateAliasOrTable', query succeeded
 queries.go:ErrorQueries:102	unmapped-expected-error	expression.ErrIntDivDataOutOfRange
 queries.go:ErrorQueries:103	unmapped-expected-error	expression.ErrIntDivDataOutOfRange
 queries.go:ErrorQueries:104	unmapped-expected-error	expression.ErrIntDivDataOutOfRange
@@ -1772,7 +1745,6 @@ queries.go:ErrorQueries:31	result-or-error-mismatch	expected error sql.ErrTableN
 queries.go:ErrorQueries:32	result-or-error-mismatch	expected error sql.ErrTableNotFound (codes [1146]), got errno 1054: Unknown column 'one_pk.pk' in 'field list'
 queries.go:ErrorQueries:33	result-or-error-mismatch	expected error sql.ErrTableNotFound (codes [1146]), got errno 1054: Unknown column 'myview1.s' in 'field list'
 queries.go:ErrorQueries:35	result-or-error-mismatch	expected error sql.ErrAmbiguousColumnName (codes [1052]), got errno 1066: Not unique table/alias: 'a'
-queries.go:ErrorQueries:37	expected-error-not-raised	expected error 'sql.ErrDuplicateAliasOrTable', query succeeded
 queries.go:ErrorQueries:38	unsupported-syntax	expected error message containing 'the given regular expression is invalid', got "You have an error in your SQL syntax near 'REGEXP ( '*main.go' )'"
 queries.go:ErrorQueries:40	result-or-error-mismatch	expected error sql.ErrTableNotFound (codes [1146]), got errno 1054: Unknown column 'one_pk.pk' in 'field list'
 queries.go:ErrorQueries:41	result-or-error-mismatch	expected error sql.ErrTableNotFound (codes [1146]), got errno 1054: Unknown column 'b.pk' in 'field list'
@@ -1780,14 +1752,13 @@ queries.go:ErrorQueries:42	result-or-error-mismatch	expected error sql.ErrTableN
 queries.go:ErrorQueries:51	result-or-error-mismatch	expected error message containing 'invalid AS OF expression type', got 'AS OF is not supported by yasql'
 queries.go:ErrorQueries:55	result-or-error-mismatch	expected error sql.ErrUnboundPreparedStatementVariable (codes [1210]), got errno 1064: unexpected token in expression: :
 queries.go:ErrorQueries:58	result-or-error-mismatch	expected error sql.ErrColumnCountMismatch (codes [1136]), got errno 1353: In definition of view, derived table or common table expression, SELECT list and column names list have different column counts
-queries.go:ErrorQueries:7	result-or-error-mismatch	expected error sql.ErrAmbiguousColumnName (codes [1052]), got errno 1066: Not unique table/alias: 'mydb.mytable'
+queries.go:ErrorQueries:7	result-or-error-mismatch	expected error sql.ErrAmbiguousColumnName (codes [1052]), got errno 1066: Not unique table/alias: 'mytable'
 queries.go:ErrorQueries:77	expected-error-not-raised	expected error 'sql.ErrInvalidOperandColumns', query succeeded
 queries.go:ErrorQueries:78	expected-error-not-raised	expected error 'sql.ErrInvalidOperandColumns', query succeeded
 queries.go:ErrorQueries:80	expected-error-not-raised	expected error 'sql.ErrInvalidOperandColumns', query succeeded
 queries.go:ErrorQueries:81	expected-error-not-raised	expected error 'sql.ErrInvalidOperandColumns', query succeeded
 queries.go:ErrorQueries:88	unmapped-expected-error	sql.ErrCteRecursionLimitExceeded
 queries.go:ErrorQueries:89	unmapped-expected-error	sql.ErrCteRecursionLimitExceeded
-queries.go:ErrorQueries:9	expected-error-not-raised	expected error 'sql.ErrDuplicateAliasOrTable', query succeeded
 queries.go:ErrorQueries:90	expected-error-not-raised	expected error 'sql.ErrIncorrectValue', query succeeded
 queries.go:ErrorQueries:91	expected-error-not-raised	expected error 'sql.ErrIncorrectValue', query succeeded
 queries.go:ErrorQueries:96	missing-table-or-fixture	expected error message containing 'table not found: c', got "Table 'mydb.c' doesn't exist"
@@ -1798,7 +1769,6 @@ queries.go:KeylessQueries:4	go-unsupported-expr	upstream-row-iter-assertion
 queries.go:QueryTests:1	unexpected-error	unexpected error 1054: Unknown column 'col2' in 'field list'
 queries.go:QueryTests:1008	result-mismatch	row[0][0] expected '-108', got -108.0 (canonical ('num', Decimal('-108.0')))
 queries.go:QueryTests:101	result-mismatch	column[0] expected 'pk DIV 2', got '__INT_DIV(pk, 2)'
-queries.go:QueryTests:1010	result-mismatch	row[0][0] expected None, got 82.0 (canonical ('num', Decimal('82.0')))
 queries.go:QueryTests:1011	result-mismatch	row[0][0] expected '7.0', got 7.0 (canonical ('num', Decimal('7.0')))
 queries.go:QueryTests:1013	unexpected-error	unexpected error 1054: Unknown column 'ALL' in 'field list'
 queries.go:QueryTests:1016	result-mismatch	row[0][0] expected None, got '�vT2\x10' (canonical ('str', '�vT2\x10'))
@@ -1959,9 +1929,7 @@ queries.go:QueryTests:1367	result-mismatch	row[0][0] expected 'UNSIGNED INTEGER'
 queries.go:QueryTests:1368	unsupported-function:random_bytes	unexpected error 1305: FUNCTION RANDOM_BYTES does not exist in yasql
 queries.go:QueryTests:1369	unsupported-function:to_days	unexpected error 1305: FUNCTION TO_DAYS does not exist in yasql
 queries.go:QueryTests:1370	unsupported-function:from_days	unexpected error 1305: FUNCTION FROM_DAYS does not exist in yasql
-queries.go:QueryTests:1373	result-mismatch	row[0][0] expected 123, got 1230101000000 (canonical ('num', Decimal('1230101000000')))
 queries.go:QueryTests:1374	result-mismatch	row[0][0] expected 0, got 123 (canonical ('num', Decimal('123')))
-queries.go:QueryTests:1377	result-mismatch	row[0][0] expected 123, got 1230101000000 (canonical ('num', Decimal('1230101000000')))
 queries.go:QueryTests:1378	result-mismatch	row[0][0] expected 0, got 123 (canonical ('num', Decimal('123')))
 queries.go:QueryTests:138	result-mismatch	row[1][0] expected '1.230000', got Decimal('1.23') (canonical ('num', Decimal('1.23')))
 queries.go:QueryTests:1381	result-mismatch	row[0][0] expected '123.456', got Decimal('123.456') (canonical ('num', Decimal('123.456')))
@@ -2018,10 +1986,7 @@ queries.go:QueryTests:171	unsupported-syntax	unexpected error 1064: You have an 
 queries.go:QueryTests:178	go-unsupported-expr	upstream-row-iter-assertion
 queries.go:QueryTests:186	go-unsupported-expr	upstream-row-iter-assertion
 queries.go:QueryTests:196	result-mismatch	row[1][0] expected '2.00000', got 2.0 (canonical ('num', Decimal('2.0')))
-queries.go:QueryTests:198	missing-table-or-fixture	unexpected error 1146: Table 'mydb.mt1' doesn't exist
 queries.go:QueryTests:199	unsupported-syntax	unexpected error 1064: You have an error in your SQL syntax; expected a column name near '( SELECT i2 , s2 FROM othertable ORDER ...'
-queries.go:QueryTests:200	missing-table-or-fixture	unexpected error 1146: Table 'mydb.mt1' doesn't exist
-queries.go:QueryTests:201	missing-table-or-fixture	unexpected error 1146: Table 'mydb.mt1' doesn't exist
 queries.go:QueryTests:208	go-unsupported-expr	upstream-row-iter-assertion
 queries.go:QueryTests:210	go-unsupported-expr	upstream-row-iter-assertion
 queries.go:QueryTests:211	go-unsupported-expr	upstream-row-iter-assertion
@@ -2603,7 +2568,7 @@ time_queries.go:TemporalScriptTests:1	result-mismatch	assertion[0] row[0][0] exp
 time_queries.go:TemporalScriptTests:11	upstream-skip	assertion[2] Skip=true
 time_queries.go:TemporalScriptTests:12	result-mismatch	assertion[1] row[0][0] expected 1695600177, got 1695625377 (canonical ('num', Decimal('1695625377'))) | Query=SELECT UNIX_TIMESTAMP('2023-09-25 07:02:57');
 time_queries.go:TemporalScriptTests:13	result-mismatch	assertion[0] row[0][0] expected '981178496.10', got 981203696 (canonical ('num', Decimal('981203696'))) | Query=select unix_timestamp('2001-02-03 12:34:56.10');
-time_queries.go:TemporalScriptTests:14	result-mismatch	assertion[0] row[0][0] expected 0, got 946684800 (canonical ('num', Decimal('946684800'))) | Query=select unix_timestamp(x'32303030');
+time_queries.go:TemporalScriptTests:14	result-mismatch	assertion[1] row count expected 1, got 0; expected=[['Warning', {'$ref': 'mysql.ERTruncatedWrongValue'}, 'Incorrect datetime value: 0x32303030']] actual=[] | Query=show warnings;
 time_queries.go:TemporalScriptTests:15	result-mismatch	assertion[0] row[0][1] expected '946730096.000000', got 946730096 (canonical ('num', Decimal('946730096'))) | Query=select i, unix_timestamp(v) from t1
 time_queries.go:TemporalScriptTests:16	result-mismatch	assertion[0] row[0][0] expected '2012-12-12 12:00:00', got None (canonical ('null', None)) | Query=select cast('2012-12-12 12:' as datetime);
 time_queries.go:TemporalScriptTests:17	unexpected-error	assertion[0] unexpected error 1292: Incorrect datetime value: '0000-00-00 12:34:56' for column 'd' | Query=insert into t values (0, '0000-00-00 12:34:56');
@@ -2618,7 +2583,7 @@ time_queries.go:TemporalScriptTests:7	result-mismatch	assertion[11] row[0][1] ex
 time_queries.go:TemporalScriptTests:8	upstream-skip	assertion[0] Skip=true
 time_queries.go:TemporalScriptTests:9	result-mismatch	assertion[0] row[0][0] expected 'SYSTEM', got 'UTC' (canonical ('str', 'UTC')) | Query=select @@time_zone, NOW() IS NOT NULL, UTC_TIMESTAMP() IS NOT NULL;
 time_queries.go:TimeQueryTests:0	result-mismatch	assertion[2] row count expected 1, got 0; expected=[[2]] actual=[] | Query=SELECT id FROM interval_times WHERE d >= CAST('2026-01-02 12:34:56.527248' AS DATETIME(6)) + INTERVAL 1 MICROSECOND AND d < CAST('2026-01-02 12:34:56.527248' AS DATETIME(6)) + INTE
-time_queries.go:TimeQueryTests:1	result-mismatch	assertion[1] row[0][0] expected '2025-07-23 16:43:21', got '2026-12-15 21:23:14' (canonical ('str', '2026-12-15 21:23:14')) | Query=select now()
+time_queries.go:TimeQueryTests:1	result-mismatch	assertion[1] row[0][0] expected '2025-07-23 16:43:21', got '2026-12-15 21:37:57' (canonical ('str', '2026-12-15 21:37:57')) | Query=select now()
 time_queries.go:TimeQueryTests:2	expected-error-not-raised	assertion[0] expected error 'sql.ErrInvalidTimeZone', query succeeded | Query=set time_zone=(select tz from timezones where pk = 1)
 time_queries.go:TimeQueryTests:3	result-mismatch	assertion[0] row[0][0] expected 'SYSTEM', got 'UTC' (canonical ('str', 'UTC')) | Query=select @@time_zone
 transactions_queries.go:TransactionsScriptTests:0	expected-error-not-raised	assertion[6] expected error 'sql.ErrUnresolvedTableLock', query succeeded | Query=SELECT * FROM t FOR UPDATE OF nonexistent_table
@@ -2661,8 +2626,8 @@ trigger_queries.go:TriggerTests:113	setup-error	setup[3] errno=1064: unsupported
 trigger_queries.go:TriggerTests:114	unexpected-error	assertion[0] unexpected error 1054: Unknown column 'x' in 'field list' | Query=insert into t values (1);
 trigger_queries.go:TriggerTests:115	unexpected-error	assertion[0] unexpected error 1054: Unknown column 'x' in 'field list' | Query=delete from t where i = 1;
 trigger_queries.go:TriggerTests:116	unsupported-syntax	assertion[0] unexpected error 1064: You have an error in your SQL syntax; expected TABLE near 'trigger trig' | Query=show create trigger trig
-trigger_queries.go:TriggerTests:118	setup-error	setup[2] errno=1064: You have an error in your SQL syntax; expected ( near 'ROW ( 0x3E32 , 0xC336 , 0 ) ...' | SQL=INSERT INTO t_1 (id, other, status) VALUES ROW(0x3E32, 0xC336, 0), ROW(0xEDC1, 0xC336, 0), ROW(0x9B15, 0xC336, 0);
-trigger_queries.go:TriggerTests:119	setup-error	setup[5] errno=1064: You have an error in your SQL syntax; expected ( near 'ROW ( 0x3E32 , 0xC336 ) , ROW ...' | SQL=INSERT INTO t_2 (id, other) VALUES ROW(0x3E32, 0xC336), ROW(0xEDC1, 0xC336), ROW(0x9B15, 0xC336);
+trigger_queries.go:TriggerTests:118	setup-error	setup[4] errno=1054: Unknown column 'NEW.id' in 'field list' | SQL=UPDATE t_1 SET status = 1 WHERE id = 0x3E32;
+trigger_queries.go:TriggerTests:119	setup-error	setup[7] errno=1054: Unknown column 'NEW.id' in 'field list' | SQL=UPDATE t_2 SET status = 1 WHERE id = 0x3E32;
 trigger_queries.go:TriggerTests:12	setup-error	setup[7] errno=1054: Unknown column 'new.x' in 'field list' | SQL=insert into a (x,z) values (2,2)
 trigger_queries.go:TriggerTests:120	upstream-skip	assertion[10] Skip=true
 trigger_queries.go:TriggerTests:121	unsupported-warning-assertions	assertion[2] SkipResultsCheck
@@ -2885,7 +2850,7 @@ window_functions_queries.go:WindowFunctionsScriptTests:58	unexpected-error	asser
 window_functions_queries.go:WindowFunctionsScriptTests:59	unexpected-error	assertion[0] unexpected error 1305: COUNT() expects one argument | Query=SELECT COUNT(DISTINCT a, b) FROM t;
 window_functions_queries.go:WindowFunctionsScriptTests:60	result-mismatch	assertion[0] row[0][0] expected 'a  ', got 'a' (canonical ('str', 'a')) | Query=SELECT TRIM(LEADING FROM FIRST_VALUE(s) OVER ()) AS actual FROM t;
 window_functions_queries.go:WindowFunctionsScriptTests:61	result-mismatch	assertion[0] row[0][1] expected 20.0, got 300 (canonical ('num', Decimal('300'))) | Query=SELECT t.id, SUM(t.`a.b`) OVER () AS s1, SUM(`t.a`.b) OVER () AS s2 FROM t JOIN u AS `t.a` ON t.id = `t.a`.id ORDER BY t.id;
-window_functions_queries.go:WindowFunctionsScriptTests:64	result-mismatch	assertion[1] row[0][1] expected [], got '68288cbe-8a52-48f1-8009-000000000009' (canonical ('str', '68288cbe-8a52-48f1-8009-000000000009')) | Query=SELECT id, FIRST_VALUE(UUID()) OVER (ORDER BY id) AS f FROM t ORDER BY FIRST_VALUE(UUID()) OVER (ORDER BY id), id;
+window_functions_queries.go:WindowFunctionsScriptTests:64	result-mismatch	assertion[1] row[0][1] expected [], got 'f012f26b-8b1f-48f1-8009-000000000009' (canonical ('str', 'f012f26b-8b1f-48f1-8009-000000000009')) | Query=SELECT id, FIRST_VALUE(UUID()) OVER (ORDER BY id) AS f FROM t ORDER BY FIRST_VALUE(UUID()) OVER (ORDER BY id), id;
 window_functions_queries.go:WindowFunctionsScriptTests:66	expected-error-not-raised	assertion[0] expected error 'sql.ErrDuplicateColumn', query succeeded | Query=SELECT *, ROW_NUMBER() OVER () FROM (SELECT 1 AS a, 'x' AS a) t;
 window_functions_queries.go:WindowFunctionsScriptTests:69	result-mismatch	assertion[0] row[0][1] expected 20240101, got '0' (canonical ('str', '0')) | Query=select i, first_value(d) over (order by i) + 0, first_value(dt) over (order by i) + 0 from t order by i;
 window_functions_queries.go:WindowFunctionsScriptTests:71	expected-error-not-raised	assertion[1] expected error 'sql.ErrSyntaxError', query succeeded | Query=SELECT ROW_NUMBER(*) OVER () FROM t

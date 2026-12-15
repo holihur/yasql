@@ -347,6 +347,9 @@ pub fn parse_datetime_parts(s: &str) -> Option<(i64, u32, u32, u32, u32, u32)> {
         }
         return Some((0, 1, 1, hh, mi, ss));
     }
+    if !raw.contains('-') && !raw.contains('/') {
+        return None;
+    }
     let (date_part, time_part) = match raw.split_once([' ', 'T']) {
         Some((d, t)) => (d, Some(t)),
         None => (raw, None),

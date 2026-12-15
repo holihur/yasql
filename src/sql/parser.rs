@@ -1951,6 +1951,35 @@ impl Parser {
         self.eat_word("INTO");
         let table = self.parse_column_name()?;
 
+        if self.at_sym("(")
+            && matches!(self.peek_at(1), Some(Tok::Word(w)) if w.eq_ignore_ascii_case("VALUES"))
+        {
+            self.advance();
+            self.advance();
+            let mut rows = Vec::new();
+            loop {
+                self.eat_word("ROW");
+                self.expect_sym("(")?;
+                let mut vals = Vec::new();
+                if !self.at_sym(")") {
+                    loop {
+                        vals.push(self.parse_expr()?);
+                        if self.eat_sym(",") {
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                self.expect_sym(")")?;
+                rows.push(vals);
+                if self.eat_sym(",") {
+                    continue;
+                }
+                break;
+            }
+            self.expect_sym(")")?;
+            return Ok(Stmt::Insert { table, columns: None, rows });
+        }
         if self.at_sym("(") {
             let columns = self.parse_ident_list()?;
             self.parse_insert_values(table, Some(columns))
@@ -2020,6 +2049,7 @@ impl Parser {
     fn parse_value_tuples(&mut self, table: String, columns: Option<Vec<String>>) -> SqlResult<Stmt> {
         let mut rows = Vec::new();
         loop {
+            self.eat_word("ROW");
             self.expect_sym("(")?;
             let mut vals = Vec::new();
             if !self.at_sym(")") {

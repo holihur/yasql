@@ -1587,6 +1587,29 @@ pub(crate) fn materialize_view(
     result.map(Some)
 }
 
+thread_local! {
+    static ACTIVE_VIRTUALS: std::cell::RefCell<Vec<VirtualMap>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+pub(crate) struct VirtualGuard;
+impl Drop for VirtualGuard {
+    fn drop(&mut self) {
+        ACTIVE_VIRTUALS.with(|st| {
+            st.borrow_mut().pop();
+        });
+    }
+}
+
+pub(crate) fn push_virtuals(v: &VirtualMap) -> VirtualGuard {
+    ACTIVE_VIRTUALS.with(|st| st.borrow_mut().push(v.clone()));
+    VirtualGuard
+}
+
+pub(crate) fn current_virtuals() -> VirtualMap {
+    ACTIVE_VIRTUALS.with(|st| st.borrow().last().cloned().unwrap_or_default())
+}
+
 pub(crate) fn exec_select_query(
     access: &mut dyn TableAccess,
     session: &mut Session,
@@ -1603,6 +1626,7 @@ pub(crate) fn exec_select_query(
         };
         virtuals.insert(cte.name.to_ascii_lowercase(), vt);
     }
+    let _virt_guard = push_virtuals(&virtuals);
     if sel.set_ops.is_empty() {
         return exec_select_single(access, session, sel, &virtuals);
     }

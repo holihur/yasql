@@ -203,28 +203,47 @@ pub(crate) fn exec_select_single(
 ) -> SqlResult<Outcome> {
     // Reject duplicate table/alias names in the same FROM/JOIN scope.
     {
-        let mut seen: HashSet<String> = HashSet::new();
-        if let Some(t) = &sel.table {
-            let q = sel
-                .table_alias
-                .clone()
-                .unwrap_or_else(|| qualify_table_name(session, t))
-                .to_ascii_lowercase();
-            if !seen.insert(q.clone()) {
-                return Err(MysqlError::new(1066, "42000", format!("Not unique table/alias: '{}'", q)));
+        let mut aliases: HashSet<String> = HashSet::new();
+        let mut full_names: HashSet<String> = HashSet::new();
+        let mut unaliased_logical: HashSet<String> = HashSet::new();
+        let mut check_source = |table: Option<&str>, alias: &Option<String>, out: &mut Option<MysqlError>| {
+            let logical = table
+                .map(|t| split_table(t).1.to_ascii_lowercase())
+                .unwrap_or_default();
+            let full = table
+                .map(|t| qualify_table_name(session, t).to_ascii_lowercase())
+                .unwrap_or_default();
+            if let Some(a) = alias {
+                let al = a.to_ascii_lowercase();
+                if aliases.contains(&al) || unaliased_logical.contains(&al) {
+                    *out = Some(MysqlError::new(1066, "42000", format!("Not unique table/alias: '{}'", al)));
+                    return;
+                }
+                aliases.insert(al);
+            } else if let Some(t) = table {
+                let lg = split_table(t).1.to_ascii_lowercase();
+                let fq = qualify_table_name(session, t).to_ascii_lowercase();
+                if full_names.contains(&fq) || aliases.contains(&lg) {
+                    *out = Some(MysqlError::new(1066, "42000", format!("Not unique table/alias: '{}'", lg)));
+                    return;
+                }
+                full_names.insert(fq);
+                unaliased_logical.insert(lg);
+            } else {
+                return;
             }
-        } else if let Some(a) = &sel.table_alias {
-            seen.insert(a.to_ascii_lowercase());
+            let _ = logical;
+            let _ = full;
+        };
+        let mut err: Option<MysqlError> = None;
+        if sel.table.is_some() || sel.table_alias.is_some() {
+            check_source(sel.table.as_deref(), &sel.table_alias, &mut err);
         }
         for j in &sel.joins {
-            let q = j
-                .alias
-                .clone()
-                .unwrap_or_else(|| qualify_table_name(session, &j.table))
-                .to_ascii_lowercase();
-            if !seen.insert(q.clone()) {
-                return Err(MysqlError::new(1066, "42000", format!("Not unique table/alias: '{}'", q)));
-            }
+            check_source(Some(&j.table), &j.alias, &mut err);
+        }
+        if let Some(e) = err {
+            return Err(e);
         }
     }
     // Aggregates are not allowed in WHERE (checked before any scan runs so the

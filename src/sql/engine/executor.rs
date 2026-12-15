@@ -802,7 +802,7 @@ pub(crate) fn eval_scalar_subquery(
     outer_row: &[Value],
 ) -> SqlResult<Value> {
     let _guard = OuterScopeGuard::push(outer_cols, outer_row);
-    let (cols, rows) = run_subquery_outcome(access, session, sel, &HashMap::new())?;
+    let (cols, rows) = run_subquery_outcome(access, session, sel, &current_virtuals())?;
     if cols.len() != 1 {
         return Err(MysqlError::new(
             1241,
@@ -836,7 +836,7 @@ pub(crate) fn eval_in_subquery(
     if matches!(lhs, Expr::Row(_) | Expr::Subquery(_)) {
         let lrow = eval_row_operand(access, session, lhs, outer_cols, outer_row)?;
         let _guard = OuterScopeGuard::push(outer_cols, outer_row);
-        let (cols, rows) = run_subquery_outcome(access, session, sub, &HashMap::new())?;
+        let (cols, rows) = run_subquery_outcome(access, session, sub, &current_virtuals())?;
         let Some(lrow) = lrow else {
             return Ok(Value::Null);
         };
@@ -879,7 +879,7 @@ pub(crate) fn eval_in_subquery(
     }
     let lv = eval_expr(access, lhs, outer_cols, outer_row, session)?;
     let _guard = OuterScopeGuard::push(outer_cols, outer_row);
-    let (cols, rows) = run_subquery_outcome(access, session, sub, &HashMap::new())?;
+    let (cols, rows) = run_subquery_outcome(access, session, sub, &current_virtuals())?;
     if cols.len() != 1 {
         return Err(MysqlError::new(
             1241,
@@ -921,7 +921,7 @@ pub(crate) fn eval_exists_subquery(
     outer_row: &[Value],
 ) -> SqlResult<Value> {
     let _guard = OuterScopeGuard::push(outer_cols, outer_row);
-    let (_cols, rows) = run_subquery_outcome(access, session, sel, &HashMap::new())?;
+    let (_cols, rows) = run_subquery_outcome(access, session, sel, &current_virtuals())?;
     Ok(Value::Int(if rows.is_empty() { 0 } else { 1 }))
 }
 
@@ -1176,8 +1176,9 @@ pub(crate) fn execute_with(
             columns,
             query,
         } => {
-            let resolved = resolve_select(access, session, query, &HashMap::new())?;
-            let out = exec_select_query(access, session, &resolved, &HashMap::new())?;
+            let cv = current_virtuals();
+            let resolved = resolve_select(access, session, query, &cv)?;
+            let out = exec_select_query(access, session, &resolved, &cv)?;
             let Outcome::Rows { rows, .. } = out else {
                 return Err(MysqlError::new(1105, "HY000", "query did not return rows"));
             };

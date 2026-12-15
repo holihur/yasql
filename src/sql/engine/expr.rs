@@ -716,7 +716,7 @@ pub(crate) fn eval_row_operand(
         }
         Expr::Subquery(sel) => {
             let _guard = OuterScopeGuard::push(cols, row);
-            let (c, rows) = run_subquery_outcome(access, session, sel, &HashMap::new())?;
+            let (c, rows) = run_subquery_outcome(access, session, sel, &current_virtuals())?;
             if rows.len() > 1 {
                 return Err(MysqlError::new(1242, "21000", "Subquery returns more than 1 row"));
             }
