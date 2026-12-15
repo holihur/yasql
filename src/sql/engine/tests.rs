@@ -2898,4 +2898,15 @@ fn gms_round14_system_vars_numeric_and_window_validation() {
     assert_eq!(db.err("SELECT ntile(0) OVER () FROM nt").code, 1210);
     let (_, rows) = db.rows("SELECT i, ntile(2) OVER (ORDER BY i) FROM nt ORDER BY i");
     assert_eq!(rows, vec![vec![Value::Int(1), Value::Int(1)], vec![Value::Int(2), Value::Int(2)]]);
+
+    // Unquoted enum-like system variable values, mysqldump compatibility, and
+    // executable comment handling.
+    db.run("SET default_storage_engine=InnoDB");
+    let (_, rows) = db.rows("SELECT @@default_storage_engine");
+    assert_eq!(rows, vec![vec![s("InnoDB")]]);
+    db.run("SET SQL_QUOTE_SHOW_CREATE=1");
+    db.run("/*M!999999 enable the sandbox mode */");
+    db.run("/*M!100100 SET @@MAX_STATEMENT_TIME=1.23456 */");
+    let (_, rows) = db.rows("SELECT @@MAX_STATEMENT_TIME");
+    assert_eq!(rows, vec![vec![Value::Decimal(123456, 5)]]);
 }

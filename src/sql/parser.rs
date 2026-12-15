@@ -28,14 +28,13 @@ pub fn parse_expr_sql(sql: &str) -> SqlResult<Expr> {
 /// and the number of placeholders found (in order of appearance).
 pub fn parse_with_params(sql: &str) -> SqlResult<(Stmt, u32)> {
     let trimmed = sql.trim();
-    if let Some(rest) = trimmed
-        .strip_prefix("/*M!")
-        .or_else(|| trimmed.strip_prefix("/*!"))
-    {
+    if let Some(rest) = trimmed.strip_prefix("/*M!") {
         if let Some(inner) = rest.strip_suffix("*/") {
             let inner = inner.trim_start_matches(|c: char| c.is_ascii_digit()).trim();
             if !inner.is_empty() {
-                return parse_with_params(inner);
+                if let Ok(parsed) = parse_with_params(inner) {
+                    return Ok(parsed);
+                }
             }
         }
     }
@@ -3329,16 +3328,7 @@ impl Parser {
                     kind: format!("SET {}", var_name),
                 });
             }
-            let value = if self.is_word("DEFAULT") {
-                self.advance();
-                Expr::Lit(Value::Null)
-            } else if self.eat_word("ON") || self.eat_word("TRUE") {
-                Expr::Lit(Value::Int(1))
-            } else if self.eat_word("OFF") || self.eat_word("FALSE") {
-                Expr::Lit(Value::Int(0))
-            } else {
-                self.parse_expr()?
-            };
+            let value = self.parse_set_value()?;
             if self.at_sym(",") {
                 return self.parse_set_system_rest(var_name, value);
             }
@@ -3374,6 +3364,19 @@ impl Parser {
         }
         if self.eat_word("OFF") || self.eat_word("FALSE") {
             return Ok(Expr::Lit(Value::Int(0)));
+        }
+        if let Some(Tok::Word(w)) = self.peek().cloned() {
+            let up = w.to_ascii_uppercase();
+            if !w.starts_with('@')
+                && !matches!(up.as_str(), "NULL" | "CURRENT_TIMESTAMP" | "CURRENT_DATE" | "CURRENT_TIME")
+            {
+                let is_end = self.peek_at(1).is_none()
+                    || matches!(self.peek_at(1), Some(Tok::Sym(s)) if s == "," || s == ";");
+                if is_end {
+                    self.advance();
+                    return Ok(Expr::Lit(Value::Str(w)));
+                }
+            }
         }
         self.parse_expr()
     }

@@ -1020,6 +1020,11 @@ fn is_known_system_var(key: &str) -> bool {
             | "max_error_count" | "max_sp_recursion_depth" | "optimizer_switch"
             | "read_only" | "super_read_only" | "require_row_format"
             | "default_password_lifetime" | "character_set_charset"
+            | "sql_quote_show_create" | "sql_buffer_result" | "sql_big_selects"
+            | "sql_log_off" | "sql_require_primary_key" | "sql_generate_invisible_primary_key"
+            | "session_track_gtids" | "session_track_schema" | "session_track_state_change"
+            | "session_track_system_variables" | "session_track_transaction_info"
+            | "lock_wait_timeout" | "gtid_purged" | "gtid_mode" | "enforce_gtid_consistency"
     )
 }
 

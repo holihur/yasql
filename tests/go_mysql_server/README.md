@@ -219,4 +219,5 @@ CI 在 `test` job 中运行 `tests/go_mysql_server_test.sh 3391`；`docker` job 
 - 支持多赋值 `SET` 语句（`SET @@a=..., b=...`、`SET @u=..., @v=...`），系统变量读写覆盖 `@@session.`/`@@global.` 作用域、`SET NAMES`、`SET [CHARACTER SET|CHARSET]`、`SET [SESSION|GLOBAL] TRANSACTION ... READ ONLY/WRITE`；系统变量校验（未知变量 1193、只读 1238、全局限定 1229、非法值 1231/1265），`sql_mode` 按 MySQL 规范顺序规范化。
 - 精确整数/十进制比较（避免大整数经 f64 比较丢精度）、`CAST(... AS UNSIGNED)` 64 位精确回绕及 `AS SIGNED` 语义、`BIT` 列类型、双重一元负号列名文本。
 - 窗口函数：拒绝不支持的窗口 `DISTINCT`（1235，含完整错误消息）、`NTILE` 参数校验（1210）、修正 `@@session` 前缀系统变量列类型推断。
-- 新增引擎单测与真实 wire 回归（共 177 个测试），manifest 2813 条，启用 3388 条通过 0 失败，历史启用用例无回归。
+- 兼容 mysqldump/mysql-test 场景：未加引号的枚举系统变量值（`SET default_storage_engine=InnoDB`）、`SET SQL_QUOTE_SHOW_CREATE` 等通用系统变量、`/*M!...*/` 可执行注释（无法解析的提示注释安全忽略）。
+- 新增引擎单测与真实 wire 回归（共 177 个测试），manifest 2813 条，启用 3388 条通过 0 失败，历史启用用例无回归。官方 mysql-test 30/30 通过 + 3 skip、dump_roundtrip 5/5、load gate 2177 QPS 均已复测。

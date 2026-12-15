@@ -2066,4 +2066,12 @@ fn gms_round14_system_variables_and_window_errors_over_the_wire() {
     assert_eq!(code, 1210);
     let r = c.query("SELECT COUNT(CAST(18446744073709551615 AS UNSIGNED))");
     assert_eq!(r.rows(), &vec![vec![Some("1".into())]]);
+    c.query("SET default_storage_engine=InnoDB");
+    c.query("SET SQL_QUOTE_SHOW_CREATE=1");
+    let r = c.query("SELECT @@default_storage_engine");
+    assert_eq!(r.rows(), &vec![vec![Some("InnoDB".into())]]);
+    c.query("/*M!999999 enable the sandbox mode */");
+    c.query("/*M!100100 SET @@MAX_STATEMENT_TIME=1.23456 */");
+    let r = c.query("SELECT @@MAX_STATEMENT_TIME");
+    assert_eq!(r.rows(), &vec![vec![Some("1.23456".into())]]);
 }
