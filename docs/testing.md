@@ -2,13 +2,13 @@
 
 ## 测试清单
 
-`cargo test` 共 **147** 项：
+`cargo test` 共 **152** 项：
 
 | 测试 | 内容 |
 | --- | --- |
-| lib 单元测试（107） | 存储 conformance/恢复/撕裂尾部/幂等重放/自增、MVCC 快照与 GC、事务提交/冲突、SQL 解析与执行（聚合/JOIN/子查询/函数/类型/DECIMAL/DATE/TIME/BLOB 字节保真与 hex 字面量/rows_scanned 计数/日期）、索引与 EXPLAIN、绑定参数、协议编解码（含 BLOB 参数与行）等 |
+| lib 单元测试（111） | 存储 conformance/恢复/撕裂尾部/幂等重放/自增（含删除最高 id 后不复用）、MVCC 快照与 GC、事务提交/冲突、SQL 解析与执行（聚合/JOIN/子查询/函数/类型/DECIMAL/DATE/TIME/BLOB/rows_scanned/日期）、视图/触发器/存储过程与函数/用户变量、目录对象 WAL 重放与 checkpoint 恢复、索引与 EXPLAIN、绑定参数、协议编解码（含 BLOB 参数与行）等 |
 | `src/main.rs`（6） | CLI 参数、配置文件默认值与 CLI 覆盖 |
-| `tests/wire_it.rs`（13） | 手写 std 客户端的协议级集成测试：握手、查询、错误、预处理、`autocommit=0` 回滚、多语句、未配置 TLS 时 SSLRequest 拒绝路径等 |
+| `tests/wire_it.rs`（14） | 手写 std 客户端的协议级集成测试：握手、查询、错误、预处理、`autocommit=0` 回滚、多语句、集合运算/CTE/窗口、视图/触发器/存储过程、未配置 TLS 时 SSLRequest 拒绝路径等 |
 | `tests/concurrency_it.rs`（4） | 并发不变量：唯一键唯一赢家、自增唯一、读一致、并发 UPDATE 无丢失更新（内存 + WAL） |
 | `tests/fuzz_it.rs`（17） | 确定性 fuzz 目标（解析/绑定/二进制参数/协议/WAL 解码等，种子可复现） |
 
@@ -20,7 +20,8 @@
 | `tests/kill9_load.sh 3370` | 并发写入时随机 `kill -9`，重启后已 ack 数据不丢、无重复/损坏 | 7/7 |
 | `tests/interop.sh 3306` | 真实 mysql/mariadb 客户端：类型、事务、DDL 等 | 23/23 |
 | `tests/tls_test.sh 3332` | 自签证书启动 TLS（rustls），`mysql --ssl` 握手（含 cipher 校验）+ `--skip-ssl` 明文仍可用 | 全过 |
-| `tests/mtr_subset.sh 3340` | 自撰 mtr 形态套件（34 例）+ **官方 MySQL mysql-test 子集**（31 例，diff 官方 `.result`） | 34/34；官方 25/25 通过 + 6 skip（19%） |
+| `tests/schema_objects_test.sh 3385` | 真实 mysql-connector 验证视图/触发器/存储过程/函数语义，WAL 下 `kill -9` 重启后视图/触发器/存储程序恢复一致 | 29 + 15 checks |
+| `tests/mtr_subset.sh 3340` | 自撰 mtr 形态套件（34 例）+ **官方 MySQL mysql-test 子集**（31 例，diff 官方 `.result`） | 34/34；官方 26/26 通过 + 5 skip（16%） |
 | `tests/shutdown_test.sh 3331` | `SHUTDOWN` / SIGTERM 优雅关闭、退出码 0、checkpoint 后重启一致 | 13/13 |
 | `tests/dump_roundtrip.sh 3350 3351` | mysqldump 导出 → 新实例导入 → 逐行比对 | 5/5 |
 | `tests/load.sh 3360` | 8 写 16 读 × 1000（写者混入 10% UPDATE 共享计数器）：0 错误、无丢失更新、QPS ≥ 2000、p99 ≤ 60ms | PASS（~2240 / ~30ms，verify updates=800 counter=800 ok） |
@@ -58,9 +59,9 @@ cargo llvm-cov --lib --tests            # 覆盖率（需 cargo-llvm-cov）
   `--sorted_result`、`--replace_column/result/regex`、`--disable_*_log`、
   `--query_vertical`、`--delimiter` 等），通过 MySQL 协议连接 yasql 逐条执行，
   渲染 mtr 输出并与官方 `.result` 逐行 diff；每个用例前重置全部库表。
-- **结果**：**31 个用例：25 通过 / 0 失败 / 6 skip（19% ≤ 20%）**。
+- **结果**：**31 个用例：26 通过 / 0 失败 / 5 skip（16% ≤ 20%）**。
   `tests/official_mtr/SKIP.txt` 逐条列出 skip 用例与未支持特性理由：
-  `CREATE [UNIQUE] INDEX`（2 例）、`CREATE VIEW`、`REPLACE INTO`/`CHECK TABLE`、
+  `CREATE [UNIQUE] INDEX`（2 例）、`REPLACE INTO`/`CHECK TABLE`、
   `UNIX_TIMESTAMP`/`SET time_zone`、DATETIME 减法数值格式差异。
 - **门禁**：`tests/mtr_subset.sh` 依次运行两套套件；官方子集要求 100% 通过
   （0 失败）、总数 ≥30、skip ≤20%。CI 的 `mysql-test format subset` 步骤执行同一
@@ -72,8 +73,8 @@ cargo llvm-cov --lib --tests            # 覆盖率（需 cargo-llvm-cov）
 
 - `test`：`cargo build --release`、`cargo test`、Clippy（阻断门禁：
   `cargo clippy --all-targets -- -D warnings`）、`recovery_drill.sh`、
-  `kill9_load.sh`、`interop.sh`、`mtr_subset.sh`（自撰 + 官方 mysql-test 子集）、
-  `shutdown_test.sh`、`dump_roundtrip.sh`、`load.sh`，以及真实驱动
+  `kill9_load.sh`、`interop.sh`、`tls_test.sh`、`mtr_subset.sh`（自撰 + 官方 mysql-test 子集）、
+  `schema_objects_test.sh`、`shutdown_test.sh`、`dump_roundtrip.sh`、`load.sh`，以及真实驱动
   `driver_interop.py` + `sqlalchemy_interop.py`；
 - `docker`：`docker build` → 带卷 `docker run` → kill/重启验证卷持久化。
 

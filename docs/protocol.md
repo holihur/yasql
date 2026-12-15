@@ -59,12 +59,15 @@ mysql --ssl -h 127.0.0.1 -P 3306 -u root -e "status" | grep -i cipher
   `yasql`）。`USE db` / `COM_INIT_DB` 切换当前库；`SHOW DATABASES` 列出已有库；
   `SHOW TABLES` 只列当前库的表。
 - 不同库的同名表互相隔离（独立 schema、数据、索引、自增计数）。
+- `SHOW TABLES` 列出当前库的表与视图；`SHOW FULL TABLES` 第二列区分
+  `BASE TABLE` / `VIEW`。视图转义的 `db.view` 名称按当前库过滤。
 - `information_schema` 为只读虚拟库（`SELECT ... FROM information_schema.<view>`），
   实现的视图：
-  - `tables`、`columns`、`schemata`、`views`、`statistics`、
-    `table_constraints`、`key_column_usage`（其余返回 `ERROR 1146`）。
-- 视图内容按当前会话库过滤；`CREATE DATABASE` / `DROP DATABASE` 接受为 no-op
-  （库由表名前缀隐式存在）。
+  - `tables`（含 `VIEW` 行）、`columns`、`schemata`、`views`、`triggers`、
+    `routines`、`statistics`、`table_constraints`、`key_column_usage`、`events`
+    （固定空表；其余返回 `ERROR 1146`）。
+- 视图定义、触发器、存储过程/函数存放在目录中并按当前会话库限定；`CREATE DATABASE`
+  / `DROP DATABASE` 接受为 no-op（库由表名前缀隐式存在）。
 
 ## 错误码
 

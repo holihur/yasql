@@ -121,6 +121,7 @@ fn bind_select(sel: &SelectStmt, params: &[Value]) -> SqlResult<SelectStmt> {
             Some(h) => Some(bind_expr(h, params)?),
             None => None,
         },
+        into: sel.into.clone(),
     })
 }
 

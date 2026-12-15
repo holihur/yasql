@@ -16,6 +16,7 @@ pub fn parse_with_params(sql: &str) -> SqlResult<(Stmt, u32)> {
         toks,
         pos: 0,
         params: 0,
+        routine_mode: false,
     };
     // A query made only of comments/semicolons is a no-op (mysqldump sends
     // versioned-comment probes such as `/*M!...*/` and expects OK).
@@ -45,6 +46,133 @@ struct Parser {
     pos: usize,
     /// Number of `?` placeholders seen so far.
     params: u32,
+    routine_mode: bool,
+}
+
+/// Render a token slice back into re-parseable SQL text (used to persist
+/// view queries and routine/trigger bodies).
+pub fn render_tokens(toks: &[Tok]) -> String {
+    let mut out = String::new();
+    for (i, t) in toks.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        match t {
+            Tok::Word(w) => out.push_str(w),
+            Tok::QuotedIdent(q) => {
+                out.push('`');
+                for c in q.chars() {
+                    if c == '`' {
+                        out.push('`');
+                    }
+                    out.push(c);
+                }
+                out.push('`');
+            }
+            Tok::Str(v) => {
+                out.push('\'');
+                for c in v.chars() {
+                    match c {
+                        '\'' => out.push_str("\\'"),
+                        '\\' => out.push_str("\\\\"),
+                        '\n' => out.push_str("\\n"),
+                        '\r' => out.push_str("\\r"),
+                        '\0' => out.push_str("\\0"),
+                        '\t' => out.push_str("\\t"),
+                        other => out.push(other),
+                    }
+                }
+                out.push('\'');
+            }
+            Tok::Num(n) => out.push_str(n),
+            Tok::Sym(s) => out.push_str(s),
+            Tok::Placeholder => out.push('?'),
+        }
+    }
+    out
+}
+
+fn trim_trailing_semis(toks: &[Tok]) -> &[Tok] {
+    let mut end = toks.len();
+    while end > 0 && matches!(&toks[end - 1], Tok::Sym(s) if s == ";") {
+        end -= 1;
+    }
+    &toks[..end]
+}
+
+/// Parse a routine body (compound BEGIN..END, IF, WHILE or a single statement).
+pub fn parse_routine_body(sql: &str) -> SqlResult<Vec<Stmt>> {
+    parse_compound_tokens(tokenize(sql))
+}
+
+/// Trigger body: one statement or a compound block; statements are returned in order.
+pub fn parse_trigger_body(sql: &str) -> SqlResult<Vec<Stmt>> {
+    parse_compound_tokens(tokenize(sql))
+}
+
+fn parse_compound_tokens(toks: Vec<Tok>) -> SqlResult<Vec<Stmt>> {
+    let mut p = Parser {
+        toks,
+        pos: 0,
+        params: 0,
+        routine_mode: true,
+    };
+    let mut out = Vec::new();
+    loop {
+        p.skip_semis();
+        if p.at_end() {
+            break;
+        }
+        out.push(p.parse_stmt()?);
+    }
+    Ok(out)
+}
+
+/// Parse a single SQL data type (used for routine RETURNS types).
+pub fn parse_type_sql(sql: &str) -> SqlResult<DataType> {
+    let toks = tokenize(sql);
+    let mut p = Parser {
+        toks,
+        pos: 0,
+        params: 0,
+        routine_mode: false,
+    };
+    p.skip_semis();
+    p.parse_data_type()
+}
+
+/// Parse a `params_sql` string into routine parameters.
+pub fn parse_routine_params(sql: &str) -> SqlResult<Vec<RoutineParam>> {
+    let toks = tokenize(sql);
+    let mut p = Parser {
+        toks,
+        pos: 0,
+        params: 0,
+        routine_mode: false,
+    };
+    let mut out = Vec::new();
+    p.skip_semis();
+    if p.at_end() {
+        return Ok(out);
+    }
+    loop {
+        let mode = if p.eat_word("INOUT") {
+            "INOUT".to_string()
+        } else if p.eat_word("OUT") {
+            "OUT".to_string()
+        } else {
+            p.eat_word("IN");
+            "IN".to_string()
+        };
+        let name = p.ident()?;
+        let ty = p.parse_data_type()?;
+        out.push(RoutineParam { mode, name, ty });
+        if p.eat_sym(",") {
+            continue;
+        }
+        break;
+    }
+    Ok(out)
 }
 
 const CLAUSE_WORDS: &[&str] = &[
@@ -208,6 +336,22 @@ impl Parser {
     // -- statements --------------------------------------------------------
 
     fn parse_stmt(&mut self) -> SqlResult<Stmt> {
+        // Routine loop/block labels: `lbl: WHILE ...` / `lbl: BEGIN ... END`
+        if let (Some(Tok::Word(lbl)), Some(Tok::Sym(colon))) =
+            (self.peek().cloned(), self.peek_at(1).cloned())
+        {
+            if colon == ":" && !is_reserved_word(&lbl) {
+                self.pos += 2;
+                let mut stmt = self.parse_stmt()?;
+                match &mut stmt {
+                    Stmt::While { label, .. } | Stmt::Block { label, .. } => {
+                        *label = Some(lbl.to_ascii_lowercase());
+                    }
+                    _ => {}
+                }
+                return Ok(stmt);
+            }
+        }
         let kw = match self.peek() {
             Some(Tok::Word(w)) => w.to_ascii_uppercase(),
             Some(Tok::Sym(s)) if s == "(" => {
@@ -263,9 +407,109 @@ impl Parser {
                 self.advance();
                 Ok(Stmt::Use { db: self.ident()? })
             }
-            "BEGIN" | "START" => {
+            "START" => {
                 self.drain();
                 Ok(Stmt::Begin)
+            }
+            "BEGIN" => {
+                self.advance();
+                if self.routine_mode {
+                    let stmts = self.parse_stmt_list_until(&["END"])?;
+                    self.expect_word("END")?;
+                    Ok(Stmt::Block { label: None, stmts })
+                } else {
+                    self.drain();
+                    Ok(Stmt::Begin)
+                }
+            }
+            "DECLARE" => {
+                self.advance();
+                let mut names = Vec::new();
+                loop {
+                    names.push(self.ident()?);
+                    if self.eat_sym(",") {
+                        continue;
+                    }
+                    break;
+                }
+                let ty = self.parse_data_type()?;
+                let default = if self.eat_word("DEFAULT") {
+                    Some(self.parse_expr()?)
+                } else {
+                    None
+                };
+                let vars = names
+                    .into_iter()
+                    .map(|n| (n, ty, default.clone()))
+                    .collect();
+                Ok(Stmt::Declare { vars })
+            }
+            "IF" => {
+                self.advance();
+                let mut branches = Vec::new();
+                let cond = self.parse_expr()?;
+                self.expect_word("THEN")?;
+                let body = self.parse_stmt_list_until(&["ELSEIF", "ELSE", "END"])?;
+                branches.push((cond, body));
+                while self.eat_word("ELSEIF") {
+                    let cond = self.parse_expr()?;
+                    self.expect_word("THEN")?;
+                    let body = self.parse_stmt_list_until(&["ELSEIF", "ELSE", "END"])?;
+                    branches.push((cond, body));
+                }
+                let else_branch = if self.eat_word("ELSE") {
+                    self.parse_stmt_list_until(&["END"])?
+                } else {
+                    Vec::new()
+                };
+                self.expect_word("END")?;
+                self.expect_word("IF")?;
+                Ok(Stmt::If {
+                    branches,
+                    else_branch,
+                })
+            }
+            "WHILE" => {
+                self.advance();
+                let cond = self.parse_expr()?;
+                self.expect_word("DO")?;
+                let body = self.parse_stmt_list_until(&["END"])?;
+                self.expect_word("END")?;
+                self.expect_word("WHILE")?;
+                Ok(Stmt::While {
+                    label: None,
+                    cond,
+                    body,
+                })
+            }
+            "LEAVE" => {
+                self.advance();
+                Ok(Stmt::Leave(self.ident()?))
+            }
+            "ITERATE" => {
+                self.advance();
+                Ok(Stmt::Iterate(self.ident()?))
+            }
+            "RETURN" => {
+                self.advance();
+                Ok(Stmt::Return(self.parse_expr()?))
+            }
+            "CALL" => {
+                self.advance();
+                let name = self.parse_column_name()?;
+                self.expect_sym("(")?;
+                let mut args = Vec::new();
+                if !self.at_sym(")") {
+                    loop {
+                        args.push(self.parse_expr()?);
+                        if self.eat_sym(",") {
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                self.expect_sym(")")?;
+                Ok(Stmt::Call { name, args })
             }
             "COMMIT" | "ROLLBACK" => {
                 self.drain();
@@ -298,7 +542,7 @@ impl Parser {
                 })
             }
             "FLUSH" | "SAVEPOINT" | "RELEASE" | "LOCK" | "UNLOCK" | "DO"
-            | "CHECKSUM" | "RESET" | "XA" | "CALL" | "KILL"
+            | "CHECKSUM" | "RESET" | "XA" | "KILL"
             | "ALTER" | "RENAME" => {
                 self.drain();
                 Ok(Stmt::Noop {
@@ -309,7 +553,74 @@ impl Parser {
         }
     }
 
+    fn parse_stmt_list_until(&mut self, stops: &[&str]) -> SqlResult<Vec<Stmt>> {
+        let mut out = Vec::new();
+        loop {
+            self.skip_semis();
+            if self.at_end() {
+                break;
+            }
+            if stops.iter().any(|k| self.is_word(k)) {
+                break;
+            }
+            out.push(self.parse_stmt()?);
+        }
+        Ok(out)
+    }
+
     fn parse_create(&mut self) -> SqlResult<Stmt> {
+        let mut or_replace = false;
+        if self.eat_word("OR") {
+            self.expect_word("REPLACE")?;
+            or_replace = true;
+        }
+        // Skip CREATE VIEW preamble options (ALGORITHM=.../DEFINER=.../SQL SECURITY ...)
+        loop {
+            if self.is_any_word(&[
+                "TABLE", "DATABASE", "SCHEMA", "INDEX", "UNIQUE", "VIEW", "TRIGGER", "PROCEDURE",
+                "FUNCTION",
+            ]) {
+                break;
+            }
+            if self.eat_word("ALGORITHM") {
+                self.eat_sym("=");
+                self.advance();
+                continue;
+            }
+            if self.eat_word("DEFINER") {
+                self.eat_sym("=");
+                self.advance();
+                if self.eat_sym("@") {
+                    self.advance();
+                }
+                continue;
+            }
+            if self.eat_word("SQL") {
+                self.eat_word("SECURITY");
+                self.advance();
+                continue;
+            }
+            if self.at_end() || self.at_sym(";") {
+                break;
+            }
+            // Unknown preamble token: consume to avoid a stall.
+            self.advance();
+        }
+        if self.eat_word("VIEW") {
+            return self.parse_create_view(or_replace);
+        }
+        if self.eat_word("TRIGGER") {
+            return self.parse_create_trigger();
+        }
+        if self.eat_word("PROCEDURE") {
+            return self.parse_create_routine("PROCEDURE");
+        }
+        if self.eat_word("FUNCTION") {
+            return self.parse_create_routine("FUNCTION");
+        }
+        if or_replace {
+            return Err(self.syntax_near("VIEW"));
+        }
         if self.eat_word("TABLE") {
             let if_not_exists = self.parse_if_not_exists()?;
             let name = self.ident()?;
@@ -366,15 +677,160 @@ impl Parser {
             Ok(Stmt::Noop {
                 kind: format!("CREATE DATABASE {}", db),
             })
-        } else if self.is_word("INDEX") || self.is_word("UNIQUE") || self.is_word("VIEW") {
+        } else if self.is_word("INDEX") || self.is_word("UNIQUE") {
             Err(MysqlError::new(
                 1235,
                 "42000",
-                "CREATE INDEX/VIEW is not supported by yasql",
+                "CREATE INDEX is not supported by yasql",
             ))
         } else {
             Err(self.syntax_near("TABLE"))
         }
+    }
+
+    fn parse_create_view(&mut self, or_replace: bool) -> SqlResult<Stmt> {
+        let if_not_exists = if self.is_word("IF") {
+            self.advance();
+            self.expect_word("NOT")?;
+            self.expect_word("EXISTS")?;
+            true
+        } else {
+            false
+        };
+        let name = self.parse_column_name()?;
+        let mut columns = Vec::new();
+        if self.at_sym("(") {
+            columns = self.parse_ident_list()?;
+        }
+        self.expect_word("AS")?;
+        let start = self.pos;
+        let query = self.parse_select()?;
+        let end = self.pos;
+        let query_sql = render_tokens(&self.toks[start..end]);
+        if self.eat_word("WITH") {
+            self.eat_any_word(&["CASCADED", "LOCAL"]);
+            self.eat_word("CHECK");
+            self.eat_word("OPTION");
+        }
+        if if_not_exists {
+            // Handled by executor via a marker in or_replace? Keep a no-op
+            // disambiguation: we only support OR REPLACE and plain CREATE; treat
+            // IF NOT EXISTS as or_replace=false without special handling.
+        }
+        Ok(Stmt::CreateView {
+            name,
+            or_replace,
+            columns,
+            query,
+            query_sql,
+        })
+    }
+
+    fn parse_create_trigger(&mut self) -> SqlResult<Stmt> {
+        let name = self.parse_column_name()?;
+        let timing = if self.eat_word("BEFORE") {
+            "BEFORE".to_string()
+        } else if self.eat_word("AFTER") {
+            "AFTER".to_string()
+        } else {
+            return Err(self.syntax_near("BEFORE or AFTER"));
+        };
+        let event = if self.eat_word("INSERT") {
+            "INSERT".to_string()
+        } else if self.eat_word("UPDATE") {
+            "UPDATE".to_string()
+        } else if self.eat_word("DELETE") {
+            "DELETE".to_string()
+        } else {
+            return Err(self.syntax_near("INSERT, UPDATE or DELETE"));
+        };
+        self.expect_word("ON")?;
+        let table = self.parse_column_name()?;
+        self.expect_word("FOR")?;
+        self.expect_word("EACH")?;
+        self.expect_word("ROW")?;
+        let start = self.pos;
+        self.pos = self.toks.len();
+        let body_sql = render_tokens(trim_trailing_semis(&self.toks[start..]));
+        Ok(Stmt::CreateTrigger {
+            name,
+            table,
+            timing,
+            event,
+            body_sql,
+        })
+    }
+
+    fn parse_create_routine(&mut self, kind: &str) -> SqlResult<Stmt> {
+        let name = self.parse_column_name()?;
+        self.expect_sym("(")?;
+        let pstart = self.pos;
+        let mut depth = 1usize;
+        while !self.at_end() {
+            if self.at_sym("(") {
+                depth += 1;
+            } else if self.at_sym(")") {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            self.advance();
+        }
+        let pend = self.pos;
+        self.expect_sym(")")?;
+        let params_sql = render_tokens(&self.toks[pstart..pend]);
+        let mut returns_sql = None;
+        if self.eat_word("RETURNS") {
+            let rstart = self.pos;
+            let _ty = self.parse_data_type()?;
+            returns_sql = Some(render_tokens(&self.toks[rstart..self.pos]));
+        }
+        // Consume routine characteristics before the body.
+        loop {
+            if self.eat_word("DETERMINISTIC")
+                || self.eat_word("LANGUAGE")
+                || self.eat_word("COMMENT")
+            {
+                if !self.at_end() && !self.at_sym(";") {
+                    self.advance();
+                }
+                continue;
+            }
+            if self.is_word("NOT") {
+                self.advance();
+                self.eat_word("DETERMINISTIC");
+                continue;
+            }
+            if self.eat_word("NO") {
+                self.eat_word("SQL");
+                continue;
+            }
+            if self.is_word("READS") || self.is_word("MODIFIES") || self.is_word("CONTAINS") {
+                self.advance();
+                self.eat_word("SQL");
+                self.eat_word("DATA");
+                continue;
+            }
+            if self.is_word("SQL") {
+                self.advance();
+                if self.eat_word("SECURITY") {
+                    self.advance();
+                }
+                continue;
+            }
+            break;
+        }
+        let bstart = self.pos;
+        self.pos = self.toks.len();
+        let body_sql = render_tokens(trim_trailing_semis(&self.toks[bstart..]));
+        Ok(Stmt::CreateRoutine {
+            name,
+            kind: kind.to_string(),
+            params_sql,
+            returns_sql,
+            body_sql,
+        })
     }
 
     fn parse_drop(&mut self) -> SqlResult<Stmt> {
@@ -391,6 +847,46 @@ impl Parser {
                 names.push(self.ident()?);
             }
             Ok(Stmt::DropTable { names, if_exists })
+        } else if self.eat_word("VIEW") {
+            let if_exists = if self.eat_word("IF") {
+                self.expect_word("EXISTS")?;
+                true
+            } else {
+                false
+            };
+            let mut names = vec![self.parse_column_name()?];
+            while self.eat_sym(",") {
+                names.push(self.parse_column_name()?);
+            }
+            Ok(Stmt::DropView { names, if_exists })
+        } else if self.eat_word("TRIGGER") {
+            let if_exists = if self.eat_word("IF") {
+                self.expect_word("EXISTS")?;
+                true
+            } else {
+                false
+            };
+            let name = self.parse_column_name()?;
+            Ok(Stmt::DropTrigger { name, if_exists })
+        } else if self.is_word("PROCEDURE") || self.is_word("FUNCTION") {
+            let kind = if self.eat_word("PROCEDURE") {
+                "PROCEDURE"
+            } else {
+                self.expect_word("FUNCTION")?;
+                "FUNCTION"
+            };
+            let if_exists = if self.eat_word("IF") {
+                self.expect_word("EXISTS")?;
+                true
+            } else {
+                false
+            };
+            let name = self.parse_column_name()?;
+            Ok(Stmt::DropRoutine {
+                name,
+                kind: kind.to_string(),
+                if_exists,
+            })
         } else if self.eat_any_word(&["DATABASE", "SCHEMA"]) {
             if self.eat_word("IF") {
                 self.expect_word("EXISTS")?;
@@ -400,11 +896,11 @@ impl Parser {
             Ok(Stmt::Noop {
                 kind: format!("DROP DATABASE {}", db),
             })
-        } else if self.is_word("INDEX") || self.is_word("VIEW") {
+        } else if self.is_word("INDEX") {
             Err(MysqlError::new(
                 1235,
                 "42000",
-                "DROP INDEX/VIEW is not supported by yasql",
+                "DROP INDEX is not supported by yasql",
             ))
         } else {
             Err(self.syntax_near("TABLE"))
@@ -934,6 +1430,21 @@ impl Parser {
             break;
         }
 
+        let into = if self.eat_word("INTO") {
+            let mut targets = Vec::new();
+            loop {
+                let t = self.ident()?;
+                targets.push(t);
+                if self.eat_sym(",") {
+                    continue;
+                }
+                break;
+            }
+            Some(targets)
+        } else {
+            None
+        };
+
         let mut table_alias = None;
         let mut joins = Vec::new();
         let table = if self.eat_word("FROM") {
@@ -988,6 +1499,7 @@ impl Parser {
             offset: 0,
             group_by,
             having,
+            into,
         })
     }
 
@@ -1277,15 +1789,50 @@ impl Parser {
         Ok(Stmt::Delete { table, filter })
     }
 
-    /// `SET [SESSION|GLOBAL|LOCAL] autocommit = {0|1|ON|OFF|TRUE|FALSE}`
-    /// Drivers spell it `SET @@session.autocommit = 0`, so the `@@` form is
-    /// accepted too; every other SET is accepted and ignored.
+    /// `SET [SESSION|GLOBAL|LOCAL] autocommit = ...`; `SET @var = expr`;
+    /// `SET NEW.col = expr` (triggers); plain `SET name = expr` is a routine
+    /// local assignment (ignored outside routines); all other SET forms are
+    /// accepted and ignored.
     fn parse_set(&mut self) -> SqlResult<Stmt> {
+        // Trigger body: `SET NEW.col = expr`
+        if let (Some(Tok::Word(w)), Some(Tok::Sym(dot))) =
+            (self.peek().cloned(), self.peek_at(1).cloned())
+        {
+            if dot == "." && w.eq_ignore_ascii_case("NEW") {
+                self.pos += 2;
+                let col = self.ident()?;
+                if !self.eat_sym("=") && !self.eat_sym(":=") {
+                    return Err(self.syntax_near("="));
+                }
+                let expr = self.parse_expr()?;
+                self.drain();
+                return Ok(Stmt::SetNew { column: col, expr });
+            }
+        }
+        // `SET @user_var = expr`
+        if let Some(Tok::Word(w)) = self.peek().cloned() {
+            if w.starts_with('@') && !w.starts_with("@@") {
+                self.advance();
+                let name = w.trim_start_matches('@').to_ascii_lowercase();
+                if !self.eat_sym("=") && !self.eat_sym(":=") {
+                    self.drain();
+                    return Ok(Stmt::Noop {
+                        kind: "SET".to_string(),
+                    });
+                }
+                let expr = self.parse_expr()?;
+                self.drain();
+                return Ok(Stmt::SetUserVar { name, expr });
+            }
+        }
+
         self.eat_any_word(&["SESSION", "GLOBAL", "LOCAL"]);
 
         let mut name: Option<String> = None;
+        let mut is_system = false;
         match self.peek().cloned() {
             Some(Tok::Word(ref w)) if w.starts_with("@@") => {
+                is_system = true;
                 let mut full = w.to_ascii_lowercase();
                 self.advance();
                 while self.at_sym(".") {
@@ -1344,9 +1891,6 @@ impl Parser {
                     false
                 }
                 _ => {
-                    // `SET AUTOCOMMIT=@var` / `@@var` (mysqldump restores a
-                    // saved value this way): accept without changing the
-                    // session flag since we have no user-variable storage.
                     self.drain();
                     return Ok(Stmt::Noop {
                         kind: "SET autocommit".to_string(),
@@ -1355,6 +1899,22 @@ impl Parser {
             };
             self.drain();
             return Ok(Stmt::SetAutocommit(on));
+        }
+
+        if is_system {
+            self.drain();
+            return Ok(Stmt::Noop {
+                kind: "SET".to_string(),
+            });
+        }
+
+        if self.eat_sym("=") || self.eat_sym(":=") {
+            let expr = self.parse_expr()?;
+            self.drain();
+            return Ok(Stmt::SetLocal {
+                name: name.unwrap_or_default(),
+                expr,
+            });
         }
 
         self.drain();
@@ -1430,10 +1990,16 @@ impl Parser {
             }
             Ok(Stmt::Describe { name })
         } else if self.eat_word("CREATE") {
-            self.expect_word("TABLE")?;
-            Ok(Stmt::ShowCreateTable {
-                name: self.ident()?,
-            })
+            if self.eat_word("VIEW") {
+                Ok(Stmt::ShowCreateView {
+                    name: self.parse_column_name()?,
+                })
+            } else {
+                self.expect_word("TABLE")?;
+                Ok(Stmt::ShowCreateTable {
+                    name: self.ident()?,
+                })
+            }
         } else if self.eat_word("PROCESSLIST") {
             Ok(Stmt::ShowWarnings)
         } else if self.eat_word("ENGINES")
@@ -1747,8 +2313,8 @@ impl Parser {
                 if w.eq_ignore_ascii_case("FALSE") {
                     return Ok(Expr::Lit(Value::Int(0)));
                 }
-                if w.starts_with("@@") || w.starts_with('@') {
-                    // system/user variables may be dotted: @@session.sql_mode
+                if w.starts_with("@@") {
+                    // system variables may be dotted: @@session.sql_mode
                     let mut raw = w;
                     while self.at_sym(".") {
                         self.advance();
@@ -1765,10 +2331,13 @@ impl Parser {
                         name = rest.to_string();
                     } else if let Some(rest) = name.strip_prefix("global.") {
                         name = rest.to_string();
-                    } else if name.contains('.') {
-                        // e.g. @@performance_schema.x -> keep, will be unknown
                     }
                     return Ok(Expr::Func(format!("@@{}", name), Vec::new()));
+                }
+                if w.starts_with('@') {
+                    return Ok(Expr::UserVar(
+                        w.trim_start_matches('@').to_ascii_lowercase(),
+                    ));
                 }
                 // EXISTS (SELECT ...) is an operator, not a function call
                 if w.eq_ignore_ascii_case("EXISTS") && self.at_sym("(") {

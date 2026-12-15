@@ -147,6 +147,34 @@ impl InsertOutcome {
     }
 }
 
+/// A stored view definition (query SQL is kept in normalised token form).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ViewDef {
+    pub name: String,
+    pub columns: Vec<String>,
+    pub query_sql: String,
+}
+
+/// A row trigger definition. `body_sql` is a single statement or BEGIN..END block.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TriggerDef {
+    pub name: String,
+    pub table: String,
+    pub timing: String,
+    pub event: String,
+    pub body_sql: String,
+}
+
+/// A stored procedure/function definition.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RoutineDef {
+    pub name: String,
+    pub kind: String,
+    pub params_sql: String,
+    pub returns_sql: Option<String>,
+    pub body_sql: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StorageKind {
     Memory,
@@ -379,6 +407,32 @@ pub trait Storage: Send + Sync {
 
     /// Reserve `count` consecutive auto-increment values for `table`.
     fn allocate_auto_ids(&self, table: &str, count: usize) -> SqlResult<Vec<i64>>;
+    /// Current next auto-increment value for a table (used when loading a
+    /// transaction snapshot so deleted high ids are not reused).
+    fn auto_counter(&self, table: &str) -> Option<i64> {
+        let _ = table;
+        None
+    }
+
+    // -- views / triggers / routines ----------------------------------------
+    fn create_view(&self, def: ViewDef) -> SqlResult<()>;
+    fn replace_view(&self, def: ViewDef) -> SqlResult<()>;
+    fn drop_view(&self, name: &str) -> SqlResult<()>;
+    fn get_view(&self, name: &str) -> Option<ViewDef>;
+    fn list_views(&self) -> Vec<ViewDef>;
+
+    fn create_trigger(&self, def: TriggerDef) -> SqlResult<()>;
+    fn drop_trigger(&self, name: &str) -> SqlResult<()>;
+    fn list_triggers(&self) -> Vec<TriggerDef>;
+    fn triggers_for_table(&self, table: &str) -> Vec<TriggerDef>;
+    fn has_triggers(&self, table: &str) -> bool {
+        !self.triggers_for_table(table).is_empty()
+    }
+
+    fn create_routine(&self, def: RoutineDef) -> SqlResult<()>;
+    fn drop_routine(&self, name: &str, kind: &str) -> SqlResult<()>;
+    fn get_routine(&self, name: &str, kind: &str) -> Option<RoutineDef>;
+    fn list_routines(&self) -> Vec<RoutineDef>;
 
     // -- MVCC snapshot reads ------------------------------------------------
     /// Latest committed timestamp (0 for engines without versions).

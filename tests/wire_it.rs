@@ -1148,6 +1148,163 @@ fn set_ops_ctes_and_window_functions_over_the_wire() {
     assert_eq!(code, 3593);
 }
 
+
+#[test]
+fn views_triggers_routines_over_the_wire() {
+    let addr = boot();
+    let mut c = Client::connect(addr, "root", "");
+    c.query("CREATE TABLE obj (id INT PRIMARY KEY AUTO_INCREMENT, name VARCHAR(16), x INT)");
+    c.query("INSERT INTO obj (name, x) VALUES ('a', 1), ('b', 2)");
+
+    // Views: plain, OR REPLACE with column aliases, nested, metadata.
+    c.query("CREATE VIEW obj_v AS SELECT id, x * 10 AS y FROM obj");
+    let r = c.query("SELECT id, y FROM obj_v ORDER BY id");
+    assert_eq!(r.cols()[0].0, "id");
+    assert_eq!(
+        r.rows(),
+        &vec![
+            vec![Some("1".to_string()), Some("10".to_string())],
+            vec![Some("2".to_string()), Some("20".to_string())],
+        ]
+    );
+    c.query("CREATE OR REPLACE VIEW obj_v (uid, val) AS SELECT id, x + 100 FROM obj");
+    let r = c.query("SELECT val FROM obj_v WHERE uid = 2");
+    assert_eq!(r.rows(), &vec![vec![Some("102".to_string())]]);
+    c.query("CREATE VIEW obj_v2 AS SELECT uid, val * 2 AS z FROM obj_v");
+    let r = c.query("SELECT z FROM obj_v2 ORDER BY uid");
+    assert_eq!(
+        r.rows(),
+        &vec![
+            vec![Some("202".to_string())],
+            vec![Some("204".to_string())]
+        ]
+    );
+    let r = c.query("SHOW CREATE VIEW obj_v");
+    assert_eq!(r.cols()[0].0, "View");
+    assert!(r.rows()[0][1].as_ref().unwrap().contains("SELECT"));
+    let r = c.query("SHOW FULL TABLES LIKE 'obj%'");
+    assert_eq!(r.cols()[1].0, "Table_type");
+    assert!(r
+        .rows()
+        .iter()
+        .any(|row| row[0].as_deref() == Some("obj_v") && row[1].as_deref() == Some("VIEW")));
+
+    // User variables are session-scoped.
+    c.query("SET @w = 7");
+    let r = c.query("SELECT @w, @not_set");
+    assert_eq!(
+        r.rows(),
+        &vec![vec![Some("7".to_string()), None]]
+    );
+
+    // Triggers: multiple BEFORE/AFTER triggers with compound bodies.
+    c.query("CREATE TABLE obj_log (ev VARCHAR(8), tid INT, oldx INT, newx INT)");
+    c.query(
+        "CREATE TRIGGER obj_bi BEFORE INSERT ON obj FOR EACH ROW BEGIN \
+         SET NEW.x = COALESCE(NEW.x, 0) + 10; END",
+    );
+    c.query("CREATE TRIGGER obj_bi2 BEFORE INSERT ON obj FOR EACH ROW SET NEW.x = NEW.x * 2");
+    c.query("CREATE TRIGGER obj_ai AFTER INSERT ON obj FOR EACH ROW INSERT INTO obj_log VALUES ('ins', NEW.id, NULL, NEW.x)");
+    c.query("CREATE TRIGGER obj_au AFTER UPDATE ON obj FOR EACH ROW INSERT INTO obj_log VALUES ('upd', OLD.id, OLD.x, NEW.x)");
+    c.query("CREATE TRIGGER obj_ad AFTER DELETE ON obj FOR EACH ROW INSERT INTO obj_log VALUES ('del', OLD.id, OLD.x, NULL)");
+    let (affected, insert_id) = c.query("INSERT INTO obj (name, x) VALUES ('c', 5)").ok();
+    assert_eq!(affected, 1);
+    assert_eq!(insert_id, 3);
+    let r = c.query("SELECT x FROM obj WHERE name = 'c'");
+    assert_eq!(r.rows(), &vec![vec![Some("30".to_string())]]);
+    let r = c.query("SELECT ev, tid, oldx, newx FROM obj_log ORDER BY tid");
+    assert_eq!(
+        r.rows(),
+        &vec![vec![
+            Some("ins".to_string()),
+            Some("3".to_string()),
+            None,
+            Some("30".to_string()),
+        ]]
+    );
+    c.query("UPDATE obj SET x = 7 WHERE name = 'c'");
+    let r = c.query("SELECT ev, oldx, newx FROM obj_log WHERE ev = 'upd'");
+    assert_eq!(
+        r.rows(),
+        &vec![vec![
+            Some("upd".to_string()),
+            Some("30".to_string()),
+            Some("7".to_string()),
+        ]]
+    );
+    c.query("DELETE FROM obj WHERE name = 'c'");
+    let r = c.query("SELECT ev, oldx FROM obj_log WHERE ev = 'del'");
+    assert_eq!(
+        r.rows(),
+        &vec![vec![Some("del".to_string()), Some("7".to_string())]]
+    );
+
+    // Stored procedures / functions with compound statements and OUT params.
+    c.query(
+        "CREATE PROCEDURE obj_p(IN n INT, OUT total INT) BEGIN \
+         DECLARE i INT DEFAULT 0; SET total = 0; \
+         WHILE i < n DO SET i = i + 1; SET total = total + i; END WHILE; END",
+    );
+    c.query("SET @t = 0");
+    c.query("CALL obj_p(4, @t)");
+    let r = c.query("SELECT @t");
+    assert_eq!(r.rows(), &vec![vec![Some("10".to_string())]]);
+
+    c.query(
+        "CREATE FUNCTION obj_fact(n INT) RETURNS INT BEGIN \
+         IF n <= 1 THEN RETURN 1; END IF; \
+         RETURN n * obj_fact(n - 1); END",
+    );
+    let r = c.query("SELECT obj_fact(5)");
+    assert_eq!(r.rows(), &vec![vec![Some("120".to_string())]]);
+
+    // Metadata and error codes.
+    let r = c.query("SELECT TRIGGER_NAME FROM information_schema.triggers WHERE EVENT_OBJECT_TABLE = 'obj' ORDER BY ACTION_ORDER");
+    assert_eq!(
+        r.rows(),
+        &vec![
+            vec![Some("obj_bi".to_string())],
+            vec![Some("obj_bi2".to_string())],
+            vec![Some("obj_ai".to_string())],
+            vec![Some("obj_au".to_string())],
+            vec![Some("obj_ad".to_string())],
+        ]
+    );
+    let r = c.query("SELECT ROUTINE_NAME, ROUTINE_TYPE FROM information_schema.routines WHERE ROUTINE_NAME IN ('obj_p','obj_fact') ORDER BY ROUTINE_NAME");
+    assert_eq!(
+        r.rows(),
+        &vec![
+            vec![Some("obj_fact".to_string()), Some("FUNCTION".to_string())],
+            vec![Some("obj_p".to_string()), Some("PROCEDURE".to_string())],
+        ]
+    );
+    assert_eq!(c.query("CREATE VIEW obj_v AS SELECT 1").err().0, 1050);
+    assert_eq!(c.query("DROP VIEW no_such_v").err().0, 1051);
+    assert_eq!(c.query("SELECT no_such_fn(1)").err().0, 1305);
+    assert_eq!(
+        c.query("CREATE TRIGGER obj_bad AFTER INSERT ON obj FOR EACH ROW SET NEW.x = 1")
+            .err()
+            .0,
+        1362
+    );
+    assert_eq!(c.query("CALL obj_p(1)").err().0, 1318);
+
+    for sql in [
+        "DROP TRIGGER obj_bi",
+        "DROP TRIGGER obj_bi2",
+        "DROP TRIGGER obj_ai",
+        "DROP TRIGGER obj_au",
+        "DROP TRIGGER obj_ad",
+        "DROP PROCEDURE obj_p",
+        "DROP FUNCTION obj_fact",
+        "DROP VIEW obj_v2",
+        "DROP VIEW obj_v",
+    ] {
+        c.query(sql);
+    }
+    assert_eq!(c.query("SELECT * FROM obj_v").err().0, 1146);
+}
+
 #[test]
 fn large_result_set_is_split_into_valid_packets() {
     // 500 rows is well under MAX_PACKET_SIZE, but it proves row framing works

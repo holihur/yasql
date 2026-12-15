@@ -9,8 +9,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::{
-    duplicate_error, table_not_found, unique_key, value_i64, InsertOutcome, KeyPart, RowId,
-    StoredRow, TableCommit, TableSchema,
+    duplicate_error, table_not_found, unique_key, value_i64, InsertOutcome, KeyPart, RoutineDef,
+    RowId, StoredRow, TableCommit, TableSchema, TriggerDef, ViewDef,
 };
 use crate::types::{MysqlError, SqlResult, Value};
 
@@ -63,6 +63,15 @@ pub(crate) struct State {
     pub commit_ts: Ts,
     active_snapshots: BTreeMap<Ts, usize>,
     last_gc_ts: Ts,
+    pub views: BTreeMap<String, ViewDef>,
+    pub triggers: BTreeMap<String, TriggerDef>,
+    /// Trigger names in creation order (for firing order).
+    pub trigger_order: Vec<String>,
+    pub routines: BTreeMap<String, RoutineDef>,
+}
+
+pub(crate) fn routine_key(name: &str, kind: &str) -> String {
+    format!("{}:{}", kind.to_ascii_uppercase(), key_dir(name))
 }
 
 pub(crate) fn key_dir(name: &str) -> String {
@@ -180,6 +189,17 @@ impl State {
 
     pub fn drop_table(&mut self, table: &str) -> SqlResult<()> {
         self.indexes.remove(&key_dir(table));
+        let tk = key_dir(table);
+        let removed: Vec<String> = self
+            .triggers
+            .iter()
+            .filter(|(_, t)| key_dir(&t.table) == tk)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in removed {
+            self.triggers.remove(&k);
+            self.trigger_order.retain(|n| n != &k);
+        }
         match self.tables.remove(&key_dir(table)) {
             Some(_) => Ok(()),
             None => Err(MysqlError::new(
@@ -188,6 +208,154 @@ impl State {
                 format!("Unknown table '{}'", table),
             )),
         }
+    }
+
+    // -- views --------------------------------------------------------------
+    pub fn create_view(&mut self, def: ViewDef) -> SqlResult<()> {
+        let k = key_dir(&def.name);
+        if self.tables.contains_key(&k) || self.views.contains_key(&k) {
+            return Err(MysqlError::new(
+                1050,
+                "42S01",
+                format!("Table '{}' already exists", def.name),
+            ));
+        }
+        self.views.insert(k, def);
+        Ok(())
+    }
+
+    pub fn replace_view(&mut self, def: ViewDef) -> SqlResult<()> {
+        let k = key_dir(&def.name);
+        if self.tables.contains_key(&k) {
+            return Err(MysqlError::new(
+                1050,
+                "42S01",
+                format!("Table '{}' already exists", def.name),
+            ));
+        }
+        self.views.insert(k, def);
+        Ok(())
+    }
+
+    pub fn drop_view(&mut self, name: &str) -> SqlResult<()> {
+        match self.views.remove(&key_dir(name)) {
+            Some(_) => Ok(()),
+            None => Err(MysqlError::new(
+                1051,
+                "42S02",
+                format!("Unknown table '{}'", name),
+            )),
+        }
+    }
+
+    pub fn get_view(&self, name: &str) -> Option<ViewDef> {
+        self.views.get(&key_dir(name)).cloned()
+    }
+
+    pub fn list_views(&self) -> Vec<ViewDef> {
+        self.views.values().cloned().collect()
+    }
+
+    // -- triggers -----------------------------------------------------------
+    pub fn create_trigger(&mut self, def: TriggerDef) -> SqlResult<()> {
+        let k = key_dir(&def.name);
+        if self.triggers.contains_key(&k) {
+            return Err(MysqlError::new(1359, "HY000", "Trigger already exists"));
+        }
+        if !self.tables.contains_key(&key_dir(&def.table)) {
+            return Err(table_not_found("yasql", &def.table));
+        }
+        self.triggers.insert(k.clone(), def);
+        self.trigger_order.push(k);
+        Ok(())
+    }
+
+    pub fn drop_trigger(&mut self, name: &str) -> SqlResult<()> {
+        let k = key_dir(name);
+        if self.triggers.remove(&k).is_some() {
+            self.trigger_order.retain(|n| n != &k);
+            Ok(())
+        } else {
+            Err(MysqlError::new(1360, "HY000", "Trigger does not exist"))
+        }
+    }
+
+    pub fn list_triggers(&self) -> Vec<TriggerDef> {
+        let mut out = Vec::new();
+        for k in &self.trigger_order {
+            if let Some(t) = self.triggers.get(k) {
+                out.push(t.clone());
+            }
+        }
+        // any entries not in order (e.g. from old snapshot) sorted
+        for (k, t) in &self.triggers {
+            if !self.trigger_order.contains(k) {
+                out.push(t.clone());
+            }
+        }
+        out
+    }
+
+    pub fn triggers_for_table(&self, table: &str) -> Vec<TriggerDef> {
+        if self.triggers.is_empty() {
+            return Vec::new();
+        }
+        let target = key_dir(table);
+        let mut out = Vec::new();
+        for k in &self.trigger_order {
+            if let Some(t) = self.triggers.get(k) {
+                if key_dir(&t.table) == target {
+                    out.push(t.clone());
+                }
+            }
+        }
+        for (k, t) in &self.triggers {
+            if !self.trigger_order.contains(k) && key_dir(&t.table) == target {
+                out.push(t.clone());
+            }
+        }
+        out
+    }
+
+    pub fn has_triggers_for_table(&self, table: &str) -> bool {
+        if self.triggers.is_empty() {
+            return false;
+        }
+        let target = key_dir(table);
+        self.triggers.values().any(|t| key_dir(&t.table) == target)
+    }
+
+    // -- routines -----------------------------------------------------------
+    pub fn create_routine(&mut self, def: RoutineDef) -> SqlResult<()> {
+        let k = routine_key(&def.name, &def.kind);
+        if self.routines.contains_key(&k) {
+            return Err(MysqlError::new(
+                1304,
+                "42000",
+                format!("{} {} already exists", def.kind, def.name),
+            ));
+        }
+        self.routines.insert(k, def);
+        Ok(())
+    }
+
+    pub fn drop_routine(&mut self, name: &str, kind: &str) -> SqlResult<()> {
+        match self.routines.remove(&routine_key(name, kind)) {
+            Some(_) => Ok(()),
+            None => Err(MysqlError::new(
+                1305,
+                "42000",
+                format!("{} {} does not exist", kind, name),
+            )),
+        }
+    }
+
+    pub fn get_routine(&self, name: &str, kind: &str) -> Option<RoutineDef> {
+        self.routines.get(&routine_key(name, kind)).cloned()
+    }
+
+    pub fn list_routines(&self) -> Vec<RoutineDef> {
+        self.routines.values().cloned().collect()
     }
 
     /// Truncate marks a commit timestamp after which all earlier rows are
@@ -1064,6 +1232,19 @@ impl State {
                 WalRecord::Txn(_) => {
                     return Err(MysqlError::new(1105, "HY000", "nested transaction in WAL"));
                 }
+                WalRecord::CreateView { .. }
+                | WalRecord::ReplaceView { .. }
+                | WalRecord::DropView { .. }
+                | WalRecord::CreateTrigger { .. }
+                | WalRecord::DropTrigger { .. }
+                | WalRecord::CreateRoutine { .. }
+                | WalRecord::DropRoutine { .. } => {
+                    return Err(MysqlError::new(
+                        1105,
+                        "HY000",
+                        "schema object changes are not allowed inside a transaction record",
+                    ));
+                }
             }
         }
         self.gc_if_needed();
@@ -1288,6 +1469,57 @@ impl State {
                         return Err(table_not_found("yasql", table));
                     }
                 }
+                WalRecord::CreateView { name, .. } => {
+                    let k = key_dir(name);
+                    if self.tables.contains_key(&k) || self.views.contains_key(&k) {
+                        return Err(MysqlError::new(
+                            1050,
+                            "42S01",
+                            format!("Table '{}' already exists", name),
+                        ));
+                    }
+                }
+                WalRecord::ReplaceView { .. } => {}
+                WalRecord::DropView { name } => {
+                    if !self.views.contains_key(&key_dir(name)) {
+                        return Err(MysqlError::new(
+                            1051,
+                            "42S02",
+                            format!("Unknown table '{}'", name),
+                        ));
+                    }
+                }
+                WalRecord::CreateTrigger { name, table, .. } => {
+                    if self.triggers.contains_key(&key_dir(name)) {
+                        return Err(MysqlError::new(1359, "HY000", "Trigger already exists"));
+                    }
+                    if !exists(&mut sims, table) {
+                        return Err(table_not_found("yasql", table));
+                    }
+                }
+                WalRecord::DropTrigger { name } => {
+                    if !self.triggers.contains_key(&key_dir(name)) {
+                        return Err(MysqlError::new(1360, "HY000", "Trigger does not exist"));
+                    }
+                }
+                WalRecord::CreateRoutine { name, kind, .. } => {
+                    if self.routines.contains_key(&routine_key(name, kind)) {
+                        return Err(MysqlError::new(
+                            1304,
+                            "42000",
+                            format!("{} {} already exists", kind, name),
+                        ));
+                    }
+                }
+                WalRecord::DropRoutine { name, kind } => {
+                    if !self.routines.contains_key(&routine_key(name, kind)) {
+                        return Err(MysqlError::new(
+                            1305,
+                            "42000",
+                            format!("{} {} does not exist", kind, name),
+                        ));
+                    }
+                }
                 WalRecord::Txn(_) => {
                     return Err(MysqlError::new(1105, "HY000", "nested txn record"));
                 }
@@ -1486,7 +1718,7 @@ mod tests {
                     WalRecord::AllocateIds { table, first, count } => {
                         scratch.set_auto_after(table, *first, *count)
                     }
-                    WalRecord::Txn(_) => Ok(()),
+                    _ => Ok(()),
                 };
                 if let Err(e) = r {
                     seq_err = Some(e.code);

@@ -53,6 +53,9 @@ jobs:
       - name: TLS handshake (rustls, mysql client)
         run: tests/tls_test.sh 3332
 
+      - name: Views, triggers, routines + WAL restart drill
+        run: tests/schema_objects_test.sh 3385
+
       - name: mysql-test format subset
         run: tests/mtr_subset.sh 3340
 

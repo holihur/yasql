@@ -30,12 +30,15 @@ use super::state::State;
 use super::{
     table_not_found,
     InsertOutcome,
+    RoutineDef,
     RowId,
     Storage,
     StorageKind,
     StoredRow,
     TableSchema,
     TableCommit,
+    TriggerDef,
+    ViewDef,
 };
 use crate::types::{Column, DataType, MysqlError, SqlResult, Value};
 
@@ -95,6 +98,40 @@ pub enum WalRecord {
     },
     /// Atomic transaction commit (all ops share one commit timestamp).
     Txn(Vec<WalRecord>),
+    CreateView {
+        name: String,
+        columns: Vec<String>,
+        query_sql: String,
+    },
+    ReplaceView {
+        name: String,
+        columns: Vec<String>,
+        query_sql: String,
+    },
+    DropView {
+        name: String,
+    },
+    CreateTrigger {
+        name: String,
+        table: String,
+        timing: String,
+        event: String,
+        body_sql: String,
+    },
+    DropTrigger {
+        name: String,
+    },
+    CreateRoutine {
+        name: String,
+        kind: String,
+        params_sql: String,
+        returns_sql: Option<String>,
+        body_sql: String,
+    },
+    DropRoutine {
+        name: String,
+        kind: String,
+    },
 }
 
 const KIND_CREATE: u8 = 1;
@@ -105,6 +142,13 @@ const KIND_UPDATE: u8 = 5;
 const KIND_DELETE: u8 = 6;
 const KIND_ALLOCATE: u8 = 7;
 const KIND_TXN: u8 = 8;
+const KIND_CREATE_VIEW: u8 = 9;
+const KIND_REPLACE_VIEW: u8 = 10;
+const KIND_DROP_VIEW: u8 = 11;
+const KIND_CREATE_TRIGGER: u8 = 12;
+const KIND_DROP_TRIGGER: u8 = 13;
+const KIND_CREATE_ROUTINE: u8 = 14;
+const KIND_DROP_ROUTINE: u8 = 15;
 
 impl WalRecord {
     pub fn encode(&self) -> Vec<u8> {
@@ -168,13 +212,77 @@ impl WalRecord {
                     w.bytes(&op.encode());
                 }
             }
+            WalRecord::CreateView {
+                name,
+                columns,
+                query_sql,
+            }
+            | WalRecord::ReplaceView {
+                name,
+                columns,
+                query_sql,
+            } => {
+                w.u8(if matches!(self, WalRecord::CreateView { .. }) {
+                    KIND_CREATE_VIEW
+                } else {
+                    KIND_REPLACE_VIEW
+                });
+                w.str(name);
+                w.u32(columns.len() as u32);
+                for c in columns {
+                    w.str(c);
+                }
+                w.str(query_sql);
+            }
+            WalRecord::DropView { name } => {
+                w.u8(KIND_DROP_VIEW);
+                w.str(name);
+            }
+            WalRecord::CreateTrigger {
+                name,
+                table,
+                timing,
+                event,
+                body_sql,
+            } => {
+                w.u8(KIND_CREATE_TRIGGER);
+                w.str(name);
+                w.str(table);
+                w.str(timing);
+                w.str(event);
+                w.str(body_sql);
+            }
+            WalRecord::DropTrigger { name } => {
+                w.u8(KIND_DROP_TRIGGER);
+                w.str(name);
+            }
+            WalRecord::CreateRoutine {
+                name,
+                kind,
+                params_sql,
+                returns_sql,
+                body_sql,
+            } => {
+                w.u8(KIND_CREATE_ROUTINE);
+                w.str(name);
+                w.str(kind);
+                w.str(params_sql);
+                w.str(returns_sql.as_deref().unwrap_or(""));
+                w.str(body_sql);
+            }
+            WalRecord::DropRoutine { name, kind } => {
+                w.u8(KIND_DROP_ROUTINE);
+                w.str(name);
+                w.str(kind);
+            }
         }
         w.finish()
     }
 
     pub fn decode(buf: &[u8]) -> SqlResult<WalRecord> {
         let mut r = Reader::new(buf);
-        let rec = match r.u8()? {
+        let kind = r.u8()?;
+        let rec = match kind {
             KIND_CREATE => WalRecord::CreateTable(r.schema()?),
             KIND_DROP => WalRecord::DropTable(r.str()?),
             KIND_TRUNCATE => WalRecord::Truncate(r.str()?),
@@ -235,6 +343,59 @@ impl WalRecord {
                 }
                 WalRecord::Txn(ops)
             }
+            KIND_CREATE_VIEW | KIND_REPLACE_VIEW => {
+                let name = r.str()?;
+                let n = r.u32()? as usize;
+                if n > 1024 {
+                    return Err(corruption("implausible view column count"));
+                }
+                let mut columns = Vec::with_capacity(n);
+                for _ in 0..n {
+                    columns.push(r.str()?);
+                }
+                let query_sql = r.str()?;
+                if kind == KIND_CREATE_VIEW {
+                    WalRecord::CreateView {
+                        name,
+                        columns,
+                        query_sql,
+                    }
+                } else {
+                    WalRecord::ReplaceView {
+                        name,
+                        columns,
+                        query_sql,
+                    }
+                }
+            }
+            KIND_DROP_VIEW => WalRecord::DropView { name: r.str()? },
+            KIND_CREATE_TRIGGER => WalRecord::CreateTrigger {
+                name: r.str()?,
+                table: r.str()?,
+                timing: r.str()?,
+                event: r.str()?,
+                body_sql: r.str()?,
+            },
+            KIND_DROP_TRIGGER => WalRecord::DropTrigger { name: r.str()? },
+            KIND_CREATE_ROUTINE => {
+                let name = r.str()?;
+                let kind = r.str()?;
+                let params_sql = r.str()?;
+                let rs = r.str()?;
+                let returns_sql = if rs.is_empty() { None } else { Some(rs) };
+                let body_sql = r.str()?;
+                WalRecord::CreateRoutine {
+                    name,
+                    kind,
+                    params_sql,
+                    returns_sql,
+                    body_sql,
+                }
+            }
+            KIND_DROP_ROUTINE => WalRecord::DropRoutine {
+                name: r.str()?,
+                kind: r.str()?,
+            },
             other => return Err(corruption(format!("unknown record kind {}", other))),
         };
         if r.remaining() != 0 {
@@ -727,6 +888,61 @@ fn apply_record(state: &mut State, rec: &WalRecord) -> SqlResult<u64> {
             state.apply_txn_ops(ops)?;
             Ok(0)
         }
+        WalRecord::CreateView {
+            name,
+            columns,
+            query_sql,
+        } => state
+            .create_view(ViewDef {
+                name: name.clone(),
+                columns: columns.clone(),
+                query_sql: query_sql.clone(),
+            })
+            .map(|_| 0),
+        WalRecord::ReplaceView {
+            name,
+            columns,
+            query_sql,
+        } => state
+            .replace_view(ViewDef {
+                name: name.clone(),
+                columns: columns.clone(),
+                query_sql: query_sql.clone(),
+            })
+            .map(|_| 0),
+        WalRecord::DropView { name } => state.drop_view(name).map(|_| 0),
+        WalRecord::CreateTrigger {
+            name,
+            table,
+            timing,
+            event,
+            body_sql,
+        } => state
+            .create_trigger(TriggerDef {
+                name: name.clone(),
+                table: table.clone(),
+                timing: timing.clone(),
+                event: event.clone(),
+                body_sql: body_sql.clone(),
+            })
+            .map(|_| 0),
+        WalRecord::DropTrigger { name } => state.drop_trigger(name).map(|_| 0),
+        WalRecord::CreateRoutine {
+            name,
+            kind,
+            params_sql,
+            returns_sql,
+            body_sql,
+        } => state
+            .create_routine(RoutineDef {
+                name: name.clone(),
+                kind: kind.clone(),
+                params_sql: params_sql.clone(),
+                returns_sql: returns_sql.clone(),
+                body_sql: body_sql.clone(),
+            })
+            .map(|_| 0),
+        WalRecord::DropRoutine { name, kind } => state.drop_routine(name, kind).map(|_| 0),
     }
 }
 
@@ -1243,6 +1459,83 @@ fn apply_replay(state: &mut State, rec: &WalRecord) -> SqlResult<()> {
         WalRecord::Delete { table, ids } => state.delete(table, ids).map(|_| ()),
         WalRecord::AllocateIds { table, first, count } => state.set_auto_after(table, *first, *count),
         WalRecord::Txn(ops) => state.apply_txn_ops(ops),
+        WalRecord::CreateView {
+            name,
+            columns,
+            query_sql,
+        } => {
+            let def = ViewDef {
+                name: name.clone(),
+                columns: columns.clone(),
+                query_sql: query_sql.clone(),
+            };
+            match state.create_view(def) {
+                Ok(()) => Ok(()),
+                Err(e) if e.code == 1050 => Ok(()),
+                Err(e) => Err(e),
+            }
+        }
+        WalRecord::ReplaceView {
+            name,
+            columns,
+            query_sql,
+        } => state.replace_view(ViewDef {
+            name: name.clone(),
+            columns: columns.clone(),
+            query_sql: query_sql.clone(),
+        }),
+        WalRecord::DropView { name } => {
+            let _ = state.drop_view(name);
+            Ok(())
+        }
+        WalRecord::CreateTrigger {
+            name,
+            table,
+            timing,
+            event,
+            body_sql,
+        } => {
+            let def = TriggerDef {
+                name: name.clone(),
+                table: table.clone(),
+                timing: timing.clone(),
+                event: event.clone(),
+                body_sql: body_sql.clone(),
+            };
+            match state.create_trigger(def) {
+                Ok(()) => Ok(()),
+                Err(e) if e.code == 1359 => Ok(()),
+                Err(e) => Err(e),
+            }
+        }
+        WalRecord::DropTrigger { name } => {
+            let _ = state.drop_trigger(name);
+            Ok(())
+        }
+        WalRecord::CreateRoutine {
+            name,
+            kind,
+            params_sql,
+            returns_sql,
+            body_sql,
+        } => {
+            let def = RoutineDef {
+                name: name.clone(),
+                kind: kind.clone(),
+                params_sql: params_sql.clone(),
+                returns_sql: returns_sql.clone(),
+                body_sql: body_sql.clone(),
+            };
+            match state.create_routine(def) {
+                Ok(()) => Ok(()),
+                Err(e) if e.code == 1304 => Ok(()),
+                Err(e) => Err(e),
+            }
+        }
+        WalRecord::DropRoutine { name, kind } => {
+            let _ = state.drop_routine(name, kind);
+            Ok(())
+        }
     };
     match outcome {
         // a log written for a table that is already gone is not fatal
@@ -1281,6 +1574,41 @@ fn write_snapshot(dir: &Path, state: &State) -> SqlResult<()> {
                 ),
             );
         }
+    }
+
+    for v in state.list_views() {
+        buf.extend_from_slice(&frame(
+            &WalRecord::CreateView {
+                name: v.name,
+                columns: v.columns,
+                query_sql: v.query_sql,
+            }
+            .encode(),
+        ));
+    }
+    for t in state.list_triggers() {
+        buf.extend_from_slice(&frame(
+            &WalRecord::CreateTrigger {
+                name: t.name,
+                table: t.table,
+                timing: t.timing,
+                event: t.event,
+                body_sql: t.body_sql,
+            }
+            .encode(),
+        ));
+    }
+    for r in state.list_routines() {
+        buf.extend_from_slice(&frame(
+            &WalRecord::CreateRoutine {
+                name: r.name,
+                kind: r.kind,
+                params_sql: r.params_sql,
+                returns_sql: r.returns_sql,
+                body_sql: r.body_sql,
+            }
+            .encode(),
+        ));
     }
 
     let tmp = dir.join("snapshot.tmp");
@@ -1442,11 +1770,137 @@ impl Storage for WalStorage {
         }
     }
 
+    fn auto_counter(&self, table: &str) -> Option<i64> {
+        self.inner
+            .state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .auto_counter(table)
+    }
+
     fn insert_with_ids(&self, table: &str, rows: Vec<(RowId, Vec<Value>)>) -> SqlResult<u64> {
         self.submit_op(WalRecord::Insert {
             table: table.to_string(),
             rows,
         })
+    }
+
+    fn create_view(&self, def: ViewDef) -> SqlResult<()> {
+        self.submit_op(WalRecord::CreateView {
+            name: def.name,
+            columns: def.columns,
+            query_sql: def.query_sql,
+        })
+        .map(|_| ())
+    }
+
+    fn replace_view(&self, def: ViewDef) -> SqlResult<()> {
+        self.submit_op(WalRecord::ReplaceView {
+            name: def.name,
+            columns: def.columns,
+            query_sql: def.query_sql,
+        })
+        .map(|_| ())
+    }
+
+    fn drop_view(&self, name: &str) -> SqlResult<()> {
+        self.submit_op(WalRecord::DropView {
+            name: name.to_string(),
+        })
+        .map(|_| ())
+    }
+
+    fn get_view(&self, name: &str) -> Option<ViewDef> {
+        self.inner
+            .state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_view(name)
+    }
+
+    fn list_views(&self) -> Vec<ViewDef> {
+        self.inner
+            .state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .list_views()
+    }
+
+    fn create_trigger(&self, def: TriggerDef) -> SqlResult<()> {
+        self.submit_op(WalRecord::CreateTrigger {
+            name: def.name,
+            table: def.table,
+            timing: def.timing,
+            event: def.event,
+            body_sql: def.body_sql,
+        })
+        .map(|_| ())
+    }
+
+    fn drop_trigger(&self, name: &str) -> SqlResult<()> {
+        self.submit_op(WalRecord::DropTrigger {
+            name: name.to_string(),
+        })
+        .map(|_| ())
+    }
+
+    fn list_triggers(&self) -> Vec<TriggerDef> {
+        self.inner
+            .state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .list_triggers()
+    }
+
+    fn triggers_for_table(&self, table: &str) -> Vec<TriggerDef> {
+        self.inner
+            .state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .triggers_for_table(table)
+    }
+
+    fn has_triggers(&self, table: &str) -> bool {
+        self.inner
+            .state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .has_triggers_for_table(table)
+    }
+
+    fn create_routine(&self, def: RoutineDef) -> SqlResult<()> {
+        self.submit_op(WalRecord::CreateRoutine {
+            name: def.name,
+            kind: def.kind,
+            params_sql: def.params_sql,
+            returns_sql: def.returns_sql,
+            body_sql: def.body_sql,
+        })
+        .map(|_| ())
+    }
+
+    fn drop_routine(&self, name: &str, kind: &str) -> SqlResult<()> {
+        self.submit_op(WalRecord::DropRoutine {
+            name: name.to_string(),
+            kind: kind.to_string(),
+        })
+        .map(|_| ())
+    }
+
+    fn get_routine(&self, name: &str, kind: &str) -> Option<RoutineDef> {
+        self.inner
+            .state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_routine(name, kind)
+    }
+
+    fn list_routines(&self) -> Vec<RoutineDef> {
+        self.inner
+            .state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .list_routines()
     }
 
     fn flush(&self) -> SqlResult<()> {
@@ -2060,4 +2514,95 @@ mod tests {
         storage.checkpoint().unwrap();
         assert_eq!(storage.row_count("t"), 60);
     }
+    #[test]
+    fn schema_objects_survive_replay_and_checkpoint() {
+        use crate::sql::engine::{execute_sql, Outcome, Session};
+        let dir = TempDir::new("schema-objects");
+        {
+            let storage = open(&dir);
+            let mut session = Session::new(1, "root");
+            for sql in [
+                "CREATE TABLE t (id INT PRIMARY KEY AUTO_INCREMENT, x INT)",
+                "CREATE VIEW v AS SELECT id, x * 2 AS y FROM t",
+                "CREATE TRIGGER bi BEFORE INSERT ON t FOR EACH ROW SET NEW.x = COALESCE(NEW.x, 0) + 10",
+                "CREATE PROCEDURE p(IN a INT, OUT b INT) BEGIN SET b = a * 3; END",
+                "CREATE FUNCTION f(a INT) RETURNS INT BEGIN RETURN a + 1; END",
+                "INSERT INTO t (x) VALUES (5)",
+            ] {
+                execute_sql(&storage, &mut session, sql)
+                    .unwrap_or_else(|e| panic!("{}: {}", sql, e));
+            }
+            // simulate kill -9 before graceful shutdown
+            std::mem::forget(storage);
+        }
+        {
+            let storage = open(&dir);
+            let mut session = Session::new(2, "root");
+            let rows = match execute_sql(&storage, &mut session, "SELECT id, y FROM v ORDER BY id")
+                .unwrap()
+            {
+                Outcome::Rows { rows, .. } => rows,
+                other => panic!("unexpected {:?}", other),
+            };
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0][1], Value::Int(30));
+            let rows = match execute_sql(&storage, &mut session, "SELECT x FROM t ORDER BY id").unwrap()
+            {
+                Outcome::Rows { rows, .. } => rows,
+                other => panic!("unexpected {:?}", other),
+            };
+            assert_eq!(rows, vec![vec![Value::Int(15)]]);
+
+            execute_sql(&storage, &mut session, "INSERT INTO t (x) VALUES (7)").unwrap();
+            let rows = match execute_sql(&storage, &mut session, "SELECT x FROM t ORDER BY id").unwrap()
+            {
+                Outcome::Rows { rows, .. } => rows,
+                other => panic!("unexpected {:?}", other),
+            };
+            assert_eq!(
+                rows,
+                vec![vec![Value::Int(15)], vec![Value::Int(17)]],
+                "trigger must still fire after WAL replay"
+            );
+
+            execute_sql(&storage, &mut session, "SET @o = 0").unwrap();
+            execute_sql(&storage, &mut session, "CALL p(7, @o)").unwrap();
+            let rows = match execute_sql(&storage, &mut session, "SELECT @o, f(4)").unwrap() {
+                Outcome::Rows { rows, .. } => rows,
+                other => panic!("unexpected {:?}", other),
+            };
+            assert_eq!(rows[0], vec![Value::Int(21), Value::Int(5)]);
+
+            // Force a checkpoint so recovery now comes from snapshot.dat
+            storage.checkpoint().unwrap();
+            std::mem::forget(storage);
+        }
+        {
+            let storage = open(&dir);
+            let mut session = Session::new(3, "root");
+            let rows = match execute_sql(&storage, &mut session, "SELECT COUNT(*) FROM v").unwrap() {
+                Outcome::Rows { rows, .. } => rows,
+                other => panic!("unexpected {:?}", other),
+            };
+            assert_eq!(rows[0][0], Value::Int(2));
+            execute_sql(&storage, &mut session, "INSERT INTO t (x) VALUES (1)").unwrap();
+            let rows = match execute_sql(&storage, &mut session, "SELECT SUM(x) FROM t").unwrap() {
+                Outcome::Rows { rows, .. } => rows,
+                other => panic!("unexpected {:?}", other),
+            };
+            assert_eq!(rows[0][0], Value::Int(43)); // 15 + 17 + 11
+            execute_sql(&storage, &mut session, "SET @o = 0").unwrap();
+            execute_sql(&storage, &mut session, "CALL p(2, @o)").unwrap();
+            let rows = match execute_sql(&storage, &mut session, "SELECT @o, f(9)").unwrap() {
+                Outcome::Rows { rows, .. } => rows,
+                other => panic!("unexpected {:?}", other),
+            };
+            assert_eq!(rows[0], vec![Value::Int(6), Value::Int(10)]);
+            execute_sql(&storage, &mut session, "DROP TRIGGER bi").unwrap();
+            execute_sql(&storage, &mut session, "DROP PROCEDURE p").unwrap();
+            execute_sql(&storage, &mut session, "DROP FUNCTION f").unwrap();
+            execute_sql(&storage, &mut session, "DROP VIEW v").unwrap();
+        }
+    }
+
 }

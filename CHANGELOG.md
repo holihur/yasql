@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+### 视图、触发器、存储过程/函数与用户变量
+- 视图：`CREATE [OR REPLACE] VIEW [(cols)] AS SELECT ...`、`DROP VIEW [IF EXISTS]`、
+  `SHOW CREATE VIEW`；查询时展开（支持嵌套视图、列别名、JOIN/聚合/CTE/集合运算），
+  依赖对象错误透传；`SHOW TABLES` / `SHOW FULL TABLES`（`VIEW` 类型）与
+  `information_schema.tables/views` 可见；定义随 WAL/快照持久化。
+- 触发器：`CREATE/DROP TRIGGER`，`BEFORE/AFTER` × `INSERT/UPDATE/DELETE FOR EACH ROW`，
+  单个语句或 `BEGIN...END` 复合体；`OLD/NEW` 引用、`SET NEW.col`、多触发器按创建
+  顺序执行、嵌套深度保护 `1442`；创建校验（`1054`/`1359`/`1362`/`1363`）、
+  `DROP TABLE` 清理所属触发器、`information_schema.triggers` 元数据与 WAL/快照持久化。
+- 存储程序：`CREATE/DROP PROCEDURE/FUNCTION`、`CALL`、`IN/OUT/INOUT` 参数、
+  `BEGIN...END`/`DECLARE`（含默认值）/`SET`/`IF`/`WHILE`/`LEAVE`/`ITERATE`/`RETURN`、
+  `SELECT ... INTO` 与外层局部变量写回；用户函数支持递归调用并按 `RETURNS` 类型
+  转换返回值；错误码 `1304`/`1305`/`1318`/`1320`/`1414`；元数据与 WAL/快照持久化。
+- 用户变量：`SET @v = expr` / `SET @v := expr` / `SELECT @v`（会话级，未赋值为 NULL）；
+  `SELECT ... INTO @v`。
+- 触发器 DML 原子性：自动提交下带触发器表的 DML 走隐式事务（失败回滚整条语句），
+  显式事务中失败语句回滚自身暂存变更；事务副本加载时继承存储层自增计数，修复删除
+  最大自增 id 后复用旧 id 的问题（含重启恢复）。
+- 新增 5 个引擎/WAL 单测、1 个 wire 测试、`tests/objects_interop.py` 与
+  `tests/schema_objects_test.sh`（真实 mysql-connector + WAL `kill -9` 重启演练），
+  接入 CI；官方 mysql-test 子集 `t/long_tmpdir` 解除 skip（26 通过 / 5 skip = 16%）。
+
 ### SQL 集合运算、CTE 与窗口函数
 - 集合运算：`UNION [ALL]`、`INTERSECT [ALL]`、`EXCEPT [ALL]`（含括号/嵌套、
   `INTERSECT` 优先级、列数校验 `ERROR 1222`、结果级 `ORDER BY`/`LIMIT`/`OFFSET`）；
@@ -13,7 +35,7 @@
   `ROW_NUMBER`/`RANK`/`DENSE_RANK`/`LEAD`/`LAG`/`FIRST_VALUE`/`LAST_VALUE`/
   `NTH_VALUE` 与窗口聚合 `SUM/AVG/COUNT/MIN/MAX`（含 DISTINCT），支持与
   `GROUP BY` 组合及 HAVING 后窗口计算；WHERE/HAVING/GROUP BY 中使用返回
-  `ERROR 3593`。新增引擎、wire 协议与自撰 mtr 真实客户端回归（147 项测试、
+  `ERROR 3593`。新增引擎、wire 协议与自撰 mtr 真实客户端回归（152 项测试、
   mtr 自撰 34 例）。
 
 ### BLOB 真类型、指标与工程化修正
@@ -36,8 +58,8 @@
 ### 官方 mysql-test 子集与 SQL 兼容
 - vendored MySQL 8.0.46 官方 `mysql-test` 子集到 `tests/official_mtr/`（31 例，
   保留上游 `t/`、`r/`、`suite/...` 路径，文件未修改）+ 自研 runner
-  `tests/mtr_official.py` 逐行 diff 官方 `.result`；25 通过 / 0 失败 / 6 skip
-  （19%），skip 清单与理由在 `tests/official_mtr/SKIP.txt`；接入
+  `tests/mtr_official.py` 逐行 diff 官方 `.result`；26 通过 / 0 失败 / 5 skip
+  （16%），skip 清单与理由在 `tests/official_mtr/SKIP.txt`；接入
   `tests/mtr_subset.sh` 与 CI。
 - 支持多表 `DROP TABLE a, b`、`ANALYZE/CHECK/OPTIMIZE/REPAIR TABLE` 结果行、
   `SELECT ... FOR UPDATE [NOWAIT|SKIP LOCKED]` / `LOCK IN SHARE MODE`（按 MVCC

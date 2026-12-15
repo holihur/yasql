@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use crate::sql::ast::*;
 use crate::sql::parser;
 use crate::sql::txn::{StoreAccess, TableAccess, Txn, TxnAccess};
-use crate::storage::{RowId, Storage, StoredRow, TableSchema};
+use crate::storage::{RoutineDef, RowId, Storage, StoredRow, TableSchema, TriggerDef, ViewDef};
 use crate::types::*;
 
 pub const SERVER_VERSION: &str = "8.0.0-yasql";
@@ -23,6 +23,8 @@ pub struct Session {
     pub txn: Option<Txn>,
     /// `SET autocommit`: when false, statements run inside an implicit txn.
     pub autocommit: bool,
+    /// Session user variables (`@name`) used by CALL OUT/INOUT and `SET @x`.
+    pub user_vars: HashMap<String, Value>,
 }
 
 impl Session {
@@ -33,6 +35,7 @@ impl Session {
             db: String::new(),
             txn: None,
             autocommit: true,
+            user_vars: HashMap::new(),
         }
     }
 
@@ -182,7 +185,7 @@ fn collect_aggs(e: &Expr, out: &mut Vec<Expr>) {
                 collect_aggs(e, out);
             }
         }
-        Expr::Subquery(_) | Expr::Lit(_) | Expr::Col(_) | Expr::Star | Expr::Param(_) => {}
+        Expr::Subquery(_) | Expr::Lit(_) | Expr::Col(_) | Expr::Star | Expr::Param(_) | Expr::UserVar(_) => {}
     }
 }
 
@@ -303,6 +306,7 @@ fn resolve_group_by(group_by: &[Expr], items: &[SelectItem]) -> SqlResult<Vec<Ex
 }
 
 fn compute_aggregate(
+    access: &mut dyn TableAccess,
     spec: &Expr,
     idxs: &[usize],
     rows: &[StoredRow],
@@ -321,7 +325,7 @@ fn compute_aggregate(
                 let e = inner.first().unwrap_or(&Expr::Star);
                 let mut seen = HashSet::new();
                 for i in idxs {
-                    let v = eval_expr(e, cols, &rows[*i].values, session)?;
+                    let v = eval_expr(access, e, cols, &rows[*i].values, session)?;
                     if !v.is_null() {
                         seen.insert(dedup_key(&v));
                     }
@@ -331,7 +335,7 @@ fn compute_aggregate(
             [e] => {
                 let mut n = 0i64;
                 for i in idxs {
-                    if !eval_expr(e, cols, &rows[*i].values, session)?.is_null() {
+                    if !eval_expr(access, e, cols, &rows[*i].values, session)?.is_null() {
                         n += 1;
                     }
                 }
@@ -361,7 +365,7 @@ fn compute_aggregate(
             let mut values: Vec<Value> = Vec::new();
             let mut seen = HashSet::new();
             for i in idxs {
-                let v = eval_expr(e, cols, &rows[*i].values, session)?;
+                let v = eval_expr(access, e, cols, &rows[*i].values, session)?;
                 if v.is_null() {
                     continue;
                 }
@@ -456,6 +460,138 @@ fn information_schema_rows(
                 Value::Int(0),
             ]);
         }
+        for v in access.list_views() {
+            let (_, name) = split_table(&v.name);
+            rows.push(vec![
+                Value::Str("def".to_string()),
+                Value::Str(schema_name.clone()),
+                Value::Str(name.to_string()),
+                Value::Str("VIEW".to_string()),
+                Value::Null,
+                Value::Null,
+            ]);
+        }
+        return Some((columns, rows));
+    }
+
+    if schema.eq_ignore_ascii_case("views") {
+        let columns = vec![
+            Column::new("TABLE_CATALOG", DataType::VarChar(64)),
+            Column::new("TABLE_SCHEMA", DataType::VarChar(64)),
+            Column::new("TABLE_NAME", DataType::VarChar(64)),
+            Column::new("VIEW_DEFINITION", DataType::Text),
+            Column::new("CHECK_OPTION", DataType::VarChar(8)),
+            Column::new("IS_UPDATABLE", DataType::VarChar(3)),
+            Column::new("DEFINER", DataType::VarChar(128)),
+            Column::new("SECURITY_TYPE", DataType::VarChar(7)),
+            Column::new("CHARACTER_SET_CLIENT", DataType::VarChar(32)),
+            Column::new("COLLATION_CONNECTION", DataType::VarChar(32)),
+        ];
+        let rows = access
+            .list_views()
+            .into_iter()
+            .map(|v| {
+                let (_, name) = split_table(&v.name);
+                vec![
+                    Value::Str("def".to_string()),
+                    Value::Str(schema_name.clone()),
+                    Value::Str(name.to_string()),
+                    Value::Str(v.query_sql.clone()),
+                    Value::Str("NONE".to_string()),
+                    Value::Str("YES".to_string()),
+                    Value::Str("root@localhost".to_string()),
+                    Value::Str("DEFINER".to_string()),
+                    Value::Str("utf8mb4".to_string()),
+                    Value::Str("utf8mb4_general_ci".to_string()),
+                ]
+            })
+            .collect();
+        return Some((columns, rows));
+    }
+
+    if schema.eq_ignore_ascii_case("triggers") {
+        let columns = vec![
+            Column::new("TRIGGER_CATALOG", DataType::VarChar(64)),
+            Column::new("TRIGGER_SCHEMA", DataType::VarChar(64)),
+            Column::new("TRIGGER_NAME", DataType::VarChar(64)),
+            Column::new("EVENT_MANIPULATION", DataType::VarChar(6)),
+            Column::new("EVENT_OBJECT_CATALOG", DataType::VarChar(64)),
+            Column::new("EVENT_OBJECT_SCHEMA", DataType::VarChar(64)),
+            Column::new("EVENT_OBJECT_TABLE", DataType::VarChar(64)),
+            Column::new("ACTION_ORDER", DataType::BigInt),
+            Column::new("ACTION_CONDITION", DataType::Text),
+            Column::new("ACTION_STATEMENT", DataType::Text),
+            Column::new("ACTION_ORIENTATION", DataType::VarChar(9)),
+            Column::new("ACTION_TIMING", DataType::VarChar(6)),
+            Column::new("ACTION_REFERENCE_OLD_TABLE", DataType::Text),
+            Column::new("ACTION_REFERENCE_NEW_TABLE", DataType::Text),
+            Column::new("ACTION_REFERENCE_OLD_ROW", DataType::VarChar(3)),
+            Column::new("ACTION_REFERENCE_NEW_ROW", DataType::VarChar(3)),
+            Column::new("CREATED", DataType::DateTime),
+        ];
+        let mut rows = Vec::new();
+        for (i, t) in access.list_triggers().into_iter().enumerate() {
+            let (_, name) = split_table(&t.name);
+            let (_, table) = split_table(&t.table);
+            rows.push(vec![
+                Value::Str("def".to_string()),
+                Value::Str(schema_name.clone()),
+                Value::Str(name.to_string()),
+                Value::Str(t.event.clone()),
+                Value::Str("def".to_string()),
+                Value::Str(schema_name.clone()),
+                Value::Str(table.to_string()),
+                Value::Int(i as i64 + 1),
+                Value::Null,
+                Value::Str(t.body_sql.clone()),
+                Value::Str("ROW".to_string()),
+                Value::Str(t.timing.clone()),
+                Value::Str("OLD".to_string()),
+                Value::Str("NEW".to_string()),
+                Value::Str("OLD".to_string()),
+                Value::Str("NEW".to_string()),
+                Value::Null,
+            ]);
+        }
+        return Some((columns, rows));
+    }
+
+    if schema.eq_ignore_ascii_case("routines") {
+        let columns = vec![
+            Column::new("SPECIFIC_NAME", DataType::VarChar(64)),
+            Column::new("ROUTINE_CATALOG", DataType::VarChar(64)),
+            Column::new("ROUTINE_SCHEMA", DataType::VarChar(64)),
+            Column::new("ROUTINE_NAME", DataType::VarChar(64)),
+            Column::new("ROUTINE_TYPE", DataType::VarChar(9)),
+            Column::new("DATA_TYPE", DataType::VarChar(64)),
+            Column::new("ROUTINE_BODY", DataType::VarChar(3)),
+            Column::new("ROUTINE_DEFINITION", DataType::Text),
+            Column::new("IS_DETERMINISTIC", DataType::VarChar(3)),
+            Column::new("SQL_DATA_ACCESS", DataType::VarChar(64)),
+            Column::new("SECURITY_TYPE", DataType::VarChar(7)),
+            Column::new("DEFINER", DataType::VarChar(128)),
+        ];
+        let rows = access
+            .list_routines()
+            .into_iter()
+            .map(|r| {
+                let (_, name) = split_table(&r.name);
+                vec![
+                    Value::Str(name.to_string()),
+                    Value::Str("def".to_string()),
+                    Value::Str(schema_name.clone()),
+                    Value::Str(name.to_string()),
+                    Value::Str(r.kind.clone()),
+                    Value::Str(r.returns_sql.clone().unwrap_or_default()),
+                    Value::Str("SQL".to_string()),
+                    Value::Str(r.body_sql.clone()),
+                    Value::Str("NO".to_string()),
+                    Value::Str("CONTAINS SQL".to_string()),
+                    Value::Str("DEFINER".to_string()),
+                    Value::Str("root@localhost".to_string()),
+                ]
+            })
+            .collect();
         return Some((columns, rows));
     }
 
@@ -560,40 +696,11 @@ fn information_schema_rows(
         return Some((columns, rows));
     }
 
-    // Tools (mysqldump, connectors) probe these; yasql has no triggers,
-    // views, routines or events, so they are always empty.
-    if schema.eq_ignore_ascii_case("triggers") {
+    // Tools (mysqldump, connectors) probe events; yasql has no event
+    // scheduler, so the view is always empty.
+    if schema.eq_ignore_ascii_case("events") {
         return Some((
             vec![
-                Column::new("TRIGGER_SCHEMA", DataType::VarChar(64)),
-                Column::new("TRIGGER_NAME", DataType::VarChar(64)),
-                Column::new("EVENT_OBJECT_SCHEMA", DataType::VarChar(64)),
-                Column::new("EVENT_OBJECT_TABLE", DataType::VarChar(64)),
-                Column::new("ACTION_TIMING", DataType::VarChar(16)),
-                Column::new("EVENT_MANIPULATION", DataType::VarChar(16)),
-                Column::new("ACTION_STATEMENT", DataType::Text),
-            ],
-            Vec::new(),
-        ));
-    }
-    if schema.eq_ignore_ascii_case("views") {
-        return Some((
-            vec![
-                Column::new("TABLE_SCHEMA", DataType::VarChar(64)),
-                Column::new("TABLE_NAME", DataType::VarChar(64)),
-                Column::new("VIEW_DEFINITION", DataType::Text),
-                Column::new("CHECK_OPTION", DataType::VarChar(8)),
-                Column::new("IS_UPDATABLE", DataType::VarChar(3)),
-            ],
-            Vec::new(),
-        ));
-    }
-    if schema.eq_ignore_ascii_case("routines") || schema.eq_ignore_ascii_case("events") {
-        return Some((
-            vec![
-                Column::new("ROUTINE_SCHEMA", DataType::VarChar(64)),
-                Column::new("ROUTINE_NAME", DataType::VarChar(64)),
-                Column::new("ROUTINE_TYPE", DataType::VarChar(16)),
                 Column::new("EVENT_SCHEMA", DataType::VarChar(64)),
                 Column::new("EVENT_NAME", DataType::VarChar(64)),
             ],
@@ -949,6 +1056,15 @@ fn explain_outcome(
     })
 }
 
+fn dml_table_name(stmt: &Stmt) -> Option<&str> {
+    match stmt {
+        Stmt::Insert { table, .. } | Stmt::Update { table, .. } | Stmt::Delete { table, .. } => {
+            Some(table.as_str())
+        }
+        _ => None,
+    }
+}
+
 pub fn execute(storage: &dyn Storage, session: &mut Session, stmt: &Stmt) -> SqlResult<Outcome> {
     match stmt {
         Stmt::Begin => {
@@ -1002,13 +1118,75 @@ pub fn execute(storage: &dyn Storage, session: &mut Session, stmt: &Stmt) -> Sql
             // DDL implicitly commits in MySQL, so it never runs inside a txn
             let is_ddl = matches!(
                 other,
-                Stmt::CreateTable { .. } | Stmt::DropTable { .. } | Stmt::Truncate { .. }
+                Stmt::CreateTable { .. }
+                    | Stmt::DropTable { .. }
+                    | Stmt::Truncate { .. }
+                    | Stmt::CreateView { .. }
+                    | Stmt::DropView { .. }
+                    | Stmt::CreateTrigger { .. }
+                    | Stmt::DropTrigger { .. }
+                    | Stmt::CreateRoutine { .. }
+                    | Stmt::DropRoutine { .. }
             );
             if is_ddl && session.txn.is_some() {
                 commit_open(storage, session)?;
             }
 
+            // Autocommit DML on a table with triggers runs in an implicit
+            // transaction so a failing trigger rolls back the whole statement.
+            if session.txn.is_none() && session.autocommit {
+                if let Some(tbl) = dml_table_name(other) {
+                    let qual = if tbl.contains('.') {
+                        tbl.to_string()
+                    } else {
+                        format!("{}.{}", session.db_name(), tbl)
+                    };
+                    if storage.has_triggers(&qual) {
+                        let snap = storage.current_ts();
+                        storage.register_snapshot(snap);
+                        let mut txn = Txn::with_snapshot(snap);
+                        let result = {
+                            let mut access = TxnAccess {
+                                txn: &mut txn,
+                                storage,
+                                db: session.db_name().to_string(),
+                            };
+                            execute_with(&mut access, session, other)
+                        };
+                        let final_result = match result {
+                            Ok(outcome) => {
+                                let committed = txn.commits().and_then(|commits| {
+                                    if commits.is_empty() {
+                                        Ok(())
+                                    } else {
+                                        storage.commit_txn(&commits, snap)
+                                    }
+                                });
+                                match committed {
+                                    Ok(()) => Ok(outcome),
+                                    Err(e) => Err(e),
+                                }
+                            }
+                            Err(e) => Err(e),
+                        };
+                        storage.unregister_snapshot(snap);
+                        return final_result;
+                    }
+                }
+            }
+
             if let Some(mut txn) = session.txn.take() {
+                let trigger_dml = dml_table_name(other)
+                    .map(|tbl| {
+                        let qual = if tbl.contains('.') {
+                            tbl.to_string()
+                        } else {
+                            format!("{}.{}", session.db_name(), tbl)
+                        };
+                        storage.has_triggers(&qual)
+                    })
+                    .unwrap_or(false);
+                let backup = if trigger_dml { Some(txn.clone()) } else { None };
                 let result = {
                     let mut access = TxnAccess {
                         txn: &mut txn,
@@ -1017,6 +1195,11 @@ pub fn execute(storage: &dyn Storage, session: &mut Session, stmt: &Stmt) -> Sql
                     };
                     execute_with(&mut access, session, other)
                 };
+                if result.is_err() {
+                    if let Some(b) = backup {
+                        txn = b;
+                    }
+                }
                 if session.txn.is_none() {
                     session.txn = Some(txn);
                 }
@@ -1035,7 +1218,7 @@ pub fn execute(storage: &dyn Storage, session: &mut Session, stmt: &Stmt) -> Sql
 fn expr_has_subquery(e: &Expr) -> bool {
     match e {
         Expr::Subquery(_) | Expr::InSubquery { .. } => true,
-        Expr::Lit(_) | Expr::Col(_) | Expr::Star | Expr::Param(_) => false,
+        Expr::Lit(_) | Expr::Col(_) | Expr::Star | Expr::Param(_) | Expr::UserVar(_) => false,
         Expr::Bin(l, _, r) => expr_has_subquery(l) || expr_has_subquery(r),
         Expr::Not(x) | Expr::Neg(x) | Expr::IsNull(x, _) | Expr::Cast(x, _) => {
             expr_has_subquery(x)
@@ -1242,6 +1425,7 @@ fn resolve_select(
         offset: sel.offset,
         group_by,
         having,
+        into: sel.into.clone(),
     })
 }
 
@@ -1566,6 +1750,78 @@ fn execute_with(
             session.db = db.clone();
             Ok(Outcome::ok_empty())
         }
+        Stmt::CreateView {
+            name,
+            or_replace,
+            columns,
+            query: _,
+            query_sql,
+        } => exec_create_view(access, session, name, *or_replace, columns, query_sql),
+        Stmt::DropView { names, if_exists } => {
+            for name in names {
+                let exists = access.view(name).is_some();
+                if !exists {
+                    if *if_exists {
+                        continue;
+                    }
+                    return Err(MysqlError::new(
+                        1051,
+                        "42S02",
+                        format!("Unknown table '{}'", name),
+                    ));
+                }
+                access.drop_view(name)?;
+            }
+            Ok(Outcome::ok_empty())
+        }
+        Stmt::ShowCreateView { name } => exec_show_create_view(access, session, name),
+        Stmt::CreateTrigger {
+            name,
+            table,
+            timing,
+            event,
+            body_sql,
+        } => exec_create_trigger(access, session, name, table, timing, event, body_sql),
+        Stmt::DropTrigger { name, if_exists } => match access.drop_trigger(name) {
+            Ok(()) => Ok(Outcome::ok_empty()),
+            Err(e) if *if_exists && (e.code == 1360 || e.code == 1051) => Ok(Outcome::ok_empty()),
+            Err(e) => Err(e),
+        },
+        Stmt::CreateRoutine {
+            name,
+            kind,
+            params_sql,
+            returns_sql,
+            body_sql,
+        } => exec_create_routine(access, session, name, kind, params_sql, returns_sql, body_sql),
+        Stmt::DropRoutine {
+            name,
+            kind,
+            if_exists,
+        } => match access.drop_routine(name, kind) {
+            Ok(()) => Ok(Outcome::ok_empty()),
+            Err(e) if *if_exists && e.code == 1305 => Ok(Outcome::ok_empty()),
+            Err(e) => Err(e),
+        },
+        Stmt::Call { name, args } => exec_call(access, session, name, args),
+        Stmt::SetUserVar { name, expr } => {
+            let v = eval_expr(access, expr, &[], &[], session)?;
+            session.user_vars.insert(name.clone(), v);
+            Ok(Outcome::ok_empty())
+        }
+        Stmt::SetLocal { .. } => Ok(Outcome::ok_empty()),
+        Stmt::SetNew { .. }
+        | Stmt::Block { .. }
+        | Stmt::Declare { .. }
+        | Stmt::If { .. }
+        | Stmt::While { .. }
+        | Stmt::Leave(_)
+        | Stmt::Iterate(_)
+        | Stmt::Return(_) => Err(MysqlError::new(
+            1064,
+            "42000",
+            "routine statement is only allowed inside a stored routine or trigger",
+        )),
         Stmt::Noop { .. }
         | Stmt::Begin
         | Stmt::Commit
@@ -1648,6 +1904,89 @@ fn exec_drop_table(access: &mut dyn TableAccess, name: &str, if_exists: bool) ->
     }
     access.drop_table(name)?;
     Ok(Outcome::ok_empty())
+}
+
+fn exec_create_view(
+    access: &mut dyn TableAccess,
+    session: &mut Session,
+    name: &str,
+    or_replace: bool,
+    columns: &[String],
+    query_sql: &str,
+) -> SqlResult<Outcome> {
+    // Validate the view query (syntax, tables/columns, column alias count).
+    let stmt = crate::sql::parser::parse(query_sql)?;
+    let sel = match stmt {
+        Stmt::Select(sel) => sel,
+        _ => {
+            return Err(MysqlError::new(
+                1064,
+                "42000",
+                "view definition must be a SELECT statement",
+            ))
+        }
+    };
+    let empty: VirtualMap = HashMap::new();
+    let resolved = resolve_select(access, session, &sel, &empty)?;
+    let out = exec_select_query(access, session, &resolved, &empty)?;
+    let Outcome::Rows { columns: out_cols, .. } = out else {
+        return Err(MysqlError::new(
+            1105,
+            "HY000",
+            "view definition did not return rows",
+        ));
+    };
+    if !columns.is_empty() && columns.len() != out_cols.len() {
+        return Err(MysqlError::new(
+            1353,
+            "HY000",
+            "In definition of view, derived table or common table expression, SELECT list and column names list have different column counts",
+        ));
+    }
+    let def = ViewDef {
+        name: name.to_string(),
+        columns: columns.to_vec(),
+        query_sql: query_sql.to_string(),
+    };
+    if or_replace {
+        access.replace_view(def)?;
+    } else {
+        access.create_view(def)?;
+    }
+    Ok(Outcome::ok_empty())
+}
+
+fn exec_show_create_view(
+    access: &dyn TableAccess,
+    session: &Session,
+    name: &str,
+) -> SqlResult<Outcome> {
+    let v = access.view(name).ok_or_else(|| {
+        MysqlError::new(
+            1146,
+            "42S02",
+            format!("Table '{}.{}' doesn't exist", session.db_name(), name),
+        )
+    })?;
+    let logical = split_table(name).1;
+    let create = format!(
+        "CREATE ALGORITHM=UNDEFINED DEFINER=`{}`@`localhost` SQL SECURITY DEFINER VIEW `{}` AS {}",
+        session.user, logical, v.query_sql
+    );
+    Ok(Outcome::Rows {
+        columns: vec![
+            Column::new("View", DataType::VarChar(64)),
+            Column::new("Create View", DataType::Text),
+            Column::new("character_set_client", DataType::VarChar(32)),
+            Column::new("collation_connection", DataType::VarChar(32)),
+        ],
+        rows: vec![vec![
+            Value::Str(logical.to_string()),
+            Value::Str(create),
+            Value::Str("utf8mb4".to_string()),
+            Value::Str("utf8mb4_general_ci".to_string()),
+        ]],
+    })
 }
 
 fn render_create_table(schema: &TableSchema) -> String {
@@ -1777,11 +2116,1416 @@ fn show_index_outcome(schema: &TableSchema) -> Outcome {
     Outcome::Rows { columns, rows }
 }
 
+// -- trigger / routine helpers ---------------------------------------------
+
+#[derive(Debug, Clone)]
+enum Flow {
+    Normal,
+    Leave(String),
+    Iterate(String),
+    Return(Value),
+}
+
+fn substitute_locals_expr(e: &Expr, locals: &HashMap<String, Value>) -> Expr {
+    match e {
+        Expr::Col(name) if !name.contains('.') => {
+            if let Some(v) = locals.get(&name.to_ascii_lowercase()) {
+                Expr::Lit(v.clone())
+            } else {
+                e.clone()
+            }
+        }
+        Expr::Bin(l, op, r) => Expr::Bin(
+            Box::new(substitute_locals_expr(l, locals)),
+            *op,
+            Box::new(substitute_locals_expr(r, locals)),
+        ),
+        Expr::Not(x) => Expr::Not(Box::new(substitute_locals_expr(x, locals))),
+        Expr::Neg(x) => Expr::Neg(Box::new(substitute_locals_expr(x, locals))),
+        Expr::IsNull(x, n) => Expr::IsNull(Box::new(substitute_locals_expr(x, locals)), *n),
+        Expr::Like(a, b, n) => Expr::Like(
+            Box::new(substitute_locals_expr(a, locals)),
+            Box::new(substitute_locals_expr(b, locals)),
+            *n,
+        ),
+        Expr::In(a, list, n) => Expr::In(
+            Box::new(substitute_locals_expr(a, locals)),
+            list.iter()
+                .map(|x| substitute_locals_expr(x, locals))
+                .collect(),
+            *n,
+        ),
+        Expr::Between(a, b, c, n) => Expr::Between(
+            Box::new(substitute_locals_expr(a, locals)),
+            Box::new(substitute_locals_expr(b, locals)),
+            Box::new(substitute_locals_expr(c, locals)),
+            *n,
+        ),
+        Expr::Func(name, args) => Expr::Func(
+            name.clone(),
+            args.iter()
+                .map(|x| substitute_locals_expr(x, locals))
+                .collect(),
+        ),
+        Expr::Case {
+            operand,
+            whens,
+            default,
+        } => Expr::Case {
+            operand: operand
+                .as_ref()
+                .map(|o| Box::new(substitute_locals_expr(o, locals))),
+            whens: whens
+                .iter()
+                .map(|(c, v)| {
+                    (
+                        substitute_locals_expr(c, locals),
+                        substitute_locals_expr(v, locals),
+                    )
+                })
+                .collect(),
+            default: default
+                .as_ref()
+                .map(|d| Box::new(substitute_locals_expr(d, locals))),
+        },
+        Expr::Cast(x, ty) => Expr::Cast(Box::new(substitute_locals_expr(x, locals)), *ty),
+        Expr::InSubquery { lhs, sub, negated } => Expr::InSubquery {
+            lhs: Box::new(substitute_locals_expr(lhs, locals)),
+            sub: sub.clone(),
+            negated: *negated,
+        },
+        Expr::Window {
+            func,
+            partition_by,
+            order_by,
+            frame,
+        } => Expr::Window {
+            func: Box::new(substitute_locals_expr(func, locals)),
+            partition_by: partition_by
+                .iter()
+                .map(|x| substitute_locals_expr(x, locals))
+                .collect(),
+            order_by: order_by
+                .iter()
+                .map(|(x, a)| (substitute_locals_expr(x, locals), *a))
+                .collect(),
+            frame: frame.clone(),
+        },
+        other => other.clone(),
+    }
+}
+
+fn map_select_exprs<F>(sel: &SelectStmt, f: &mut F) -> SqlResult<SelectStmt>
+where
+    F: FnMut(&Expr) -> SqlResult<Expr>,
+{
+    let mut items = Vec::with_capacity(sel.items.len());
+    for it in &sel.items {
+        items.push(match it {
+            SelectItem::Expr(e, a) => SelectItem::Expr(f(e)?, a.clone()),
+            other => other.clone(),
+        });
+    }
+    let mut joins = Vec::with_capacity(sel.joins.len());
+    for j in &sel.joins {
+        joins.push(JoinClause {
+            kind: j.kind,
+            table: j.table.clone(),
+            alias: j.alias.clone(),
+            on: match &j.on {
+                Some(e) => Some(f(e)?),
+                None => None,
+            },
+        });
+    }
+    let mut group_by = Vec::with_capacity(sel.group_by.len());
+    for g in &sel.group_by {
+        group_by.push(f(g)?);
+    }
+    let mut ctes = Vec::with_capacity(sel.ctes.len());
+    for c in &sel.ctes {
+        ctes.push(Cte {
+            name: c.name.clone(),
+            columns: c.columns.clone(),
+            query: map_select_exprs(&c.query, f)?,
+            recursive: c.recursive,
+        });
+    }
+    let mut set_ops = Vec::with_capacity(sel.set_ops.len());
+    for b in &sel.set_ops {
+        set_ops.push(SetBranch {
+            op: b.op,
+            all: b.all,
+            stmt: map_select_exprs(&b.stmt, f)?,
+        });
+    }
+    Ok(SelectStmt {
+        ctes,
+        set_ops,
+        items,
+        distinct: sel.distinct,
+        table: sel.table.clone(),
+        table_alias: sel.table_alias.clone(),
+        joins,
+        filter: match &sel.filter {
+            Some(e) => Some(f(e)?),
+            None => None,
+        },
+        order: sel.order.clone(),
+        limit: sel.limit,
+        offset: sel.offset,
+        group_by,
+        having: match &sel.having {
+            Some(e) => Some(f(e)?),
+            None => None,
+        },
+        into: sel.into.clone(),
+    })
+}
+
+fn map_stmt_exprs<F>(stmt: &Stmt, f: &mut F) -> SqlResult<Stmt>
+where
+    F: FnMut(&Expr) -> SqlResult<Expr>,
+{
+    Ok(match stmt {
+        Stmt::Insert {
+            table,
+            columns,
+            rows,
+        } => {
+            let mut out = Vec::with_capacity(rows.len());
+            for r in rows {
+                let mut nr = Vec::with_capacity(r.len());
+                for e in r {
+                    nr.push(f(e)?);
+                }
+                out.push(nr);
+            }
+            Stmt::Insert {
+                table: table.clone(),
+                columns: columns.clone(),
+                rows: out,
+            }
+        }
+        Stmt::Select(sel) => Stmt::Select(map_select_exprs(sel, f)?),
+        Stmt::Update {
+            table,
+            sets,
+            filter,
+        } => {
+            let mut ns = Vec::with_capacity(sets.len());
+            for (n, e) in sets {
+                ns.push((n.clone(), f(e)?));
+            }
+            Stmt::Update {
+                table: table.clone(),
+                sets: ns,
+                filter: match filter {
+                    Some(e) => Some(f(e)?),
+                    None => None,
+                },
+            }
+        }
+        Stmt::Delete { table, filter } => Stmt::Delete {
+            table: table.clone(),
+            filter: match filter {
+                Some(e) => Some(f(e)?),
+                None => None,
+            },
+        },
+        Stmt::Call { name, args } => {
+            let mut na = Vec::with_capacity(args.len());
+            for a in args {
+                na.push(f(a)?);
+            }
+            Stmt::Call {
+                name: name.clone(),
+                args: na,
+            }
+        }
+        Stmt::SetNew { column, expr } => Stmt::SetNew {
+            column: column.clone(),
+            expr: f(expr)?,
+        },
+        Stmt::SetUserVar { name, expr } => Stmt::SetUserVar {
+            name: name.clone(),
+            expr: f(expr)?,
+        },
+        Stmt::SetLocal { name, expr } => Stmt::SetLocal {
+            name: name.clone(),
+            expr: f(expr)?,
+        },
+        Stmt::Block { label, stmts } => {
+            let mut ns = Vec::with_capacity(stmts.len());
+            for s in stmts {
+                ns.push(map_stmt_exprs(s, f)?);
+            }
+            Stmt::Block {
+                label: label.clone(),
+                stmts: ns,
+            }
+        }
+        Stmt::Declare { vars } => {
+            let mut nv = Vec::with_capacity(vars.len());
+            for (n, t, d) in vars {
+                nv.push((
+                    n.clone(),
+                    *t,
+                    match d {
+                        Some(e) => Some(f(e)?),
+                        None => None,
+                    },
+                ));
+            }
+            Stmt::Declare { vars: nv }
+        }
+        Stmt::If {
+            branches,
+            else_branch,
+        } => {
+            let mut nb = Vec::with_capacity(branches.len());
+            for (c, body) in branches {
+                let nc = f(c)?;
+                let mut nbody = Vec::new();
+                for s in body {
+                    nbody.push(map_stmt_exprs(s, f)?);
+                }
+                nb.push((nc, nbody));
+            }
+            let mut ne = Vec::new();
+            for s in else_branch {
+                ne.push(map_stmt_exprs(s, f)?);
+            }
+            Stmt::If {
+                branches: nb,
+                else_branch: ne,
+            }
+        }
+        Stmt::While { label, cond, body } => {
+            let nc = f(cond)?;
+            let mut nb = Vec::new();
+            for s in body {
+                nb.push(map_stmt_exprs(s, f)?);
+            }
+            Stmt::While {
+                label: label.clone(),
+                cond: nc,
+                body: nb,
+            }
+        }
+        Stmt::Return(e) => Stmt::Return(f(e)?),
+        other => other.clone(),
+    })
+}
+
+fn substitute_locals_stmt(stmt: &Stmt, locals: &HashMap<String, Value>) -> SqlResult<Stmt> {
+    map_stmt_exprs(stmt, &mut |e| Ok(substitute_locals_expr(e, locals)))
+}
+
+fn substitute_trigger_expr(
+    e: &Expr,
+    schema: &TableSchema,
+    old: Option<&[Value]>,
+    new: Option<&[Value]>,
+) -> SqlResult<Expr> {
+    match e {
+        Expr::Col(name) => {
+            if let Some((qual, col)) = name.split_once('.') {
+                if qual.eq_ignore_ascii_case("new") || qual.eq_ignore_ascii_case("old") {
+                    let idx = find_column(&schema.columns, col).ok_or_else(|| {
+                        MysqlError::new(
+                            1054,
+                            "42S22",
+                            format!("Unknown column '{}' in 'field list'", name),
+                        )
+                    })?;
+                    let row = if qual.eq_ignore_ascii_case("new") {
+                        new.ok_or_else(|| {
+                            MysqlError::new(
+                                1363,
+                                "HY000",
+                                "There is no NEW row in on DELETE trigger",
+                            )
+                        })?
+                    } else {
+                        old.ok_or_else(|| {
+                            MysqlError::new(
+                                1363,
+                                "HY000",
+                                "There is no OLD row in on INSERT trigger",
+                            )
+                        })?
+                    };
+                    return Ok(Expr::Lit(row.get(idx).cloned().unwrap_or(Value::Null)));
+                }
+            }
+            Ok(e.clone())
+        }
+        Expr::Bin(l, op, r) => Ok(Expr::Bin(
+            Box::new(substitute_trigger_expr(l, schema, old, new)?),
+            *op,
+            Box::new(substitute_trigger_expr(r, schema, old, new)?),
+        )),
+        Expr::Not(x) => Ok(Expr::Not(Box::new(substitute_trigger_expr(
+            x, schema, old, new,
+        )?))),
+        Expr::Neg(x) => Ok(Expr::Neg(Box::new(substitute_trigger_expr(
+            x, schema, old, new,
+        )?))),
+        Expr::IsNull(x, n) => Ok(Expr::IsNull(
+            Box::new(substitute_trigger_expr(x, schema, old, new)?),
+            *n,
+        )),
+        Expr::Like(a, b, n) => Ok(Expr::Like(
+            Box::new(substitute_trigger_expr(a, schema, old, new)?),
+            Box::new(substitute_trigger_expr(b, schema, old, new)?),
+            *n,
+        )),
+        Expr::In(a, list, n) => {
+            let mut out = Vec::with_capacity(list.len());
+            for x in list {
+                out.push(substitute_trigger_expr(x, schema, old, new)?);
+            }
+            Ok(Expr::In(
+                Box::new(substitute_trigger_expr(a, schema, old, new)?),
+                out,
+                *n,
+            ))
+        }
+        Expr::Between(a, b, c, n) => Ok(Expr::Between(
+            Box::new(substitute_trigger_expr(a, schema, old, new)?),
+            Box::new(substitute_trigger_expr(b, schema, old, new)?),
+            Box::new(substitute_trigger_expr(c, schema, old, new)?),
+            *n,
+        )),
+        Expr::Func(name, args) => {
+            let mut out = Vec::with_capacity(args.len());
+            for a in args {
+                out.push(substitute_trigger_expr(a, schema, old, new)?);
+            }
+            Ok(Expr::Func(name.clone(), out))
+        }
+        Expr::Case {
+            operand,
+            whens,
+            default,
+        } => {
+            let operand = match operand {
+                Some(o) => Some(Box::new(substitute_trigger_expr(o, schema, old, new)?)),
+                None => None,
+            };
+            let mut out = Vec::with_capacity(whens.len());
+            for (c, v) in whens {
+                out.push((
+                    substitute_trigger_expr(c, schema, old, new)?,
+                    substitute_trigger_expr(v, schema, old, new)?,
+                ));
+            }
+            let default = match default {
+                Some(d) => Some(Box::new(substitute_trigger_expr(d, schema, old, new)?)),
+                None => None,
+            };
+            Ok(Expr::Case {
+                operand,
+                whens: out,
+                default,
+            })
+        }
+        Expr::Cast(x, ty) => Ok(Expr::Cast(
+            Box::new(substitute_trigger_expr(x, schema, old, new)?),
+            *ty,
+        )),
+        Expr::Window {
+            func,
+            partition_by,
+            order_by,
+            frame,
+        } => {
+            let func = Box::new(substitute_trigger_expr(func, schema, old, new)?);
+            let mut pb = Vec::with_capacity(partition_by.len());
+            for p in partition_by {
+                pb.push(substitute_trigger_expr(p, schema, old, new)?);
+            }
+            let mut ob = Vec::with_capacity(order_by.len());
+            for (o, a) in order_by {
+                ob.push((substitute_trigger_expr(o, schema, old, new)?, *a));
+            }
+            Ok(Expr::Window {
+                func,
+                partition_by: pb,
+                order_by: ob,
+                frame: frame.clone(),
+            })
+        }
+        other => Ok(other.clone()),
+    }
+}
+
+fn substitute_trigger_stmt(
+    stmt: &Stmt,
+    schema: &TableSchema,
+    old: Option<&[Value]>,
+    new: Option<&[Value]>,
+) -> SqlResult<Stmt> {
+    map_stmt_exprs(stmt, &mut |e| substitute_trigger_expr(e, schema, old, new))
+}
+
+fn validate_trigger_refs_expr(e: &Expr, schema: &TableSchema, _timing: &str, event: &str) -> SqlResult<()> {
+    match e {
+        Expr::Col(name) => {
+            if let Some((qual, col)) = name.split_once('.') {
+                if qual.eq_ignore_ascii_case("new") || qual.eq_ignore_ascii_case("old") {
+                    if qual.eq_ignore_ascii_case("new") && event.eq_ignore_ascii_case("DELETE") {
+                        return Err(MysqlError::new(
+                            1363,
+                            "HY000",
+                            "There is no NEW row in on DELETE trigger",
+                        ));
+                    }
+                    if qual.eq_ignore_ascii_case("old") && event.eq_ignore_ascii_case("INSERT") {
+                        return Err(MysqlError::new(
+                            1363,
+                            "HY000",
+                            "There is no OLD row in on INSERT trigger",
+                        ));
+                    }
+                    if find_column(&schema.columns, col).is_none() {
+                        return Err(MysqlError::new(
+                            1054,
+                            "42S22",
+                            format!("Unknown column '{}' in 'field list'", name),
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        }
+        Expr::Bin(l, _, r) => {
+            validate_trigger_refs_expr(l, schema, _timing, event)?;
+            validate_trigger_refs_expr(r, schema, _timing, event)
+        }
+        Expr::Not(x) | Expr::Neg(x) | Expr::IsNull(x, _) | Expr::Cast(x, _) => {
+            validate_trigger_refs_expr(x, schema, _timing, event)
+        }
+        Expr::Like(a, b, _) => {
+            validate_trigger_refs_expr(a, schema, _timing, event)?;
+            validate_trigger_refs_expr(b, schema, _timing, event)
+        }
+        Expr::In(a, list, _) => {
+            validate_trigger_refs_expr(a, schema, _timing, event)?;
+            for x in list {
+                validate_trigger_refs_expr(x, schema, _timing, event)?;
+            }
+            Ok(())
+        }
+        Expr::Between(a, b, c, _) => {
+            validate_trigger_refs_expr(a, schema, _timing, event)?;
+            validate_trigger_refs_expr(b, schema, _timing, event)?;
+            validate_trigger_refs_expr(c, schema, _timing, event)
+        }
+        Expr::Func(_, args) => {
+            for a in args {
+                validate_trigger_refs_expr(a, schema, _timing, event)?;
+            }
+            Ok(())
+        }
+        Expr::Case {
+            operand,
+            whens,
+            default,
+        } => {
+            if let Some(o) = operand {
+                validate_trigger_refs_expr(o, schema, _timing, event)?;
+            }
+            for (c, v) in whens {
+                validate_trigger_refs_expr(c, schema, _timing, event)?;
+                validate_trigger_refs_expr(v, schema, _timing, event)?;
+            }
+            if let Some(d) = default {
+                validate_trigger_refs_expr(d, schema, _timing, event)?;
+            }
+            Ok(())
+        }
+        Expr::Window {
+            func,
+            partition_by,
+            order_by,
+            ..
+        } => {
+            validate_trigger_refs_expr(func, schema, _timing, event)?;
+            for p in partition_by {
+                validate_trigger_refs_expr(p, schema, _timing, event)?;
+            }
+            for (o, _) in order_by {
+                validate_trigger_refs_expr(o, schema, _timing, event)?;
+            }
+            Ok(())
+        }
+        Expr::InSubquery { lhs, .. } => validate_trigger_refs_expr(lhs, schema, _timing, event),
+        _ => Ok(()),
+    }
+}
+
+fn validate_trigger_refs_stmt(stmt: &Stmt, schema: &TableSchema, timing: &str, event: &str) -> SqlResult<()> {
+    match stmt {
+        Stmt::SetNew { column, expr } => {
+            if timing.eq_ignore_ascii_case("AFTER") {
+                return Err(MysqlError::new(
+                    1362,
+                    "HY000",
+                    "Updating of NEW row is not allowed in after trigger",
+                ));
+            }
+            if event.eq_ignore_ascii_case("DELETE") {
+                return Err(MysqlError::new(
+                    1363,
+                    "HY000",
+                    "There is no NEW row in on DELETE trigger",
+                ));
+            }
+            if find_column(&schema.columns, column).is_none() {
+                return Err(MysqlError::new(
+                    1054,
+                    "42S22",
+                    format!("Unknown column '{}' in 'NEW'", column),
+                ));
+            }
+            validate_trigger_refs_expr(expr, schema, timing, event)
+        }
+        Stmt::Insert { rows, .. } => {
+            for r in rows {
+                for e in r {
+                    validate_trigger_refs_expr(e, schema, timing, event)?;
+                }
+            }
+            Ok(())
+        }
+        Stmt::Update { sets, filter, .. } => {
+            for (_, e) in sets {
+                validate_trigger_refs_expr(e, schema, timing, event)?;
+            }
+            if let Some(f) = filter {
+                validate_trigger_refs_expr(f, schema, timing, event)?;
+            }
+            Ok(())
+        }
+        Stmt::Delete { filter, .. } => {
+            if let Some(f) = filter {
+                validate_trigger_refs_expr(f, schema, timing, event)?;
+            }
+            Ok(())
+        }
+        Stmt::Select(sel) => validate_trigger_refs_select(sel, schema, timing, event),
+        Stmt::SetUserVar { expr, .. } | Stmt::SetLocal { expr, .. } => {
+            validate_trigger_refs_expr(expr, schema, timing, event)
+        }
+        Stmt::Call { args, .. } => {
+            for a in args {
+                validate_trigger_refs_expr(a, schema, timing, event)?;
+            }
+            Ok(())
+        }
+        Stmt::Block { stmts, .. } => {
+            for s in stmts {
+                validate_trigger_refs_stmt(s, schema, timing, event)?;
+            }
+            Ok(())
+        }
+        Stmt::Declare { vars } => {
+            for (_, _, d) in vars {
+                if let Some(e) = d {
+                    validate_trigger_refs_expr(e, schema, timing, event)?;
+                }
+            }
+            Ok(())
+        }
+        Stmt::If {
+            branches,
+            else_branch,
+        } => {
+            for (c, body) in branches {
+                validate_trigger_refs_expr(c, schema, timing, event)?;
+                for s in body {
+                    validate_trigger_refs_stmt(s, schema, timing, event)?;
+                }
+            }
+            for s in else_branch {
+                validate_trigger_refs_stmt(s, schema, timing, event)?;
+            }
+            Ok(())
+        }
+        Stmt::While { cond, body, .. } => {
+            validate_trigger_refs_expr(cond, schema, timing, event)?;
+            for s in body {
+                validate_trigger_refs_stmt(s, schema, timing, event)?;
+            }
+            Ok(())
+        }
+        Stmt::Return(e) => validate_trigger_refs_expr(e, schema, timing, event),
+        _ => Ok(()),
+    }
+}
+
+fn validate_trigger_refs_select(
+    sel: &SelectStmt,
+    schema: &TableSchema,
+    timing: &str,
+    event: &str,
+) -> SqlResult<()> {
+    for it in &sel.items {
+        if let SelectItem::Expr(e, _) = it {
+            validate_trigger_refs_expr(e, schema, timing, event)?;
+        }
+    }
+    if let Some(f) = &sel.filter {
+        validate_trigger_refs_expr(f, schema, timing, event)?;
+    }
+    if let Some(h) = &sel.having {
+        validate_trigger_refs_expr(h, schema, timing, event)?;
+    }
+    for g in &sel.group_by {
+        validate_trigger_refs_expr(g, schema, timing, event)?;
+    }
+    for j in &sel.joins {
+        if let Some(e) = &j.on {
+            validate_trigger_refs_expr(e, schema, timing, event)?;
+        }
+    }
+    Ok(())
+}
+
+fn exec_create_trigger(
+    access: &mut dyn TableAccess,
+    session: &Session,
+    name: &str,
+    table: &str,
+    timing: &str,
+    event: &str,
+    body_sql: &str,
+) -> SqlResult<Outcome> {
+    let logical = split_table(name).1;
+    if access
+        .list_triggers()
+        .iter()
+        .any(|t| split_table(&t.name).1.eq_ignore_ascii_case(logical))
+    {
+        return Err(MysqlError::new(1359, "HY000", "Trigger already exists"));
+    }
+    let schema = require_schema(&*access, table, session)?;
+    let stmts = parser::parse_trigger_body(body_sql)?;
+    for s in &stmts {
+        validate_trigger_refs_stmt(s, &schema, timing, event)?;
+    }
+    access.create_trigger(TriggerDef {
+        name: name.to_string(),
+        table: table.to_string(),
+        timing: timing.to_string(),
+        event: event.to_string(),
+        body_sql: body_sql.to_string(),
+    })?;
+    Ok(Outcome::ok_empty())
+}
+
+fn eval_trigger_expr(
+    access: &mut dyn TableAccess,
+    session: &Session,
+    schema: &TableSchema,
+    old: Option<&[Value]>,
+    new: Option<&[Value]>,
+    locals: &HashMap<String, Value>,
+    e: &Expr,
+) -> SqlResult<Value> {
+    let e1 = substitute_locals_expr(e, locals);
+    let e2 = substitute_trigger_expr(&e1, schema, old, new)?;
+    eval_expr(access, &e2, &schema.columns, new.or(old).unwrap_or(&[]), session)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn exec_trigger_stmts(
+    access: &mut dyn TableAccess,
+    session: &mut Session,
+    schema: &TableSchema,
+    timing: &str,
+    old: Option<&[Value]>,
+    new_row: &mut Option<Vec<Value>>,
+    stmts: &[Stmt],
+    locals: &mut HashMap<String, Value>,
+    types: &mut HashMap<String, DataType>,
+) -> SqlResult<Flow> {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Block { stmts, .. } => {
+                let flow = exec_trigger_stmts(
+                    access, session, schema, timing, old, new_row, stmts, locals, types,
+                )?;
+                if !matches!(flow, Flow::Normal) {
+                    return Ok(flow);
+                }
+            }
+            Stmt::Declare { vars } => {
+                for (name, ty, default) in vars {
+                    let v = match default {
+                        Some(e) => {
+                            let v = eval_trigger_expr(
+                                access,
+                                &*session,
+                                schema,
+                                old,
+                                new_row.as_deref(),
+                                locals,
+                                e,
+                            )?;
+                            coerce_value(v, &Column::new(name, *ty))?
+                        }
+                        None => Value::Null,
+                    };
+                    locals.insert(name.to_ascii_lowercase(), v);
+                    types.insert(name.to_ascii_lowercase(), *ty);
+                }
+            }
+            Stmt::SetNew { column, expr } => {
+                if !timing.eq_ignore_ascii_case("BEFORE") {
+                    return Err(MysqlError::new(
+                        1362,
+                        "HY000",
+                        "Updating of NEW row is not allowed in after trigger",
+                    ));
+                }
+                let Some(newv) = new_row.as_mut() else {
+                    return Err(MysqlError::new(
+                        1363,
+                        "HY000",
+                        "There is no NEW row in on DELETE trigger",
+                    ));
+                };
+                let idx = find_column(&schema.columns, column).ok_or_else(|| unknown_column(column))?;
+                let v = eval_trigger_expr(
+                    access,
+                    &*session,
+                    schema,
+                    old,
+                    Some(newv),
+                    locals,
+                    expr,
+                )?;
+                newv[idx] = coerce_value(v, &schema.columns[idx])?;
+                if !schema.columns[idx].nullable && newv[idx].is_null() {
+                    return Err(MysqlError::new(
+                        1048,
+                        "23000",
+                        format!("Column '{}' cannot be null", schema.columns[idx].name),
+                    ));
+                }
+            }
+            Stmt::SetLocal { name, expr } => {
+                let v = eval_trigger_expr(
+                    access,
+                    &*session,
+                    schema,
+                    old,
+                    new_row.as_deref(),
+                    locals,
+                    expr,
+                )?;
+                let key = name.to_ascii_lowercase();
+                let v = if let Some(ty) = types.get(&key) {
+                    coerce_value(v, &Column::new(&key, *ty))?
+                } else {
+                    v
+                };
+                locals.insert(key, v);
+            }
+            Stmt::SetUserVar { name, expr } => {
+                let v = eval_trigger_expr(
+                    access,
+                    &*session,
+                    schema,
+                    old,
+                    new_row.as_deref(),
+                    locals,
+                    expr,
+                )?;
+                session.user_vars.insert(name.clone(), v);
+            }
+            Stmt::If {
+                branches,
+                else_branch,
+            } => {
+                let mut done = false;
+                for (cond, body) in branches {
+                    let c = substitute_locals_expr(cond, locals);
+                    let c = substitute_trigger_expr(&c, schema, old, new_row.as_deref())?;
+                    if eval_bool(access, &c, &schema.columns, new_row.as_deref().or(old).unwrap_or(&[]), session)? {
+                        let flow = exec_trigger_stmts(
+                            access, session, schema, timing, old, new_row, body, locals, types,
+                        )?;
+                        if !matches!(flow, Flow::Normal) {
+                            return Ok(flow);
+                        }
+                        done = true;
+                        break;
+                    }
+                }
+                if !done {
+                    let flow = exec_trigger_stmts(
+                        access,
+                        session,
+                        schema,
+                        timing,
+                        old,
+                        new_row,
+                        else_branch,
+                        locals,
+                        types,
+                    )?;
+                    if !matches!(flow, Flow::Normal) {
+                        return Ok(flow);
+                    }
+                }
+            }
+            Stmt::While { label, cond, body } => {
+                let loop_label = label.clone().map(|s| s.to_ascii_lowercase());
+                let mut guard = 0usize;
+                loop {
+                    guard += 1;
+                    if guard > 100_000 {
+                        return Err(MysqlError::new(
+                            3636,
+                            "HY000",
+                            "loop iteration limit exceeded",
+                        ));
+                    }
+                    let c = substitute_locals_expr(cond, locals);
+                    let c = substitute_trigger_expr(&c, schema, old, new_row.as_deref())?;
+                    if !eval_bool(access, &c, &schema.columns, new_row.as_deref().or(old).unwrap_or(&[]), session)? {
+                        break;
+                    }
+                    let flow = exec_trigger_stmts(
+                        access, session, schema, timing, old, new_row, body, locals, types,
+                    )?;
+                    match flow {
+                        Flow::Normal => {}
+                        Flow::Iterate(l) if loop_label.as_deref() == Some(l.as_str()) => continue,
+                        Flow::Leave(l) if loop_label.as_deref() == Some(l.as_str()) => break,
+                        other => return Ok(other),
+                    }
+                }
+            }
+            Stmt::Leave(l) => return Ok(Flow::Leave(l.to_ascii_lowercase())),
+            Stmt::Iterate(l) => return Ok(Flow::Iterate(l.to_ascii_lowercase())),
+            Stmt::Return(_) => {
+                return Err(MysqlError::new(
+                    1320,
+                    "42000",
+                    "RETURN is only allowed in a FUNCTION",
+                ))
+            }
+            Stmt::Call { name, args } => {
+                let mut sub_args = Vec::with_capacity(args.len());
+                for a in args {
+                    let e1 = substitute_locals_expr(a, locals);
+                    let e2 = substitute_trigger_expr(&e1, schema, old, new_row.as_deref())?;
+                    sub_args.push(e2);
+                }
+                exec_call(access, session, name, &sub_args)?;
+            }
+            Stmt::Select(sel) if sel.into.is_some() => {
+                let e1 = substitute_locals_stmt(stmt, locals)?;
+                let e2 = substitute_trigger_stmt(&e1, schema, old, new_row.as_deref())?;
+                if let Stmt::Select(sel2) = e2 {
+                    exec_select_into_values(access, session, &sel2, Some(locals), Some(types))?;
+                }
+            }
+            other => {
+                let e1 = substitute_locals_stmt(other, locals)?;
+                let e2 = substitute_trigger_stmt(&e1, schema, old, new_row.as_deref())?;
+                execute_with(access, session, &e2)?;
+            }
+        }
+    }
+    Ok(Flow::Normal)
+}
+
+fn fire_triggers(
+    access: &mut dyn TableAccess,
+    session: &mut Session,
+    table_name: &str,
+    timing: &str,
+    event: &str,
+    old: Option<&[Value]>,
+    new: Option<&mut Vec<Value>>,
+) -> SqlResult<()> {
+    let triggers = access.triggers_for_table(table_name);
+    let matching: Vec<TriggerDef> = triggers
+        .into_iter()
+        .filter(|t| {
+            t.timing.eq_ignore_ascii_case(timing) && t.event.eq_ignore_ascii_case(event)
+        })
+        .collect();
+    if matching.is_empty() {
+        return Ok(());
+    }
+    let schema = require_schema(&*access, table_name, session)?;
+    std::thread_local! {
+        static TRIGGER_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+    let depth = TRIGGER_DEPTH.with(|c| c.get());
+    if depth >= 32 {
+        return Err(MysqlError::new(
+            1442,
+            "HY000",
+            "Can't update table in stored function/trigger because it is already used by statement which invoked this stored function/trigger.",
+        ));
+    }
+    TRIGGER_DEPTH.with(|c| c.set(depth + 1));
+    let mut new_owned: Option<Vec<Value>> = new.as_deref().cloned();
+    let result = (|| -> SqlResult<()> {
+        for t in &matching {
+            let stmts = parser::parse_trigger_body(&t.body_sql)?;
+            let mut locals: HashMap<String, Value> = HashMap::new();
+            let mut types: HashMap<String, DataType> = HashMap::new();
+            let flow = exec_trigger_stmts(
+                access,
+                session,
+                &schema,
+                timing,
+                old,
+                &mut new_owned,
+                &stmts,
+                &mut locals,
+                &mut types,
+            )?;
+            match flow {
+                Flow::Normal => {}
+                Flow::Leave(_) | Flow::Iterate(_) => {
+                    return Err(MysqlError::new(
+                        1243,
+                        "HY000",
+                        "Unsuitable routine/trigger control statement",
+                    ))
+                }
+                Flow::Return(_) => {
+                    return Err(MysqlError::new(
+                        1320,
+                        "42000",
+                        "RETURN is only allowed in a FUNCTION",
+                    ))
+                }
+            }
+        }
+        Ok(())
+    })();
+    TRIGGER_DEPTH.with(|c| c.set(depth));
+    result?;
+    if let Some(slot) = new {
+        if let Some(v) = new_owned {
+            *slot = v;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone)]
+enum OutTarget {
+    User(String),
+    Local(String),
+}
+
+fn exec_create_routine(
+    access: &mut dyn TableAccess,
+    _session: &Session,
+    name: &str,
+    kind: &str,
+    params_sql: &str,
+    returns_sql: &Option<String>,
+    body_sql: &str,
+) -> SqlResult<Outcome> {
+    let _ = parser::parse_routine_params(params_sql)?;
+    let _ = parser::parse_routine_body(body_sql)?;
+    if kind.eq_ignore_ascii_case("FUNCTION") && returns_sql.is_none() {
+        return Err(MysqlError::new(
+            1064,
+            "42000",
+            "FUNCTION requires a RETURNS clause",
+        ));
+    }
+    if let Some(rs) = returns_sql {
+        let _ = parser::parse_type_sql(rs)?;
+    }
+    access.create_routine(RoutineDef {
+        name: name.to_string(),
+        kind: kind.to_string(),
+        params_sql: params_sql.to_string(),
+        returns_sql: returns_sql.clone(),
+        body_sql: body_sql.to_string(),
+    })?;
+    Ok(Outcome::ok_empty())
+}
+
+fn exec_call(
+    access: &mut dyn TableAccess,
+    session: &mut Session,
+    name: &str,
+    args: &[Expr],
+) -> SqlResult<Outcome> {
+    exec_call_internal(access, session, name, args, None)?;
+    Ok(Outcome::ok_empty())
+}
+
+fn exec_call_internal(
+    access: &mut dyn TableAccess,
+    session: &mut Session,
+    name: &str,
+    args: &[Expr],
+    locals: Option<&mut HashMap<String, Value>>,
+) -> SqlResult<()> {
+    let routine = access.routine(name, "PROCEDURE").ok_or_else(|| {
+        MysqlError::new(
+            1305,
+            "42000",
+            format!("PROCEDURE {} does not exist", name),
+        )
+    })?;
+    let params = parser::parse_routine_params(&routine.params_sql)?;
+    if args.len() != params.len() {
+        return Err(MysqlError::new(
+            1318,
+            "42000",
+            format!(
+                "Incorrect number of arguments for PROCEDURE {}; expected {}, got {}",
+                name,
+                params.len(),
+                args.len()
+            ),
+        ));
+    }
+    let mut local_snapshot = locals.as_deref().cloned().unwrap_or_default();
+    let mut arg_vals: Vec<Value> = Vec::with_capacity(params.len());
+    let mut targets: Vec<Option<OutTarget>> = Vec::with_capacity(params.len());
+    for (i, p) in params.iter().enumerate() {
+        let expr = &args[i];
+        let mode_out = p.mode.eq_ignore_ascii_case("OUT") || p.mode.eq_ignore_ascii_case("INOUT");
+        let target = if mode_out {
+            match expr {
+                Expr::UserVar(u) => Some(OutTarget::User(u.clone())),
+                Expr::Col(n)
+                    if !n.contains('.')
+                        && local_snapshot.contains_key(&n.to_ascii_lowercase()) =>
+                {
+                    Some(OutTarget::Local(n.to_ascii_lowercase()))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if mode_out && target.is_none() {
+            return Err(MysqlError::new(
+                1414,
+                "42000",
+                format!(
+                    "OUT or INOUT argument {} for routine {} is not a variable",
+                    i + 1,
+                    name
+                ),
+            ));
+        }
+        let val = if p.mode.eq_ignore_ascii_case("OUT") {
+            Value::Null
+        } else if let Some(t) = &target {
+            match t {
+                OutTarget::User(u) => session
+                    .user_vars
+                    .get(u)
+                    .cloned()
+                    .unwrap_or(Value::Null),
+                OutTarget::Local(l) => local_snapshot.get(l).cloned().unwrap_or(Value::Null),
+            }
+        } else {
+            let e2 = substitute_locals_expr(expr, &local_snapshot);
+            eval_expr(access, &e2, &[], &[], session)?
+        };
+        let col = Column::new(&p.name, p.ty);
+        arg_vals.push(coerce_value(val, &col)?);
+        targets.push(target);
+    }
+    let (flow, final_vars) = run_routine_body(access, session, &routine, &params, arg_vals)?;
+    for (i, p) in params.iter().enumerate() {
+        if p.mode.eq_ignore_ascii_case("OUT") || p.mode.eq_ignore_ascii_case("INOUT") {
+            if let Some(t) = &targets[i] {
+                let v = final_vars
+                    .get(&p.name.to_ascii_lowercase())
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                match t {
+                    OutTarget::User(u) => {
+                        session.user_vars.insert(u.clone(), v);
+                    }
+                    OutTarget::Local(l) => {
+                        local_snapshot.insert(l.clone(), v);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(l) = locals {
+        *l = local_snapshot;
+    }
+    match flow {
+        Flow::Normal => Ok(()),
+        Flow::Return(_) => Err(MysqlError::new(
+            1320,
+            "42000",
+            "RETURN is only allowed in a FUNCTION",
+        )),
+        Flow::Leave(_) | Flow::Iterate(_) => Err(MysqlError::new(
+            1243,
+            "HY000",
+            "Unsuitable routine control statement",
+        )),
+    }
+}
+
+fn run_routine_body(
+    access: &mut dyn TableAccess,
+    session: &mut Session,
+    routine: &RoutineDef,
+    params: &[RoutineParam],
+    arg_vals: Vec<Value>,
+) -> SqlResult<(Flow, HashMap<String, Value>)> {
+    let stmts = parser::parse_routine_body(&routine.body_sql)?;
+    let mut vars: HashMap<String, Value> = HashMap::new();
+    let mut types: HashMap<String, DataType> = HashMap::new();
+    for (p, v) in params.iter().zip(arg_vals) {
+        let key = p.name.to_ascii_lowercase();
+        vars.insert(key.clone(), v);
+        types.insert(key, p.ty);
+    }
+    let is_function = routine.kind.eq_ignore_ascii_case("FUNCTION");
+    let flow = exec_routine_stmts(
+        access, session, &stmts, &mut vars, &mut types, is_function,
+    )?;
+    Ok((flow, vars))
+}
+
+fn exec_routine_stmts(
+    access: &mut dyn TableAccess,
+    session: &mut Session,
+    stmts: &[Stmt],
+    vars: &mut HashMap<String, Value>,
+    types: &mut HashMap<String, DataType>,
+    is_function: bool,
+) -> SqlResult<Flow> {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Block { label, stmts } => {
+                let flow = exec_routine_stmts(access, session, stmts, vars, types, is_function)?;
+                match flow {
+                    Flow::Normal => {}
+                    Flow::Leave(l)
+                        if label
+                            .as_deref()
+                            .map(|x| x.eq_ignore_ascii_case(&l))
+                            .unwrap_or(false) => {}
+                    other => return Ok(other),
+                }
+            }
+            Stmt::Declare { vars: decls } => {
+                for (name, ty, default) in decls {
+                    let v = match default {
+                        Some(e) => {
+                            let e2 = substitute_locals_expr(e, vars);
+                            let v = eval_expr(access, &e2, &[], &[], session)?;
+                            coerce_value(v, &Column::new(name, *ty))?
+                        }
+                        None => Value::Null,
+                    };
+                    let key = name.to_ascii_lowercase();
+                    vars.insert(key.clone(), v);
+                    types.insert(key, *ty);
+                }
+            }
+            Stmt::SetLocal { name, expr } => {
+                let e2 = substitute_locals_expr(expr, vars);
+                let v = eval_expr(access, &e2, &[], &[], session)?;
+                let key = name.to_ascii_lowercase();
+                let v = if let Some(ty) = types.get(&key) {
+                    coerce_value(v, &Column::new(&key, *ty))?
+                } else {
+                    v
+                };
+                vars.insert(key, v);
+            }
+            Stmt::SetUserVar { name, expr } => {
+                let e2 = substitute_locals_expr(expr, vars);
+                let v = eval_expr(access, &e2, &[], &[], session)?;
+                session.user_vars.insert(name.clone(), v);
+            }
+            Stmt::If {
+                branches,
+                else_branch,
+            } => {
+                let mut done = false;
+                for (cond, body) in branches {
+                    let c2 = substitute_locals_expr(cond, vars);
+                    if eval_bool(access, &c2, &[], &[], session)? {
+                        let flow = exec_routine_stmts(
+                            access, session, body, &mut *vars, types, is_function,
+                        )?;
+                        if !matches!(flow, Flow::Normal) {
+                            return Ok(flow);
+                        }
+                        done = true;
+                        break;
+                    }
+                }
+                if !done {
+                    let flow = exec_routine_stmts(
+                        access,
+                        session,
+                        else_branch,
+                        &mut *vars,
+                        types,
+                        is_function,
+                    )?;
+                    if !matches!(flow, Flow::Normal) {
+                        return Ok(flow);
+                    }
+                }
+            }
+            Stmt::While { label, cond, body } => {
+                let loop_label = label.clone().map(|s| s.to_ascii_lowercase());
+                let mut guard = 0usize;
+                loop {
+                    guard += 1;
+                    if guard > 100_000 {
+                        return Err(MysqlError::new(
+                            3636,
+                            "HY000",
+                            "loop iteration limit exceeded",
+                        ));
+                    }
+                    let c2 = substitute_locals_expr(cond, vars);
+                    if !eval_bool(access, &c2, &[], &[], session)? {
+                        break;
+                    }
+                    let flow = exec_routine_stmts(
+                        access, session, body, &mut *vars, types, is_function,
+                    )?;
+                    match flow {
+                        Flow::Normal => {}
+                        Flow::Iterate(l)
+                            if loop_label.as_deref() == Some(l.as_str()) =>
+                        {
+                            continue
+                        }
+                        Flow::Leave(l) if loop_label.as_deref() == Some(l.as_str()) => break,
+                        other => return Ok(other),
+                    }
+                }
+            }
+            Stmt::Leave(l) => return Ok(Flow::Leave(l.to_ascii_lowercase())),
+            Stmt::Iterate(l) => return Ok(Flow::Iterate(l.to_ascii_lowercase())),
+            Stmt::Return(e) => {
+                if !is_function {
+                    return Err(MysqlError::new(
+                        1320,
+                        "42000",
+                        "RETURN is only allowed in a FUNCTION",
+                    ));
+                }
+                let e2 = substitute_locals_expr(e, vars);
+                let v = eval_expr(access, &e2, &[], &[], session)?;
+                return Ok(Flow::Return(v));
+            }
+            Stmt::Call { name, args } => {
+                exec_call_internal(access, session, name, args, Some(&mut *vars))?;
+            }
+            Stmt::Select(sel) if sel.into.is_some() => {
+                let e2 = substitute_locals_stmt(stmt, vars)?;
+                if let Stmt::Select(sel2) = e2 {
+                    exec_select_into_values(
+                        access,
+                        session,
+                        &sel2,
+                        Some(&mut *vars),
+                        Some(&*types),
+                    )?;
+                }
+            }
+            Stmt::SetNew { .. } => {
+                return Err(MysqlError::new(
+                    1362,
+                    "HY000",
+                    "SET NEW is only allowed in a BEFORE trigger",
+                ))
+            }
+            other => {
+                let e2 = substitute_locals_stmt(other, vars)?;
+                execute_with(access, session, &e2)?;
+            }
+        }
+    }
+    Ok(Flow::Normal)
+}
+
+fn call_user_function(
+    access: &mut dyn TableAccess,
+    session: &Session,
+    routine: &RoutineDef,
+    values: Vec<Value>,
+) -> SqlResult<Value> {
+    let params = parser::parse_routine_params(&routine.params_sql)?;
+    if values.len() != params.len() {
+        return Err(MysqlError::new(
+            1318,
+            "42000",
+            format!(
+                "Incorrect number of arguments for FUNCTION {}; expected {}, got {}",
+                routine.name,
+                params.len(),
+                values.len()
+            ),
+        ));
+    }
+    let mut arg_vals = Vec::with_capacity(params.len());
+    for (p, v) in params.iter().zip(values) {
+        arg_vals.push(coerce_value(v, &Column::new(&p.name, p.ty))?);
+    }
+    let mut local = session.clone();
+    local.txn = None;
+    local.autocommit = true;
+    let ret_ty = match &routine.returns_sql {
+        Some(s) => Some(parser::parse_type_sql(s)?),
+        None => None,
+    };
+    let (flow, _) = run_routine_body(access, &mut local, routine, &params, arg_vals)?;
+    match flow {
+        Flow::Return(v) => {
+            if let Some(ty) = ret_ty {
+                coerce_value(v, &Column::new("ret", ty))
+            } else {
+                Ok(v)
+            }
+        }
+        Flow::Normal => Err(MysqlError::new(
+            1320,
+            "42000",
+            format!("FUNCTION {} ended without RETURN", routine.name),
+        )),
+        Flow::Leave(_) | Flow::Iterate(_) => Err(MysqlError::new(
+            1243,
+            "HY000",
+            "Unsuitable routine control statement",
+        )),
+    }
+}
+
 // -- DML --------------------------------------------------------------------
 
 fn exec_insert(
     access: &mut dyn TableAccess,
-    session: &Session,
+    session: &mut Session,
     table_name: &str,
     columns: &Option<Vec<String>>,
     rows: &[Vec<Expr>],
@@ -1803,6 +3547,7 @@ fn exec_insert(
 
     let auto_idx = schema.auto_increment_column();
     let mut new_rows: Vec<Vec<Value>> = Vec::with_capacity(rows.len());
+    let mut needs_auto = 0usize;
 
     for (row_no, exprs) in rows.iter().enumerate() {
         if exprs.len() != indices.len() {
@@ -1821,7 +3566,7 @@ fn exec_insert(
             .map(|c| c.default.clone().unwrap_or(Value::Null))
             .collect();
         for (expr, idx) in exprs.iter().zip(indices.iter()) {
-            let v = eval_expr(expr, cols, &row, session)?;
+            let v = eval_expr(access, expr, cols, &row, session)?;
             row[*idx] = coerce_value(v, &cols[*idx])?;
         }
 
@@ -1835,7 +3580,46 @@ fn exec_insert(
             }
         }
 
+        if let Some(ai) = auto_idx {
+            if row[ai].is_null() || matches!(row[ai], Value::Int(0)) {
+                needs_auto += 1;
+            }
+        }
         new_rows.push(row);
+    }
+
+    let triggers_active = access.has_triggers(table_name);
+    if triggers_active {
+        let mut reserved = if needs_auto > 0 {
+            access.allocate_auto_ids(table_name, needs_auto)?
+        } else {
+            Vec::new()
+        };
+        let mut it = reserved.drain(..);
+        let mut last_insert_id = 0u64;
+        let mut count = 0u64;
+        for mut row in new_rows {
+            if let Some(ai) = auto_idx {
+                if row[ai].is_null() || matches!(row[ai], Value::Int(0)) {
+                    if let Some(id) = it.next() {
+                        row[ai] = Value::Int(id);
+                    }
+                }
+                last_insert_id = row[ai].as_i64().unwrap_or(0).max(0) as u64;
+            }
+            let mut before_slot = Some(row.clone());
+            fire_triggers(
+                access, session, table_name, "BEFORE", "INSERT", None, before_slot.as_mut(),
+            )?;
+            let final_row = before_slot.unwrap();
+            access.insert(table_name, vec![final_row.clone()])?;
+            count += 1;
+            let mut after_slot = Some(final_row);
+            fire_triggers(
+                access, session, table_name, "AFTER", "INSERT", None, after_slot.as_mut(),
+            )?;
+        }
+        return Ok(Outcome::ok(count, last_insert_id));
     }
 
     let affected = new_rows.len() as u64;
@@ -1859,7 +3643,7 @@ fn exec_insert(
 
 fn exec_update(
     access: &mut dyn TableAccess,
-    session: &Session,
+    session: &mut Session,
     table_name: &str,
     sets: &[(String, Expr)],
     filter: &Option<Expr>,
@@ -1878,6 +3662,7 @@ fn exec_update(
         validate_expr(f, cols)?;
     }
 
+    let triggers_active = access.has_triggers(table_name);
     // Optimistic concurrency: read at a snapshot, then let storage reject the
     // write with 1213 if a target row changed meanwhile; retry on conflict so
     // concurrent `UPDATE ... SET c = c + 1` never loses updates.
@@ -1897,10 +3682,10 @@ fn exec_update(
                 None => access.scan_at(table_name, snap)?,
             };
 
-            let mut changes: Vec<(RowId, Vec<(usize, Value)>)> = Vec::new();
+            let mut updates: Vec<(RowId, Vec<Value>, Vec<Value>)> = Vec::new();
             for stored in source_rows {
                 let matches = match filter {
-                    Some(f) => eval_bool(f, cols, &stored.values, session)?,
+                    Some(f) => eval_bool(access, f, cols, &stored.values, session)?,
                     None => true,
                 };
                 if !matches {
@@ -1908,7 +3693,7 @@ fn exec_update(
                 }
                 let mut new_row = stored.values.clone();
                 for (idx, expr) in &targets {
-                    let v = eval_expr(expr, cols, &stored.values, session)?;
+                    let v = eval_expr(access, expr, cols, &stored.values, session)?;
                     new_row[*idx] = coerce_value(v, &cols[*idx])?;
                 }
                 for (i, c) in cols.iter().enumerate() {
@@ -1920,14 +3705,60 @@ fn exec_update(
                         ));
                     }
                 }
-                let patch: Vec<(usize, Value)> = targets
-                    .iter()
-                    .map(|(idx, _)| (*idx, new_row[*idx].clone()))
-                    .collect();
-                changes.push((stored.id, patch));
+                updates.push((stored.id, stored.values, new_row));
             }
 
-            access.update_at(table_name, &changes, snap)
+            if !triggers_active {
+                let changes: Vec<(RowId, Vec<(usize, Value)>)> = updates
+                    .into_iter()
+                    .map(|(id, _old, new_row)| {
+                        let patch: Vec<(usize, Value)> = targets
+                            .iter()
+                            .map(|(idx, _)| (*idx, new_row[*idx].clone()))
+                            .collect();
+                        (id, patch)
+                    })
+                    .collect();
+                return access.update_at(table_name, &changes, snap);
+            }
+            let mut affected = 0u64;
+            for (id, old_vals, new_row) in updates {
+                let mut before_slot = Some(new_row);
+                fire_triggers(
+                    access,
+                    session,
+                    table_name,
+                    "BEFORE",
+                    "UPDATE",
+                    Some(&old_vals),
+                    before_slot.as_mut(),
+                )?;
+                let final_new = before_slot.unwrap();
+                let patch: Vec<(usize, Value)> = old_vals
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, ov)| {
+                        if final_new.get(i) != Some(ov) {
+                            Some((i, final_new[i].clone()))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                access.update(table_name, &[(id, patch)])?;
+                affected += 1;
+                let mut after_slot = Some(final_new);
+                fire_triggers(
+                    access,
+                    session,
+                    table_name,
+                    "AFTER",
+                    "UPDATE",
+                    Some(&old_vals),
+                    after_slot.as_mut(),
+                )?;
+            }
+            Ok(affected)
         })();
         access.unpin_snapshot(snap);
         match result {
@@ -1943,7 +3774,7 @@ fn exec_update(
 
 fn exec_delete(
     access: &mut dyn TableAccess,
-    session: &Session,
+    session: &mut Session,
     table_name: &str,
     filter: &Option<Expr>,
 ) -> SqlResult<Outcome> {
@@ -1962,17 +3793,44 @@ fn exec_delete(
         None => access.scan(table_name)?,
     };
 
-    let mut victims: Vec<RowId> = Vec::new();
+    let mut matched: Vec<StoredRow> = Vec::new();
     for stored in source_rows {
         let matches = match filter {
-            Some(f) => eval_bool(f, cols, &stored.values, session)?,
+            Some(f) => eval_bool(access, f, cols, &stored.values, session)?,
             None => true,
         };
         if matches {
-            victims.push(stored.id);
+            matched.push(stored);
         }
     }
-    let affected = access.delete(table_name, &victims)?;
+    let triggers_active = access.has_triggers(table_name);
+    if !triggers_active {
+        let victims: Vec<RowId> = matched.iter().map(|r| r.id).collect();
+        let affected = access.delete(table_name, &victims)?;
+        return Ok(Outcome::ok(affected, 0));
+    }
+    let mut affected = 0u64;
+    for stored in matched {
+        fire_triggers(
+            access,
+            session,
+            table_name,
+            "BEFORE",
+            "DELETE",
+            Some(&stored.values),
+            None,
+        )?;
+        affected += access.delete(table_name, &[stored.id])?;
+        fire_triggers(
+            access,
+            session,
+            table_name,
+            "AFTER",
+            "DELETE",
+            Some(&stored.values),
+            None,
+        )?;
+    }
     Ok(Outcome::ok(affected, 0))
 }
 
@@ -1987,6 +3845,52 @@ enum Proj {
 }
 
 /// Resolve output columns and the projection plan without touching any row.
+fn type_of_value(v: &Value) -> Option<DataType> {
+    match v {
+        Value::Null => None,
+        Value::Int(_) => Some(DataType::BigInt),
+        Value::Double(_) => Some(DataType::Double),
+        Value::Decimal(_, scale) => Some(DataType::Decimal {
+            precision: 65,
+            scale: *scale,
+        }),
+        Value::Str(s) => Some(DataType::VarChar(s.chars().count().max(1) as u32)),
+        Value::Bytes(_) => Some(DataType::Blob),
+    }
+}
+
+fn refine_output_types(
+    access: &dyn TableAccess,
+    session: &Session,
+    sel: &SelectStmt,
+    out_cols: &mut [Column],
+) {
+    for (item, col) in sel.items.iter().zip(out_cols.iter_mut()) {
+        if let SelectItem::Expr(expr, _) = item {
+            match expr {
+                Expr::UserVar(name) => {
+                    if let Some(v) = session.user_vars.get(&name.to_ascii_lowercase()) {
+                        if let Some(ty) = type_of_value(v) {
+                            col.ty = ty;
+                        }
+                    }
+                }
+                Expr::Func(name, _) if col.ty == DataType::VarChar(255) => {
+                    let routine = access.routine(name, "FUNCTION");
+                    if let Some(r) = routine {
+                        if let Some(rs) = r.returns_sql {
+                            if let Ok(ty) = parser::parse_type_sql(&rs) {
+                                col.ty = ty;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 fn plan_projection(
     src_cols: &[Column],
     has_from: bool,
@@ -2092,7 +3996,7 @@ fn validate_expr(e: &Expr, cols: &[Column]) -> SqlResult<()> {
             Ok(())
         }
         // subqueries are resolved before validation of the outer statement
-        Expr::Subquery(_) | Expr::Param(_) => Ok(()),
+        Expr::Subquery(_) | Expr::Param(_) | Expr::UserVar(_) => Ok(()),
         Expr::InSubquery { lhs, .. } => validate_expr(lhs, cols),
     }
 }
@@ -2114,7 +4018,25 @@ enum FastPred<'a> {
     Cmp(FastVal<'a>, &'a BinOp, FastVal<'a>),
     And(Box<FastPred<'a>>, Box<FastPred<'a>>),
     Or(Box<FastPred<'a>>, Box<FastPred<'a>>),
-    Slow(&'a Expr),
+    Slow,
+}
+
+fn fast_pred_supported(e: &Expr, cols: &[Column]) -> bool {
+    match e {
+        Expr::Col(name) => resolve_column(cols, name).is_ok(),
+        Expr::Lit(_) => true,
+        Expr::Bin(l, op @ (BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge), r) => {
+            let _ = op;
+            compile_fast_val(l, cols).is_some() && compile_fast_val(r, cols).is_some()
+        }
+        Expr::Bin(l, BinOp::And, r) | Expr::Bin(l, BinOp::Or, r) => {
+            fast_pred_supported(l, cols) && fast_pred_supported(r, cols)
+        }
+        Expr::Not(x) => fast_pred_supported(x, cols),
+        Expr::IsNull(x, _) => compile_fast_val(x, cols).is_some(),
+        Expr::Window { .. } => false,
+        _ => false,
+    }
 }
 
 fn compile_fast_val<'a>(e: &'a Expr, cols: &[Column]) -> Option<FastVal<'a>> {
@@ -2129,7 +4051,7 @@ fn compile_fast_pred<'a>(e: &'a Expr, cols: &[Column]) -> FastPred<'a> {
     match e {
         Expr::Col(name) => match resolve_column(cols, name) {
             Ok(idx) => FastPred::Col(idx),
-            Err(_) => FastPred::Slow(e),
+            Err(_) => FastPred::Slow,
         },
         Expr::Lit(v) => FastPred::Const(v.truthy()),
         Expr::Bin(l, BinOp::And, r) => FastPred::And(
@@ -2143,15 +4065,15 @@ fn compile_fast_pred<'a>(e: &'a Expr, cols: &[Column]) -> FastPred<'a> {
         Expr::Not(x) => FastPred::Not(Box::new(compile_fast_pred(x, cols))),
         Expr::IsNull(x, neg) => match compile_fast_val(x, cols) {
             Some(v) => FastPred::IsNull(v, *neg),
-            None => FastPred::Slow(e),
+            None => FastPred::Slow,
         },
         Expr::Bin(l, op @ (BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge), r) => {
             match (compile_fast_val(l, cols), compile_fast_val(r, cols)) {
                 (Some(a), Some(b)) => FastPred::Cmp(a, op, b),
-                _ => FastPred::Slow(e),
+                _ => FastPred::Slow,
             }
         }
-        _ => FastPred::Slow(e),
+        _ => FastPred::Slow,
     }
 }
 
@@ -2163,16 +4085,11 @@ fn fast_val<'a>(v: &FastVal<'a>, row: &'a [Value]) -> Option<&'a Value> {
 }
 
 impl FastPred<'_> {
-    fn eval(&self, row: &[Value], cols: &[Column], session: &Session) -> SqlResult<bool> {
-        Ok(self.eval_opt(row, cols, session)?.unwrap_or_default())
+    fn eval(&self, row: &[Value]) -> SqlResult<bool> {
+        Ok(self.eval_opt(row)?.unwrap_or_default())
     }
 
-    fn eval_opt(
-        &self,
-        row: &[Value],
-        cols: &[Column],
-        session: &Session,
-    ) -> SqlResult<Option<bool>> {
+    fn eval_opt(&self, row: &[Value]) -> SqlResult<Option<bool>> {
         match self {
             FastPred::Col(i) => Ok(Some(row.get(*i).map(|v| v.truthy()).unwrap_or(false))),
             FastPred::Const(b) => Ok(Some(*b)),
@@ -2183,7 +4100,7 @@ impl FastPred<'_> {
                 };
                 Ok(Some(if *neg { !is_null } else { is_null }))
             }
-            FastPred::Not(x) => Ok(x.eval_opt(row, cols, session)?.map(|b| !b)),
+            FastPred::Not(x) => Ok(x.eval_opt(row)?.map(|b| !b)),
             FastPred::Cmp(l, op, r) => {
                 let (Some(lv), Some(rv)) = (fast_val(l, row), fast_val(r, row)) else {
                     return Ok(None);
@@ -2208,11 +4125,11 @@ impl FastPred<'_> {
                 }
             }
             FastPred::And(l, r) => {
-                let lv = l.eval_opt(row, cols, session)?;
+                let lv = l.eval_opt(row)?;
                 if lv == Some(false) {
                     return Ok(Some(false));
                 }
-                let rv = r.eval_opt(row, cols, session)?;
+                let rv = r.eval_opt(row)?;
                 if rv == Some(false) {
                     return Ok(Some(false));
                 }
@@ -2222,11 +4139,11 @@ impl FastPred<'_> {
                 })
             }
             FastPred::Or(l, r) => {
-                let lv = l.eval_opt(row, cols, session)?;
+                let lv = l.eval_opt(row)?;
                 if lv == Some(true) {
                     return Ok(Some(true));
                 }
-                let rv = r.eval_opt(row, cols, session)?;
+                let rv = r.eval_opt(row)?;
                 if rv == Some(true) {
                     return Ok(Some(true));
                 }
@@ -2235,7 +4152,11 @@ impl FastPred<'_> {
                     _ => None,
                 })
             }
-            FastPred::Slow(e) => Ok(Some(eval_bool(e, cols, row, session)?)),
+            FastPred::Slow => Err(MysqlError::new(
+                1105,
+                "HY000",
+                "internal error: unsupported predicate in pushdown scan",
+            )),
         }
     }
 }
@@ -2541,7 +4462,7 @@ fn eval_recursive_cte(
 fn expr_contains_window(e: &Expr) -> bool {
     match e {
         Expr::Window { .. } => true,
-        Expr::Lit(_) | Expr::Col(_) | Expr::Star | Expr::Param(_) | Expr::Subquery(_) => false,
+        Expr::Lit(_) | Expr::Col(_) | Expr::Star | Expr::Param(_) | Expr::UserVar(_) | Expr::Subquery(_) => false,
         Expr::Bin(l, _, r) => expr_contains_window(l) || expr_contains_window(r),
         Expr::Not(x) | Expr::Neg(x) | Expr::IsNull(x, _) | Expr::Cast(x, _) => {
             expr_contains_window(x)
@@ -2625,7 +4546,7 @@ fn collect_windows(e: &Expr, out: &mut Vec<Expr>) {
             }
         }
         Expr::InSubquery { lhs, .. } => collect_windows(lhs, out),
-        Expr::Lit(_) | Expr::Col(_) | Expr::Star | Expr::Param(_) | Expr::Subquery(_) => {}
+        Expr::Lit(_) | Expr::Col(_) | Expr::Star | Expr::Param(_) | Expr::UserVar(_) | Expr::Subquery(_) => {}
     }
 }
 
@@ -2700,6 +4621,7 @@ fn substitute_windows(e: &Expr, map: &HashMap<String, Value>) -> Expr {
 }
 
 fn eval_with_windows(
+    access: &mut dyn TableAccess,
     e: &Expr,
     cols: &[Column],
     row: &[Value],
@@ -2709,10 +4631,10 @@ fn eval_with_windows(
     if let Some(map) = wins {
         if expr_contains_window(e) {
             let rewritten = substitute_windows(e, map);
-            return eval_expr(&rewritten, cols, row, session);
+            return eval_expr(access, &rewritten, cols, row, session);
         }
     }
-    eval_expr(e, cols, row, session)
+    eval_expr(access, e, cols, row, session)
 }
 
 fn window_frame_bounds(
@@ -2855,13 +4777,14 @@ fn window_agg_arg<'a>(fname: &str, args: &'a [Expr]) -> SqlResult<(bool, &'a Exp
 }
 
 fn compute_windows(
+    access: &mut dyn TableAccess,
     windows: &[Expr],
     rows: &[StoredRow],
     cols: &[Column],
     session: &Session,
 ) -> SqlResult<Vec<HashMap<String, Value>>> {
     compute_windows_with(windows, rows.len(), |e, ri| {
-        eval_expr(e, cols, &rows[ri].values, session)
+        eval_expr(access, e, cols, &rows[ri].values, session)
     })
 }
 
@@ -3131,6 +5054,50 @@ where
     Ok(maps)
 }
 
+fn materialize_view(
+    access: &mut dyn TableAccess,
+    session: &mut Session,
+    name: &str,
+    virtuals: &VirtualMap,
+) -> SqlResult<Option<VirtualTable>> {
+    let Some(vd) = access.view(name) else {
+        return Ok(None);
+    };
+    std::thread_local! {
+        static VIEW_STACK: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let key = split_table(name).1.to_ascii_lowercase();
+    let cycle = VIEW_STACK.with(|st| st.borrow().iter().any(|x| x == &key));
+    if cycle {
+        return Err(MysqlError::new(
+            1462,
+            "HY000",
+            format!("View '{}' references itself", name),
+        ));
+    }
+    VIEW_STACK.with(|st| st.borrow_mut().push(key));
+    let result = (|| -> SqlResult<VirtualTable> {
+        let stmt = crate::sql::parser::parse(&vd.query_sql)?;
+        let sel = match stmt {
+            Stmt::Select(sel) => sel,
+            _ => {
+                return Err(MysqlError::new(
+                    1064,
+                    "42000",
+                    "view definition must be a SELECT statement",
+                ))
+            }
+        };
+        let resolved = resolve_select(access, session, &sel, virtuals)?;
+        let out = exec_select_query(access, session, &resolved, virtuals)?;
+        outcome_to_virtual(out, &vd.columns)
+    })();
+    VIEW_STACK.with(|st| {
+        st.borrow_mut().pop();
+    });
+    result.map(Some)
+}
+
 fn exec_select_query(
     access: &mut dyn TableAccess,
     session: &mut Session,
@@ -3204,7 +5171,90 @@ fn exec_select_query(
     })
 }
 
+fn assign_select_into_target(
+    session: &mut Session,
+    target: &str,
+    value: Value,
+    locals: Option<&mut HashMap<String, Value>>,
+    types: Option<&HashMap<String, DataType>>,
+) -> SqlResult<()> {
+    if let Some(user) = target.strip_prefix('@') {
+        session
+            .user_vars
+            .insert(user.trim_start_matches('@').to_ascii_lowercase(), value);
+        return Ok(());
+    }
+    let key = target.to_ascii_lowercase();
+    let Some(locals) = locals else {
+        return Err(MysqlError::new(
+            1327,
+            "HY000",
+            format!("Undefined variable: '{}'", target),
+        ));
+    };
+    if !locals.contains_key(&key) {
+        return Err(MysqlError::new(
+            1327,
+            "HY000",
+            format!("Undefined variable: '{}'", target),
+        ));
+    }
+    let v = if let Some(ty) = types.and_then(|t| t.get(&key)) {
+        coerce_value(value, &Column::new(&key, *ty))?
+    } else {
+        value
+    };
+    locals.insert(key, v);
+    Ok(())
+}
+
+fn exec_select_into_values(
+    access: &mut dyn TableAccess,
+    session: &mut Session,
+    sel: &SelectStmt,
+    mut locals: Option<&mut HashMap<String, Value>>,
+    types: Option<&HashMap<String, DataType>>,
+) -> SqlResult<()> {
+    let targets = sel.into.as_ref().ok_or_else(|| {
+        MysqlError::new(1064, "42000", "INTO clause expected")
+    })?;
+    let empty: VirtualMap = HashMap::new();
+    let resolved = resolve_select(access, session, sel, &empty)?;
+    let out = exec_select_query(access, session, &resolved, &empty)?;
+    let Outcome::Rows { columns, rows } = out else {
+        return Err(MysqlError::new(
+            1105,
+            "HY000",
+            "SELECT INTO did not return rows",
+        ));
+    };
+    if columns.len() != targets.len() {
+        return Err(MysqlError::new(
+            1222,
+            "21000",
+            "The used SELECT statements have a different number of columns",
+        ));
+    }
+    if rows.len() > 1 {
+        return Err(MysqlError::new(
+            1172,
+            "42000",
+            "Result consisted of more than one row",
+        ));
+    }
+    if let Some(row) = rows.into_iter().next() {
+        for (t, v) in targets.iter().zip(row) {
+            assign_select_into_target(session, t, v, locals.as_deref_mut(), types)?;
+        }
+    }
+    Ok(())
+}
+
 fn exec_select(access: &mut dyn TableAccess, session: &mut Session, sel: &SelectStmt) -> SqlResult<Outcome> {
+    if sel.into.is_some() {
+        exec_select_into_values(access, session, sel, None, None)?;
+        return Ok(Outcome::ok_empty());
+    }
     let virtuals: VirtualMap = HashMap::new();
     exec_select_query(access, session, sel, &virtuals)
 }
@@ -3268,14 +5318,23 @@ fn exec_select_single(
                     .collect();
                 Some((columns, stored))
             } else if sel.joins.is_empty() {
-                lookup_virtual(virtuals, name).map(|vt| {
+                if let Some(vt) = lookup_virtual(virtuals, name) {
                     let qualifier = sel.table_alias.clone().unwrap_or_else(|| table.to_string());
                     let mut cols = vt.columns.clone();
                     for c in &mut cols {
                         c.qualifier = qualifier.clone();
                     }
-                    (cols, vt.rows.clone())
-                })
+                    Some((cols, vt.rows.clone()))
+                } else if let Some(vt) = materialize_view(access, session, name, virtuals)? {
+                    let qualifier = sel.table_alias.clone().unwrap_or_else(|| table.to_string());
+                    let mut cols = vt.columns;
+                    for c in &mut cols {
+                        c.qualifier = qualifier.clone();
+                    }
+                    Some((cols, vt.rows))
+                } else {
+                    None
+                }
             } else {
                 None
             }
@@ -3323,17 +5382,16 @@ fn exec_select_single(
                     }
                 }
                 Plan::Scan => match &sel.filter {
-                    Some(f) => {
+                    Some(f) if fast_pred_supported(f, &cols) => {
                         prefiltered = true;
                         let cols_ref = &cols;
-                        let sess: &Session = &*session;
                         let compiled = compile_fast_pred(f, cols_ref);
                         let mut err: Option<MysqlError> = None;
                         let rows = access.scan_filtered(name, &mut |values: &[Value]| {
                             if err.is_some() {
                                 return false;
                             }
-                            match compiled.eval(values, cols_ref, sess) {
+                            match compiled.eval(values) {
                                 Ok(k) => k,
                                 Err(e) => {
                                     err = Some(e);
@@ -3346,7 +5404,7 @@ fn exec_select_single(
                         }
                         rows
                     }
-                    None => access.scan(name)?,
+                    _ => access.scan(name)?,
                 },
             };
             (cols, rows)
@@ -3364,7 +5422,8 @@ fn exec_select_single(
         },
     };
 
-    let (out_cols, proj) = plan_projection(&src_cols, sel.table.is_some(), &sel.items)?;
+    let (mut out_cols, proj) = plan_projection(&src_cols, sel.table.is_some(), &sel.items)?;
+    refine_output_types(access, session, sel, &mut out_cols);
     if let Some(f) = &sel.filter {
         validate_expr(f, &src_cols)?;
     }
@@ -3405,7 +5464,7 @@ fn exec_select_single(
         let mut out: Vec<StoredRow> = Vec::with_capacity(src_rows.len());
         for row in src_rows {
             let keep = match &sel.filter {
-                Some(f) => eval_bool(f, &src_cols, &row.values, session)?,
+                Some(f) => eval_bool(access, f, &src_cols, &row.values, session)?,
                 None => true,
             };
             if keep {
@@ -3419,7 +5478,7 @@ fn exec_select_single(
     let grouped = !sel.group_by.is_empty() || !specs.is_empty();
     let windows = select_windows(sel);
     let win_maps: Option<Vec<HashMap<String, Value>>> = if !windows.is_empty() && !grouped {
-        Some(compute_windows(&windows, &matched, &src_cols, session)?)
+        Some(compute_windows(access, &windows, &matched, &src_cols, session)?)
     } else {
         None
     };
@@ -3443,7 +5502,7 @@ fn exec_select_single(
                         let v = match p {
                             Proj::Source(i) => row.values.get(*i).cloned().unwrap_or(Value::Null),
                             Proj::Value(e) => {
-                                eval_with_windows(e, &src_cols, &row.values, session, wm)?
+                                eval_with_windows(access, e, &src_cols, &row.values, session, wm)?
                             }
                         };
                         out.push(v);
@@ -3499,7 +5558,7 @@ fn exec_select_single(
                     OrdSrc::Out(oi) => match &proj[*oi] {
                         Proj::Source(si) => row.values.get(*si).cloned().unwrap_or(Value::Null),
                         Proj::Value(e) => {
-                            eval_with_windows(e, &src_cols, &row.values, session, wm)?
+                            eval_with_windows(access, e, &src_cols, &row.values, session, wm)?
                         }
                     },
                 };
@@ -3547,7 +5606,7 @@ fn exec_select_single(
                     let v = match p {
                         Proj::Source(i) => row.values.get(*i).cloned().unwrap_or(Value::Null),
                         Proj::Value(e) => {
-                            eval_with_windows(e, &src_cols, &row.values, session, wm)?
+                            eval_with_windows(access, e, &src_cols, &row.values, session, wm)?
                         }
                     };
                     out.push(v);
@@ -3574,7 +5633,7 @@ fn exec_select_single(
         for (i, row) in matched.iter().enumerate() {
             let mut key = Vec::with_capacity(group_exprs.len());
             for e in &group_exprs {
-                let v = eval_expr(e, &src_cols, &row.values, session)?;
+                let v = eval_expr(access, e, &src_cols, &row.values, session)?;
                 key.push(dedup_key(&v));
             }
             match index.get(&key) {
@@ -3602,12 +5661,12 @@ fn exec_select_single(
             };
             let mut aggs: HashMap<String, Value> = HashMap::new();
             for spec in &specs {
-                let v = compute_aggregate(spec, &idxs, &matched, &src_cols, session)?;
+                let v = compute_aggregate(access, spec, &idxs, &matched, &src_cols, session)?;
                 aggs.insert(expr_text(spec), v);
             }
             if let Some(h) = &sel.having {
                 let rewritten = substitute_aggs(h, &aggs);
-                if !eval_bool(&rewritten, &src_cols, &first, session)? {
+                if !eval_bool(access, &rewritten, &src_cols, &first, session)? {
                     continue;
                 }
             }
@@ -3620,7 +5679,7 @@ fn exec_select_single(
             Some(compute_windows_with(&windows, ctxs.len(), |e, gi| {
                 let ctx = &ctxs_ref[gi];
                 let rewritten = substitute_aggs(e, &ctx.aggs);
-                eval_expr(&rewritten, cols_ref, &ctx.first, sess)
+                eval_expr(access, &rewritten, cols_ref, &ctx.first, sess)
             })?)
         } else {
             None
@@ -3637,7 +5696,7 @@ fn exec_select_single(
                         } else {
                             substitute_aggs(e, &ctx.aggs)
                         };
-                        eval_expr(&rewritten, &src_cols, &ctx.first, session)?
+                        eval_expr(access, &rewritten, &src_cols, &ctx.first, session)?
                     }
                 };
                 out.push(v);
@@ -3653,7 +5712,7 @@ fn exec_select_single(
                 let v = match p {
                     Proj::Source(i) => row.values.get(*i).cloned().unwrap_or(Value::Null),
                     Proj::Value(e) => {
-                        eval_with_windows(e, &src_cols, &row.values, session, wm)?
+                        eval_with_windows(access, e, &src_cols, &row.values, session, wm)?
                     }
                 };
                 out.push(v);
@@ -3733,7 +5792,7 @@ fn exec_select_single(
 /// NULLs).
 fn load_joined_sources(
     access: &mut dyn TableAccess,
-    session: &Session,
+    session: &mut Session,
     sel: &SelectStmt,
     virtuals: &VirtualMap,
 ) -> SqlResult<(Vec<Column>, Vec<Vec<Value>>)> {
@@ -3741,63 +5800,69 @@ fn load_joined_sources(
         .table
         .clone()
         .ok_or_else(|| MysqlError::syntax("missing FROM"))?;
-    let (mut cols, base_rows): (Vec<Column>, Vec<StoredRow>) =
-        if let Some(vt) = lookup_virtual(virtuals, &base) {
-            let qualifier = sel
-                .table_alias
-                .clone()
-                .unwrap_or_else(|| split_table(&base).1.to_string());
-            let mut cols = vt.columns.clone();
-            for c in &mut cols {
-                c.qualifier = qualifier.clone();
-            }
-            (cols, vt.rows.clone())
-        } else {
-            access.touch(&base)?;
-            let base_schema = require_schema(&*access, &base, session)?;
-            let base_rows = access.scan(&base)?;
-            let base_qualifier = sel
-                .table_alias
-                .clone()
-                .unwrap_or_else(|| split_table(&base).1.to_string());
-            let cols: Vec<Column> = base_schema
-                .columns
-                .iter()
-                .map(|c| {
-                    let mut c = c.clone();
-                    c.qualifier = base_qualifier.clone();
-                    c
-                })
-                .collect();
-            (cols, base_rows)
-        };
+    let mut vt_opt = lookup_virtual(virtuals, &base).cloned();
+    if vt_opt.is_none() {
+        vt_opt = materialize_view(access, session, &base, virtuals)?;
+    }
+    let (mut cols, base_rows): (Vec<Column>, Vec<StoredRow>) = if let Some(vt) = vt_opt {
+        let qualifier = sel
+            .table_alias
+            .clone()
+            .unwrap_or_else(|| split_table(&base).1.to_string());
+        let mut cols = vt.columns;
+        for c in &mut cols {
+            c.qualifier = qualifier.clone();
+        }
+        (cols, vt.rows)
+    } else {
+        access.touch(&base)?;
+        let base_schema = require_schema(&*access, &base, session)?;
+        let base_rows = access.scan(&base)?;
+        let base_qualifier = sel
+            .table_alias
+            .clone()
+            .unwrap_or_else(|| split_table(&base).1.to_string());
+        let cols: Vec<Column> = base_schema
+            .columns
+            .iter()
+            .map(|c| {
+                let mut c = c.clone();
+                c.qualifier = base_qualifier.clone();
+                c
+            })
+            .collect();
+        (cols, base_rows)
+    };
     let mut rows: Vec<Vec<Value>> = base_rows.into_iter().map(|r| r.values).collect();
 
     for join in &sel.joins {
         let join_table = split_table(&join.table).1.to_string();
         let qualifier = join.alias.clone().unwrap_or_else(|| join.table.clone());
-        let (right_cols, right_rows): (Vec<Column>, Vec<StoredRow>) =
-            if let Some(vt) = lookup_virtual(virtuals, &join.table) {
-                let mut cols = vt.columns.clone();
-                for c in &mut cols {
+        let mut rvt_opt = lookup_virtual(virtuals, &join.table).cloned();
+        if rvt_opt.is_none() {
+            rvt_opt = materialize_view(access, session, &join.table, virtuals)?;
+        }
+        let (right_cols, right_rows): (Vec<Column>, Vec<StoredRow>) = if let Some(vt) = rvt_opt {
+            let mut cols = vt.columns;
+            for c in &mut cols {
+                c.qualifier = qualifier.clone();
+            }
+            (cols, vt.rows)
+        } else {
+            access.touch(&join_table)?;
+            let schema = require_schema(&*access, &join_table, session)?;
+            let right_rows = access.scan(&join_table)?;
+            let cols: Vec<Column> = schema
+                .columns
+                .iter()
+                .map(|c| {
+                    let mut c = c.clone();
                     c.qualifier = qualifier.clone();
-                }
-                (cols, vt.rows.clone())
-            } else {
-                access.touch(&join_table)?;
-                let schema = require_schema(&*access, &join_table, session)?;
-                let right_rows = access.scan(&join_table)?;
-                let cols: Vec<Column> = schema
-                    .columns
-                    .iter()
-                    .map(|c| {
-                        let mut c = c.clone();
-                        c.qualifier = qualifier.clone();
-                        c
-                    })
-                    .collect();
-                (cols, right_rows)
-            };
+                    c
+                })
+                .collect();
+            (cols, right_rows)
+        };
 
         let mut visible = cols.clone();
         visible.extend(right_cols.iter().cloned());
@@ -3810,7 +5875,7 @@ fn load_joined_sources(
                 combined.extend_from_slice(left);
                 combined.extend_from_slice(&right.values);
                 let keep = match &join.on {
-                    Some(e) => eval_bool(e, &visible, &combined, session)?,
+                    Some(e) => eval_bool(access, e, &visible, &combined, session)?,
                     None => true,
                 };
                 if keep {
@@ -3876,16 +5941,20 @@ fn exec_show_tables(
     full: bool,
 ) -> SqlResult<Outcome> {
     let col_name = format!("Tables_in_{}", session.db_name());
-    let mut names: Vec<String> = access
+    let mut entries: Vec<(String, &'static str)> = access
         .list_tables()
         .into_iter()
-        .map(|t| t.name)
-        .filter(|n| match like {
-            Some(pat) => like_match(n, pat),
-            None => true,
-        })
+        .map(|t| (t.name, "BASE TABLE"))
         .collect();
-    names.sort();
+    for v in access.list_views() {
+        let (_, logical) = split_table(&v.name);
+        entries.push((logical.to_string(), "VIEW"));
+    }
+    entries.retain(|(n, _)| match like {
+        Some(pat) => like_match(n, pat),
+        None => true,
+    });
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
     let mut columns = vec![Column::new(&col_name, DataType::VarChar(64))];
     if full {
         // SQLAlchemy's MySQL reflection reads row[1] == "BASE TABLE"
@@ -3893,12 +5962,12 @@ fn exec_show_tables(
     }
     Ok(Outcome::Rows {
         columns,
-        rows: names
+        rows: entries
             .into_iter()
-            .map(|n| {
+            .map(|(n, kind)| {
                 let mut row = vec![Value::Str(n)];
                 if full {
-                    row.push(Value::Str("BASE TABLE".to_string()));
+                    row.push(Value::Str(kind.to_string()));
                 }
                 row
             })
@@ -4123,8 +6192,8 @@ fn unknown_column(name: &str) -> MysqlError {
     )
 }
 
-fn eval_bool(e: &Expr, cols: &[Column], row: &[Value], session: &Session) -> SqlResult<bool> {
-    Ok(eval_expr(e, cols, row, session)?.truthy())
+fn eval_bool(access: &mut dyn TableAccess, e: &Expr, cols: &[Column], row: &[Value], session: &Session) -> SqlResult<bool> {
+    Ok(eval_expr(access, e, cols, row, session)?.truthy())
 }
 
 fn null_bool(v: &Value) -> Option<bool> {
@@ -4135,7 +6204,7 @@ fn null_bool(v: &Value) -> Option<bool> {
     }
 }
 
-pub fn eval_expr(e: &Expr, cols: &[Column], row: &[Value], session: &Session) -> SqlResult<Value> {
+pub fn eval_expr(access: &mut dyn TableAccess, e: &Expr, cols: &[Column], row: &[Value], session: &Session) -> SqlResult<Value> {
     match e {
         Expr::Lit(v) => Ok(v.clone()),
         Expr::Star => Err(MysqlError::syntax("unexpected '*' in expression")),
@@ -4143,7 +6212,7 @@ pub fn eval_expr(e: &Expr, cols: &[Column], row: &[Value], session: &Session) ->
             let idx = resolve_column(cols, name)?;
             Ok(row.get(idx).cloned().unwrap_or(Value::Null))
         }
-        Expr::Neg(inner) => match eval_expr(inner, cols, row, session)? {
+        Expr::Neg(inner) => match eval_expr(access, inner, cols, row, session)? {
             Value::Null => Ok(Value::Null),
             Value::Int(i) => Ok(Value::Int(-i)),
             Value::Double(d) => Ok(Value::Double(-d)),
@@ -4157,20 +6226,20 @@ pub fn eval_expr(e: &Expr, cols: &[Column], row: &[Value], session: &Session) ->
                 None => Ok(Value::Double(0.0)),
             },
         },
-        Expr::Not(inner) => match eval_expr(inner, cols, row, session)? {
+        Expr::Not(inner) => match eval_expr(access, inner, cols, row, session)? {
             Value::Null => Ok(Value::Null),
             v => Ok(Value::Int(if v.truthy() { 0 } else { 1 })),
         },
         Expr::IsNull(inner, negated) => {
-            let v = eval_expr(inner, cols, row, session)?;
+            let v = eval_expr(access, inner, cols, row, session)?;
             let is_null = v.is_null();
             let result = if *negated { !is_null } else { is_null };
             Ok(Value::Int(result as i64))
         }
         Expr::Bin(l, op, r) => match op {
             BinOp::And => {
-                let lv = eval_expr(l, cols, row, session)?;
-                let rv = eval_expr(r, cols, row, session)?;
+                let lv = eval_expr(access, l, cols, row, session)?;
+                let rv = eval_expr(access, r, cols, row, session)?;
                 Ok(match (null_bool(&lv), null_bool(&rv)) {
                     (Some(false), _) | (_, Some(false)) => Value::Int(0),
                     (Some(true), Some(true)) => Value::Int(1),
@@ -4178,27 +6247,27 @@ pub fn eval_expr(e: &Expr, cols: &[Column], row: &[Value], session: &Session) ->
                 })
             }
             BinOp::Or => {
-                let lv = eval_expr(l, cols, row, session)?;
-                let rv = eval_expr(r, cols, row, session)?;
+                let lv = eval_expr(access, l, cols, row, session)?;
+                let rv = eval_expr(access, r, cols, row, session)?;
                 Ok(match (null_bool(&lv), null_bool(&rv)) {
                     (Some(true), _) | (_, Some(true)) => Value::Int(1),
                     (Some(false), Some(false)) => Value::Int(0),
                     _ => Value::Null,
                 })
             }
-            BinOp::Eq => compare_op(l, r, cols, row, session, |o| o == Ordering::Equal),
-            BinOp::Ne => compare_op(l, r, cols, row, session, |o| o != Ordering::Equal),
-            BinOp::Lt => compare_op(l, r, cols, row, session, |o| o == Ordering::Less),
-            BinOp::Le => compare_op(l, r, cols, row, session, |o| o != Ordering::Greater),
-            BinOp::Gt => compare_op(l, r, cols, row, session, |o| o == Ordering::Greater),
-            BinOp::Ge => compare_op(l, r, cols, row, session, |o| o != Ordering::Less),
+            BinOp::Eq => compare_op(access, l, r, cols, row, session, |o| o == Ordering::Equal),
+            BinOp::Ne => compare_op(access, l, r, cols, row, session, |o| o != Ordering::Equal),
+            BinOp::Lt => compare_op(access, l, r, cols, row, session, |o| o == Ordering::Less),
+            BinOp::Le => compare_op(access, l, r, cols, row, session, |o| o != Ordering::Greater),
+            BinOp::Gt => compare_op(access, l, r, cols, row, session, |o| o == Ordering::Greater),
+            BinOp::Ge => compare_op(access, l, r, cols, row, session, |o| o != Ordering::Less),
             BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
-                arith(op, l, r, cols, row, session)
+                arith(access, op, l, r, cols, row, session)
             }
         },
         Expr::Like(l, pat, negated) => {
-            let lv = eval_expr(l, cols, row, session)?;
-            let pv = eval_expr(pat, cols, row, session)?;
+            let lv = eval_expr(access, l, cols, row, session)?;
+            let pv = eval_expr(access, pat, cols, row, session)?;
             if lv.is_null() || pv.is_null() {
                 return Ok(Value::Null);
             }
@@ -4209,14 +6278,14 @@ pub fn eval_expr(e: &Expr, cols: &[Column], row: &[Value], session: &Session) ->
             Ok(Value::Int(result as i64))
         }
         Expr::In(left, list, negated) => {
-            let lv = eval_expr(left, cols, row, session)?;
+            let lv = eval_expr(access, left, cols, row, session)?;
             if lv.is_null() {
                 return Ok(Value::Null);
             }
             let mut saw_null = false;
             let mut found = false;
             for item in list {
-                let iv = eval_expr(item, cols, row, session)?;
+                let iv = eval_expr(access, item, cols, row, session)?;
                 if iv.is_null() {
                     saw_null = true;
                     continue;
@@ -4236,9 +6305,9 @@ pub fn eval_expr(e: &Expr, cols: &[Column], row: &[Value], session: &Session) ->
             Ok(Value::Int(result as i64))
         }
         Expr::Between(v, lo, hi, negated) => {
-            let vv = eval_expr(v, cols, row, session)?;
-            let lov = eval_expr(lo, cols, row, session)?;
-            let hiv = eval_expr(hi, cols, row, session)?;
+            let vv = eval_expr(access, v, cols, row, session)?;
+            let lov = eval_expr(access, lo, cols, row, session)?;
+            let hiv = eval_expr(access, hi, cols, row, session)?;
             if vv.is_null() || lov.is_null() || hiv.is_null() {
                 return Ok(Value::Null);
             }
@@ -4256,27 +6325,27 @@ pub fn eval_expr(e: &Expr, cols: &[Column], row: &[Value], session: &Session) ->
             for (cond, value) in whens {
                 let hit = match operand {
                     Some(op) => {
-                        let a = eval_expr(op, cols, row, session)?;
-                        let b = eval_expr(cond, cols, row, session)?;
+                        let a = eval_expr(access, op, cols, row, session)?;
+                        let b = eval_expr(access, cond, cols, row, session)?;
                         if a.is_null() || b.is_null() {
                             false
                         } else {
                             cmp_values(&a, &b) == Some(Ordering::Equal)
                         }
                     }
-                    None => eval_bool(cond, cols, row, session)?,
+                    None => eval_bool(access, cond, cols, row, session)?,
                 };
                 if hit {
-                    return eval_expr(value, cols, row, session);
+                    return eval_expr(access, value, cols, row, session);
                 }
             }
             match default {
-                Some(d) => eval_expr(d, cols, row, session),
+                Some(d) => eval_expr(access, d, cols, row, session),
                 None => Ok(Value::Null),
             }
         }
         Expr::Cast(inner, ty) => {
-            let v = eval_expr(inner, cols, row, session)?;
+            let v = eval_expr(access, inner, cols, row, session)?;
             Ok(cast_value(v, ty))
         }
         Expr::Param(_) => Err(MysqlError::new(
@@ -4289,7 +6358,12 @@ pub fn eval_expr(e: &Expr, cols: &[Column], row: &[Value], session: &Session) ->
             "42000",
             "subquery was not resolved before execution",
         )),
-        Expr::Func(name, args) => eval_func(name, args, cols, row, session),
+        Expr::UserVar(name) => Ok(session
+            .user_vars
+            .get(name)
+            .cloned()
+            .unwrap_or(Value::Null)),
+        Expr::Func(name, args) => eval_func(access, name, args, cols, row, session),
         Expr::Window { .. } => Err(MysqlError::new(
             3593,
             "HY000",
@@ -4350,6 +6424,7 @@ fn dedup_key(v: &Value) -> String {
 }
 
 fn compare_op<F>(
+    access: &mut dyn TableAccess,
     l: &Expr,
     r: &Expr,
     cols: &[Column],
@@ -4360,8 +6435,8 @@ fn compare_op<F>(
 where
     F: Fn(Ordering) -> bool,
 {
-    let lv = eval_expr(l, cols, row, session)?;
-    let rv = eval_expr(r, cols, row, session)?;
+    let lv = eval_expr(access, l, cols, row, session)?;
+    let rv = eval_expr(access, r, cols, row, session)?;
     if lv.is_null() || rv.is_null() {
         return Ok(Value::Null);
     }
@@ -4372,6 +6447,7 @@ where
 }
 
 fn arith(
+    access: &mut dyn TableAccess,
     op: &BinOp,
     l: &Expr,
     r: &Expr,
@@ -4379,8 +6455,8 @@ fn arith(
     row: &[Value],
     session: &Session,
 ) -> SqlResult<Value> {
-    let lv = eval_expr(l, cols, row, session)?;
-    let rv = eval_expr(r, cols, row, session)?;
+    let lv = eval_expr(access, l, cols, row, session)?;
+    let rv = eval_expr(access, r, cols, row, session)?;
     if lv.is_null() || rv.is_null() {
         return Ok(Value::Null);
     }
@@ -4434,6 +6510,7 @@ fn arith(
 }
 
 fn eval_func(
+    access: &mut dyn TableAccess,
     name: &str,
     args: &[Expr],
     cols: &[Column],
@@ -4464,6 +6541,7 @@ fn eval_func(
         "@@AUTO_INCREMENT_INCREMENT" => Ok(Value::Int(1)),
         "@@SQL_AUTO_IS_NULL" => Ok(Value::Int(0)),
         "@@SQL_SAFE_UPDATES" => Ok(Value::Int(0)),
+        "@@SQL_NOTES" => Ok(Value::Int(1)),
         "@@FOREIGN_KEY_CHECKS" => Ok(Value::Int(1)),
         "@@UNIQUE_CHECKS" => Ok(Value::Int(1)),
         "@@TX_READ_ONLY" | "@@TRANSACTION_READ_ONLY" => Ok(Value::Int(0)),
@@ -4502,41 +6580,87 @@ fn eval_func(
             Ok(Value::Str(now_string()))
         }
         "ASCII" | "ORD" => {
-            let v = arg_value(args, 0, cols, row, session)?;
+            let v = arg_value(access, args, 0, cols, row, session)?;
             match v.to_text() {
                 Some(s) => Ok(Value::Int(s.chars().next().map(|c| c as i64).unwrap_or(0))),
                 None => Ok(Value::Null),
             }
         }
-        other => match eval_scalar_fn(other, args, cols, row, session)? {
+        other => match eval_scalar_fn(access, other, args, cols, row, session)? {
             Some(v) => Ok(v),
-            None => Err(MysqlError::new(
-                1305,
-                "42000",
-                format!("FUNCTION {} does not exist in yasql", other),
-            )),
+            None => {
+                if let Some(routine) = access.routine(other, "FUNCTION") {
+                    let mut vals = Vec::with_capacity(args.len());
+                    for i in 0..args.len() {
+                        vals.push(arg_value(access, args, i, cols, row, session)?);
+                    }
+                    call_user_function(access, session, &routine, vals)
+                } else {
+                    Err(MysqlError::new(
+                        1305,
+                        "42000",
+                        format!("FUNCTION {} does not exist in yasql", other),
+                    ))
+                }
+            }
         },
     }
 }
 
 /// String, numeric and date functions. `Ok(None)` means "not a scalar
 /// built-in", which lets the caller report `ERROR 1305`.
+fn text_arg_val(
+    access: &mut dyn TableAccess,
+    args: &[Expr],
+    idx: usize,
+    cols: &[Column],
+    row: &[Value],
+    session: &Session,
+) -> SqlResult<Option<String>> {
+    Ok(arg_value(access, args, idx, cols, row, session)?.to_text())
+}
+
 fn eval_scalar_fn(
+    access: &mut dyn TableAccess,
     name: &str,
     args: &[Expr],
     cols: &[Column],
     row: &[Value],
     session: &Session,
 ) -> SqlResult<Option<Value>> {
-    let arg = |i: usize| arg_value(args, i, cols, row, session);
-    let text_arg = |i: usize| -> SqlResult<Option<String>> { Ok(arg(i)?.to_text()) };
     let upper = name.to_ascii_uppercase();
 
     match upper.as_str() {
+        "COALESCE" => {
+            for i in 0..args.len() {
+                let v = arg_value(access, args, i, cols, row, session)?;
+                if !v.is_null() {
+                    return Ok(Some(v));
+                }
+            }
+            Ok(Some(Value::Null))
+        }
+        "IFNULL" => {
+            let a = arg_value(access, args, 0, cols, row, session)?;
+            if !a.is_null() {
+                Ok(Some(a))
+            } else {
+                Ok(Some(arg_value(access, args, 1, cols, row, session)?))
+            }
+        }
+        "NULLIF" => {
+            let a = arg_value(access, args, 0, cols, row, session)?;
+            let b = arg_value(access, args, 1, cols, row, session)?;
+            if a.is_null() || (!b.is_null() && cmp_values(&a, &b) == Some(Ordering::Equal)) {
+                Ok(Some(Value::Null))
+            } else {
+                Ok(Some(a))
+            }
+        }
         "CONCAT" => {
             let mut out = String::new();
             for i in 0..args.len() {
-                match text_arg(i)? {
+                match text_arg_val(access, args, i, cols, row, session)? {
                     Some(s) => out.push_str(&s),
                     None => return Ok(Some(Value::Null)),
                 }
@@ -4544,62 +6668,62 @@ fn eval_scalar_fn(
             Ok(Some(Value::Str(out)))
         }
         "CONCAT_WS" => {
-            let sep = match text_arg(0)? {
+            let sep = match text_arg_val(access, args, 0, cols, row, session)? {
                 Some(s) => s,
                 None => return Ok(Some(Value::Null)),
             };
             let mut parts = Vec::new();
             for i in 1..args.len() {
-                if let Some(s) = text_arg(i)? {
+                if let Some(s) = text_arg_val(access, args, i, cols, row, session)? {
                     parts.push(s);
                 }
             }
             Ok(Some(Value::Str(parts.join(&sep))))
         }
-        "UPPER" | "UCASE" => Ok(Some(match text_arg(0)? {
+        "UPPER" | "UCASE" => Ok(Some(match text_arg_val(access, args, 0, cols, row, session)? {
             Some(s) => Value::Str(s.to_uppercase()),
             None => Value::Null,
         })),
-        "LOWER" | "LCASE" => Ok(Some(match text_arg(0)? {
+        "LOWER" | "LCASE" => Ok(Some(match text_arg_val(access, args, 0, cols, row, session)? {
             Some(s) => Value::Str(s.to_lowercase()),
             None => Value::Null,
         })),
-        "LENGTH" | "OCTET_LENGTH" => Ok(Some(match arg(0)? {
+        "LENGTH" | "OCTET_LENGTH" => Ok(Some(match arg_value(access, args, 0, cols, row, session)? {
             Value::Null => Value::Null,
             Value::Bytes(b) => Value::Int(b.len() as i64),
             other => Value::Int(other.to_text().unwrap_or_default().len() as i64),
         })),
-        "CHAR_LENGTH" | "CHARACTER_LENGTH" => Ok(Some(match text_arg(0)? {
+        "CHAR_LENGTH" | "CHARACTER_LENGTH" => Ok(Some(match text_arg_val(access, args, 0, cols, row, session)? {
             Some(s) => Value::Int(s.chars().count() as i64),
             None => Value::Null,
         })),
-        "TRIM" => Ok(Some(match text_arg(0)? {
+        "TRIM" => Ok(Some(match text_arg_val(access, args, 0, cols, row, session)? {
             Some(s) => Value::Str(s.trim().to_string()),
             None => Value::Null,
         })),
-        "LTRIM" => Ok(Some(match text_arg(0)? {
+        "LTRIM" => Ok(Some(match text_arg_val(access, args, 0, cols, row, session)? {
             Some(s) => Value::Str(s.trim_start().to_string()),
             None => Value::Null,
         })),
-        "RTRIM" => Ok(Some(match text_arg(0)? {
+        "RTRIM" => Ok(Some(match text_arg_val(access, args, 0, cols, row, session)? {
             Some(s) => Value::Str(s.trim_end().to_string()),
             None => Value::Null,
         })),
         "REPLACE" => {
-            let (s, from, to) = (text_arg(0)?, text_arg(1)?, text_arg(2)?);
+            let (s, from, to) = (text_arg_val(access, args, 0, cols, row, session)?, text_arg_val(access, args, 1, cols, row, session)?, text_arg_val(access, args, 2, cols, row, session)?);
             match (s, from, to) {
                 (Some(s), Some(f), Some(t)) => Ok(Some(Value::Str(s.replace(&f, &t)))),
                 _ => Ok(Some(Value::Null)),
             }
         }
         "SUBSTRING" | "SUBSTR" | "MID" => {
-            let s = match text_arg(0)? {
+            let s = match text_arg_val(access, args, 0, cols, row, session)? {
                 Some(s) => s,
                 None => return Ok(Some(Value::Null)),
             };
             let chars: Vec<char> = s.chars().collect();
             let len = chars.len() as i64;
-            let start = arg(1)?.as_i64().unwrap_or(1);
+            let start = arg_value(access, args, 1, cols, row, session)?.as_i64().unwrap_or(1);
             let from = if start > 0 {
                 (start - 1).min(len)
             } else if start < 0 {
@@ -4608,7 +6732,7 @@ fn eval_scalar_fn(
                 0
             } as usize;
             let take = if args.len() > 2 {
-                arg(2)?.as_i64().unwrap_or(len).max(0) as usize
+                arg_value(access, args, 2, cols, row, session)?.as_i64().unwrap_or(len).max(0) as usize
             } else {
                 chars.len().saturating_sub(from)
             };
@@ -4617,11 +6741,11 @@ fn eval_scalar_fn(
             )))
         }
         "LEFT" | "RIGHT" => {
-            let s = match text_arg(0)? {
+            let s = match text_arg_val(access, args, 0, cols, row, session)? {
                 Some(s) => s,
                 None => return Ok(Some(Value::Null)),
             };
-            let n = arg(1)?.as_i64().unwrap_or(0).max(0) as usize;
+            let n = arg_value(access, args, 1, cols, row, session)?.as_i64().unwrap_or(0).max(0) as usize;
             let chars: Vec<char> = s.chars().collect();
             let out = if upper == "LEFT" {
                 chars.iter().take(n).collect::<String>()
@@ -4634,12 +6758,12 @@ fn eval_scalar_fn(
             Ok(Some(Value::Str(out)))
         }
         "LPAD" | "RPAD" => {
-            let s = match text_arg(0)? {
+            let s = match text_arg_val(access, args, 0, cols, row, session)? {
                 Some(s) => s,
                 None => return Ok(Some(Value::Null)),
             };
-            let n = arg(1)?.as_i64().unwrap_or(0).max(0) as usize;
-            let pad = text_arg(2)?.unwrap_or_default();
+            let n = arg_value(access, args, 1, cols, row, session)?.as_i64().unwrap_or(0).max(0) as usize;
+            let pad = text_arg_val(access, args, 2, cols, row, session)?.unwrap_or_default();
             if pad.is_empty() || s.chars().count() >= n {
                 return Ok(Some(Value::Str(s)));
             }
@@ -4656,18 +6780,18 @@ fn eval_scalar_fn(
                 format!("{}{}", s, extra)
             })))
         }
-        "ABS" => Ok(Some(match arg(0)? {
+        "ABS" => Ok(Some(match arg_value(access, args, 0, cols, row, session)? {
             Value::Null => Value::Null,
             Value::Int(i) => Value::Int(i.abs()),
             other => Value::Double(other.as_f64().unwrap_or(0.0).abs()),
         })),
         "ROUND" => {
-            let v = arg(0)?;
+            let v = arg_value(access, args, 0, cols, row, session)?;
             if v.is_null() {
                 return Ok(Some(Value::Null));
             }
             let digits = if args.len() > 1 {
-                arg(1)?.as_i64().unwrap_or(0)
+                arg_value(access, args, 1, cols, row, session)?.as_i64().unwrap_or(0)
             } else {
                 0
             };
@@ -4680,16 +6804,16 @@ fn eval_scalar_fn(
                 Value::Double(rounded)
             }))
         }
-        "CEIL" | "CEILING" => Ok(Some(match arg(0)? {
+        "CEIL" | "CEILING" => Ok(Some(match arg_value(access, args, 0, cols, row, session)? {
             Value::Null => Value::Null,
             v => Value::Int(v.as_f64().unwrap_or(0.0).ceil() as i64),
         })),
-        "FLOOR" => Ok(Some(match arg(0)? {
+        "FLOOR" => Ok(Some(match arg_value(access, args, 0, cols, row, session)? {
             Value::Null => Value::Null,
             v => Value::Int(v.as_f64().unwrap_or(0.0).floor() as i64),
         })),
         "MOD" => {
-            let (a, b) = (arg(0)?, arg(1)?);
+            let (a, b) = (arg_value(access, args, 0, cols, row, session)?, arg_value(access, args, 1, cols, row, session)?);
             if a.is_null() || b.is_null() {
                 return Ok(Some(Value::Null));
             }
@@ -4708,21 +6832,21 @@ fn eval_scalar_fn(
             }))
         }
         "POW" | "POWER" => {
-            let (a, b) = (arg(0)?, arg(1)?);
+            let (a, b) = (arg_value(access, args, 0, cols, row, session)?, arg_value(access, args, 1, cols, row, session)?);
             Ok(Some(if a.is_null() || b.is_null() {
                 Value::Null
             } else {
                 Value::Double(a.as_f64().unwrap_or(0.0).powf(b.as_f64().unwrap_or(0.0)))
             }))
         }
-        "SQRT" => Ok(Some(match arg(0)? {
+        "SQRT" => Ok(Some(match arg_value(access, args, 0, cols, row, session)? {
             Value::Null => Value::Null,
             v => Value::Double(v.as_f64().unwrap_or(0.0).sqrt()),
         })),
         "CURDATE" | "CURRENT_DATE" => Ok(Some(Value::Str(now_date_string()))),
         "CURTIME" | "CURRENT_TIME" => Ok(Some(Value::Str(now_time_string()))),
         "YEAR" | "MONTH" | "DAY" | "DAYOFMONTH" | "HOUR" | "MINUTE" | "SECOND" => {
-            let text = match text_arg(0)? {
+            let text = match text_arg_val(access, args, 0, cols, row, session)? {
                 Some(t) => t,
                 None => return Ok(Some(Value::Null)),
             };
@@ -4741,23 +6865,23 @@ fn eval_scalar_fn(
             Ok(Some(Value::Int(v)))
         }
         "DATEDIFF" => {
-            let (a, b) = (text_arg(0)?, text_arg(1)?);
+            let (a, b) = (text_arg_val(access, args, 0, cols, row, session)?, text_arg_val(access, args, 1, cols, row, session)?);
             match (a.and_then(|s| parse_datetime(&s)), b.and_then(|s| parse_datetime(&s))) {
                 (Some(x), Some(y)) => Ok(Some(Value::Int(days_of(x) - days_of(y)))),
                 _ => Ok(Some(Value::Null)),
             }
         }
         "DATE_ADD" | "ADDDATE" | "DATE_SUB" | "SUBDATE" => {
-            let base = match text_arg(0)? {
+            let base = match text_arg_val(access, args, 0, cols, row, session)? {
                 Some(t) => t,
                 None => return Ok(Some(Value::Null)),
             };
             let (amount, unit) = match args.get(1) {
                 Some(Expr::Func(f, inner)) if f.eq_ignore_ascii_case("INTERVAL") => {
-                    let n = arg_value(inner, 0, cols, row, session)?
+                    let n = arg_value(access, inner, 0, cols, row, session)?
                         .as_i64()
                         .unwrap_or(0);
-                    let unit = arg_value(inner, 1, cols, row, session)?
+                    let unit = arg_value(access, inner, 1, cols, row, session)?
                         .to_text()
                         .unwrap_or_default()
                         .to_uppercase();
@@ -4781,7 +6905,7 @@ fn eval_scalar_fn(
             Ok(Some(Value::Str(out)))
         }
         "DATE_FORMAT" => {
-            let (v, fmt) = (text_arg(0)?, text_arg(1)?);
+            let (v, fmt) = (text_arg_val(access, args, 0, cols, row, session)?, text_arg_val(access, args, 1, cols, row, session)?);
             match (v, fmt) {
                 (Some(v), Some(f)) => match parse_datetime(&v) {
                     Some(parts) => Ok(Some(Value::Str(format_datetime(parts, &f)))),
@@ -4791,7 +6915,7 @@ fn eval_scalar_fn(
             }
         }
         "SLEEP" => {
-            let secs = arg(0)?.as_f64().unwrap_or(0.0);
+            let secs = arg_value(access, args, 0, cols, row, session)?.as_f64().unwrap_or(0.0);
             if secs > 0.0 {
                 std::thread::sleep(std::time::Duration::from_secs_f64(secs.min(3600.0)));
             }
@@ -4968,6 +7092,7 @@ fn now_time_string() -> String {
 }
 
 fn arg_value(
+    access: &mut dyn TableAccess,
     args: &[Expr],
     idx: usize,
     cols: &[Column],
@@ -4975,7 +7100,7 @@ fn arg_value(
     session: &Session,
 ) -> SqlResult<Value> {
     match args.get(idx) {
-        Some(e) => eval_expr(e, cols, row, session),
+        Some(e) => eval_expr(access, e, cols, row, session),
         None => Ok(Value::Null),
     }
 }
@@ -5182,7 +7307,7 @@ pub fn infer_type(e: &Expr, cols: &[Column]) -> DataType {
             .or_else(|| default.as_ref().map(|d| infer_type(d, cols)))
             .unwrap_or(DataType::VarChar(255)),
         Expr::Cast(_, ty) => *ty,
-        Expr::Param(_) => DataType::VarChar(255),
+        Expr::Param(_) | Expr::UserVar(_) => DataType::VarChar(255),
         Expr::Subquery(_) => DataType::VarChar(255),
         Expr::InSubquery { .. } => DataType::BigInt,
         Expr::Window { func, .. } => infer_type(func, cols),
@@ -5235,6 +7360,7 @@ pub fn expr_text(e: &Expr) -> String {
         Expr::Case { .. } => "CASE".to_string(),
         Expr::Cast(inner, ty) => format!("CAST({} AS {})", expr_text(inner), ty.sql_name()),
         Expr::Param(_) => "?".to_string(),
+        Expr::UserVar(name) => format!("@{}", name),
         Expr::Subquery(_) => "SUBQUERY".to_string(),
         Expr::InSubquery { lhs, negated, .. } => format!(
             "{} {}IN (SUBQUERY)",
@@ -6844,4 +8970,244 @@ mod tests {
         let out = substitute_placeholders("SELECT '?' -- ?\n, ?", &[Value::Int(1)]);
         assert_eq!(out, "SELECT '?' -- ?\n, 1");
     }
+    #[test]
+    fn views_triggers_routines_and_user_vars() {
+        let mut db = Db::new();
+        db.run("CREATE TABLE t (id INT PRIMARY KEY AUTO_INCREMENT, name VARCHAR(16), x INT)");
+        db.run("INSERT INTO t (name, x) VALUES ('a', 1), ('b', 2)");
+
+        // Views: creation, expansion, column aliases, OR REPLACE, nested views.
+        db.run("CREATE VIEW v AS SELECT id, x * 10 AS y FROM t");
+        let (cols, rows) = db.rows("SELECT id, y FROM v ORDER BY id");
+        assert_eq!(cols, vec!["id", "y"]);
+        assert_eq!(
+            rows,
+            vec![
+                vec![Value::Int(1), Value::Int(10)],
+                vec![Value::Int(2), Value::Int(20)],
+            ]
+        );
+        db.run("CREATE OR REPLACE VIEW v (uid, val) AS SELECT id, x + 100 FROM t");
+        let (cols, rows) = db.rows("SELECT val FROM v WHERE uid = 2");
+        assert_eq!(cols, vec!["val"]);
+        assert_eq!(rows, vec![vec![Value::Int(102)]]);
+        db.run("CREATE VIEW v2 AS SELECT uid, val * 2 AS z FROM v");
+        let (_, rows) = db.rows("SELECT z FROM v2 WHERE uid = 1");
+        assert_eq!(rows, vec![vec![Value::Int(202)]]);
+        let (_, rows) = db.rows("SHOW CREATE VIEW v");
+        assert!(rows[0][1].to_text().unwrap().contains("SELECT"));
+        let (tcols, trows) = db.rows("SHOW FULL TABLES");
+        assert_eq!(tcols, vec!["Tables_in_yasql", "Table_type"]);
+        assert!(trows
+            .iter()
+            .any(|r| r[0] == s("v") && r[1] == s("VIEW")));
+        assert_eq!(db.err("CREATE VIEW v AS SELECT 1").code, 1050);
+        assert_eq!(db.err("CREATE VIEW v3 (a, b) AS SELECT id FROM t").code, 1353);
+        assert_eq!(db.err("DROP VIEW nope").code, 1051);
+        db.run("DROP VIEW IF EXISTS nope");
+        let (_, rows) = db.rows("SELECT TABLE_NAME, TABLE_TYPE FROM information_schema.tables WHERE TABLE_TYPE = 'VIEW' ORDER BY TABLE_NAME");
+        assert_eq!(
+            rows,
+            vec![
+                vec![s("v"), s("VIEW")],
+                vec![s("v2"), s("VIEW")],
+            ]
+        );
+
+        // User variables.
+        db.run("SET @a = 5");
+        db.run("SET @b := @a * 2");
+        let (_, rows) = db.rows("SELECT @a, @b, @missing");
+        assert_eq!(
+            rows[0],
+            vec![Value::Int(5), Value::Int(10), Value::Null]
+        );
+
+        // Triggers: BEFORE/AFTER, OLD/NEW, multiple triggers in creation order.
+        db.run("CREATE TABLE audit (ev VARCHAR(8), tid INT, oldx INT, newx INT)");
+        db.run("CREATE TRIGGER bi BEFORE INSERT ON t FOR EACH ROW SET NEW.x = COALESCE(NEW.x, 0) + 1");
+        db.run("CREATE TRIGGER bi2 BEFORE INSERT ON t FOR EACH ROW SET NEW.x = NEW.x + 100");
+        db.run("CREATE TRIGGER ai AFTER INSERT ON t FOR EACH ROW INSERT INTO audit VALUES ('ins', NEW.id, NULL, NEW.x)");
+        db.run("CREATE TRIGGER bu BEFORE UPDATE ON t FOR EACH ROW SET NEW.x = NEW.x * 2");
+        db.run("CREATE TRIGGER au AFTER UPDATE ON t FOR EACH ROW INSERT INTO audit VALUES ('upd', OLD.id, OLD.x, NEW.x)");
+        db.run("CREATE TRIGGER ad AFTER DELETE ON t FOR EACH ROW INSERT INTO audit VALUES ('del', OLD.id, OLD.x, NULL)");
+
+        match db.run("INSERT INTO t (name, x) VALUES ('c', 5)") {
+            Outcome::Ok {
+                affected,
+                last_insert_id,
+                ..
+            } => {
+                assert_eq!(affected, 1);
+                assert_eq!(last_insert_id, 3);
+            }
+            other => panic!("unexpected {:?}", other),
+        }
+        let (_, rows) = db.rows("SELECT x FROM t WHERE name = 'c'");
+        assert_eq!(rows, vec![vec![Value::Int(106)]]);
+        let (_, rows) = db.rows("SELECT ev, tid, oldx, newx FROM audit ORDER BY tid");
+        assert_eq!(
+            rows,
+            vec![vec![s("ins"), Value::Int(3), Value::Null, Value::Int(106)]]
+        );
+
+        assert_eq!(db.affected("UPDATE t SET x = 10 WHERE name = 'b'"), 1);
+        let (_, rows) = db.rows("SELECT x FROM t WHERE name = 'b'");
+        assert_eq!(rows, vec![vec![Value::Int(20)]]);
+        let (_, rows) = db.rows("SELECT ev, tid, oldx, newx FROM audit WHERE ev = 'upd'");
+        assert_eq!(
+            rows,
+            vec![vec![s("upd"), Value::Int(2), Value::Int(2), Value::Int(20)]]
+        );
+
+        assert_eq!(db.affected("DELETE FROM t WHERE name = 'c'"), 1);
+        let (_, rows) = db.rows("SELECT ev, tid, oldx, newx FROM audit WHERE ev = 'del'");
+        assert_eq!(
+            rows,
+            vec![vec![s("del"), Value::Int(3), Value::Int(106), Value::Null]]
+        );
+
+        // Trigger metadata and errors.
+        let (_, rows) = db.rows("SELECT TRIGGER_NAME, EVENT_MANIPULATION, ACTION_TIMING FROM information_schema.triggers ORDER BY ACTION_ORDER");
+        assert_eq!(rows[0], vec![s("bi"), s("INSERT"), s("BEFORE")]);
+        assert_eq!(rows.len(), 6);
+        assert_eq!(db.err("CREATE TRIGGER bi AFTER INSERT ON t FOR EACH ROW SET NEW.x = 1").code, 1359);
+        assert_eq!(db.err("DROP TRIGGER nope").code, 1360);
+        db.run("DROP TRIGGER IF EXISTS nope");
+        assert_eq!(db.err("CREATE TRIGGER bad1 BEFORE INSERT ON t FOR EACH ROW SET NEW.nope = 1").code, 1054);
+        assert_eq!(db.err("CREATE TRIGGER bad1b BEFORE INSERT ON t FOR EACH ROW SET NEW.x = NEW.nope").code, 1054);
+        assert_eq!(db.err("CREATE TRIGGER bad2 AFTER INSERT ON t FOR EACH ROW SET NEW.x = 1").code, 1362);
+        assert_eq!(db.err("CREATE TRIGGER bad3 BEFORE DELETE ON t FOR EACH ROW SET NEW.x = 1").code, 1363);
+        assert_eq!(db.err("CREATE TRIGGER bad4 BEFORE INSERT ON t FOR EACH ROW SET NEW.x = OLD.x").code, 1363);
+        db.run("DROP TRIGGER bi");
+        db.run("DROP TRIGGER bi2");
+        db.run("DROP TRIGGER ai");
+
+        // Stored routines: parameters, DECLARE, IF/ELSE, WHILE/LEAVE/ITERATE,
+        // labeled blocks, SELECT ... INTO, functions and user variables.
+        db.run(
+            "CREATE PROCEDURE p(IN a INT, INOUT b INT, OUT c INT) BEGIN \
+             DECLARE i INT DEFAULT 0; SET c = 0; \
+             lbl: WHILE i < a DO SET i = i + 1; \
+               IF i = 2 THEN ITERATE lbl; END IF; \
+               SET c = c + i; \
+             END WHILE; SET b = b + c; END",
+        );
+        db.run("SET @b = 10");
+        db.run("CALL p(4, @b, @c)");
+        let (_, rows) = db.rows("SELECT @b, @c");
+        assert_eq!(rows[0], vec![Value::Int(18), Value::Int(8)]);
+
+        db.run(
+            "CREATE PROCEDURE p2(IN pid INT, OUT v INT) BEGIN \
+             DECLARE tmp INT DEFAULT 0; \
+             SELECT x INTO tmp FROM t WHERE id = pid; \
+             SET v = tmp + 1; \
+             lbl2: BEGIN LEAVE lbl2; SET v = 999; END; \
+             END",
+        );
+        db.run("CALL p2(1, @v)");
+        let (_, rows) = db.rows("SELECT @v");
+        assert_eq!(rows, vec![vec![Value::Int(2)]]);
+
+        db.run("CREATE FUNCTION fact(n INT) RETURNS INT BEGIN IF n <= 1 THEN RETURN 1; END IF; RETURN n * fact(n - 1); END");
+        let (_, rows) = db.rows("SELECT fact(5), fact(1)");
+        assert_eq!(rows[0], vec![Value::Int(120), Value::Int(1)]);
+        db.run("CREATE FUNCTION countt() RETURNS INT BEGIN DECLARE n INT DEFAULT 0; SELECT COUNT(*) INTO n FROM t; RETURN n; END");
+        let (_, rows) = db.rows("SELECT countt()");
+        assert_eq!(rows[0][0], Value::Int(2));
+
+        let (_, rows) = db.rows("SELECT ROUTINE_NAME, ROUTINE_TYPE FROM information_schema.routines ORDER BY ROUTINE_TYPE, ROUTINE_NAME");
+        assert_eq!(
+            rows,
+            vec![
+                vec![s("countt"), s("FUNCTION")],
+                vec![s("fact"), s("FUNCTION")],
+                vec![s("p"), s("PROCEDURE")],
+                vec![s("p2"), s("PROCEDURE")],
+            ]
+        );
+
+        // Routine errors.
+        assert_eq!(db.err("CREATE PROCEDURE p() BEGIN END").code, 1304);
+        assert_eq!(db.err("DROP PROCEDURE nope").code, 1305);
+        db.run("DROP PROCEDURE IF EXISTS nope");
+        assert_eq!(db.err("SELECT nope_fn(1)").code, 1305);
+        assert_eq!(db.err("CALL p(1, 2, 3)").code, 1414);
+        assert_eq!(db.err("CALL p(1)").code, 1318);
+        assert_eq!(db.err("CALL nope()").code, 1305);
+        assert_eq!(db.err("RETURN 1").code, 1064);
+        db.run("DROP PROCEDURE p");
+        db.run("DROP PROCEDURE p2");
+        db.run("DROP FUNCTION fact");
+        db.run("DROP FUNCTION countt");
+        assert_eq!(db.err("SELECT fact(5)").code, 1305);
+
+        db.run("DROP TRIGGER bu");
+        db.run("DROP TRIGGER au");
+        db.run("DROP TRIGGER ad");
+        db.run("DROP VIEW v2");
+        db.run("DROP VIEW v");
+    }
+
+    #[test]
+    fn trigger_errors_roll_back_the_statement() {
+        let mut db = Db::new();
+        db.run("CREATE TABLE t (id INT PRIMARY KEY, x INT NOT NULL)");
+        db.run("CREATE TABLE log (msg VARCHAR(8))");
+        db.run("CREATE TRIGGER tbi BEFORE INSERT ON t FOR EACH ROW BEGIN IF NEW.id = 2 THEN INSERT INTO missing_table VALUES (1); END IF; END");
+        db.run("CREATE TRIGGER tai AFTER INSERT ON t FOR EACH ROW INSERT INTO log VALUES ('ok')");
+
+        // autocommit statement failure discards the row and the AFTER trigger
+        assert_eq!(db.err("INSERT INTO t VALUES (2, 20)").code, 1146);
+        let (_, rows) = db.rows("SELECT COUNT(*) FROM t");
+        assert_eq!(rows[0][0], Value::Int(0));
+        let (_, rows) = db.rows("SELECT COUNT(*) FROM log");
+        assert_eq!(rows[0][0], Value::Int(0));
+
+        // with an explicit transaction, a failed statement is rolled back
+        // atomically while earlier staged statements remain until COMMIT
+        db.run("BEGIN");
+        db.run("INSERT INTO t VALUES (1, 10)");
+        assert_eq!(db.err("INSERT INTO t VALUES (2, 20)").code, 1146);
+        db.run("INSERT INTO t VALUES (3, 30)");
+        db.run("COMMIT");
+        let (_, rows) = db.rows("SELECT id FROM t ORDER BY id");
+        assert_eq!(rows, vec![vec![Value::Int(1)], vec![Value::Int(3)]]);
+        let (_, rows) = db.rows("SELECT COUNT(*) FROM log");
+        assert_eq!(rows[0][0], Value::Int(2));
+
+        // a BEFORE trigger assigning NULL to a NOT NULL column fails 1048
+        db.run("CREATE TRIGGER tnull BEFORE UPDATE ON t FOR EACH ROW SET NEW.x = NULL");
+        assert_eq!(db.err("UPDATE t SET x = 5 WHERE id = 1").code, 1048);
+        let (_, rows) = db.rows("SELECT x FROM t WHERE id = 1");
+        assert_eq!(rows, vec![vec![Value::Int(10)]]);
+        db.run("DROP TRIGGER tnull");
+        db.run("DROP TRIGGER tbi");
+        db.run("DROP TRIGGER tai");
+    }
+
+    #[test]
+    fn auto_increment_counter_tracks_deleted_high_ids_in_txns() {
+        let mut db = Db::new();
+        db.run("CREATE TABLE ai (id INT PRIMARY KEY AUTO_INCREMENT, v INT)");
+        db.run("INSERT INTO ai (v) VALUES (10), (20), (30)");
+        db.run("DELETE FROM ai WHERE id = 3");
+        db.run("INSERT INTO ai (v) VALUES (40)");
+        let (_, rows) = db.rows("SELECT id FROM ai ORDER BY id");
+        assert_eq!(
+            rows,
+            vec![vec![Value::Int(1)], vec![Value::Int(2)], vec![Value::Int(4)]]
+        );
+        db.run("BEGIN");
+        db.run("INSERT INTO ai (v) VALUES (50)");
+        db.run("COMMIT");
+        db.run("BEGIN");
+        db.run("DELETE FROM ai WHERE id = 5");
+        db.run("COMMIT");
+        db.run("INSERT INTO ai (v) VALUES (60)");
+        let (_, rows) = db.rows("SELECT id FROM ai ORDER BY id DESC LIMIT 1");
+        assert_eq!(rows, vec![vec![Value::Int(6)]]);
+    }
+
 }

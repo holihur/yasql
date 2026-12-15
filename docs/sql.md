@@ -7,6 +7,9 @@
 | `CREATE TABLE [IF NOT EXISTS] name (...)` | 列定义、`NOT NULL`、`DEFAULT`、`AUTO_INCREMENT`、`PRIMARY KEY`、表级 `PRIMARY KEY (...)`、`UNIQUE`；表选项（`ENGINE=`、`CHARSET=` 等）解析后忽略 |
 | `DROP TABLE [IF EXISTS] name [, name ...]` | 支持一次删除多张表 |
 | `TRUNCATE TABLE name` | 清空行并把自增计数复位（MVCC 下记时间戳，旧快照仍可见截断前行） |
+| `CREATE [OR REPLACE] VIEW name [(cols)] AS SELECT ...` / `DROP VIEW [IF EXISTS] name [, ...]` / `SHOW CREATE VIEW name` | 视图在执行查询时展开；支持嵌套视图、列别名、`OR REPLACE`；重复创建 `1050`、删除不存在 `1051`、列数不一致 `1353`、循环引用 `1462` |
+| `CREATE TRIGGER name {BEFORE|AFTER} {INSERT|UPDATE|DELETE} ON t FOR EACH ROW body` / `DROP TRIGGER [IF EXISTS] name` | 行级触发器；单个语句或 `BEGIN ... END` 复合体；`OLD.col`/`NEW.col`、`SET NEW.col = ...`；同一表同一时机/事件多个触发器按创建顺序执行；重复 `1359`、不存在 `1360`、AFTER 里 `SET NEW` `1362`、INSERT 用 OLD/DELETE 用 NEW `1363` |
+| `CREATE PROCEDURE|FUNCTION name(params) [RETURNS type] body` / `DROP PROCEDURE|FUNCTION [IF EXISTS] name` / `CALL name(args)` | 参数 `IN`/`OUT`/`INOUT`；复合语句 `BEGIN...END`、`DECLARE`、`SET`（局部/用户变量）、`IF ... ELSEIF ... ELSE ... END IF`、`WHILE ... DO ... END WHILE`、`LEAVE`/`ITERATE`（带标签）、`RETURN`、基本 SQL 与 `SELECT ... INTO`；重复 `1304`、不存在/未知函数 `1305`、参数个数 `1318`、OUT/INOUT 非变量 `1414` |
 | `INSERT INTO t [(cols)] VALUES (...), (...)` / `INSERT INTO t SET a=1` | 多行插入，省略的列取 `DEFAULT`；`NULL`/`0` 自增列自动分配 |
 | `SELECT ... [FROM t] [WHERE ...] [GROUP BY ...] [HAVING ...] [ORDER BY ...] [LIMIT ...]` | 支持无 `FROM` 的单行查询 |
 | `SELECT DISTINCT ...` | 结果集去重 |
@@ -26,7 +29,9 @@
 | `SHOW INDEX FROM t` | 主键/唯一键的索引元数据 |
 | `ANALYZE/CHECK/OPTIMIZE/REPAIR TABLE t [, t2 ...]` | 返回 MySQL 形态的 `Table/Op/Msg_type/Msg_text` 结果行（`status\tOK`，`OPTIMIZE` 附带 note 行） |
 | `SHOW STATUS [LIKE 'p%']` | 引擎指标：`tables`、`rows`、`bytes`、`wal_bytes`/`wal_syncs`/`wal_records`、`rows_scanned` 等 |
-| `SELECT ... FROM information_schema.*` | 只读虚拟视图，见 [`protocol.md`](protocol.md#多库与-information_schema) |
+| `SELECT ... FROM information_schema.*` | 只读虚拟视图（`tables` 含 `VIEW` 行、`views`、`triggers`、`routines` 等），见 [`protocol.md`](protocol.md#多库与-information_schema) |
+| `SET @user = expr` / `SELECT @user` | 会话级用户变量；未赋值读取为 `NULL`，不跨连接持久化；`SET @x := expr` 同样支持 |
+| `SELECT ... INTO var[, var]` | 顶层 `SELECT ... INTO @user` 或存储程序内 `INTO local`；多行返回 `1172` |
 | `USE db` / `COM_INIT_DB` | 切换当前库（表按 `db.table` 命名空间隔离） |
 | `BEGIN` / `START TRANSACTION`、`COMMIT`、`ROLLBACK` | 真正的事务，见下文 |
 | `SET autocommit = 0|1`（含 `SET @@session.autocommit`） | 关闭后语句进入隐式事务，直到 `COMMIT`/`ROLLBACK`；`SELECT @@autocommit` 反映当前值 |
@@ -105,20 +110,44 @@ ROLLBACK;                                -- 丢弃；或者 COMMIT 落库
   检测（任何行版本晚于快照 → `ERROR 1213`/SQLSTATE 40001），再在最新已提交
   状态上复检主键/唯一键（冲突 `ERROR 1062`，不写入任何表），最后统一落盘。
 - **GC**：旧版本按最老活跃快照裁剪；无活跃快照时每 256 次提交顺带回收。
-- **DDL 隐式提交**：`CREATE TABLE` / `DROP TABLE` / `TRUNCATE` 会先提交当前事务
-  （与 MySQL 一致）。
+- **DDL 隐式提交**：`CREATE TABLE` / `DROP TABLE` / `TRUNCATE`，以及视图/触发器/
+  存储过程/函数相关 DDL 会先提交当前事务（与 MySQL 一致）。
+- **带触发器的 DML 原子性**：自动提交下，命中触发器的表上 DML 在隐式事务中执行，
+  触发器中途失败会回滚整条语句；显式事务中语句失败只回滚该语句自身（事务继续），
+  `COMMIT` 时触发器中写入的其他表变更一并提交或回滚。
+- **自增计数**：事务快照加载会沿用存储层当前自增计数（删除最大值后不复用旧 id）；
+  触发器中的 `NEW.id` 可见已分配的自增值。
 - **单语句 UPDATE 的乐观并发**：自动提交（非事务内）的 `UPDATE` 在语句开始时固定
   一个快照并在存储层做版本校验；若目标行已被其他连接修改（1213），引擎会重新
   读取最新状态并最多重试 512 次，因此并发 `UPDATE ... SET c = c + 1` 不会丢失
   更新（`tests/concurrency_it.rs` 与 `tests/load.sh` 的计数器校验覆盖）。
 - **不做**：隔离级别配置、行表锁、跨会话死锁检测、分布式事务。
 
+## 视图、触发器与存储程序
+
+- **视图**：创建时校验目标查询（列数、对象存在性），执行 `SELECT` 时按定义展开
+  （支持嵌套视图、JOIN/聚合/CTE/集合运算）；`DROP VIEW` 不级联删除依赖它的视图，
+  后续查询依赖视图返回 `ERROR 1146`；`SHOW FULL TABLES` 中类型列为 `VIEW`，
+  元数据可从 `information_schema.views` 查询。视图定义随 WAL/快照持久化。
+- **触发器**：支持行级 `BEFORE`/`AFTER` × `INSERT`/`UPDATE`/`DELETE`；单个语句
+  或 `BEGIN ... END` 复合体；引用 `OLD.col`/`NEW.col`，`BEFORE` 中可 `SET NEW.col`，
+  `AFTER` 中禁止（`1362`）；嵌套触发器调用深度上限 32（超出 `1442`）。触发器定义
+  在 `CREATE TABLE` 表不存在时返回 `1146`；`DROP TABLE` 会连带删除该表触发器；
+  元数据在 `information_schema.triggers`；随 WAL/快照持久化。
+- **存储程序**：参数支持 `IN`/`OUT`/`INOUT`；`CALL` 将 `OUT`/`INOUT` 写回
+  `@user_var` 或外层局部变量；`CREATE FUNCTION` 返回类型会做参数/返回值类型转换，
+  并可在 SQL 表达式中递归调用；`CALL` 的 OUT 参数必须是变量（否则 `1414`）。
+  触发器内可 `DECLARE` 局部变量并 `SET`；`INSERT`/`UPDATE`/`DELETE`/`SELECT`/
+  `SELECT ... INTO` 等语句在存储程序内可用。当前未实现游标、条件处理器
+  （`DECLARE ... HANDLER`）、`SIGNAL`、`LOOP`/`REPEAT`。
+- **用户变量**：会话级 `@name`，未赋值读取为 `NULL`，不持久化、不跨连接共享。
+
 ## 不支持项（明确边界）
 
-- **SQL 方言边界**：视图、触发器、存储过程、外键、`RIGHT`/`NATURAL` JOIN、
-  `JOIN ... USING`、相关子查询、`CREATE INDEX`、命名 `WINDOW` 子句均返回
-  `ERROR 1235`（未知函数为 `ERROR 1305`）；窗口函数只能出现在 SELECT 列表
-  （WHERE/HAVING/GROUP BY 返回 `ERROR 3593`），`ORDER BY` 仅支持列名/别名/序号。
+- **SQL 方言边界**：外键、`RIGHT`/`NATURAL` JOIN、`JOIN ... USING`、相关子查询、
+  `CREATE INDEX`、命名 `WINDOW` 子句返回 `ERROR 1235`（未知函数为 `ERROR 1305`）；
+  窗口函数只能出现在 SELECT 列表（WHERE/HAVING/GROUP BY 返回 `ERROR 3593`），
+  `ORDER BY` 仅支持列名/别名/序号。
 - **JOIN 限制**：只支持 `INNER`/`LEFT` + `ON`，没有优化器（嵌套循环执行），
   也没有索引下推；`GROUP BY` 未开启 `ONLY_FULL_GROUP_BY`，非分组列取组内第一行。
 - **索引**：只有主键/单列唯一键有索引（哈希等值 + 有序范围）；复合唯一键只做唯一

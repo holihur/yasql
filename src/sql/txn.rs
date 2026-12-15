@@ -14,7 +14,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::storage::state::State;
 use crate::storage::{
-    table_not_found, InsertOutcome, RowId, Storage, StoredRow, TableCommit, TableSchema,
+    table_not_found, InsertOutcome, RoutineDef, RowId, Storage, StoredRow, TableCommit,
+    TableSchema, TriggerDef, ViewDef,
 };
 use crate::types::{SqlResult, Value};
 
@@ -89,6 +90,11 @@ impl Txn {
         self.base
             .insert(k.clone(), with_ids.iter().cloned().collect());
         self.state.insert_with_ids_unchecked(&k, with_ids)?;
+        // Deleted rows may have been the highest auto-increment ids, so copy
+        // the live counter instead of reconstructing it from visible rows.
+        if let Some(next_auto) = storage.auto_counter(name) {
+            self.state.set_auto_after(&k, next_auto, 0)?;
+        }
         if !self.touched.contains(&k) {
             self.touched.push(k);
         }
@@ -344,6 +350,24 @@ pub trait TableAccess {
     fn stats(&self) -> Vec<(String, u64)>;
     fn databases(&self) -> Vec<String>;
 
+    // -- views / triggers / routines ---------------------------------------
+    fn view(&self, table: &str) -> Option<ViewDef>;
+    fn create_view(&mut self, def: ViewDef) -> SqlResult<()>;
+    fn replace_view(&mut self, def: ViewDef) -> SqlResult<()>;
+    fn drop_view(&mut self, name: &str) -> SqlResult<()>;
+    fn list_views(&self) -> Vec<ViewDef>;
+    fn triggers_for_table(&self, table: &str) -> Vec<TriggerDef>;
+    fn has_triggers(&self, table: &str) -> bool {
+        !self.triggers_for_table(table).is_empty()
+    }
+    fn list_triggers(&self) -> Vec<TriggerDef>;
+    fn create_trigger(&mut self, def: TriggerDef) -> SqlResult<()>;
+    fn drop_trigger(&mut self, name: &str) -> SqlResult<()>;
+    fn routine(&self, name: &str, kind: &str) -> Option<RoutineDef>;
+    fn list_routines(&self) -> Vec<RoutineDef>;
+    fn create_routine(&mut self, def: RoutineDef) -> SqlResult<()>;
+    fn drop_routine(&mut self, name: &str, kind: &str) -> SqlResult<()>;
+
     // -- optimistic single-statement snapshot path -------------------------
     /// Latest committed timestamp (0 when the access has its own fixed
     /// snapshot or does not track versions).
@@ -566,6 +590,106 @@ impl TableAccess for StoreAccess<'_> {
         out.dedup();
         out
     }
+
+    fn view(&self, table: &str) -> Option<ViewDef> {
+        self.storage.get_view(&self.qual(table)).map(|mut v| {
+            v.name = Self::logical(&v.name);
+            v
+        })
+    }
+
+    fn create_view(&mut self, mut def: ViewDef) -> SqlResult<()> {
+        def.name = self.qual(&def.name);
+        self.storage.create_view(def)
+    }
+
+    fn replace_view(&mut self, mut def: ViewDef) -> SqlResult<()> {
+        def.name = self.qual(&def.name);
+        self.storage.replace_view(def)
+    }
+
+    fn drop_view(&mut self, name: &str) -> SqlResult<()> {
+        self.storage.drop_view(&self.qual(name))
+    }
+
+    fn list_views(&self) -> Vec<ViewDef> {
+        let prefix = format!("{}.", self.db);
+        self.storage
+            .list_views()
+            .into_iter()
+            .filter_map(|mut v| {
+                v.name = v.name.strip_prefix(&prefix)?.to_string();
+                Some(v)
+            })
+            .collect()
+    }
+
+    fn triggers_for_table(&self, table: &str) -> Vec<TriggerDef> {
+        self.storage
+            .triggers_for_table(&self.qual(table))
+            .into_iter()
+            .map(|mut t| {
+                t.name = Self::logical(&t.name);
+                t.table = Self::logical(&t.table);
+                t
+            })
+            .collect()
+    }
+
+    fn has_triggers(&self, table: &str) -> bool {
+        self.storage.has_triggers(&self.qual(table))
+    }
+
+    fn list_triggers(&self) -> Vec<TriggerDef> {
+        let prefix = format!("{}.", self.db);
+        self.storage
+            .list_triggers()
+            .into_iter()
+            .filter_map(|mut t| {
+                t.name = t.name.strip_prefix(&prefix)?.to_string();
+                t.table = t.table.strip_prefix(&prefix)?.to_string();
+                Some(t)
+            })
+            .collect()
+    }
+
+    fn create_trigger(&mut self, mut def: TriggerDef) -> SqlResult<()> {
+        def.name = self.qual(&def.name);
+        def.table = self.qual(&def.table);
+        self.storage.create_trigger(def)
+    }
+
+    fn drop_trigger(&mut self, name: &str) -> SqlResult<()> {
+        self.storage.drop_trigger(&self.qual(name))
+    }
+
+    fn routine(&self, name: &str, kind: &str) -> Option<RoutineDef> {
+        self.storage.get_routine(&self.qual(name), kind).map(|mut r| {
+            r.name = Self::logical(&r.name);
+            r
+        })
+    }
+
+    fn list_routines(&self) -> Vec<RoutineDef> {
+        let prefix = format!("{}.", self.db);
+        self.storage
+            .list_routines()
+            .into_iter()
+            .filter_map(|mut r| {
+                r.name = r.name.strip_prefix(&prefix)?.to_string();
+                Some(r)
+            })
+            .collect()
+    }
+
+    fn create_routine(&mut self, mut def: RoutineDef) -> SqlResult<()> {
+        def.name = self.qual(&def.name);
+        self.storage.create_routine(def)
+    }
+
+    fn drop_routine(&mut self, name: &str, kind: &str) -> SqlResult<()> {
+        self.storage.drop_routine(&self.qual(name), kind)
+    }
 }
 
 pub struct TxnAccess<'a> {
@@ -640,6 +764,106 @@ impl TableAccess for TxnAccess<'_> {
         schema.name = self.qual(&schema.name);
         self.txn.create_table(schema)
     }
+    fn view(&self, table: &str) -> Option<ViewDef> {
+        self.storage.get_view(&self.qual(table)).map(|mut v| {
+            v.name = Self::logical(&v.name);
+            v
+        })
+    }
+
+    fn create_view(&mut self, mut def: ViewDef) -> SqlResult<()> {
+        def.name = self.qual(&def.name);
+        self.storage.create_view(def)
+    }
+
+    fn replace_view(&mut self, mut def: ViewDef) -> SqlResult<()> {
+        def.name = self.qual(&def.name);
+        self.storage.replace_view(def)
+    }
+
+    fn drop_view(&mut self, name: &str) -> SqlResult<()> {
+        self.storage.drop_view(&self.qual(name))
+    }
+
+    fn list_views(&self) -> Vec<ViewDef> {
+        let prefix = format!("{}.", self.db);
+        self.storage
+            .list_views()
+            .into_iter()
+            .filter_map(|mut v| {
+                v.name = v.name.strip_prefix(&prefix)?.to_string();
+                Some(v)
+            })
+            .collect()
+    }
+
+    fn triggers_for_table(&self, table: &str) -> Vec<TriggerDef> {
+        self.storage
+            .triggers_for_table(&self.qual(table))
+            .into_iter()
+            .map(|mut t| {
+                t.name = Self::logical(&t.name);
+                t.table = Self::logical(&t.table);
+                t
+            })
+            .collect()
+    }
+
+    fn has_triggers(&self, table: &str) -> bool {
+        self.storage.has_triggers(&self.qual(table))
+    }
+
+    fn list_triggers(&self) -> Vec<TriggerDef> {
+        let prefix = format!("{}.", self.db);
+        self.storage
+            .list_triggers()
+            .into_iter()
+            .filter_map(|mut t| {
+                t.name = t.name.strip_prefix(&prefix)?.to_string();
+                t.table = t.table.strip_prefix(&prefix)?.to_string();
+                Some(t)
+            })
+            .collect()
+    }
+
+    fn create_trigger(&mut self, mut def: TriggerDef) -> SqlResult<()> {
+        def.name = self.qual(&def.name);
+        def.table = self.qual(&def.table);
+        self.storage.create_trigger(def)
+    }
+
+    fn drop_trigger(&mut self, name: &str) -> SqlResult<()> {
+        self.storage.drop_trigger(&self.qual(name))
+    }
+
+    fn routine(&self, name: &str, kind: &str) -> Option<RoutineDef> {
+        let r = self.storage.get_routine(&self.qual(name), kind)?;
+        let mut r = r;
+        r.name = Self::logical(&r.name);
+        Some(r)
+    }
+
+    fn list_routines(&self) -> Vec<RoutineDef> {
+        let prefix = format!("{}.", self.db);
+        self.storage
+            .list_routines()
+            .into_iter()
+            .filter_map(|mut r| {
+                r.name = r.name.strip_prefix(&prefix)?.to_string();
+                Some(r)
+            })
+            .collect()
+    }
+
+    fn create_routine(&mut self, mut def: RoutineDef) -> SqlResult<()> {
+        def.name = self.qual(&def.name);
+        self.storage.create_routine(def)
+    }
+
+    fn drop_routine(&mut self, name: &str, kind: &str) -> SqlResult<()> {
+        self.storage.drop_routine(&self.qual(name), kind)
+    }
+
 
     fn drop_table(&mut self, table: &str) -> SqlResult<()> {
         let qualified = self.qual(table);

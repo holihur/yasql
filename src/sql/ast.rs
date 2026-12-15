@@ -44,6 +44,8 @@ pub enum Expr {
     Subquery(Box<SelectStmt>),
     /// `?` placeholder in a prepared statement.
     Param(u32),
+    /// `@user_var` session variable.
+    UserVar(String),
     /// `expr [NOT] IN (SELECT ...)`
     InSubquery {
         lhs: Box<Expr>,
@@ -127,6 +129,13 @@ pub struct JoinClause {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct RoutineParam {
+    pub mode: String,
+    pub name: String,
+    pub ty: crate::types::DataType,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct SelectStmt {
     /// `WITH ...` CTE definitions attached to this query.
     pub ctes: Vec<Cte>,
@@ -147,6 +156,8 @@ pub struct SelectStmt {
     /// `GROUP BY` expressions (empty when absent).
     pub group_by: Vec<Expr>,
     pub having: Option<Expr>,
+    /// `SELECT ... INTO target, ...` (user variables or routine locals).
+    pub into: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone)]
@@ -217,6 +228,79 @@ pub enum Stmt {
     SetAutocommit(bool),
     Commit,
     Rollback,
+    /// DDL / objects / routines
+    CreateView {
+        name: String,
+        or_replace: bool,
+        columns: Vec<String>,
+        query: SelectStmt,
+        query_sql: String,
+    },
+    DropView {
+        names: Vec<String>,
+        if_exists: bool,
+    },
+    ShowCreateView {
+        name: String,
+    },
+    CreateTrigger {
+        name: String,
+        table: String,
+        timing: String,
+        event: String,
+        body_sql: String,
+    },
+    DropTrigger {
+        name: String,
+        if_exists: bool,
+    },
+    CreateRoutine {
+        name: String,
+        kind: String,
+        params_sql: String,
+        returns_sql: Option<String>,
+        body_sql: String,
+    },
+    DropRoutine {
+        name: String,
+        kind: String,
+        if_exists: bool,
+    },
+    Call {
+        name: String,
+        args: Vec<Expr>,
+    },
+    SetNew {
+        column: String,
+        expr: Expr,
+    },
+    SetUserVar {
+        name: String,
+        expr: Expr,
+    },
+    SetLocal {
+        name: String,
+        expr: Expr,
+    },
+    Block {
+        label: Option<String>,
+        stmts: Vec<Stmt>,
+    },
+    Declare {
+        vars: Vec<(String, crate::types::DataType, Option<Expr>)>,
+    },
+    If {
+        branches: Vec<(Expr, Vec<Stmt>)>,
+        else_branch: Vec<Stmt>,
+    },
+    While {
+        label: Option<String>,
+        cond: Expr,
+        body: Vec<Stmt>,
+    },
+    Leave(String),
+    Iterate(String),
+    Return(Expr),
     /// Accepted and ignored: SET / FLUSH / LOCK / ...
     Noop {
         kind: String,

@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use super::state::State;
-use super::{InsertOutcome, RowId, Storage, StorageKind, StoredRow, TableCommit, TableSchema};
+use super::{InsertOutcome, RoutineDef, RowId, Storage, StorageKind, StoredRow, TableCommit, TableSchema, TriggerDef, ViewDef};
 use crate::types::{SqlResult, Value};
 
 pub struct MemoryStorage {
@@ -120,6 +120,66 @@ impl Storage for MemoryStorage {
 
     fn allocate_auto_ids(&self, table: &str, count: usize) -> SqlResult<Vec<i64>> {
         self.write().allocate_auto_ids(table, count)
+    }
+
+    fn auto_counter(&self, table: &str) -> Option<i64> {
+        self.read().auto_counter(table)
+    }
+
+    fn create_view(&self, def: ViewDef) -> SqlResult<()> {
+        self.write().create_view(def)
+    }
+
+    fn replace_view(&self, def: ViewDef) -> SqlResult<()> {
+        self.write().replace_view(def)
+    }
+
+    fn drop_view(&self, name: &str) -> SqlResult<()> {
+        self.write().drop_view(name)
+    }
+
+    fn get_view(&self, name: &str) -> Option<ViewDef> {
+        self.read().get_view(name)
+    }
+
+    fn list_views(&self) -> Vec<ViewDef> {
+        self.read().list_views()
+    }
+
+    fn create_trigger(&self, def: TriggerDef) -> SqlResult<()> {
+        self.write().create_trigger(def)
+    }
+
+    fn drop_trigger(&self, name: &str) -> SqlResult<()> {
+        self.write().drop_trigger(name)
+    }
+
+    fn list_triggers(&self) -> Vec<TriggerDef> {
+        self.read().list_triggers()
+    }
+
+    fn triggers_for_table(&self, table: &str) -> Vec<TriggerDef> {
+        self.read().triggers_for_table(table)
+    }
+
+    fn has_triggers(&self, table: &str) -> bool {
+        self.read().has_triggers_for_table(table)
+    }
+
+    fn create_routine(&self, def: RoutineDef) -> SqlResult<()> {
+        self.write().create_routine(def)
+    }
+
+    fn drop_routine(&self, name: &str, kind: &str) -> SqlResult<()> {
+        self.write().drop_routine(name, kind)
+    }
+
+    fn get_routine(&self, name: &str, kind: &str) -> Option<RoutineDef> {
+        self.read().get_routine(name, kind)
+    }
+
+    fn list_routines(&self) -> Vec<RoutineDef> {
+        self.read().list_routines()
     }
 
     fn insert_with_ids(&self, table: &str, rows: Vec<(RowId, Vec<Value>)>) -> SqlResult<u64> {

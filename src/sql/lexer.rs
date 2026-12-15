@@ -212,6 +212,100 @@ pub fn count_placeholders(sql: &str) -> usize {
         .count()
 }
 
+
+/// True when `sql` is a CREATE PROCEDURE/FUNCTION/TRIGGER statement whose
+/// BEGIN..END compound body is still open (so semicolons inside the body must
+/// not split the statement).
+fn routine_statement_open(sql: &str) -> bool {
+    let chars: Vec<char> = sql.chars().collect();
+    let mut words: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        match c {
+            '\'' | '"' | '`' => {
+                let quote = c;
+                i += 1;
+                while i < chars.len() {
+                    if chars[i] == '\\' && quote != '`' && i + 1 < chars.len() {
+                        i += 2;
+                        continue;
+                    }
+                    if chars[i] == quote {
+                        if i + 1 < chars.len() && chars[i + 1] == quote {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            '#' => {
+                while i < chars.len() && chars[i] != '\n' {
+                    i += 1;
+                }
+            }
+            '-' if i + 1 < chars.len() && chars[i + 1] == '-' => {
+                while i < chars.len() && chars[i] != '\n' {
+                    i += 1;
+                }
+            }
+            '/' if i + 1 < chars.len() && chars[i + 1] == '*' => {
+                i += 2;
+                while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+                    i += 1;
+                }
+                i = (i + 2).min(chars.len());
+            }
+            c if c.is_alphabetic() || c == '_' || c == '$' => {
+                let start = i;
+                while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_' || chars[i] == '$') {
+                    i += 1;
+                }
+                let w: String = chars[start..i].iter().collect();
+                words.push(w.to_ascii_uppercase());
+            }
+            _ => i += 1,
+        }
+    }
+    let is_ddl = words.first().map(|s| s.as_str()) == Some("CREATE")
+        && words.iter().take(6).any(|w| {
+            matches!(w.as_str(), "TRIGGER" | "PROCEDURE" | "FUNCTION")
+        })
+        && !words.iter().take(4).any(|w| {
+            matches!(w.as_str(), "TABLE" | "VIEW" | "DATABASE" | "SCHEMA" | "INDEX")
+        });
+    if !is_ddl {
+        return false;
+    }
+    let mut begin_depth = 0i32;
+    let mut case_depth = 0i32;
+    let mut saw_begin = false;
+    for idx in 0..words.len() {
+        match words[idx].as_str() {
+            "BEGIN" => {
+                begin_depth += 1;
+                saw_begin = true;
+            }
+            "CASE" => case_depth += 1,
+            "END" => {
+                let next = words.get(idx + 1).map(|s| s.as_str()).unwrap_or("");
+                if matches!(next, "IF" | "WHILE" | "LOOP" | "REPEAT") {
+                    // closes IF/WHILE/LOOP, not a BEGIN block
+                } else if case_depth > 0 {
+                    case_depth -= 1;
+                } else if begin_depth > 0 {
+                    begin_depth -= 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    saw_begin && begin_depth > 0
+}
+
 /// Split a multi-statement string on top-level semicolons.
 pub fn split_statements(sql: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -274,12 +368,17 @@ pub fn split_statements(sql: &str) -> Vec<String> {
                 }
             }
             ';' => {
-                let trimmed = current.trim().to_string();
-                if !trimmed.is_empty() {
-                    out.push(trimmed);
+                if routine_statement_open(&current) {
+                    current.push(';');
+                    i += 1;
+                } else {
+                    let trimmed = current.trim().to_string();
+                    if !trimmed.is_empty() {
+                        out.push(trimmed);
+                    }
+                    current.clear();
+                    i += 1;
                 }
-                current.clear();
-                i += 1;
             }
             _ => {
                 current.push(c);
