@@ -11,7 +11,7 @@ SQL 引擎 (sql/: lexer → parser → engine)
         ▼
 存储引擎 (storage/: trait Storage)
         ├── memory.rs   易失：RwLock<State>
-        └── wal.rs      持久：WAL + snapshot + 单 applier 组提交
+        └── wal.rs      持久：WAL + snapshot + 多写者 leader 组提交
               │
               ▼
 State (storage/state.rs)：MVCC 行/索引版本、唯一键校验、GC
@@ -46,7 +46,7 @@ src/
     mod.rs       trait Storage（含 MVCC 快照读与 insert_auto）+ 引擎选择
     state.rs     MVCC 状态：版本化行与索引、快照读、事务规划/冲突检测、GC
     memory.rs    易失引擎：RwLock<State>
-    wal.rs       崩溃安全引擎：WAL 帧/CRC32/fsync、单 applier 组提交、重放、checkpoint、入口锁/overlay 委托
+    wal.rs       崩溃安全引擎：WAL 帧/CRC32/fsync、多写者 leader 选举组提交、全局 row-id/表自增分配器、重放、checkpoint、入口锁/overlay 委托
     locks.rs     行/表锁管理器：意向锁/共享/排他、条件变量等待超时 1205、等待图死锁 1213
     conformance.rs  任何 Storage 实现都必须通过的契约测试
 examples/
@@ -146,15 +146,26 @@ WAL 记录类型：`CreateTable`、`DropTable`、`Truncate`、`Insert`（显式 
   墓碑历史可整段回收）；无活跃快照时每 256 次提交顺带清理一次。
 - 连接断开 / `COM_RESET_CONNECTION` 时回滚事务并释放快照，避免泄漏的快照阻塞 GC。
 
-### 写路径（`wal` 引擎）
+### 写路径（`wal` 引擎，多写者组提交）
 
-1. 引擎把 `INSERT` 的自增分配与插入融合：`Storage::insert_auto` 只发一条消息、
-   落一条 `Insert` 记录（显式自增值随记录重放推进自增计数器）。
-2. 单 applier 线程聚合排队提交（约 250µs 窗口）：批内校验（含批内唯一键与同批
-   建表 schema）→ 追加整批记录并**一次 fdatasync** → 按日志顺序应用到 `State` →
-   批量 ack。`fsync` 期间不持有状态锁；若整批校验失败则回退逐条提交，单条坏语句
-   不连累同批其他语句。
-3. durability 不变：所有 ack 都发生在 fsync 成功之后。
+1. **无专用单 applier 线程**：连接线程并行执行 SQL、持有表/行锁并在调用线程完成
+   记录准备。`INSERT` 的 row id 由全局 `AtomicU64` 递增分配；自增列按表在
+   `Mutex<HashMap<table, next_auto>>` 分配器中预占（显式值推进下界），`CREATE/DROP/
+   TRUNCATE` 及 WAL 应用后与 `State.auto_counter` 取最大值同步，保证已删除高 id
+   不复活且并发分配不重复。`Storage::insert_auto` 融合自增分配与插入为一条
+   `Insert` 记录/一次往返。
+2. **leader 选举批量提交**：任一写线程将准备好的 job（记录、payload、回执）放入
+   `CommitQueue`；若当前无 leader，则自己成为 leader。leader 在约 250µs 聚合窗口内
+   聚合同批 job（最多 256），对整批做 `State::validate_batch` 校验（唯一键/同批写、
+   UpdateChecked 冲突检测；`Txn` 与 `Checkpoint` 在其位置单独顺序计划/提交），
+   整批追加日志并**一次 fdatasync**，再按日志顺序应用到 `State` 并批量 ack。
+   `fsync` 期间不持有状态锁；若整批校验失败则回退逐条校验/提交，单条坏语句不连累
+   同批其他语句。leader 仅在队列为空时退出，角色可在任意连接线程间转移。
+3. **并行边界**：表/行锁让不同表/不同行的 SQL 执行与记录准备并行；WAL 追加+fsync
+   （保证日志顺序/durability）与有序 MVCC 状态应用仍是全局提交点。单条 `Txn`
+   仍是一条原子 `WalRecord::Txn` 记录并共享一个提交时间戳。
+4. durability 不变：所有 ack 都发生在 fsync 成功之后；撕裂尾部截断、幂等重放与
+   checkpoint 语义不变。
 
 ### 读路径
 
@@ -166,9 +177,9 @@ WAL 记录类型：`CreateTable`、`DropTable`、`Truncate`、`Insert`（显式 
 
 ## 并发模型
 
-见 [`docs/concurrency.md`](concurrency.md)：单进程一把 `RwLock<State>`、单 applier
-组提交、MVCC 快照读、连接上限与背压现状，以及本机压测基线与 10k QPS 不可达的
-硬件推导。
+见 [`docs/concurrency.md`](concurrency.md)：单进程 `RwLock<State>`、多写者 leader
+选举组提交、MVCC 快照读、行/表锁与隔离级别、连接上限与背压现状，以及本机压测
+基线与 10k QPS 不可达的硬件推导。
 
 ## 依赖与许可
 

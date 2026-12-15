@@ -103,12 +103,54 @@ def main():
     check("EXPLAIN ref type", exp[3], "ref")
     check("EXPLAIN ref key", exp[5], "idx_a")
     check("EXPLAIN ref rows", exp[6], 25)
-    check("EXPLAIN index condition", exp[7], "Using index condition")
+    check("EXPLAIN non-covering Extra", exp[7] or "", "")
     check(
         "ref query rows",
         rows(cur, "SELECT id FROM ix WHERE a = 2 ORDER BY id"),
         [(i,) for i in range(2, 101, 4)],
     )
+
+    exp = rows(cur, "EXPLAIN SELECT a FROM ix WHERE a = 2")[0]
+    check("EXPLAIN covering Extra", exp[7], "Using index")
+    exp = rows(cur, "EXPLAIN SELECT * FROM ix WHERE a = 2 AND a + 0 = 2")[0]
+    check("EXPLAIN ICP Extra", exp[7], "Using index condition")
+    check(
+        "ICP query rows",
+        len(rows(cur, "SELECT id FROM ix WHERE a = 2 AND a + 0 = 2")),
+        25,
+    )
+    exp = rows(cur, "EXPLAIN SELECT id FROM ix ORDER BY a DESC")[0]
+    check("EXPLAIN index order type/key", (exp[3], exp[5]), ("index", "idx_a"))
+    check(
+        "EXPLAIN index order Extra",
+        (exp[7] or "").startswith("Using index for order by"),
+        True,
+    )
+    order_vals = [r[0] for r in rows(cur, "SELECT a FROM ix ORDER BY a DESC")]
+    check("index order result sorted", order_vals == sorted(order_vals, reverse=True), True)
+
+    # Join path selection and EXPLAIN visibility for joined tables
+    cur.execute("CREATE TABLE ja (id INT PRIMARY KEY, v INT)")
+    cur.execute("INSERT INTO ja VALUES (1,10),(2,20)")
+    cur.execute("CREATE TABLE jb (id INT PRIMARY KEY, a_id INT, note VARCHAR(8))")
+    cur.execute("INSERT INTO jb VALUES (10,1,'x'),(11,2,'y'),(12,2,'z')")
+    cur.execute("CREATE INDEX idx_jb_a ON jb (a_id)")
+    jexp = rows(cur, "EXPLAIN SELECT ja.id, jb.note FROM ja JOIN jb ON jb.a_id = ja.id WHERE ja.id = 1")
+    check("EXPLAIN join row count", len(jexp), 2)
+    check("EXPLAIN join base", (jexp[0][2], jexp[0][3], jexp[0][5]), ("ja", "const", "PRIMARY"))
+    check("EXPLAIN join inner", (jexp[1][2], jexp[1][3], jexp[1][5]), ("jb", "ref", "idx_jb_a"))
+    check(
+        "join inner index result",
+        rows(cur, "SELECT ja.id, jb.note FROM ja JOIN jb ON jb.a_id = ja.id WHERE ja.id = 1"),
+        [(1, "x")],
+    )
+    check(
+        "join all matched rows",
+        rows(cur, "SELECT ja.id, jb.note FROM ja JOIN jb ON jb.a_id = ja.id ORDER BY jb.id"),
+        [(1, "x"), (2, "y"), (2, "z")],
+    )
+    cur.execute("DROP TABLE jb")
+    cur.execute("DROP TABLE ja")
 
     exp = rows(cur, "EXPLAIN SELECT * FROM ix WHERE a = 2 AND b BETWEEN 20 AND 40")[0]
     check("EXPLAIN composite range type", exp[3], "range")

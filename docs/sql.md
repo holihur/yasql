@@ -15,7 +15,7 @@
 | `INSERT INTO t [(cols)] VALUES (...), (...)` / `INSERT INTO t SET a=1` | 多行插入，省略的列取 `DEFAULT`；`NULL`/`0` 自增列自动分配 |
 | `SELECT ... [FROM t] [WHERE ...] [GROUP BY ...] [HAVING ...] [ORDER BY ...] [LIMIT ...]` | 支持无 `FROM` 的单行查询 |
 | `SELECT DISTINCT ...` | 结果集去重 |
-| `UNION [ALL]` / `INTERSECT [ALL]` / `EXCEPT [ALL]` | 集合运算（`INTERSECT` 优先级高于 `UNION`/`EXCEPT`，同级左结合）；列数不一致返回 `ERROR 1222`；`ORDER BY`/`LIMIT`/`OFFSET` 作用于合并结果；支持括号与嵌套 |
+| `UNION [ALL]` / `INTERSECT [ALL]` / `EXCEPT [ALL]` | 集合运算（`INTERSECT` 优先级高于 `UNION`/`EXCEPT`，同级左结合）；列数不一致返回 `ERROR 1222`；合并前按跨分支公共类型归并（数值/整数+小数提升为 DECIMAL/DOUBLE、含字符串/二进制/日期时提升为字符串/二进制）再强制转换并去重；括号分支保留自己的 `ORDER BY`/`LIMIT`/`OFFSET`，最外层 `ORDER BY`/`LIMIT`/`OFFSET` 作用于整个合并结果；支持嵌套 |
 | `WITH [RECURSIVE] name [(cols)] AS (...)` | 多 CTE、列别名、普通/递归 CTE（`UNION [ALL]` 递归项；`UNION ALL` 超过 1000 轮返回 `ERROR 3636`）；CTE 可用于 FROM/JOIN 与子查询，列数不一致返回 `ERROR 1353` |
 | 窗口函数 `func(...) OVER ([PARTITION BY ...] [ORDER BY ...] [ROWS|RANGE ...])` | `ROW_NUMBER`、`RANK`、`DENSE_RANK`、`LEAD`、`LAG`、`FIRST_VALUE`、`LAST_VALUE`、`NTH_VALUE` 及窗口聚合 `SUM/AVG/COUNT/MIN/MAX`（含 DISTINCT）；支持 `ROWS`/`RANGE` 帧与 `UNBOUNDED/CURRENT ROW/n PRECEDING/FOLLOWING`；可与 `GROUP BY` 组合（窗口参数/排序中嵌套聚合）；窗口函数出现在 WHERE/HAVING/GROUP BY 返回 `ERROR 3593` |
 | 聚合 `COUNT/SUM/AVG/MIN/MAX`、`COUNT(DISTINCT x)` | 无 `GROUP BY` 时整表一组；与 `GROUP BY`/`HAVING` 配合 |
@@ -25,12 +25,12 @@
 | `UPDATE t SET c = expr, ... [WHERE ...]` | 表达式可引用旧值 |
 | `DELETE FROM t [WHERE ...] [ORDER BY col [ASC\|DESC], ...] [LIMIT n]` | 按过滤结果排序后删除前 n 行（`ORDER BY` 引用未知列 `1054`） |
 | `SELECT ... FOR UPDATE [OF ...] [NOWAIT\|SKIP LOCKED]` / `FOR SHARE` / `LOCK IN SHARE MODE` | 表意向锁 + 命中行排他/共享行锁，锁持有到事务结束；锁定读为当前读（获取锁后刷新快照并重读最新已提交行，超时 `1205`、死锁 `1213`）；`NOWAIT`/`SKIP LOCKED` 解析后忽略（按等待处理） |
-| `SHOW TABLES [LIKE 'p%']`、`SHOW DATABASES`、`SHOW VARIABLES [LIKE ...]`、`SHOW WARNINGS`、`SHOW CREATE TABLE t`、`SHOW COLUMNS FROM t`、`SHOW FULL TABLES` | |
+| `SHOW TABLES [FROM\|IN db] [LIKE 'p%']`、`SHOW FULL TABLES [FROM\|IN db]`、`SHOW DATABASES`、`SHOW VARIABLES [LIKE ...]`、`SHOW WARNINGS`、`SHOW CREATE TABLE t`、`SHOW COLUMNS FROM t` | `SHOW TABLES FROM db` 按目标库返回表/视图（列名 `Tables_in_<db>`，`FULL` 带 `Table_type`），校验库存在 `1049` 与权限 `1044`，元数据按库过滤 |
 | `DESCRIBE t` / `DESC t` / `EXPLAIN t` | 输出 `Field/Type/Null/Key/Default/Extra` |
-| `EXPLAIN SELECT ...` | 单行查询计划：`type=const`（唯一/主键完整等值）、`ref`（索引左前缀等值）、`range`（索引范围/等值前缀+范围）或 `ALL`（全表扫描）；`possible_keys`/`key`、命中索引、扫描估计 `rows`、`Extra`（`Using index` / `Using index condition` / `Using where`） |
+| `EXPLAIN SELECT ...` | 单表输出一行、JOIN 按连接路径逐表输出一行：`type=const`（唯一/主键完整等值）、`ref`/`eq_ref`（索引左前缀等值，`eq_ref` 为完整唯一键连接查找）、`range`（索引范围/等值前缀+范围）、`index`（索引序全/前缀扫描）或 `ALL`（全表扫描）；`possible_keys`/`key`、命中索引、行数/扫描估计 `rows`、`Extra` 仅在真实发生对应优化时输出（覆盖索引 `Using index`、回表前过滤索引列残余谓词 `Using index condition`、剩余回表/连接后过滤 `Using where`、避免排序的索引序扫描 `Using index for order by`） |
 | `SHOW INDEX FROM t` | 主键/唯一约束（`HASH`）与显式索引（`BTREE`）的索引元数据；`information_schema.statistics` 同步展示 |
 | `ANALYZE/CHECK/OPTIMIZE/REPAIR TABLE t [, t2 ...]` | 返回 MySQL 形态的 `Table/Op/Msg_type/Msg_text` 结果行（`status\tOK`，`OPTIMIZE` 附带 note 行） |
-| `SHOW STATUS [LIKE 'p%']` | 引擎指标：`tables`、`rows`、`bytes`、`wal_bytes`/`wal_syncs`/`wal_records`、`rows_scanned` 等 |
+| `SHOW STATUS [LIKE 'p%']` | 引擎指标：`tables`、`rows`、`bytes`、`wal_bytes`/`wal_syncs`/`wal_records`/`wal_batches`、`rows_scanned` 等 |
 | `SELECT ... FROM information_schema.*` | 只读虚拟视图（`tables` 含 `VIEW` 行、`views`、`triggers`、`routines` 等），见 [`protocol.md`](protocol.md#多库与-information_schema) |
 | `SET @user = expr` / `SELECT @user` | 会话级用户变量；未赋值读取为 `NULL`，不跨连接持久化；`SET @x := expr` 同样支持 |
 | `SELECT ... INTO var[, var]` | 顶层 `SELECT ... INTO @user` 或存储程序内 `INTO local`；多行返回 `1172` |
@@ -211,17 +211,23 @@ ROLLBACK;                                -- 丢弃；或者 COMMIT 落库
   `MATCH FULL/PARTIAL` 与 `ON DELETE/UPDATE SET DEFAULT` 返回 `ERROR 1235`
   （未知函数为 `ERROR 1305`）；窗口函数只能出现在 SELECT 列表
   （WHERE/HAVING/GROUP BY 返回 `ERROR 3593`），`ORDER BY` 仅支持列名/别名/序号。
-- **JOIN 限制**：支持 `INNER`/`LEFT`/`RIGHT`/`NATURAL`/`USING`，但 JOIN 仍为嵌套
-  循环执行（无 join 顺序/索引嵌套循环优化）；单表查询有基础代价索引选择与索引条件
-  下推。
+- **JOIN 限制**：支持 `INNER`/`LEFT`/`RIGHT`/`NATURAL`/`USING`；单表侧 WHERE 谓词
+  可先用索引访问路径过滤，`INNER`/`LEFT` 连接在右表等值连接键有索引时使用内表
+  索引嵌套循环（`ref`/`eq_ref`，`EXPLAIN` 逐表展示），`RIGHT JOIN` 保留右表驱动
+  扫描；未实现连接顺序重排/基于行数统计的完整连接代价搜索。
 - **相关子查询**：逐外层行执行（不做去关联/物化优化），结果正确但大表上可能较慢；
   相关子查询引用的外层列在运行时解析。
 - **索引与优化器**：主键/唯一约束（含复合）用于唯一性校验与等值/范围访问；显式
-  `CREATE [UNIQUE] INDEX` 支持单列/复合普通/唯一索引、左前缀等值/范围与复合查询，
-  基础代价选择优先完整唯一等值（`const`）→ 最长匹配前缀等值（`ref`）→ 前缀+范围
-  （`range`）→ 全表扫描（`ALL`），并在读取后应用残余谓词（索引条件下推）。
-  `SHOW STATUS(rows_scanned)` 统一口径：唯一等值 1、索引等值/范围按匹配行数、
-  全表过滤按实际检查行数。无覆盖索引/索引合并/直方图/join 优化器。
+  `CREATE [UNIQUE] INDEX` 支持单列/复合普通/唯一索引、左前缀等值/范围与复合查询。
+  优化器以表行数与选择率估计（等值每列约 1/10、范围约 1/4、完整唯一键 1 行、索引
+  开销常数）计算代价选择 `const`/`ref`/`range`/`index`/`ALL`；支持真实覆盖索引
+  （投影/谓词/排序列全部在声明索引列内时直接从索引条目解码行、不回表，`Using index`）、
+  索引序扫描（`ORDER BY` 列匹配索引前缀且同方向时按 B+ 树键序读取并跳过排序，`index`
+  + `Using index for order by`）、索引条件下推（仅引用索引列的残余谓词在回表前在索引
+  条目上求值，`Using index condition`）与索引等值 JOIN 查找（`ref`/`eq_ref`）。
+  `SHOW STATUS(rows_scanned)` 统一口径：唯一等值 1、索引等值/范围按匹配/检查行数、
+  全表过滤按实际检查行数。仍无索引合并/直方图/连接顺序重排；覆盖索引仅索引声明的列，
+  不隐式附带主键。
 - **GROUP BY / ONLY_FULL_GROUP_BY**：默认启用 `ONLY_FULL_GROUP_BY`，SELECT/HAVING/
   ORDER BY 中非聚合列必须出现在 `GROUP BY` 中或函数依赖于分组主键，否则返回
   `ERROR 1055`；`SELECT @@sql_mode` 可见默认 `ONLY_FULL_GROUP_BY`，通过
@@ -232,12 +238,14 @@ ROLLBACK;                                -- 丢弃；或者 COMMIT 落库
   （非生产安全模型）。
 - **隔离/锁边界**：四种隔离级别均有可观察语义，但 SERIALIZABLE 采用粗粒度表共享锁
   （非 InnoDB next-key/gap 行锁）；`NOWAIT`/`SKIP LOCKED` 仅解析接受；锁等待超时
-  回滚当前语句，死锁回滚牺牲者整笔事务；写提交仍由单个 applier 串行提交/组提交
-  落盘，跨表事务以单条 `Txn` 记录原子落盘。
+  回滚当前语句，死锁回滚牺牲者整笔事务；多写者并行执行与准备（行/表锁隔离冲突，
+  全局 row-id 原子分配 + 按表自增分配器锁），由任一写线程被选为 leader 组提交：
+  WAL 追加+fsync 与有序 MVCC 应用是全局提交点，跨表事务以单条 `Txn` 记录原子落盘。
 - **持久化覆盖**：`wal` 引擎保证单机崩溃不丢已提交数据，但没有压缩、归档、
   增量备份、时间点恢复；`memory` 引擎退出即丢。
-- **性能**：定位单机低并发（实测 8w16r × 1000：QPS ~2819、p99 ~28ms，本机
-  2 vCPU / 2.25ms fsync；详见 [`concurrency.md`](concurrency.md)）。结果集一次性
+- **性能**：定位单机低并发（实测 8w16r × 1000 含 10% 并发 UPDATE：QPS ~2100–2250、
+  p99 ~28–32ms，本机 2 vCPU / 2.25ms fsync；历史无 UPDATE/索引基线见
+  [`concurrency.md`](concurrency.md)）。结果集一次性
   在内存里构包，不分块流式发送；未索引列查询是全表扫描；不要用于生产 OLTP 或大表。
 
 ## 其他已知行为细节

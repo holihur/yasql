@@ -1,6 +1,6 @@
 # 并发：现状、路线与硬件上限
 
-## 现状（v1.0.0 + MVCC + 融合自增插入 + 过滤下推 + 行/表锁与隔离级别）
+## 现状（v1.0.0 + MVCC + 融合自增插入 + 过滤下推 + 行/表锁与隔离级别 + 多写者组提交）
 
 * 每连接一个线程，`--max-connections` 上限（超出返回 `ERROR 1040`）；
 * **MVCC 存储**：行与唯一/范围索引按提交时间戳版本化。事务在 `BEGIN`（或
@@ -8,9 +8,13 @@
   都在该快照上；自动提交语句读最新已提交状态。`COMMIT` 做首次提交者胜冲突检测
   （`ERROR 1213` / SQLSTATE 40001），在最新已提交状态上复检唯一键（1062），
   所有操作共享一个提交时间戳原子应用。旧版本按最老活跃快照由 GC 裁剪；
-* **单 applier + 组提交**：applier 线程聚合排队提交（约 250µs 窗口），批内校验
-  （含同批内唯一键与建表 schema），整批追加记录后**一次 fdatasync**，再按日志顺序
-  应用并批量 ack。`fsync` 期间不持有状态锁；
+* **多写者 leader 选举 + 组提交**：无专用单 applier 线程。连接线程并行执行/准备
+  记录（全局 row-id 原子分配 + 按表自增预占锁；行/表锁隔离 SQL 冲突），任一写线程
+  成为 leader 后在约 250µs 窗口聚合同批 job，批内校验（含同批唯一键、UpdateChecked
+  同批冲突、建表 schema；`Txn`/`Checkpoint` 单独顺序提交），整批追加记录后**一次
+  fdatasync**，再按日志顺序应用到 `State` 并批量 ack；leader 在队列空时退出并可在
+  线程间转移。`fsync` 期间不持有状态锁；仅 WAL append+fsync 与有序状态应用为全局
+  提交点。
 * **融合自增插入**：`Storage::insert_auto` 把自增分配与插入合并为一条 `Insert`
   WAL 记录 / 一次客户端往返（不再是 `AllocateIds` + `Insert` 两轮 fsync 批）；
 * **事务提交**是一条原子 `WalRecord::Txn` 帧；
@@ -19,7 +23,7 @@
   `ORDER BY ... LIMIT` 用部分选择（top-K），只投影最终保留的行；
 * 辅助读路径优化：无子查询的语句跳过 AST 拷贝；`MemTable` 缓存唯一键列组；
 * **乐观 UPDATE**：自动提交的单语句 `UPDATE` 固定快照（`pin_snapshot` 防止并发 GC
-  清掉待读版本），存储层校验目标行版本（`update_checked`，WAL applier 批内也会
+  清掉待读版本），存储层校验目标行版本（`update_checked`，WAL 批次 leader 内也会
   检测同批冲突），冲突返回 1213 并由执行器重试，保证并发自增计数不丢失更新；
   `examples/loadgen.rs` 的写者每 10 条夹 1 条 `UPDATE ctr SET n = n + 1` 并在结束
   后校验计数器等于 UPDATE 总数（`verify updates=800 counter=800 ok`）。
@@ -30,27 +34,28 @@
 
 | 指标 | 值 |
 | --- | --- |
-| QPS | ~2819 |
-| p50 | ~3.9 ms |
-| p95 | ~18.6 ms |
-| p99 | ~28.0 ms |
+| QPS | ~2100–2250 |
+| p50 | ~4.3 ms |
+| p95 | ~17 ms |
+| p99 | ~28–32 ms |
 | 错误 | 0 |
-| wal_records / wal_syncs | 8001 / ~1500 |
-| rows_scanned（返回的命中行） | ~0.9 M |
+| wal_records / wal_syncs | ~8001 / 多次并发 fsync 聚合（`wal_batches` 可见） |
+| 无丢失更新校验 | `verify updates=800 counter=800 ok` |
 
 同机隔离场景：
 
 * 只写（8 × 1000）：~2100 QPS，每次插入约 180µs 服务端 CPU，受 fsync 限制
-  （~1370 次 fsync × ~2.9 ms，含聚合等待）；
+  （多写者 leader 把并发提交聚合成批次 fsync）；
 * 只读、空/小表（16 × 1000）：~11k QPS；
 * 只读、8000 行表未建索引：~460 QPS；loadgen 现为热点列 `w` 建二级索引，90% 读走索引。读语句中 90% 是
   `SELECT v FROM load WHERE w = ? ORDER BY id DESC LIMIT 5`，`w` 无索引，
   因此每次扫描 8000 行、过滤出 ~1000 行，最后只保留 5 行。
 
 历史：初始（fsync 在状态锁内）303 QPS / p99 306ms；P1a（fsync 移出锁）455 / 97ms；
-S2 组提交 1555 / 43.8ms；MVCC + 融合插入 + 扫描下推 ~2819 / 28ms；加入二级索引与
-行/表锁、隔离级别后混合基准仍 ~2100–2250 QPS / p99 ~28–32ms。`tests/load.sh` 门禁为
-QPS ≥ 2000、p99 ≤ 60ms。
+S2 单 applier 组提交 1555 / 43.8ms；MVCC + 融合插入 + 扫描下推历史基线 ~2819 / 28ms
+（无 10% UPDATE 混合）；加入二级索引、行/表锁、隔离级别并由多写者 leader 组提交
+替代单 applier 后，当前 10% UPDATE 混合基准 ~2100–2250 QPS / p99 ~28–32ms。
+`tests/load.sh` 门禁为 QPS ≥ 2000、p99 ≤ 60ms。
 
 ### 为什么本机到不了 10k QPS
 
@@ -74,9 +79,10 @@ top-K 在存储内完成，不克隆命中行）；后续还可为非索引查�
 `Update{changes}`、`Delete{ids}`、`AllocateIds`）。校验与应用成为 `State` 上的
 独立函数，可分开执行。
 
-### S2. 单 applier + 组提交（已完成）
+### S2. 多写者 leader 选举 + 组提交（已完成，取代专用单 applier）
 
-专用 applier 线程独占 WAL 文件：
+当前实现已删除专用 applier 线程：连接线程并行准备记录，任一写线程作为 leader 聚合
+对等提交并独占 WAL 文件完成以下步骤（早期单 applier 版本为历史基线）：
 
 1. 聚合一批排队提交（上限例如 256）；
 2. 按日志顺序对当前状态**以及同批更早的写**做批内校验（含批内唯一键）；
@@ -88,7 +94,10 @@ top-K 在存储内完成，不克隆命中行）；后续还可为非索引查�
 * 日志顺序 == 应用顺序 == ack 顺序；
 * 调用方只在记录 `fsync` 成功后收到 ack；
 * 批内重复键与跨批重复键一样被拒绝；
-* 批中途崩溃只会丢掉未 ack 的事务，重放持久前缀可还原已 ack 的状态。
+* 批中途崩溃只会丢掉未 ack 的事务，重放持久前缀可还原已 ack 的状态；
+* 任意写线程都可成为下一批 leader（并非固定单 applier 线程），`wal_batches` 状态
+  指标记录合并提交批次；`tests/concurrency_it.rs` 的多表并发写用例验证 4 线程
+  提交共享 fsync 且恢复后数据完整。
 
 ### S3. 快照读（MVCC 已完成；`Arc<State>` 无锁交换仍未做）
 
@@ -109,7 +118,7 @@ top-K 在存储内完成，不克隆命中行）；后续还可为非索引查�
 
 | 测试 | 目标 |
 | --- | --- |
-| `tests/load.sh` 8w16r × 1000 | QPS ≥ 2000、p99 ≤ 60ms、0 错误（实测 ~2819 / ~28ms） |
+| `tests/load.sh` 8w16r × 1000 | QPS ≥ 2000、p99 ≤ 60ms、0 错误（实测 ~2100–2250 / ~28–32ms） |
 | 同上，只读场景 | p99 数毫秒，不饿死写者 |
 | `tests/recovery_drill.sh` | 12/12（批处理过程中随机 `kill -9`） |
 | 并发唯一键锤测 | 无重复；每个冲突都返回 `ERROR 1062`（含批内冲突） |

@@ -150,6 +150,10 @@ pub struct SelectStmt {
     pub ctes: Vec<Cte>,
     /// Additional compound-query branches applied left-to-right on this query.
     pub set_ops: Vec<SetBranch>,
+    /// When a compound query's left operand is itself a parenthesized
+    /// compound query (or carries its own ORDER BY/LIMIT), it is stored here
+    /// so the wrapper's core fields can be empty.
+    pub left_branch: Option<Box<SelectStmt>>,
     pub items: Vec<SelectItem>,
     pub distinct: bool,
     pub table: Option<String>,
@@ -269,6 +273,7 @@ pub enum Stmt {
         tables: Vec<String>,
     },
     ShowTables {
+        db: Option<String>,
         like: Option<String>,
         /// `SHOW FULL TABLES`: also return the table type column.
         full: bool,

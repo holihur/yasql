@@ -12,7 +12,7 @@ use super::{
     duplicate_error, table_not_found, unique_key, value_i64, Grant, InsertOutcome, KeyPart,
     RoutineDef, RowId, StoredRow, TableCommit, TableSchema, TriggerDef, UserDef, ViewDef,
 };
-use crate::types::{IsolationLevel, MysqlError, SqlResult, Value};
+use crate::types::{DataType, IsolationLevel, MysqlError, SqlResult, Value};
 
 pub type Ts = u64;
 
@@ -63,6 +63,23 @@ fn index_key(row: &[Value], cols: &[usize]) -> Vec<KeyPart> {
     cols.iter()
         .map(|c| super::key_part(row.get(*c).unwrap_or(&Value::Null)))
         .collect()
+}
+
+fn keypart_to_value(kp: &KeyPart, ty: &DataType) -> Value {
+    match kp {
+        KeyPart::Null => Value::Null,
+        KeyPart::Int(i) => Value::Int(*i),
+        KeyPart::Double(bits) => Value::Double(f64::from_bits(*bits)),
+        KeyPart::Bytes(b) => Value::Bytes(b.clone()),
+        KeyPart::Str(s) => match ty {
+            DataType::Decimal { scale, .. } => {
+                crate::types::parse_decimal(&Value::Str(s.clone()), *scale)
+                    .map(|d| Value::Decimal(d, *scale))
+                    .unwrap_or_else(|| Value::Str(s.clone()))
+            }
+            _ => Value::Str(s.clone()),
+        },
+    }
 }
 
 fn hist_at_bool(hist: &BTreeMap<Ts, bool>, snap: Ts) -> bool {
@@ -1030,6 +1047,120 @@ impl State {
         out.sort_unstable();
         out.dedup();
         Some(out)
+    }
+
+    /// Ordered index entries at snapshot `snap`; see `Storage::index_entries_at`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn index_entries_at(
+        &self,
+        table: &str,
+        cols: &[usize],
+        prefix_values: &[Value],
+        lo: Option<(&Value, bool)>,
+        hi: Option<(&Value, bool)>,
+        snap: Ts,
+        desc: bool,
+    ) -> Option<Vec<(RowId, Vec<Value>)>> {
+        if prefix_values.iter().any(|v| v.is_null()) {
+            return Some(Vec::new());
+        }
+        let k = key_dir(table);
+        let t = self.tables.get(&k)?;
+        let index = self.indexes.get(&k)?;
+        let schema = &t.schema;
+        let decode = |key: &[KeyPart]| -> Vec<Value> {
+            let mut vals = vec![Value::Null; schema.columns.len()];
+            for (ci, col) in cols.iter().enumerate() {
+                if let (Some(kp), Some(c)) = (key.get(ci), schema.columns.get(*col)) {
+                    vals[*col] = keypart_to_value(kp, &c.ty);
+                }
+            }
+            vals
+        };
+        let prefix: Vec<KeyPart> = prefix_values.iter().map(super::key_part).collect();
+        let lo_part = lo.map(|(v, inc)| (super::key_part(v), inc));
+        let hi_part = hi.map(|(v, inc)| (super::key_part(v), inc));
+        let in_range = |kp: &KeyPart| -> bool {
+            if let Some((ref lv, inc)) = lo_part {
+                if *kp < *lv || (!inc && *kp == *lv) {
+                    return false;
+                }
+            }
+            if let Some((ref hv, inc)) = hi_part {
+                if *kp > *hv || (!inc && *kp == *hv) {
+                    return false;
+                }
+            }
+            true
+        };
+        if cols.len() == 1 {
+            if let Some(gi) = t.unique_cols.iter().position(|g| g.as_slice() == cols) {
+                let map = index.ranges.get(gi)?;
+                let mut out = Vec::new();
+                let mut visit = |kp: &KeyPart, hist: &KeyHist| {
+                    if !prefix.is_empty() && *kp != prefix[0] {
+                        return;
+                    }
+                    if (lo_part.is_some() || hi_part.is_some()) && !in_range(kp) {
+                        return;
+                    }
+                    if let Some(id) = hist_at(hist, snap) {
+                        if t.visible_at(id, snap).is_some() {
+                            out.push((id, decode(std::slice::from_ref(kp))));
+                        }
+                    }
+                };
+                if desc {
+                    for (kp, hist) in map.iter().rev() {
+                        visit(kp, hist);
+                    }
+                } else {
+                    for (kp, hist) in map.iter() {
+                        visit(kp, hist);
+                    }
+                }
+                return Some(out);
+            }
+        }
+        let specs = secondary_specs(schema);
+        let pos = specs.iter().position(|c| c.as_slice() == cols)?;
+        let map = index.secondary.get(pos)?;
+        let mut out = Vec::new();
+        let mut visit = |key: &[KeyPart], rowhist: &SecondaryRowHist| {
+            if !prefix.is_empty() && !key.starts_with(&prefix) {
+                return;
+            }
+            if let Some(kp) = key.get(prefix.len()) {
+                if (lo_part.is_some() || hi_part.is_some()) && !in_range(kp) {
+                    return;
+                }
+            } else if lo_part.is_some() || hi_part.is_some() {
+                return;
+            }
+            for (rid, hist) in rowhist {
+                if hist_at_bool(hist, snap) && t.visible_at(*rid, snap).is_some() {
+                    out.push((*rid, decode(key)));
+                }
+            }
+        };
+        if desc {
+            for (key, rowhist) in map.iter().rev() {
+                visit(key, rowhist);
+            }
+        } else {
+            for (key, rowhist) in map.iter() {
+                visit(key, rowhist);
+            }
+        }
+        Some(out)
+    }
+
+    /// Basic table row estimate (O(1), includes MVCC tombstones).
+    pub fn table_row_count(&self, table: &str) -> u64 {
+        self.tables
+            .get(&key_dir(table))
+            .map(|t| t.rows.len() as u64)
+            .unwrap_or(0)
     }
 
     /// Append rows with freshly assigned ids.

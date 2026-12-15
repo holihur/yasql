@@ -110,9 +110,14 @@ fn bind_select(sel: &SelectStmt, params: &[Value]) -> SqlResult<SelectStmt> {
             stmt: bind_select(&branch.stmt, params)?,
         });
     }
+    let left_branch = match &sel.left_branch {
+        Some(lb) => Some(Box::new(bind_select(lb, params)?)),
+        None => None,
+    };
     Ok(SelectStmt {
         ctes,
         set_ops,
+        left_branch,
         items,
         distinct: sel.distinct,
         table: sel.table.clone(),

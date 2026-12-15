@@ -283,6 +283,30 @@ impl Txn {
         )
     }
 
+    pub fn index_entries(
+        &self,
+        table: &str,
+        cols: &[usize],
+        prefix_values: &[Value],
+        lo: Option<(&Value, bool)>,
+        hi: Option<(&Value, bool)>,
+        desc: bool,
+    ) -> Option<Vec<(RowId, Vec<Value>)>> {
+        self.state.index_entries_at(
+            table,
+            cols,
+            prefix_values,
+            lo,
+            hi,
+            self.state.current_ts(),
+            desc,
+        )
+    }
+
+    pub fn table_row_count(&self, table: &str) -> u64 {
+        self.state.table_row_count(table)
+    }
+
     pub fn lookup_range(
         &self,
         table: &str,
@@ -467,6 +491,23 @@ pub trait TableAccess {
     ) -> SqlResult<Option<Vec<RowId>>> {
         let _ = (table, cols, prefix_values, lo, hi);
         Ok(None)
+    }
+    #[allow(clippy::type_complexity)]
+    fn index_entries(
+        &self,
+        table: &str,
+        cols: &[usize],
+        prefix_values: &[Value],
+        lo: Option<(&Value, bool)>,
+        hi: Option<(&Value, bool)>,
+        desc: bool,
+    ) -> SqlResult<Option<Vec<(RowId, Vec<Value>)>>> {
+        let _ = (table, cols, prefix_values, lo, hi, desc);
+        Ok(None)
+    }
+    fn table_row_count(&self, table: &str) -> u64 {
+        let _ = table;
+        0
     }
     fn stats(&self) -> Vec<(String, u64)>;
     fn databases(&self) -> Vec<String>;
@@ -847,6 +888,31 @@ impl TableAccess for StoreAccess<'_> {
         )
     }
 
+    fn index_entries(
+        &self,
+        table: &str,
+        cols: &[usize],
+        prefix_values: &[Value],
+        lo: Option<(&Value, bool)>,
+        hi: Option<(&Value, bool)>,
+        desc: bool,
+    ) -> SqlResult<Option<Vec<(RowId, Vec<Value>)>>> {
+        let ts = self.storage.current_ts();
+        Ok(self.storage.index_entries_at(
+            &self.qual(table),
+            cols,
+            prefix_values,
+            lo,
+            hi,
+            ts,
+            desc,
+        ))
+    }
+
+    fn table_row_count(&self, table: &str) -> u64 {
+        self.storage.table_row_count(&self.qual(table))
+    }
+
     fn stats(&self) -> Vec<(String, u64)> {
         self.storage.stats()
     }
@@ -1213,6 +1279,22 @@ impl TableAccess for TxnAccess<'_> {
         }
         Ok(())
     }
+    fn index_entries(
+        &self,
+        table: &str,
+        cols: &[usize],
+        prefix_values: &[Value],
+        lo: Option<(&Value, bool)>,
+        hi: Option<(&Value, bool)>,
+        desc: bool,
+    ) -> SqlResult<Option<Vec<(RowId, Vec<Value>)>>> {
+        Ok(self.txn.index_entries(&self.qual(table), cols, prefix_values, lo, hi, desc))
+    }
+
+    fn table_row_count(&self, table: &str) -> u64 {
+        self.txn.table_row_count(&self.qual(table))
+    }
+
     fn view(&self, table: &str) -> Option<ViewDef> {
         self.storage.get_view(&self.qual(table)).map(|mut v| {
             v.name = Self::logical(&v.name);

@@ -119,6 +119,84 @@ fn concurrent_auto_increment_is_unique() {
     }
 }
 
+/// Multi-writer group commit: independent tables are executed/prepared by
+/// concurrent connection threads and committed in leader-elected batches
+/// without a dedicated single applier thread; every ack is fsynced and some
+/// peers share one fsync.
+#[test]
+fn wal_multi_writer_parallel_commit_batches_fsyncs() {
+    let dir = temp_dir("multi-writer");
+    let storage = Arc::new(WalStorage::open(&dir).expect("open wal"));
+    let mut setup = Session::new(1, "root");
+    for t in 0..4 {
+        engine::execute_sql(
+            storage.as_ref(),
+            &mut setup,
+            &format!("CREATE TABLE mw{} (id INT PRIMARY KEY AUTO_INCREMENT, v INT)", t),
+        )
+        .unwrap();
+    }
+    let stat = |name: &str| -> u64 {
+        storage
+            .stats()
+            .into_iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v)
+            .unwrap_or(0)
+    };
+    let sync0 = stat("wal_syncs");
+    let batches0 = stat("wal_batches");
+    let barrier = Arc::new(Barrier::new(4));
+    let mut handles = Vec::new();
+    for t in 0..4usize {
+        let st = storage.clone();
+        let b = barrier.clone();
+        handles.push(thread::spawn(move || {
+            let mut sess = Session::new(500 + t as u32, "root");
+            b.wait();
+            for i in 0..40 {
+                engine::execute_sql(
+                    st.as_ref(),
+                    &mut sess,
+                    &format!("INSERT INTO mw{} (v) VALUES ({})", t, i),
+                )
+                .expect("concurrent insert");
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    let sync_delta = stat("wal_syncs") - sync0;
+    let batch_delta = stat("wal_batches") - batches0;
+    assert!(batch_delta >= 1, "batch counter must advance");
+    assert!(
+        sync_delta < 160,
+        "concurrent writers should share fsyncs (got {} syncs for 160 commits)",
+        sync_delta
+    );
+    for t in 0..4 {
+        let rows = storage.scan(&format!("yasql.mw{}", t)).unwrap();
+        assert_eq!(rows.len(), 40, "all acked rows durable in table {}", t);
+        let mut vals: Vec<i64> = rows
+            .iter()
+            .map(|r| r.values[1].as_i64().unwrap())
+            .collect();
+        vals.sort();
+        assert_eq!(vals, (0..40).collect::<Vec<i64>>());
+    }
+    drop(storage);
+    let reopened = WalStorage::open(&dir).expect("reopen wal");
+    for t in 0..4 {
+        assert_eq!(
+            reopened.scan(&format!("yasql.mw{}", t)).unwrap().len(),
+            40,
+            "replayed table {} retains all rows",
+            t
+        );
+    }
+}
+
 /// The state a client observed must be reproducible from the log alone. This is
 /// the ordering invariant group commit must keep (validate -> log -> apply must
 /// all happen in one order).

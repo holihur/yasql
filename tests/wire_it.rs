@@ -1955,3 +1955,53 @@ fn large_result_set_is_split_into_valid_packets() {
     assert_eq!(r.rows()[499][0].as_deref(), Some("500"));
     assert_eq!(r.rows()[499][1].as_deref(), Some("value-500"));
 }
+
+
+#[test]
+fn set_operation_types_and_show_tables_from_over_the_wire() {
+    let addr = boot();
+    let mut c = Client::connect(addr, "root", "");
+    c.query("CREATE DATABASE d1");
+    c.query("CREATE DATABASE d2");
+    c.query("CREATE TABLE d1.a (x INT)");
+    c.query("CREATE TABLE d2.b (x INT)");
+
+    let r = c.query("SHOW TABLES FROM d1");
+    assert_eq!(r.cols()[0].0, "Tables_in_d1");
+    assert_eq!(r.rows(), &vec![vec![Some("a".to_string())]]);
+    let r = c.query("SHOW FULL TABLES IN d2");
+    assert_eq!(r.cols()[0].0, "Tables_in_d2");
+    assert_eq!(
+        r.rows(),
+        &vec![vec![Some("b".to_string()), Some("BASE TABLE".to_string())]]
+    );
+    let (code, _) = c.query("SHOW TABLES FROM missing_db").err();
+    assert_eq!(code, 1049);
+
+    let r = c.query("SELECT 1 AS x UNION SELECT 1.0 AS x");
+    assert_eq!(r.rows().len(), 1, "numeric/decimal union must unify types");
+    let r = c.query("SELECT 1 AS x UNION SELECT '1' AS x");
+    assert_eq!(r.rows().len(), 1, "numeric/string union must unify types");
+    assert_eq!(r.rows()[0][0].as_deref(), Some("1"));
+    let r = c.query("SELECT 1 AS x UNION ALL SELECT 1.0 AS x");
+    assert_eq!(r.rows().len(), 2);
+
+    let r = c.query("(SELECT 1 AS x LIMIT 0) UNION SELECT 2 AS x");
+    assert_eq!(r.rows(), &vec![vec![Some("2".to_string())]]);
+    c.query("CREATE TABLE p (id INT)");
+    c.query("INSERT INTO p VALUES (1),(2),(3),(4),(5)");
+    let r = c.query(
+        "(SELECT id FROM p ORDER BY id DESC LIMIT 1) UNION (SELECT id FROM p ORDER BY id ASC LIMIT 1)",
+    );
+    let mut ids: Vec<i64> = r.rows().iter().map(|r| r[0].as_ref().unwrap().parse().unwrap()).collect();
+    ids.sort();
+    assert_eq!(ids, vec![1, 5]);
+    let r = c.query(
+        "(SELECT 1 AS x UNION SELECT 2 AS x ORDER BY x LIMIT 1) UNION SELECT 3 AS x",
+    );
+    let mut xs: Vec<i64> = r.rows().iter().map(|r| r[0].as_ref().unwrap().parse().unwrap()).collect();
+    xs.sort();
+    assert_eq!(xs, vec![1, 3]);
+    let r = c.query("SELECT 1 AS x UNION SELECT 2 AS x ORDER BY x LIMIT 1");
+    assert_eq!(r.rows(), &vec![vec![Some("1".to_string())]]);
+}

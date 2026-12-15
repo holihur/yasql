@@ -2,6 +2,46 @@
 
 ## Unreleased
 
+### 审计复核修正：SQL 语义、优化器/EXPLAIN、多写者提交与文档
+- `SHOW TABLES [FULL] [FROM|IN db]`：解析保留库名，执行按目标库返回表/视图
+  （列名 `Tables_in_<db>`，`FULL` 带类型），校验未知库 1049/库权限 1044，授权与
+  元数据均按目标库；新增引擎/wire/多库真实客户端用例。
+- 集合运算公共类型与括号分支边界：跨分支按数值/小数（DECIMAL）/字符串/二进制/
+  日期公共类型归并后再强制转换与去重（修复 `SELECT 1 UNION SELECT 1.0`、
+  `1 UNION '1'` 各返回 2 行的问题）；新增 `left_branch` 表示括号嵌套左分支，
+  `(SELECT ... ORDER BY ... LIMIT ...) UNION (...)` 保留各分支自身 `ORDER BY`/
+  `LIMIT`/`OFFSET`，最外层子句作用于合并结果；新增引擎/wire 用例。
+- 索引/优化器/EXPLAIN 补全：
+  * 覆盖索引：仅当投影/过滤/分组/排序列全部在声明索引列内时直接从
+    `Storage::index_entries_at` 解码索引条目行、免回表，真实报告 `Using index`；
+  * 索引序扫描：`ORDER BY` 列匹配索引前缀且方向一致时按 B+ 树键序（可逆序）
+    读取并跳过后置排序，`type=index` + `Using index for order by`；
+  * 真实索引条件下推：拆分 AND 残余谓词，仅引用索引列的残余谓词在回表前于索引
+    条目上求值（`Using index condition`），被索引查找消费的谓词不再虚报 ICP，
+    其余回表/连接后条件报告 `Using where`；
+  * 基础代价/选择率：`Storage::table_row_count` + 等值每列 1/10、范围 1/4、
+    完整唯一键 1 行、索引开销常数计算代价选择 `const/ref/range/index/ALL`；
+  * JOIN 路径：拆分单表 WHERE 谓词下推到基表/右表访问路径，`INNER`/`LEFT` 右表
+    等值连接键有索引时用 `ref`/`eq_ref` 内表索引嵌套循环，`EXPLAIN` 对 JOIN
+    逐表输出实际访问类型/可能键/命中键/行估计/Extra；修复旧 EXPLAIN 用其他表
+    限定列误匹配基表索引且忽略连接表的问题。
+  * 相关旧断言按真实语义迁移（非覆盖 `SELECT *` 不再错误显示 `Using index`、
+    无残余谓词不再虚报 `Using index condition`），`tests/indexes_interop.py`
+    扩充至 67 checks，引擎单测覆盖覆盖/ICP/索引序/JOIN EXPLAIN。
+- 并发写模型升级：删除专用单一 `yasql-wal-applier` 线程，改为多写者 leader 选举
+  组提交（`CommitQueue` + Condvar）：连接线程并行执行 SQL、加表/行锁、以全局
+  row-id 原子分配器与按表自增预占生成记录；任一写线程成为 leader 后在约 250µs
+  窗口聚合同批 job，批内校验（含 UpdateChecked 同批冲突）、一次追加+fsync、按
+  日志顺序应用并批量 ack；`Txn`/`Checkpoint` 在队列顺序位置串行计划提交；仅 WAL
+  append+fsync 与有序 MVCC 应用为全局提交点。保留 ack 前 fsync、单条 Txn 原子
+  记录、kill -9 持久性、幂等重放与唯一键/自增/无丢失更新不变量；新增 `wal_batches`
+  状态指标与 4 线程多表并发提交测试。
+- 文档同步：README/docs（含 `docs/testing.md` 的 171 项测试与迁移说明、官方 mtr
+  33 例 30 通过/3 skip、`SHOW TABLES FROM`、集合类型/括号分支、覆盖/ICP/索引序/
+  JOIN 路径、多写者提交模型、当前压测基线 ~2100–2250 QPS/p99 ~28–32ms）与
+  CHANGELOG 全面对齐，删除已解决的"不支持/限制"描述；测试总数由 168 增至 171
+  （lib 123、wire 20、concurrency_it 5）。
+
 ### 全量门禁、官方 mysql-test 扩展、文档与 CI 收尾
 - 官方 mysql-test 子集扩展：新增并解除 `t/de_limit.test`（顺带实现
   `DELETE ... [WHERE ...] [ORDER BY ...] [LIMIT n]`，解析/绑定/执行/触发器替换
@@ -12,10 +52,10 @@
   套件 34/34，skip 理由在 `tests/official_mtr/SKIP.txt` 逐条列明。
 - 文档同步：README、`docs/sql.md`、`docs/protocol.md`、`docs/architecture.md`、
   `docs/concurrency.md`、`docs/operations.md`、`docs/testing.md` 与 CHANGELOG
-  统一描述 168 项测试、33 例官方子集、四种隔离级别/行表锁/死锁、权限、外键、
+  统一描述当前测试（审计修正后 171 项）、33 例官方子集、四种隔离级别/行表锁/死锁、权限、外键、
   索引/优化器、显式数据库目录等能力；`docs/testing.md` 新增原 143 项测试与断言
   迁移说明，明确无删除/改名且未弱化持久性/并发/协议断言。
-- 全量门禁最终验证通过：`cargo test` 168 项、`cargo clippy --all-targets -- -D warnings`、
+- 全量门禁最终验证通过：`cargo test`（审计修正后 171 项）、`cargo clippy --all-targets -- -D warnings`、
   `recovery_drill.sh` 3 轮 12/12、`kill9_load.sh` 7/7、`interop.sh` 23/23、
   `tls_test.sh` 5/5、`shutdown_test.sh` 13/13、`dump_roundtrip.sh` 5/5、
   `load.sh` PASS（verify updates=800 counter=800 ok）、driver/sqlalchemy 全绿，
@@ -42,7 +82,8 @@
   COMMIT/ROLLBACK/断连/`COM_RESET_CONNECTION`。
 - 并发写模型：显式事务行锁串行化冲突行并允许不同行/表并行；自动提交 DML 的行锁
   采用 `probe_row`（仅等待显式事务持有的锁后立即释放），保留 `update_checked`
-  乐观重试与单 applier 组提交 fsync 聚合（load gate 仍 ~2250 QPS / p99 ~28ms）。
+  乐观重试与当时的单 applier 组提交 fsync 聚合（load gate 当时 ~2250 QPS / p99 ~28ms；
+  后续审计修正中已改为多写者 leader 选举组提交）。
   事务提交仍为单条 `Txn` WAL 记录原子落盘、崩溃恢复不变量不变。
 - 原 `mvcc_snapshot_isolation_and_conflict` 中显式事务 stale UPDATE 的断言按行锁
   当前读语义更新（UPDATE 持锁读取最新已提交行并成功提交；唯一键提交时 1062

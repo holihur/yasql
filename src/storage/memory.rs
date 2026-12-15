@@ -177,6 +177,30 @@ impl Storage for MemoryStorage {
         Ok(rows)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn index_entries_at(
+        &self,
+        table: &str,
+        cols: &[usize],
+        prefix_values: &[Value],
+        lo: Option<(&Value, bool)>,
+        hi: Option<(&Value, bool)>,
+        snapshot: u64,
+        desc: bool,
+    ) -> Option<Vec<(RowId, Vec<Value>)>> {
+        let res = self
+            .read()
+            .index_entries_at(table, cols, prefix_values, lo, hi, snapshot, desc);
+        if let Some(entries) = &res {
+            self.scanned.fetch_add(entries.len() as u64, Ordering::Relaxed);
+        }
+        res
+    }
+
+    fn table_row_count(&self, table: &str) -> u64 {
+        self.read().table_row_count(table)
+    }
+
     fn lookup_unique(&self, table: &str, cols: &[usize], key: &[Value]) -> SqlResult<Option<RowId>> {
         self.scanned.fetch_add(1, Ordering::Relaxed);
         Ok(self.read().lookup_unique(table, cols, key))

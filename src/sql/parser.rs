@@ -1698,7 +1698,10 @@ impl Parser {
             }
             sel.ctes = ctes;
         }
-        // Query-level ORDER BY / LIMIT / OFFSET / locking clauses.
+        // Query-level ORDER BY / LIMIT / OFFSET / locking clauses.  In a
+        // compound query these apply to the whole compound result; a
+        // parenthesized branch keeps its own clauses inside `SetBranch.stmt`
+        // or `left_branch`.
         let mut order = Vec::new();
         if self.eat_word("ORDER") {
             self.expect_word("BY")?;
@@ -1751,6 +1754,44 @@ impl Parser {
         Ok(sel)
     }
 
+    fn combine_compound(left: SelectStmt, op: SetOpKind, all: bool, right: SelectStmt) -> SelectStmt {
+        let plain_leaf = left.set_ops.is_empty()
+            && left.left_branch.is_none()
+            && left.ctes.is_empty()
+            && left.order.is_empty()
+            && left.limit.is_none()
+            && left.offset == 0;
+        let branch = SetBranch {
+            op,
+            all,
+            stmt: right,
+        };
+        if plain_leaf {
+            let mut left = left;
+            left.set_ops.push(branch);
+            left
+        } else {
+            SelectStmt {
+                ctes: Vec::new(),
+                set_ops: vec![branch],
+                left_branch: Some(Box::new(left)),
+                items: Vec::new(),
+                distinct: false,
+                table: None,
+                table_alias: None,
+                joins: Vec::new(),
+                filter: None,
+                order: Vec::new(),
+                limit: None,
+                offset: 0,
+                group_by: Vec::new(),
+                having: None,
+                into: None,
+                lock: None,
+            }
+        }
+    }
+
     fn parse_with_clause(&mut self) -> SqlResult<Vec<Cte>> {
         if !self.eat_word("WITH") {
             return Ok(Vec::new());
@@ -1796,7 +1837,7 @@ impl Parser {
                 self.eat_word("DISTINCT");
             }
             let right = self.parse_intersect()?;
-            left.set_ops.push(SetBranch { op, all, stmt: right });
+            left = Self::combine_compound(left, op, all, right);
         }
         Ok(left)
     }
@@ -1812,11 +1853,7 @@ impl Parser {
                 self.eat_word("DISTINCT");
             }
             let right = self.parse_select_primary()?;
-            left.set_ops.push(SetBranch {
-                op: SetOpKind::Intersect,
-                all,
-                stmt: right,
-            });
+            left = Self::combine_compound(left, SetOpKind::Intersect, all, right);
         }
         Ok(left)
     }
@@ -1919,6 +1956,7 @@ impl Parser {
         Ok(SelectStmt {
             ctes: Vec::new(),
             set_ops: Vec::new(),
+            left_branch: None,
             items,
             distinct,
             table,
@@ -2518,9 +2556,11 @@ impl Parser {
         let full = self.eat_word("FULL");
         self.eat_any_word(&["EXTENDED", "GLOBAL", "SESSION", "LOCAL", "STORAGE"]);
         if self.eat_word("TABLES") {
-            if self.eat_word("FROM") || self.eat_word("IN") {
-                self.ident()?;
-            }
+            let db = if self.eat_word("FROM") || self.eat_word("IN") {
+                Some(self.parse_column_name()?)
+            } else {
+                None
+            };
             let like = if self.eat_word("LIKE") {
                 Some(self.parse_string_literal()?)
             } else {
@@ -2529,7 +2569,7 @@ impl Parser {
             if self.eat_word("WHERE") {
                 self.parse_expr()?;
             }
-            Ok(Stmt::ShowTables { like, full })
+            Ok(Stmt::ShowTables { db, like, full })
         } else if self.eat_word("DATABASES") || self.eat_word("SCHEMAS") {
             if self.eat_word("LIKE") {
                 self.parse_string_literal()?;
@@ -3271,7 +3311,7 @@ mod tests {
 
     #[test]
     fn show_and_use() {
-        assert!(matches!(p("SHOW TABLES"), Stmt::ShowTables { like: None, full: false }));
+        assert!(matches!(p("SHOW TABLES"), Stmt::ShowTables { db: None, like: None, full: false }));
         assert!(matches!(
             p("SHOW FULL TABLES"),
             Stmt::ShowTables { full: true, .. }

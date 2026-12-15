@@ -2,14 +2,14 @@
 
 ## 测试清单
 
-`cargo test` 共 **168** 项：
+`cargo test` 共 **171** 项：
 
 | 测试 | 内容 |
 | --- | --- |
-| lib 单元测试（122） | 存储 conformance/恢复/撕裂尾部/幂等重放/自增、MVCC 快照与 GC、事务提交/冲突、SQL 解析与执行（聚合/JOIN/子查询/函数/类型/DECIMAL/DATE/TIME/BLOB/rows_scanned/日期）、RIGHT/NATURAL/USING JOIN 与相关子查询、视图/触发器/存储过程与函数/用户变量、外键约束与级联、显式索引/优化器/ONLY_FULL_GROUP_BY、数据库目录与用户/GRANT/REVOKE、四种隔离级别（RU 脏读/RC/RR/SERIALIZABLE）、行/表锁、1205 超时、等待图死锁 1213、并发 FOR UPDATE 递增无丢失更新、全局隔离级别 WAL 恢复、绑定参数、协议编解码等 |
+| lib 单元测试（123） | 存储 conformance/恢复/撕裂尾部/幂等重放/自增、MVCC 快照与 GC、事务提交/冲突、SQL 解析与执行（聚合/JOIN/子查询/函数/类型/DECIMAL/DATE/TIME/BLOB/rows_scanned/日期）、RIGHT/NATURAL/USING JOIN 与相关子查询、视图/触发器/存储过程与函数/用户变量、外键约束与级联、显式索引/优化器/ONLY_FULL_GROUP_BY（覆盖索引、真实 ICP、索引序扫描、JOIN 逐表 EXPLAIN/内表索引嵌套循环、代价选择）、SHOW TABLES FROM 与集合运算公共类型/括号分支 LIMIT、数据库目录与用户/GRANT/REVOKE、四种隔离级别（RU 脏读/RC/RR/SERIALIZABLE）、行/表锁、1205 超时、等待图死锁 1213、并发 FOR UPDATE 递增无丢失更新、全局隔离级别 WAL 恢复、绑定参数、协议编解码等 |
 | `src/main.rs`（6） | CLI 参数、配置文件默认值与 CLI 覆盖 |
-| `tests/wire_it.rs`（19） | 手写 std 客户端的协议级集成测试：握手、查询、错误、预处理、`autocommit=0` 回滚、多语句、集合运算/CTE/窗口、视图/触发器/存储过程、RIGHT/NATURAL/USING JOIN 与相关子查询、外键约束/级联/ALTER/元数据、显式索引/优化器/EXPLAIN/ONLY_FULL_GROUP_BY、多库/用户认证/GRANT/REVOKE/SHOW GRANTS、隔离级别/行锁/超时/死锁/并发 FOR UPDATE 递增、未配置 TLS 时 SSLRequest 拒绝路径等 |
-| `tests/concurrency_it.rs`（4） | 并发不变量：唯一键唯一赢家、自增唯一、读一致、并发 UPDATE 无丢失更新（内存 + WAL） |
+| `tests/wire_it.rs`（20） | 手写 std 客户端的协议级集成测试：握手、查询、错误、预处理、`autocommit=0` 回滚、多语句、集合运算/CTE/窗口、视图/触发器/存储过程、RIGHT/NATURAL/USING JOIN 与相关子查询、外键约束/级联/ALTER/元数据、显式索引/优化器/EXPLAIN/ONLY_FULL_GROUP_BY、多库/用户认证/GRANT/REVOKE/SHOW GRANTS、SHOW TABLES FROM、集合运算类型提升与括号分支 ORDER/LIMIT、隔离级别/行锁/超时/死锁/并发 FOR UPDATE 递增、未配置 TLS 时 SSLRequest 拒绝路径等 |
+| `tests/concurrency_it.rs`（5） | 并发不变量：唯一键唯一赢家、自增唯一、读一致、并发 UPDATE 无丢失更新（内存 + WAL）、WAL 多写者 leader 组提交（4 表并发 160 提交共享 fsync、`wal_batches` 计数、恢复完整） |
 | `tests/fuzz_it.rs`（17） | 确定性 fuzz 目标（解析/绑定/二进制参数/协议/WAL 解码等，种子可复现） |
 
 脚本与真实驱动门禁（脚本自行启动/关闭实例，退出码非 0 即失败）：
@@ -23,8 +23,8 @@
 | `tests/schema_objects_test.sh 3385` | 真实 mysql-connector 验证视图/触发器/存储过程/函数语义，WAL 下 `kill -9` 重启后视图/触发器/存储程序恢复一致 | 29 + 15 checks |
 | `tests/joins_subquery_test.sh 3386` | 真实 mysql-connector 验证 RIGHT/NATURAL/USING JOIN（列合并/别名/限定/错误码）与相关子查询（标量/EXISTS/IN/NOT IN/嵌套/三值逻辑/JOIN ON/DML/预处理） | 36 checks |
 | `tests/foreign_keys_test.sh 3387` | 真实 mysql-connector 验证外键 DDL（CREATE/ALTER/内联/复合/唯一列）、四种动作与多级/自引用级联、1451/1452/3730 等错误码、information_schema/SHOW CREATE 元数据；WAL `kill -9` 重启后约束与级联恢复 | 32 + 12 checks |
-| `tests/indexes_test.sh 3388` | 真实 mysql-connector 验证 CREATE [UNIQUE] INDEX/DROP INDEX、普通/唯一/复合索引查询与 DML 维护、EXPLAIN 访问类型/命中/估计、rows_scanned 精确口径、ONLY_FULL_GROUP_BY 默认与关闭、索引相关错误码、预处理查询 | 56 checks |
-| `tests/multidb_permissions_test.sh 3389` | 真实 mysql-connector + SQLAlchemy 验证 CREATE/DROP DATABASE（含非空库清理与 IF 规则）、库隔离、information_schema 元数据、CREATE USER/GRANT/REVOKE/SHOW GRANTS、1045/1044/1142/1227/1396 等错误码；WAL `kill -9` 重启后数据库/用户/授权恢复 | 47 + 20 checks |
+| `tests/indexes_test.sh 3388` | 真实 mysql-connector 验证 CREATE [UNIQUE] INDEX/DROP INDEX、普通/唯一/复合索引查询与 DML 维护、EXPLAIN 访问类型/命中/估计、覆盖索引 `Using index`、真实 ICP、索引序扫描 `Using index for order by`、JOIN 逐表 EXPLAIN 与内表索引查找、rows_scanned 精确口径、ONLY_FULL_GROUP_BY 默认与关闭、索引相关错误码、预处理查询 | 67 checks |
+| `tests/multidb_permissions_test.sh 3389` | 真实 mysql-connector + SQLAlchemy 验证 CREATE/DROP DATABASE（含非空库清理与 IF 规则）、库隔离、`SHOW TABLES FROM/IN db`（列名、库不存在 1049、按库过滤）、information_schema 元数据、CREATE USER/GRANT/REVOKE/SHOW GRANTS、1045/1044/1142/1227/1396 等错误码；WAL `kill -9` 重启后数据库/用户/授权恢复 | 53 + 20 checks |
 | `tests/isolation_locks_test.sh 3390` | 真实 mysql-connector 多连接/多线程：四种隔离级别可观察差异（RU 脏读/RC 不可重复读/RR 快照/SERIALIZABLE 阻写）、FOR UPDATE/FOR SHARE、1205 超时、1213/40001 死锁牺牲者回滚、并发 FOR UPDATE 递增与并行不同行更新、全局隔离级别 WAL `kill -9` 重启恢复 | 34 + 2 checks |
 | `tests/mtr_subset.sh 3340` | 自撰 mtr 形态套件（34 例）+ **官方 MySQL mysql-test 子集**（33 例，diff 官方 `.result`） | 34/34；官方 30/30 通过 + 3 skip（9%） |
 | `tests/shutdown_test.sh 3331` | `SHUTDOWN` / SIGTERM 优雅关闭、退出码 0、checkpoint 后重启一致 | 13/13 |
@@ -100,7 +100,7 @@ cargo llvm-cov --lib --tests            # 覆盖率（需 cargo-llvm-cov）
 ## 原 143 项测试保留与断言迁移说明（t8 验收）
 
 新目标开始前（旧里程碑 HEAD `d856145`）的 **143 项测试用例全部保留**（测试函数名与
-覆盖点均在当前 `cargo test` 的 168 项中，未删除、未改名；新增 25 项）。仅因补齐
+覆盖点均在当前 `cargo test` 的 171 项中，未删除、未改名；新增 28 项）。仅因补齐
 此前"未支持/限制"能力而按 MySQL 语义更新了以下断言，并在对应里程碑的 CHANGELOG
 与新增回归中重复覆盖：
 
@@ -124,6 +124,22 @@ cargo llvm-cov --lib --tests            # 覆盖率（需 cargo-llvm-cov）
   `innodb_bug41904`、`innodb_bug52199`）；t8 再新增 `de_limit`、`ix_drop_error`
   两个官方用例，共 33 例（30 通过 / 3 skip，9.1%），skip 理由继续在
   `tests/official_mtr/SKIP.txt` 列明。
+- **审计复核修正（第二轮）**：
+  * `SHOW TABLES FROM/IN db` 按目标库过滤并校验库存在/权限，新增引擎测试
+    `set_operations_types_and_show_tables_from`、wire 测试
+    `set_operation_types_and_show_tables_from_over_the_wire` 与多库真实客户端检查；
+  * 集合运算先按跨分支公共类型归并再转换/去重（`1 UNION 1.0`、`1 UNION '1'` 各 1 行），
+    括号分支保留自身 `ORDER BY`/`LIMIT`（`(SELECT ... LIMIT 0) UNION ...` 等）并加入
+    引擎/wire 用例；
+  * 优化器补充覆盖索引、索引序扫描、真实索引条件下推、表行数/选择率基础代价模型、
+    JOIN 内表索引嵌套循环与逐表 EXPLAIN；旧 `EXPLAIN` 断言按真实语义迁移：非覆盖
+    `SELECT *` 不再错误报告 `Using index`、已被索引查找消费的谓词不再虚报
+    `Using index condition`，真实残余索引谓词/覆盖投影/索引序/连接路径分别断言
+    （`tests/indexes_interop.py` 67 checks、自撰 mtr `explain_index` 与引擎测试）；
+  * WAL 写路径删除专用单 applier 线程，改为多写者执行/准备 + 任意写线程 leader
+    选举组提交（`CommitQueue` + Condvar，约 250µs 聚合、一次 fsync、有序校验/应用），
+    新增 `wal_batches` 指标与 `wal_multi_writer_parallel_commit_batches_fsyncs`
+    并发持久性用例；单条 `Txn` 原子记录/fsync ack/崩溃恢复/幂等重放不变量保持不变。
 
 上述迁移未弱化任何原有安全/持久性/协议断言（WAL fsync、kill -9、唯一键、并发
 不变量、TLS、协议编码等测试均保持原断言并通过）。

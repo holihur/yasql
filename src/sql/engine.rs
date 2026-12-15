@@ -1023,6 +1023,12 @@ enum Plan {
         hi: Option<(Value, bool)>,
         use_secondary: bool,
     },
+    /// Full/ordered scan over one index without an equality/range bound.
+    IndexOrder {
+        label: String,
+        index_cols: Vec<usize>,
+        desc: bool,
+    },
     /// Full table scan.
     Scan,
 }
@@ -1103,7 +1109,17 @@ fn collect_predconds(schema: &TableSchema, e: &Expr, out: &mut Vec<PredCond>) {
     }
 }
 
-fn plan_for(schema: &TableSchema, filter: &Option<Expr>) -> Plan {
+fn plan_index_cols(plan: &Plan) -> Option<(&str, &[usize])> {
+    match plan {
+        Plan::Const { label, index_cols, .. }
+        | Plan::Ref { label, index_cols, .. }
+        | Plan::Range { label, index_cols, .. }
+        | Plan::IndexOrder { label, index_cols, .. } => Some((label.as_str(), index_cols.as_slice())),
+        Plan::Scan => None,
+    }
+}
+
+fn plan_for(schema: &TableSchema, filter: &Option<Expr>, rows_est: u64) -> Plan {
     let Some(f) = filter else {
         return Plan::Scan;
     };
@@ -1123,7 +1139,8 @@ fn plan_for(schema: &TableSchema, filter: &Option<Expr>) -> Plan {
     for idx in &schema.indexes {
         candidates.push((idx.name.clone(), idx.columns.clone(), idx.unique, true));
     }
-    let mut best: Option<(i64, Plan)> = None;
+    let total = rows_est.max(1) as f64;
+    let mut best: Option<(f64, i64, Plan)> = None;
     for (label, cols, unique, use_secondary) in candidates {
         if cols.is_empty() {
             continue;
@@ -1195,16 +1212,391 @@ fn plan_for(schema: &TableSchema, filter: &Option<Expr>) -> Plan {
                 values: eq_values,
             }
         };
-        let full_eq_unique = matches!(plan, Plan::Const { .. });
-        let score = if full_eq_unique { 1000 } else { 0 }
+        // Basic selectivity/cost model: equality narrows by ~10x per prefix
+        // column, ranges by ~4x; unique/primary equality is 1 row. Index
+        // overhead is modelled by the small additive term.
+        let eq_len = match &plan {
+            Plan::Ref { values, .. } => values.len(),
+            Plan::Range { eq_values, .. } => eq_values.len(),
+            _ => 0,
+        };
+        let is_const = matches!(plan, Plan::Const { .. });
+        let mut est_rows = if is_const { 1.0 } else { total };
+        if !is_const {
+            for _ in 0..eq_len {
+                est_rows = (est_rows / 10.0).max(1.0);
+            }
+            if matches!(plan, Plan::Range { .. }) {
+                est_rows = (est_rows / 4.0).max(1.0);
+            }
+        }
+        let cost = est_rows * 10.0 + 1.0 + if matches!(plan, Plan::Range { .. }) { 2.0 } else { 0.0 };
+        let score = if is_const { 1000 } else { 0 }
             + matched as i64 * 10
             + if matches!(plan, Plan::Range { .. }) { 5 } else { 0 }
             + if unique { 2 } else { 0 };
-        if best.as_ref().map(|(b, _)| score > *b).unwrap_or(true) {
-            best = Some((score, plan));
+        let better = match &best {
+            None => true,
+            Some((bc, bs, _)) => cost < *bc - 1e-9 || ((cost - *bc).abs() < 1e-9 && score > *bs),
+        };
+        if better {
+            best = Some((cost, score, plan));
         }
     }
-    best.map(|(_, p)| p).unwrap_or(Plan::Scan)
+    best.map(|(_, _, p)| p).unwrap_or(Plan::Scan)
+}
+
+fn order_col_indices(schema: &TableSchema, order: &[(String, bool)]) -> Option<Vec<usize>> {
+    let mut out = Vec::with_capacity(order.len());
+    for (name, _) in order {
+        if name.parse::<usize>().is_ok() {
+            return None;
+        }
+        let idx = find_column(&schema.columns, name)
+            .or_else(|| find_column(&schema.columns, split_table(name).1))?;
+        out.push(idx);
+    }
+    Some(out)
+}
+
+fn order_direction(order: &[(String, bool)]) -> Option<bool> {
+    if order.is_empty() {
+        return None;
+    }
+    let desc = !order[0].1;
+    if order.iter().all(|(_, asc)| !*asc == desc) {
+        Some(desc)
+    } else {
+        None
+    }
+}
+
+fn order_matches_index(schema: &TableSchema, order: &[(String, bool)], index_cols: &[usize]) -> Option<bool> {
+    if order.is_empty() {
+        return None;
+    }
+    let desc = order_direction(order)?;
+    let ocols = order_col_indices(schema, order)?;
+    if ocols.len() > index_cols.len() {
+        return None;
+    }
+    if ocols.iter().zip(index_cols.iter()).all(|(a, b)| a == b) {
+        Some(desc)
+    } else {
+        None
+    }
+}
+
+fn order_index_for(schema: &TableSchema, order: &[(String, bool)]) -> Option<(String, Vec<usize>, bool)> {
+    let desc = order_direction(order)?;
+    let ocols = order_col_indices(schema, order)?;
+    if ocols.is_empty() {
+        return None;
+    }
+    let mut candidates: Vec<(String, Vec<usize>)> = schema.constraint_groups();
+    for idx in &schema.indexes {
+        candidates.push((idx.name.clone(), idx.columns.clone()));
+    }
+    // Prefer the shortest index whose leading prefix matches ORDER BY.
+    candidates.sort_by_key(|(_, cols)| cols.len());
+    for (label, cols) in candidates {
+        if cols.len() >= ocols.len()
+            && ocols.iter().zip(cols.iter()).all(|(a, b)| a == b)
+        {
+            return Some((label, cols, desc));
+        }
+    }
+    None
+}
+
+fn split_conjuncts(e: &Expr, out: &mut Vec<Expr>) {
+    if let Expr::Bin(l, BinOp::And, r) = e {
+        split_conjuncts(l, out);
+        split_conjuncts(r, out);
+    } else {
+        out.push(e.clone());
+    }
+}
+
+fn and_exprs(mut list: Vec<Expr>) -> Option<Expr> {
+    if list.is_empty() {
+        return None;
+    }
+    let mut out = list.remove(0);
+    for e in list {
+        out = Expr::Bin(Box::new(out), BinOp::And, Box::new(e));
+    }
+    Some(out)
+}
+
+/// Collect column indices referenced by an expression; `None` when the
+/// expression cannot be resolved in `cols` (subqueries/windows/unknown).
+fn expr_col_indices_schema(e: &Expr, schema: &TableSchema) -> Option<Vec<usize>> {
+    let mut out = Vec::new();
+    fn walk(e: &Expr, schema: &TableSchema, out: &mut Vec<usize>) -> Option<()> {
+        match e {
+            Expr::Col(name) => {
+                let idx = find_column(&schema.columns, name)
+                    .or_else(|| find_column(&schema.columns, split_table(name).1))?;
+                out.push(idx);
+                Some(())
+            }
+            Expr::Lit(_) | Expr::Param(_) | Expr::UserVar(_) => Some(()),
+            Expr::Star | Expr::Subquery(_) | Expr::InSubquery { .. } | Expr::Window { .. } => None,
+            Expr::Func(_, args) => {
+                for a in args {
+                    walk(a, schema, out)?;
+                }
+                Some(())
+            }
+            Expr::Bin(l, _, r) => {
+                walk(l, schema, out)?;
+                walk(r, schema, out)
+            }
+            Expr::Not(x) | Expr::Neg(x) | Expr::Cast(x, _) => walk(x, schema, out),
+            Expr::IsNull(x, _) => walk(x, schema, out),
+            Expr::Like(a, b, _) => {
+                walk(a, schema, out)?;
+                walk(b, schema, out)
+            }
+            Expr::In(a, list, _) => {
+                walk(a, schema, out)?;
+                for x in list {
+                    walk(x, schema, out)?;
+                }
+                Some(())
+            }
+            Expr::Between(a, b, c, _) => {
+                walk(a, schema, out)?;
+                walk(b, schema, out)?;
+                walk(c, schema, out)
+            }
+            Expr::Case { operand, whens, default } => {
+                if let Some(o) = operand {
+                    walk(o, schema, out)?;
+                }
+                for (c, v) in whens {
+                    walk(c, schema, out)?;
+                    walk(v, schema, out)?;
+                }
+                if let Some(d) = default {
+                    walk(d, schema, out)?;
+                }
+                Some(())
+            }
+        }
+    }
+    walk(e, schema, &mut out)?;
+    Some(out)
+}
+
+fn conjunct_consumed(plan: &Plan, schema: &TableSchema, c: &Expr) -> bool {
+    let (label_cols, eq_len, eq_vals, lo, hi) = match plan {
+        Plan::Const { index_cols, values, .. } => {
+            (index_cols.as_slice(), values.len(), Some(values.as_slice()), &None, &None)
+        }
+        Plan::Ref { index_cols, values, .. } => (index_cols.as_slice(), values.len(), Some(values.as_slice()), &None, &None),
+        Plan::Range { index_cols, eq_values, lo, hi, .. } => {
+            (index_cols.as_slice(), eq_values.len(), Some(eq_values.as_slice()), lo, hi)
+        }
+        Plan::IndexOrder { .. } | Plan::Scan => return false,
+    };
+    let simple = |c: &Expr| -> Option<(usize, BinOp, Value)> {
+        match c {
+            Expr::Bin(l, op @ (BinOp::Eq | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge), r) => {
+                let (name, flipped, raw) = match (&**l, &**r) {
+                    (Expr::Col(n), Expr::Lit(v)) => (n, false, v),
+                    (Expr::Lit(v), Expr::Col(n)) => (n, true, v),
+                    _ => return None,
+                };
+                let idx = find_column(&schema.columns, name)
+                    .or_else(|| find_column(&schema.columns, split_table(name).1))?;
+                let v = coerce_value(raw.clone(), &schema.columns[idx]).ok()?;
+                Some((idx, if flipped { flip_op(*op) } else { *op }, v))
+            }
+            _ => None,
+        }
+    };
+    if let Some((col, op, val)) = simple(c) {
+        let Some(pos) = label_cols.iter().position(|x| *x == col) else { return false; };
+        if pos < eq_len {
+            if op == BinOp::Eq {
+                return eq_vals.and_then(|vs| vs.get(pos)).is_some_and(|v| cmp_values(v, &val) == Some(Ordering::Equal));
+            }
+            return false;
+        }
+        if pos == eq_len {
+            match op {
+                BinOp::Ge => return lo.as_ref().is_some_and(|(v, inc)| *inc && cmp_values(v, &val) == Some(Ordering::Equal)),
+                BinOp::Gt => return lo.as_ref().is_some_and(|(v, inc)| !*inc && cmp_values(v, &val) == Some(Ordering::Equal)),
+                BinOp::Le => return hi.as_ref().is_some_and(|(v, inc)| *inc && cmp_values(v, &val) == Some(Ordering::Equal)),
+                BinOp::Lt => return hi.as_ref().is_some_and(|(v, inc)| !*inc && cmp_values(v, &val) == Some(Ordering::Equal)),
+                _ => return false,
+            }
+        }
+    }
+    if let Expr::Between(x, l, h, false) = c {
+        if let (Expr::Col(name), Expr::Lit(lv), Expr::Lit(hv)) = (&**x, &**l, &**h) {
+            if let Some(idx) = find_column(&schema.columns, name)
+                .or_else(|| find_column(&schema.columns, split_table(name).1))
+            {
+                let Some(pos) = label_cols.iter().position(|p| *p == idx) else { return false; };
+                if pos == eq_len {
+                    let Ok(lv) = coerce_value(lv.clone(), &schema.columns[idx]) else { return false; };
+                    let Ok(hv) = coerce_value(hv.clone(), &schema.columns[idx]) else { return false; };
+                    let lo_ok = lo.as_ref().is_some_and(|(v, inc)| *inc && cmp_values(v, &lv) == Some(Ordering::Equal));
+                    let hi_ok = hi.as_ref().is_some_and(|(v, inc)| *inc && cmp_values(v, &hv) == Some(Ordering::Equal));
+                    return lo_ok && hi_ok;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[derive(Debug, Clone, Default)]
+struct PlanMeta {
+    pushed: Option<Expr>,
+    post: Option<Expr>,
+    icp: bool,
+    using_index: bool,
+    using_where: bool,
+    ordered: bool,
+    order_desc: Option<bool>,
+}
+
+fn expr_cols_subset(e: &Expr, schema: &TableSchema, idx_set: &HashSet<usize>) -> bool {
+    expr_col_indices_schema(e, schema)
+        .map(|cols| cols.iter().all(|i| idx_set.contains(i)))
+        .unwrap_or(false)
+}
+
+fn plan_meta(
+    plan: &Plan,
+    schema: &TableSchema,
+    sel: &SelectStmt,
+    filter: &Option<Expr>,
+    _rows_est: u64,
+) -> PlanMeta {
+    let mut meta = PlanMeta::default();
+    let Some((_, index_cols)) = plan_index_cols(plan) else {
+        meta.using_where = filter.is_some();
+        return meta;
+    };
+    let idx_set: HashSet<usize> = index_cols.iter().copied().collect();
+    let mut pushed = Vec::new();
+    let mut post = Vec::new();
+    if let Some(f) = filter {
+        let mut conjs = Vec::new();
+        split_conjuncts(f, &mut conjs);
+        for c in conjs {
+            if conjunct_consumed(plan, schema, &c) {
+                continue;
+            }
+            if expr_cols_subset(&c, schema, &idx_set) {
+                pushed.push(c);
+            } else {
+                post.push(c);
+            }
+        }
+    }
+    meta.pushed = and_exprs(pushed);
+    meta.post = and_exprs(post);
+    meta.icp = meta.pushed.is_some();
+    meta.using_where = meta.post.is_some();
+    meta.order_desc = if sel.order.is_empty() {
+        None
+    } else {
+        order_matches_index(schema, &sel.order, index_cols)
+    };
+    meta.ordered = meta.order_desc.is_some() || matches!(plan, Plan::IndexOrder { .. });
+    let mut covering = sel.joins.is_empty()
+        && sel.lock.is_none()
+        && meta.post.is_none()
+        && sel.into.is_none();
+    if covering {
+        for item in &sel.items {
+            match item {
+                SelectItem::Star => {
+                    if !schema
+                        .columns
+                        .iter()
+                        .enumerate()
+                        .all(|(i, _)| idx_set.contains(&i))
+                    {
+                        covering = false;
+                        break;
+                    }
+                }
+                SelectItem::Col(name) => {
+                    if !expr_cols_subset(&Expr::Col(name.clone()), schema, &idx_set) {
+                        covering = false;
+                        break;
+                    }
+                }
+                SelectItem::Expr(e, _) => {
+                    if !expr_cols_subset(e, schema, &idx_set) {
+                        covering = false;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if covering {
+        for g in &sel.group_by {
+            if !expr_cols_subset(g, schema, &idx_set) {
+                covering = false;
+                break;
+            }
+        }
+    }
+    if covering {
+        if let Some(h) = &sel.having {
+            if !expr_cols_subset(h, schema, &idx_set) {
+                covering = false;
+            }
+        }
+    }
+    if covering {
+        if let Some(f) = filter {
+            if !expr_cols_subset(f, schema, &idx_set) {
+                covering = false;
+            }
+        }
+    }
+    if covering {
+        for (name, _) in &sel.order {
+            if name.parse::<usize>().is_ok()
+                || !expr_cols_subset(&Expr::Col(name.clone()), schema, &idx_set)
+            {
+                covering = false;
+                break;
+            }
+        }
+    }
+    if covering && !sel.order.is_empty() && !meta.ordered && !matches!(plan, Plan::Const { .. }) {
+        covering = false;
+    }
+    meta.using_index = covering;
+    meta
+}
+
+fn plan_extra(meta: &PlanMeta, scan_filter: bool) -> String {
+    let mut parts = Vec::new();
+    if meta.icp {
+        parts.push("Using index condition".to_string());
+    }
+    if meta.using_where || (scan_filter && !meta.icp) {
+        parts.push("Using where".to_string());
+    }
+    if meta.ordered && meta.order_desc.is_some() {
+        parts.push("Using index for order by".to_string());
+    }
+    if meta.using_index {
+        parts.push("Using index".to_string());
+    }
+    parts.join("; ")
 }
 
 /// Recognise `col = literal` on a unique/primary key column.
@@ -1234,6 +1626,62 @@ fn indexed_equality(schema: &TableSchema, filter: &Option<Expr>) -> Option<(Stri
     Some((label, idx, value))
 }
 
+fn explain_dummy_sel() -> SelectStmt {
+    SelectStmt {
+        ctes: Vec::new(),
+        set_ops: Vec::new(),
+        left_branch: None,
+        items: vec![SelectItem::Star],
+        distinct: false,
+        table: None,
+        table_alias: None,
+        joins: Vec::new(),
+        filter: None,
+        order: Vec::new(),
+        limit: None,
+        offset: 0,
+        group_by: Vec::new(),
+        having: None,
+        into: None,
+        lock: Some(SelectLock::Share),
+    }
+}
+
+fn explain_cols_for(schema: &TableSchema, qualifier: &str) -> Vec<Column> {
+    schema
+        .columns
+        .iter()
+        .map(|c| {
+            let mut c = c.clone();
+            c.qualifier = qualifier.to_string();
+            c
+        })
+        .collect()
+}
+
+fn explain_est_rows(plan: &Plan, rows_est: u64) -> i64 {
+    let total = rows_est.max(1) as f64;
+    match plan {
+        Plan::Const { .. } => 1,
+        Plan::Ref { values, .. } => {
+            let mut est = total;
+            for _ in 0..values.len() {
+                est = (est / 10.0).max(1.0);
+            }
+            est.round() as i64
+        }
+        Plan::Range { eq_values, .. } => {
+            let mut est = total;
+            for _ in 0..eq_values.len() {
+                est = (est / 10.0).max(1.0);
+            }
+            est = (est / 4.0).max(1.0);
+            est.round() as i64
+        }
+        Plan::IndexOrder { .. } | Plan::Scan => rows_est as i64,
+    }
+}
+
 fn explain_outcome(
     storage: &dyn Storage,
     session: &Session,
@@ -1255,37 +1703,241 @@ fn explain_outcome(
         Column::new("Extra", DataType::VarChar(128)),
     ];
 
-    let (table, filter) = match &stmt {
-        Stmt::Select(sel) => (sel.table.clone(), sel.filter.clone()),
-        _ => (None, None),
+    let sel_opt = match &stmt {
+        Stmt::Select(sel) if !sel.set_ops.is_empty() || sel.left_branch.is_some() => {
+            return Err(MysqlError::new(
+                1235,
+                "42000",
+                "EXPLAIN for compound queries is not supported by yasql",
+            ));
+        }
+        Stmt::Select(sel) => Some(sel),
+        _ => None,
+    };
+    let Some(sel) = sel_opt else {
+        let mut row = vec![
+            Value::Int(1),
+            Value::Str("SIMPLE".to_string()),
+            Value::Null,
+            Value::Str(String::new()),
+            Value::Null,
+            Value::Null,
+            Value::Int(1),
+            Value::Str("No tables used".to_string()),
+        ];
+        row.truncate(8);
+        return Ok(Outcome::Rows {
+            columns,
+            rows: vec![row],
+        });
     };
 
+    // JOIN EXPLAIN: emit one row per participating table with the chosen
+    // access path (base/filter index or inner-table join index lookup).
+    if !sel.joins.is_empty() {
+        let base = sel
+            .table
+            .clone()
+            .ok_or_else(|| MysqlError::new(1064, "42000", "missing FROM"))?;
+        let (_, base_logical) = split_table(&base);
+        let base_qualifier = sel
+            .table_alias
+            .clone()
+            .unwrap_or_else(|| base_logical.to_string());
+        let base_schema = access.schema(&base).ok_or_else(|| {
+            MysqlError::new(
+                1146,
+                "42S02",
+                format!("Table 'yasql.{}' doesn't exist", base_logical),
+            )
+        })?;
+        let base_cols = explain_cols_for(&base_schema, &base_qualifier);
+        let base_where = conjuncts_matching_cols(&sel.filter, &base_cols);
+        let base_est = access.table_row_count(&base);
+        let base_plan = plan_for(&base_schema, &base_where, base_est);
+        let base_meta = plan_meta(
+            &base_plan,
+            &base_schema,
+            &explain_dummy_sel(),
+            &base_where,
+            base_est,
+        );
+        let mut rows: Vec<Vec<Value>> = Vec::new();
+        let mut push_row = |table: &str, plan: &Plan, meta: &PlanMeta, est: u64| {
+            let (ty, key, est_rows) = match plan {
+                Plan::Const { label, .. } => ("const", Some(label.clone()), 1),
+                Plan::Ref { label, .. } => ("ref", Some(label.clone()), explain_est_rows(plan, est)),
+                Plan::Range { label, .. } => ("range", Some(label.clone()), explain_est_rows(plan, est)),
+                Plan::IndexOrder { label, .. } => ("index", Some(label.clone()), est as i64),
+                Plan::Scan => ("ALL", None, est as i64),
+            };
+            let extra = plan_extra(meta, matches!(plan, Plan::Scan) && meta.using_where);
+            rows.push(vec![
+                Value::Int(1),
+                Value::Str("SIMPLE".to_string()),
+                Value::Str(table.to_string()),
+                Value::Str(ty.to_string()),
+                key.as_ref().map(|k| Value::Str(k.clone())).unwrap_or(Value::Null),
+                key.as_ref().map(|k| Value::Str(k.clone())).unwrap_or(Value::Null),
+                Value::Int(est_rows),
+                Value::Str(extra),
+            ]);
+        };
+        push_row(&base_qualifier, &base_plan, &base_meta, base_est);
+
+        let mut left_cols = base_cols;
+        for join in &sel.joins {
+            let (_, logical) = split_table(&join.table);
+            let qualifier = join.alias.clone().unwrap_or_else(|| logical.to_string());
+            let right_schema = access.schema(&join.table);
+            let Some(rschema) = right_schema else {
+                rows.push(vec![
+                    Value::Int(1),
+                    Value::Str("SIMPLE".to_string()),
+                    Value::Str(qualifier.clone()),
+                    Value::Str("ALL".to_string()),
+                    Value::Null,
+                    Value::Null,
+                    Value::Int(0),
+                    Value::Str("Using where".to_string()),
+                ]);
+                continue;
+            };
+            let right_cols = explain_cols_for(&rschema, &qualifier);
+            let right_where = conjuncts_matching_cols(&sel.filter, &right_cols);
+            let est = access.table_row_count(&join.table);
+            let mut rplan = plan_for(&rschema, &right_where, est);
+            let mut meta = plan_meta(&rplan, &rschema, &explain_dummy_sel(), &right_where, est);
+            let mut join_label: Option<String> = None;
+            let mut join_unique = false;
+            if matches!(rplan, Plan::Scan) && join.kind != JoinKind::Right {
+                // Compute USING/NATURAL/ON equality pairs against accumulated left cols.
+                let mut eq_pairs: Vec<(usize, usize)> = Vec::new();
+                if join.natural || join.using.is_some() {
+                    let names: Vec<String> = if let Some(u) = &join.using {
+                        u.clone()
+                    } else {
+                        right_cols
+                            .iter()
+                            .filter(|c| left_cols.iter().any(|lc| lc.name.eq_ignore_ascii_case(&c.name)))
+                            .map(|c| c.name.clone())
+                            .collect()
+                    };
+                    for name in names {
+                        let li = left_cols.iter().position(|c| c.name.eq_ignore_ascii_case(&name));
+                        let ri = right_cols.iter().position(|c| c.name.eq_ignore_ascii_case(&name));
+                        if let (Some(li), Some(ri)) = (li, ri) {
+                            eq_pairs.push((li, ri));
+                        }
+                    }
+                } else if let Some(on) = &join.on {
+                    eq_pairs = collect_join_eq_pairs(on, &left_cols, &right_cols);
+                }
+                for (_li, rj) in &eq_pairs {
+                    if let Some((label, cols, uf)) = join_index_candidate(&rschema, *rj) {
+                        _ = cols;
+                        join_label = Some(label);
+                        join_unique = uf;
+                        break;
+                    }
+                }
+            }
+            if let Some(label) = join_label {
+                let ty = if join_unique { "eq_ref" } else { "ref" };
+                let est_rows = if join_unique {
+                    1
+                } else {
+                    (est / 10).max(1) as i64
+                };
+                let mut extra = String::new();
+                if meta.icp {
+                    extra.push_str("Using index condition");
+                }
+                if meta.using_where || right_where.is_some() || join.on.is_some() {
+                    if !extra.is_empty() {
+                        extra.push_str("; ");
+                    }
+                    extra.push_str("Using where");
+                }
+                rows.push(vec![
+                    Value::Int(1),
+                    Value::Str("SIMPLE".to_string()),
+                    Value::Str(qualifier.clone()),
+                    Value::Str(ty.to_string()),
+                    Value::Str(label.clone()),
+                    Value::Str(label),
+                    Value::Int(est_rows),
+                    Value::Str(extra),
+                ]);
+            } else {
+                if joins_has_extra_condition(join, &sel.filter) && matches!(rplan, Plan::Scan) {
+                    meta.using_where = true;
+                }
+                if matches!(rplan, Plan::Scan) && right_where.is_none() && sel.filter.is_some() {
+                    // filter may reference other tables; join condition still filters
+                    if join.on.is_some() {
+                        meta.using_where = true;
+                    }
+                }
+                let extra = plan_extra(&meta, matches!(rplan, Plan::Scan) && meta.using_where);
+                let (ty, key, est_rows) = match &rplan {
+                    Plan::Const { label, .. } => ("const", Some(label.clone()), 1),
+                    Plan::Ref { label, .. } => ("ref", Some(label.clone()), explain_est_rows(&rplan, est)),
+                    Plan::Range { label, .. } => ("range", Some(label.clone()), explain_est_rows(&rplan, est)),
+                    Plan::IndexOrder { label, .. } => ("index", Some(label.clone()), est as i64),
+                    Plan::Scan => ("ALL", None, est as i64),
+                };
+                rows.push(vec![
+                    Value::Int(1),
+                    Value::Str("SIMPLE".to_string()),
+                    Value::Str(qualifier.clone()),
+                    Value::Str(ty.to_string()),
+                    key.as_ref().map(|k| Value::Str(k.clone())).unwrap_or(Value::Null),
+                    key.as_ref().map(|k| Value::Str(k.clone())).unwrap_or(Value::Null),
+                    Value::Int(est_rows),
+                    Value::Str(extra),
+                ]);
+            }
+            let _ = &mut rplan;
+            left_cols.extend(right_cols);
+        }
+        return Ok(Outcome::Rows { columns, rows });
+    }
+
+    let filter = sel.filter.clone();
     let mut row = vec![Value::Int(1), Value::Str("SIMPLE".to_string())];
-    match table {
+    match sel.table.clone() {
         Some(name) => {
-            let (_, table) = split_table(&name);
+            let (_, logical) = split_table(&name);
             let schema = access.schema(&name).ok_or_else(|| {
                 MysqlError::new(
                     1146,
                     "42S02",
-                    format!("Table 'yasql.{}' doesn't exist", table),
+                    format!("Table 'yasql.{}' doesn't exist", logical),
                 )
             })?;
+            let est = access.table_row_count(&name);
+            let mut plan = plan_for(&schema, &filter, est);
+            if matches!(plan, Plan::Scan) && !sel.order.is_empty() {
+                if let Some((label, index_cols, desc)) = order_index_for(&schema, &sel.order) {
+                    plan = Plan::IndexOrder {
+                        label,
+                        index_cols,
+                        desc,
+                    };
+                }
+            }
+            let meta = plan_meta(&plan, &schema, sel, &filter, est);
+            let scan_filter = matches!(&plan, Plan::Scan) && filter.is_some();
             row.push(Value::Str(schema.name.clone()));
-            match plan_for(&schema, &filter) {
-                Plan::Const { label, index_cols, values } => {
-                    let _ = (&index_cols, &values);
+            match plan {
+                Plan::Const { label, .. } => {
                     row.push(Value::Str("const".to_string()));
                     row.push(Value::Str(label.clone()));
                     row.push(Value::Str(label));
                     row.push(Value::Int(1));
-                    row.push(Value::Str("Using index".to_string()));
                 }
-                Plan::Ref {
-                    label,
-                    index_cols,
-                    values,
-                } => {
+                Plan::Ref { label, index_cols, values, .. } => {
                     let matched = access
                         .lookup_index_eq(&name, &index_cols, &values)?
                         .map(|ids| ids.len() as i64)
@@ -1294,16 +1946,8 @@ fn explain_outcome(
                     row.push(Value::Str(label.clone()));
                     row.push(Value::Str(label));
                     row.push(Value::Int(matched));
-                    row.push(Value::Str("Using index condition".to_string()));
                 }
-                Plan::Range {
-                    label,
-                    index_cols,
-                    ref eq_values,
-                    ref lo,
-                    ref hi,
-                    use_secondary,
-                } => {
+                Plan::Range { label, index_cols, ref eq_values, ref lo, ref hi, use_secondary, .. } => {
                     let lo_ref = lo.as_ref().map(|(v, inc)| (v, *inc));
                     let hi_ref = hi.as_ref().map(|(v, inc)| (v, *inc));
                     let ids = if use_secondary {
@@ -1316,21 +1960,27 @@ fn explain_outcome(
                     row.push(Value::Str(label.clone()));
                     row.push(Value::Str(label));
                     row.push(Value::Int(matched));
-                    row.push(Value::Str("Using index condition".to_string()));
+                }
+                Plan::IndexOrder { label, index_cols, desc, .. } => {
+                    let matched = access
+                        .index_entries(&name, &index_cols, &[], None, None, desc)?
+                        .map(|e| e.len() as i64)
+                        .unwrap_or(0);
+                    row.push(Value::Str("index".to_string()));
+                    row.push(Value::Str(label.clone()));
+                    row.push(Value::Str(label));
+                    row.push(Value::Int(matched));
                 }
                 Plan::Scan => {
-                    let rows = access.scan(&name)?.len() as i64;
+                    let rows_est = access.table_row_count(&name) as i64;
                     row.push(Value::Str("ALL".to_string()));
                     row.push(Value::Null);
                     row.push(Value::Null);
-                    row.push(Value::Int(rows));
-                    row.push(Value::Str(if filter.is_some() {
-                        "Using where".to_string()
-                    } else {
-                        String::new()
-                    }));
+                    row.push(Value::Int(rows_est));
                 }
             }
+            let extra = plan_extra(&meta, scan_filter);
+            row.push(Value::Str(extra));
         }
         None => {
             row.push(Value::Null);
@@ -1341,11 +1991,11 @@ fn explain_outcome(
             row.push(Value::Str("No tables used".to_string()));
         }
     }
+    Ok(Outcome::Rows { columns, rows: vec![row] })
+}
 
-    Ok(Outcome::Rows {
-        columns,
-        rows: vec![row],
-    })
+fn joins_has_extra_condition(join: &JoinClause, filter: &Option<Expr>) -> bool {
+    join.on.is_some() || filter.is_some()
 }
 
 pub const ALL_PRIVILEGES: &[&str] = &[
@@ -1489,6 +2139,9 @@ fn collect_select_tables<'a>(sel: &'a SelectStmt, out: &mut Vec<&'a str>) {
     for c in &sel.ctes {
         collect_select_tables(&c.query, out);
     }
+    if let Some(lb) = &sel.left_branch {
+        collect_select_tables(lb, out);
+    }
     for b in &sel.set_ops {
         collect_select_tables(&b.stmt, out);
     }
@@ -1588,8 +2241,8 @@ fn authorize(storage: &dyn Storage, session: &Session, stmt: &Stmt) -> SqlResult
                 Err(table_denied(&session.user, "EXECUTE", t))
             }
         }
-        Stmt::ShowTables { .. } => {
-            let db = session.db_name();
+        Stmt::ShowTables { db, .. } => {
+            let db = db.as_deref().unwrap_or_else(|| session.db_name());
             if user_can_see_db(&user, db) {
                 Ok(())
             } else {
@@ -1987,6 +2640,7 @@ fn select_has_subquery(sel: &SelectStmt) -> bool {
             .iter()
             .any(|j| j.on.as_ref().map(expr_has_subquery).unwrap_or(false))
         || sel.ctes.iter().any(|c| select_has_subquery(&c.query))
+        || sel.left_branch.as_deref().map(select_has_subquery).unwrap_or(false)
         || sel.set_ops.iter().any(|b| select_has_subquery(&b.stmt))
 }
 
@@ -2142,9 +2796,14 @@ fn resolve_select(
             stmt: resolve_select(access, session, &branch.stmt, &virtuals)?,
         });
     }
+    let left_branch = match &sel.left_branch {
+        Some(lb) => Some(Box::new(resolve_select(access, session, lb, &virtuals)?)),
+        None => None,
+    };
     Ok(SelectStmt {
         ctes,
         set_ops,
+        left_branch,
         items,
         distinct: sel.distinct,
         table: sel.table.clone(),
@@ -2751,8 +3410,8 @@ fn execute_with(
             order_by,
             limit,
         } => exec_delete(access, session, table, filter, order_by, *limit),
-        Stmt::ShowTables { like, full } => {
-            exec_show_tables(access, session, like.as_deref(), *full)
+        Stmt::ShowTables { db, like, full } => {
+            exec_show_tables(access, session, db.as_deref(), like.as_deref(), *full)
         }
         Stmt::ShowDatabases => {
             let mut dbs = access.list_databases();
@@ -4424,9 +5083,14 @@ where
             stmt: map_select_exprs(&b.stmt, f)?,
         });
     }
+    let left_branch = match &sel.left_branch {
+        Some(lb) => Some(Box::new(map_select_exprs(lb, f)?)),
+        None => None,
+    };
     Ok(SelectStmt {
         ctes,
         set_ops,
+        left_branch,
         items,
         distinct: sel.distinct,
         table: sel.table.clone(),
@@ -6591,6 +7255,162 @@ fn row_key(row: &[Value]) -> Vec<String> {
     row.iter().map(dedup_key).collect()
 }
 
+/// Determine the common MySQL result type for set-operation branches.
+fn set_common_type(columns: &[Column], rows: &[Vec<Value>], idx: usize) -> Option<DataType> {
+    let all_null = !rows.is_empty() && rows.iter().all(|r| r.get(idx).is_some_and(|v| v.is_null()));
+    if all_null {
+        return None;
+    }
+    columns.get(idx).map(|c| c.ty)
+}
+
+fn unify_set_type(branch_cols: &[Vec<Column>], branch_rows: &[Vec<Vec<Value>>], idx: usize) -> DataType {
+    let mut types: Vec<DataType> = Vec::new();
+    for (cols, rows) in branch_cols.iter().zip(branch_rows.iter()) {
+        if let Some(ty) = set_common_type(cols, rows, idx) {
+            types.push(ty);
+        }
+    }
+    if types.is_empty() {
+        return branch_cols
+            .first()
+            .and_then(|c| c.get(idx))
+            .map(|c| c.ty)
+            .unwrap_or(DataType::VarChar(255));
+    }
+    let mut all_numeric = true;
+    let mut has_double = false;
+    let mut has_decimal = false;
+    let mut max_scale = 0u8;
+    let mut has_blob = false;
+    let mut all_date = true;
+    let mut all_datetime = true;
+    let mut all_time = true;
+    let mut any_text = false;
+    let mut max_varchar = 1u32;
+    for ty in &types {
+        match ty {
+            DataType::Int | DataType::BigInt => {}
+            DataType::Decimal { scale, .. } => {
+                has_decimal = true;
+                max_scale = max_scale.max(*scale);
+            }
+            DataType::Double => {
+                has_double = true;
+            }
+            _ => {
+                all_numeric = false;
+                match ty {
+                    DataType::Blob => has_blob = true,
+                    DataType::Date => {
+                        all_datetime = false;
+                        all_time = false;
+                    }
+                    DataType::DateTime => {
+                        all_date = false;
+                        all_time = false;
+                    }
+                    DataType::Time => {
+                        all_date = false;
+                        all_datetime = false;
+                    }
+                    DataType::Text => {
+                        any_text = true;
+                        all_date = false;
+                        all_datetime = false;
+                        all_time = false;
+                    }
+                    DataType::VarChar(n) => {
+                        max_varchar = max_varchar.max(*n);
+                        all_date = false;
+                        all_datetime = false;
+                        all_time = false;
+                    }
+                    _ => {
+                        all_date = false;
+                        all_datetime = false;
+                        all_time = false;
+                    }
+                }
+            }
+        }
+    }
+    if all_numeric {
+        if has_double {
+            DataType::Double
+        } else if has_decimal {
+            DataType::Decimal {
+                precision: 65,
+                scale: max_scale,
+            }
+        } else if types.iter().any(|t| matches!(t, DataType::Int)) {
+            DataType::Int
+        } else {
+            DataType::BigInt
+        }
+    } else if types.iter().all(|t| matches!(t, DataType::Date)) && all_date {
+        DataType::Date
+    } else if types.iter().all(|t| matches!(t, DataType::DateTime)) && all_datetime {
+        DataType::DateTime
+    } else if types.iter().all(|t| matches!(t, DataType::Time)) && all_time {
+        DataType::Time
+    } else if has_blob && !any_text && types.iter().all(|t| matches!(t, DataType::Blob | DataType::Int | DataType::BigInt | DataType::Decimal { .. } | DataType::Double)) {
+        DataType::Blob
+    } else if any_text {
+        DataType::Text
+    } else {
+        DataType::VarChar(max_varchar.max(1))
+    }
+}
+
+fn cast_set_value(v: &Value, ty: &DataType) -> Value {
+    if v.is_null() {
+        return Value::Null;
+    }
+    match ty {
+        DataType::Int | DataType::BigInt => match v {
+            Value::Int(i) => Value::Int(*i),
+            other => Value::Int(other.as_i64().unwrap_or(0)),
+        },
+        DataType::Double => Value::Double(v.as_f64().unwrap_or(0.0)),
+        DataType::Decimal { scale, .. } => {
+            let digits = parse_decimal(v, *scale).unwrap_or(0);
+            Value::Decimal(digits, *scale)
+        }
+        DataType::Blob => Value::Bytes(match v {
+            Value::Bytes(b) => b.clone(),
+            Value::Str(s) => s.as_bytes().to_vec(),
+            other => other.to_text().unwrap_or_default().into_bytes(),
+        }),
+        _ => Value::Str(v.to_text().unwrap_or_default()),
+    }
+}
+
+fn unify_set_rows(
+    branch_cols: &[Vec<Column>],
+    branch_rows: &mut [Vec<Vec<Value>>],
+    ncols: usize,
+) -> Vec<Column> {
+    let mut out_cols = branch_cols
+        .first()
+        .cloned()
+        .unwrap_or_default();
+    for j in 0..ncols {
+        let ty = unify_set_type(branch_cols, branch_rows, j);
+        if let Some(c) = out_cols.get_mut(j) {
+            c.ty = ty;
+        }
+        for rows in branch_rows.iter_mut() {
+            for row in rows.iter_mut() {
+                if let Some(slot) = row.get_mut(j) {
+                    *slot = cast_set_value(slot, &ty);
+                }
+            }
+        }
+    }
+    out_cols
+}
+
 fn combine_set(
     mut left: Vec<Vec<Value>>,
     right: Vec<Vec<Value>>,
@@ -7497,17 +8317,22 @@ fn exec_select_query(
     if sel.set_ops.is_empty() {
         return exec_select_single(access, session, sel, &virtuals);
     }
-    let mut core = sel.clone();
-    core.ctes.clear();
-    core.set_ops.clear();
-    core.order.clear();
-    core.limit = None;
-    core.offset = 0;
-    let left = exec_select_single(access, session, &core, &virtuals)?;
+    let left_out = if let Some(lb) = &sel.left_branch {
+        exec_select_query(access, session, lb, &virtuals)?
+    } else {
+        let mut core = sel.clone();
+        core.ctes.clear();
+        core.set_ops.clear();
+        core.left_branch = None;
+        core.order.clear();
+        core.limit = None;
+        core.offset = 0;
+        exec_select_single(access, session, &core, &virtuals)?
+    };
     let Outcome::Rows {
-        columns: out_cols,
-        mut rows,
-    } = left
+        columns: left_cols,
+        rows: left_rows,
+    } = left_out
     else {
         return Err(MysqlError::new(
             1105,
@@ -7515,6 +8340,9 @@ fn exec_select_query(
             "query did not return a result set",
         ));
     };
+    let ncols = left_cols.len();
+    let mut branch_cols: Vec<Vec<Column>> = vec![left_cols.clone()];
+    let mut branch_rows: Vec<Vec<Vec<Value>>> = vec![left_rows];
     for branch in &sel.set_ops {
         let right = exec_select_query(access, session, &branch.stmt, &virtuals)?;
         let Outcome::Rows {
@@ -7528,14 +8356,23 @@ fn exec_select_query(
                 "query did not return a result set",
             ));
         };
-        if rcols.len() != out_cols.len() {
+        if rcols.len() != ncols {
             return Err(MysqlError::new(
                 1222,
                 "21000",
                 "The used SELECT statements have a different number of columns",
             ));
         }
+        branch_cols.push(rcols);
+        branch_rows.push(rrows);
+    }
+    let out_cols = unify_set_rows(&branch_cols, &mut branch_rows, ncols);
+    let mut iter = branch_rows.into_iter();
+    let mut rows = iter.next().unwrap_or_default();
+    for (i, branch) in sel.set_ops.iter().enumerate() {
+        let rrows = iter.next().unwrap_or_default();
         rows = combine_set(rows, rrows, branch.op, branch.all);
+        let _ = i;
     }
     if !sel.order.is_empty() {
         sort_output_rows(&mut rows, &out_cols, &sel.order)?;
@@ -7905,6 +8742,7 @@ fn exec_select_single(
     };
 
     let mut prefiltered = false;
+    let mut preordered = false;
     let mut source_schema: Option<TableSchema> = None;
     let mut locked_table: Option<String> = None;
     let (src_cols, src_rows): (Vec<Column>, Vec<StoredRow>) = match virtual_source {
@@ -7932,40 +8770,149 @@ fn exec_select_single(
                 lock_table_for(&*access, session, name, mode)?;
             }
             locked_table = Some(name.clone());
-            let plan = if crate::storage::dirty_view_conn().is_some() {
+            let rows_est = access.table_row_count(name);
+            let mut plan = if crate::storage::dirty_view_conn().is_some() {
                 Plan::Scan
             } else {
-                plan_for(&schema, &sel.filter)
+                plan_for(&schema, &sel.filter, rows_est)
             };
+            if matches!(plan, Plan::Scan) && !sel.order.is_empty() {
+                if let Some((label, index_cols, desc)) = order_index_for(&schema, &sel.order) {
+                    plan = Plan::IndexOrder {
+                        label,
+                        index_cols,
+                        desc,
+                    };
+                }
+            }
+            if let Some((_, index_cols)) = plan_index_cols(&plan) {
+                if matches!(plan, Plan::Ref { .. } | Plan::Range { .. })
+                    && order_matches_index(&schema, &sel.order, index_cols).is_some()
+                {
+                    preordered = true;
+                }
+                if matches!(plan, Plan::IndexOrder { .. }) {
+                    preordered = true;
+                }
+            }
+            let meta = plan_meta(&plan, &schema, sel, &sel.filter, rows_est);
+            let schema_ncols = schema.columns.len();
             let mut cols: Vec<Column> = schema.columns;
             for c in &mut cols {
                 c.qualifier = qualifier.clone();
             }
             let rows = match plan {
+                Plan::IndexOrder {
+                    index_cols, desc, ..
+                } => {
+                    let entries = access.index_entries(
+                        name,
+                        &index_cols,
+                        &[],
+                        None,
+                        None,
+                        desc,
+                    )?;
+                    match entries {
+                        Some(entries) => {
+                            let mut out = Vec::with_capacity(entries.len());
+                            for (id, partial) in entries {
+                                if let Some(p) = &meta.pushed {
+                                    if !eval_bool(access, p, &cols, &partial, session)? {
+                                        continue;
+                                    }
+                                }
+                                if meta.using_index {
+                                    out.push(StoredRow::new(id, partial));
+                                } else if let Some(row) = access.get_row(name, id)? {
+                                    out.push(row);
+                                }
+                            }
+                            out
+                        }
+                        None => {
+                            preordered = false;
+                            access.scan(name)?
+                        }
+                    }
+                }
                 Plan::Const {
                     index_cols,
                     values,
                     ..
                 } => match access.lookup_unique(name, &index_cols, &values)? {
-                    Some(id) => access.get_row(name, id)?.into_iter().collect(),
+                    Some(id) => {
+                        let mut partial = vec![Value::Null; schema_ncols];
+                        for (ci, col) in index_cols.iter().enumerate() {
+                            if let Some(v) = values.get(ci) {
+                                partial[*col] = v.clone();
+                            }
+                        }
+                        let keep = match &meta.pushed {
+                            Some(p) => eval_bool(access, p, &cols, &partial, session)?,
+                            None => true,
+                        };
+                        if !keep {
+                            Vec::new()
+                        } else if meta.using_index {
+                            vec![StoredRow::new(id, partial)]
+                        } else {
+                            access.get_row(name, id)?.into_iter().collect()
+                        }
+                    }
                     None => Vec::new(),
                 },
                 Plan::Ref {
                     index_cols,
                     values,
                     ..
-                } => match access.lookup_index_eq(name, &index_cols, &values)? {
-                    Some(ids) => {
-                        let mut out = Vec::with_capacity(ids.len());
-                        for id in ids {
-                            if let Some(row) = access.get_row(name, id)? {
-                                out.push(row);
+                } => {
+                    let desc = meta.order_desc.unwrap_or(false);
+                    let entries = access.index_entries(
+                        name,
+                        &index_cols,
+                        &values,
+                        None,
+                        None,
+                        desc,
+                    )?;
+                    match entries {
+                        Some(mut entries) => {
+                            if !meta.ordered {
+                                entries.sort_by_key(|(id, _)| *id);
+                            }
+                            let mut out = Vec::with_capacity(entries.len());
+                            for (id, partial) in entries {
+                                if let Some(p) = &meta.pushed {
+                                    if !eval_bool(access, p, &cols, &partial, session)? {
+                                        continue;
+                                    }
+                                }
+                                if meta.using_index {
+                                    out.push(StoredRow::new(id, partial));
+                                } else if let Some(row) = access.get_row(name, id)? {
+                                    out.push(row);
+                                }
+                            }
+                            out
+                        }
+                        None => {
+                            preordered = false;
+                            match access.lookup_index_eq(name, &index_cols, &values)? {
+                                Some(ids) => {
+                                    let mut out = Vec::with_capacity(ids.len());
+                                    for id in ids {
+                                        if let Some(row) = access.get_row(name, id)? {
+                                            out.push(row);
+                                        }
+                                    }
+                                    out
+                                }
+                                None => access.scan(name)?,
                             }
                         }
-                        out
                     }
-                    None => access.scan(name)?,
-                },
+                }
                 Plan::Range {
                     index_cols,
                     eq_values,
@@ -7976,28 +8923,72 @@ fn exec_select_single(
                 } => {
                     let lo_ref = lo.as_ref().map(|(v, inc)| (v, *inc));
                     let hi_ref = hi.as_ref().map(|(v, inc)| (v, *inc));
-                    let ids = if use_secondary {
-                        access.lookup_index_range(
+                    let desc = meta.order_desc.unwrap_or(false);
+                    let entries = if use_secondary {
+                        access.index_entries(
                             name,
                             &index_cols,
                             &eq_values,
                             lo_ref,
                             hi_ref,
+                            desc,
                         )?
                     } else {
-                        access.lookup_range(name, index_cols[0], lo_ref, hi_ref)?
+                        access.index_entries(
+                            name,
+                            &index_cols,
+                            &[],
+                            lo_ref,
+                            hi_ref,
+                            desc,
+                        )?
                     };
-                    match ids {
-                        Some(ids) => {
-                            let mut out = Vec::with_capacity(ids.len());
-                            for id in ids {
-                                if let Some(row) = access.get_row(name, id)? {
+                    match entries {
+                        Some(mut entries) => {
+                            if !meta.ordered {
+                                entries.sort_by_key(|(id, _)| *id);
+                            }
+                            let mut out = Vec::with_capacity(entries.len());
+                            for (id, partial) in entries {
+                                if let Some(p) = &meta.pushed {
+                                    if !eval_bool(access, p, &cols, &partial, session)? {
+                                        continue;
+                                    }
+                                }
+                                if meta.using_index {
+                                    out.push(StoredRow::new(id, partial));
+                                } else if let Some(row) = access.get_row(name, id)? {
                                     out.push(row);
                                 }
                             }
                             out
                         }
-                        None => access.scan(name)?,
+                        None => {
+                            preordered = false;
+                            let ids = if use_secondary {
+                                access.lookup_index_range(
+                                    name,
+                                    &index_cols,
+                                    &eq_values,
+                                    lo_ref,
+                                    hi_ref,
+                                )?
+                            } else {
+                                access.lookup_range(name, index_cols[0], lo_ref, hi_ref)?
+                            };
+                            match ids {
+                                Some(ids) => {
+                                    let mut out = Vec::with_capacity(ids.len());
+                                    for id in ids {
+                                        if let Some(row) = access.get_row(name, id)? {
+                                            out.push(row);
+                                        }
+                                    }
+                                    out
+                                }
+                                None => access.scan(name)?,
+                            }
+                        }
                     }
                 }
                 Plan::Scan => match &sel.filter {
@@ -8147,7 +9138,7 @@ fn exec_select_single(
     // Fast path for plain SELECT (no aggregates, no DISTINCT): avoid
     // projecting/ordering rows that LIMIT is going to discard anyway.
     if !grouped && !sel.distinct {
-        if sel.order.is_empty() {
+        if sel.order.is_empty() || preordered {
             let offset = sel.offset as usize;
             let end = match sel.limit {
                 Some(l) => offset.saturating_add(l as usize).min(matched.len()),
@@ -8450,6 +9441,237 @@ fn exec_select_single(
     })
 }
 
+fn expr_resolves_in_cols(e: &Expr, cols: &[Column]) -> bool {
+    fn walk(e: &Expr, cols: &[Column], out: &mut bool) {
+        if !*out {
+            return;
+        }
+        match e {
+            Expr::Col(name) => {
+                if resolve_column(cols, name).is_err() {
+                    *out = false;
+                }
+            }
+            Expr::Lit(_) | Expr::Param(_) | Expr::UserVar(_) => {}
+            Expr::Star | Expr::Subquery(_) | Expr::InSubquery { .. } | Expr::Window { .. } => {
+                *out = false;
+            }
+            Expr::Func(_, args) => {
+                for a in args {
+                    walk(a, cols, out);
+                }
+            }
+            Expr::Bin(l, _, r) => {
+                walk(l, cols, out);
+                walk(r, cols, out);
+            }
+            Expr::Not(x) | Expr::Neg(x) | Expr::Cast(x, _) | Expr::IsNull(x, _) => walk(x, cols, out),
+            Expr::Like(a, b, _) => {
+                walk(a, cols, out);
+                walk(b, cols, out);
+            }
+            Expr::In(a, list, _) => {
+                walk(a, cols, out);
+                for x in list {
+                    walk(x, cols, out);
+                }
+            }
+            Expr::Between(a, b, c, _) => {
+                walk(a, cols, out);
+                walk(b, cols, out);
+                walk(c, cols, out);
+            }
+            Expr::Case { operand, whens, default } => {
+                if let Some(o) = operand {
+                    walk(o, cols, out);
+                }
+                for (c, v) in whens {
+                    walk(c, cols, out);
+                    walk(v, cols, out);
+                }
+                if let Some(d) = default {
+                    walk(d, cols, out);
+                }
+            }
+        }
+    }
+    let mut ok = true;
+    walk(e, cols, &mut ok);
+    ok
+}
+
+fn conjuncts_matching_cols(filter: &Option<Expr>, cols: &[Column]) -> Option<Expr> {
+    let f = filter.as_ref()?;
+    let mut conjs = Vec::new();
+    split_conjuncts(f, &mut conjs);
+    let keep: Vec<Expr> = conjs
+        .into_iter()
+        .filter(|c| expr_resolves_in_cols(c, cols))
+        .collect();
+    and_exprs(keep)
+}
+
+fn join_index_candidate(schema: &TableSchema, col: usize) -> Option<(String, Vec<usize>, bool)> {
+    let mut candidates: Vec<(String, Vec<usize>, bool)> = schema
+        .lookup_indexes()
+        .into_iter()
+        .filter(|(_, cols, _)| cols.first().copied() == Some(col))
+        .collect();
+    candidates.sort_by_key(|(_, cols, _)| cols.len());
+    let (label, cols, _unique) = candidates.into_iter().next()?;
+    let unique_full = cols.len() == 1
+        && schema
+            .unique_groups()
+            .iter()
+            .any(|(_, uc)| uc.as_slice() == cols.as_slice());
+    Some((label, cols, unique_full))
+}
+
+fn collect_join_eq_pairs(on: &Expr, left_cols: &[Column], right_cols: &[Column]) -> Vec<(usize, usize)> {
+    let mut combined = left_cols.to_vec();
+    combined.extend_from_slice(right_cols);
+    let mut conjs = Vec::new();
+    split_conjuncts(on, &mut conjs);
+    let mut pairs = Vec::new();
+    for c in conjs {
+        if let Expr::Bin(l, BinOp::Eq, r) = c {
+            let a = match &*l {
+                Expr::Col(n) => resolve_column(&combined, n).ok(),
+                _ => None,
+            };
+            let b = match &*r {
+                Expr::Col(n) => resolve_column(&combined, n).ok(),
+                _ => None,
+            };
+            if let (Some(a), Some(b)) = (a, b) {
+                let ll = left_cols.len();
+                if a < ll && b >= ll {
+                    pairs.push((a, b - ll));
+                } else if b < ll && a >= ll {
+                    pairs.push((b, a - ll));
+                }
+            }
+        }
+    }
+    pairs
+}
+
+fn fetch_plan_rows_no_cover(
+    access: &mut dyn TableAccess,
+    session: &mut Session,
+    name: &str,
+    schema: &TableSchema,
+    cols: &[Column],
+    plan: &Plan,
+    filter: &Option<Expr>,
+) -> SqlResult<Vec<StoredRow>> {
+    let mut rows: Vec<StoredRow> = match plan {
+        Plan::Const { index_cols, values, .. } => match access.lookup_unique(name, index_cols, values)? {
+            Some(id) => access.get_row(name, id)?.into_iter().collect(),
+            None => Vec::new(),
+        },
+        Plan::Ref { index_cols, values, .. } => match access.lookup_index_eq(name, index_cols, values)? {
+            Some(ids) => {
+                let mut out = Vec::new();
+                for id in ids {
+                    if let Some(r) = access.get_row(name, id)? {
+                        out.push(r);
+                    }
+                }
+                out
+            }
+            None => access.scan(name)?,
+        },
+        Plan::Range { index_cols, eq_values, lo, hi, use_secondary, .. } => {
+            let lo_ref = lo.as_ref().map(|(v, inc)| (v, *inc));
+            let hi_ref = hi.as_ref().map(|(v, inc)| (v, *inc));
+            let ids = if *use_secondary {
+                access.lookup_index_range(name, index_cols, eq_values, lo_ref, hi_ref)?
+            } else {
+                access.lookup_range(name, index_cols[0], lo_ref, hi_ref)?
+            };
+            match ids {
+                Some(ids) => {
+                    let mut out = Vec::new();
+                    for id in ids {
+                        if let Some(r) = access.get_row(name, id)? {
+                            out.push(r);
+                        }
+                    }
+                    out
+                }
+                None => access.scan(name)?,
+            }
+        }
+        Plan::IndexOrder { index_cols, desc, .. } => {
+            match access.index_entries(name, index_cols, &[], None, None, *desc)? {
+                Some(entries) => {
+                    let mut out = Vec::new();
+                    for (id, _) in entries {
+                        if let Some(r) = access.get_row(name, id)? {
+                            out.push(r);
+                        }
+                    }
+                    out
+                }
+                None => access.scan(name)?,
+            }
+        }
+        Plan::Scan => access.scan(name)?,
+    };
+    if let Some(f) = filter {
+        let mut kept = Vec::with_capacity(rows.len());
+        for r in rows.drain(..) {
+            if eval_bool(access, f, cols, &r.values, session)? {
+                kept.push(r);
+            }
+        }
+        rows = kept;
+    }
+    let _ = schema;
+    Ok(rows)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lookup_join_rows(
+    access: &mut dyn TableAccess,
+    _session: &mut Session,
+    name: &str,
+    schema: &TableSchema,
+    right_col: usize,
+    index_cols: &[usize],
+    unique_full: bool,
+    value: &Value,
+) -> SqlResult<Option<Vec<StoredRow>>> {
+    if value.is_null() {
+        return Ok(Some(Vec::new()));
+    }
+    let coerce_col = Column::new("join_key", schema.columns[right_col].ty);
+    let Some(key) = coerce_value(value.clone(), &coerce_col).ok() else {
+        return Ok(None);
+    };
+    let mut out = Vec::new();
+    if unique_full {
+        if let Some(id) = access.lookup_unique(name, index_cols, std::slice::from_ref(&key))? {
+            if let Some(r) = access.get_row(name, id)? {
+                out.push(r);
+            }
+        }
+    } else {
+        match access.lookup_index_eq(name, index_cols, std::slice::from_ref(&key))? {
+            Some(ids) => {
+                for id in ids {
+                    if let Some(r) = access.get_row(name, id)? {
+                        out.push(r);
+                    }
+                }
+            }
+            None => return Ok(None),
+        }
+    }
+    Ok(Some(out))
+}
+
 /// Load the base table plus every JOIN, producing the combined column list and
 /// the joined rows (INNER drops non-matching left rows, LEFT keeps them with
 /// NULLs).
@@ -8467,24 +9689,30 @@ fn load_joined_sources(
     if vt_opt.is_none() {
         vt_opt = materialize_view(access, session, &base, virtuals)?;
     }
+    let base_qualifier = sel
+        .table_alias
+        .clone()
+        .unwrap_or_else(|| split_table(&base).1.to_string());
     let (mut cols, base_rows): (Vec<Column>, Vec<StoredRow>) = if let Some(vt) = vt_opt {
-        let qualifier = sel
-            .table_alias
-            .clone()
-            .unwrap_or_else(|| split_table(&base).1.to_string());
         let mut cols = vt.columns;
         for c in &mut cols {
-            c.qualifier = qualifier.clone();
+            c.qualifier = base_qualifier.clone();
         }
-        (cols, vt.rows)
+        let base_where = conjuncts_matching_cols(&sel.filter, &cols);
+        let mut base_rows = vt.rows;
+        if let Some(wf) = &base_where {
+            let mut kept = Vec::with_capacity(base_rows.len());
+            for r in base_rows.drain(..) {
+                if eval_bool(access, wf, &cols, &r.values, session)? {
+                    kept.push(r);
+                }
+            }
+            base_rows = kept;
+        }
+        (cols, base_rows)
     } else {
         access.touch(&base)?;
         let base_schema = require_schema(&*access, &base, session)?;
-        let base_rows = access.scan(&base)?;
-        let base_qualifier = sel
-            .table_alias
-            .clone()
-            .unwrap_or_else(|| split_table(&base).1.to_string());
         let cols: Vec<Column> = base_schema
             .columns
             .iter()
@@ -8494,6 +9722,18 @@ fn load_joined_sources(
                 c
             })
             .collect();
+        let base_where = conjuncts_matching_cols(&sel.filter, &cols);
+        let rows_est = access.table_row_count(&base);
+        let plan = plan_for(&base_schema, &base_where, rows_est);
+        let base_rows = fetch_plan_rows_no_cover(
+            access,
+            session,
+            &base,
+            &base_schema,
+            &cols,
+            &plan,
+            &base_where,
+        )?;
         (cols, base_rows)
     };
     let mut rows: Vec<Vec<Value>> = base_rows.into_iter().map(|r| r.values).collect();
@@ -8505,7 +9745,8 @@ fn load_joined_sources(
         if rvt_opt.is_none() {
             rvt_opt = materialize_view(access, session, &join.table, virtuals)?;
         }
-        let (right_cols, right_rows): (Vec<Column>, Vec<StoredRow>) = if let Some(vt) = rvt_opt {
+        let mut right_schema_opt: Option<TableSchema> = None;
+        let (right_cols, mut right_rows): (Vec<Column>, Vec<StoredRow>) = if let Some(vt) = rvt_opt {
             let mut cols = vt.columns;
             for c in &mut cols {
                 c.qualifier = qualifier.clone();
@@ -8514,7 +9755,7 @@ fn load_joined_sources(
         } else {
             access.touch(&join_table)?;
             let schema = require_schema(&*access, &join_table, session)?;
-            let right_rows = access.scan(&join_table)?;
+            right_schema_opt = Some(schema.clone());
             let cols: Vec<Column> = schema
                 .columns
                 .iter()
@@ -8524,7 +9765,26 @@ fn load_joined_sources(
                     c
                 })
                 .collect();
+            let right_where = conjuncts_matching_cols(&sel.filter, &cols);
+            let rows_est = access.table_row_count(&join_table);
+            let plan = plan_for(&schema, &right_where, rows_est);
+            let right_rows = fetch_plan_rows_no_cover(
+                access,
+                session,
+                &join_table,
+                &schema,
+                &cols,
+                &plan,
+                &right_where,
+            )?;
             (cols, right_rows)
+        };
+        // Right-side WHERE predicates (if any) are pushed to both fixed scan
+        // and index join-lookup candidates.
+        let right_where = if right_schema_opt.is_some() {
+            conjuncts_matching_cols(&sel.filter, &right_cols)
+        } else {
+            None
         };
 
         // Determine USING / NATURAL common-column pairs (indices into the
@@ -8704,31 +9964,116 @@ fn load_joined_sources(
             out
         };
 
+        // Join path selection: use an index on the right table's equality
+        // join key for INNER/LEFT joins when the right table does not have its
+        // own better selective filter plan.
+        let eq_pairs: Vec<(usize, usize)> = if merge_join {
+            pairs.clone()
+        } else if let Some(on) = &join.on {
+            collect_join_eq_pairs(on, &cols, &right_cols)
+        } else {
+            Vec::new()
+        };
+        let mut join_lookup: Option<(usize, usize, Vec<usize>, bool)> = None;
+        if join.kind != JoinKind::Right {
+            if let Some(rschema) = &right_schema_opt {
+                let right_plan_is_scan = {
+                    let right_where2 = conjuncts_matching_cols(&sel.filter, &right_cols);
+                    matches!(
+                        plan_for(rschema, &right_where2, access.table_row_count(&join_table)),
+                        Plan::Scan
+                    )
+                };
+                if right_plan_is_scan {
+                    for (li, rj) in &eq_pairs {
+                        if let Some((_label, icols, uf)) = join_index_candidate(rschema, *rj) {
+                            join_lookup = Some((*li, *rj, icols, uf));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if join_lookup.is_none() {
+            if let Some(wf) = &right_where {
+                let mut kept = Vec::with_capacity(right_rows.len());
+                for r in right_rows.drain(..) {
+                    if eval_bool(access, wf, &right_cols, &r.values, session)? {
+                        kept.push(r);
+                    }
+                }
+                right_rows = kept;
+            }
+        }
         let mut next: Vec<Vec<Value>> = Vec::with_capacity(rows.len());
         let mut right_matched = vec![false; right_rows.len()];
         for left in &rows {
             let mut matched = false;
-            for (ri, right) in right_rows.iter().enumerate() {
-                let keep = if merge_join {
-                    pairs.iter().all(|(li, rj)| {
-                        let lv = left.get(*li).unwrap_or(&Value::Null);
-                        let rv = right.values.get(*rj).unwrap_or(&Value::Null);
-                        !lv.is_null()
-                            && !rv.is_null()
-                            && cmp_values(lv, rv) == Some(Ordering::Equal)
-                    })
-                } else if let Some(e) = &join.on {
-                    let mut combined = Vec::with_capacity(on_cols.len());
-                    combined.extend_from_slice(left);
-                    combined.extend_from_slice(&right.values);
-                    eval_bool(access, e, &on_cols, &combined, session)?
+            let lookup_candidates: Option<Vec<StoredRow>> = if let Some((li, rj, icols, uf)) = &join_lookup {
+                if let (Some(rschema), Some(lv)) = (&right_schema_opt, left.get(*li)) {
+                    if lv.is_null() {
+                        Some(Vec::new())
+                    } else {
+                        lookup_join_rows(access, session, &join_table, rschema, *rj, icols, *uf, lv)?
+                    }
                 } else {
-                    true
-                };
-                if keep {
-                    next.push(combine(left, &right.values));
-                    matched = true;
-                    right_matched[ri] = true;
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(cands) = lookup_candidates {
+                for right in cands {
+                    if let Some(wf) = &right_where {
+                        if !eval_bool(access, wf, &right_cols, &right.values, session)? {
+                            continue;
+                        }
+                    }
+                    let keep = if merge_join {
+                        pairs.iter().all(|(li, rj)| {
+                            let lv = left.get(*li).unwrap_or(&Value::Null);
+                            let rv = right.values.get(*rj).unwrap_or(&Value::Null);
+                            !lv.is_null()
+                                && !rv.is_null()
+                                && cmp_values(lv, rv) == Some(Ordering::Equal)
+                        })
+                    } else if let Some(e) = &join.on {
+                        let mut combined = Vec::with_capacity(on_cols.len());
+                        combined.extend_from_slice(left);
+                        combined.extend_from_slice(&right.values);
+                        eval_bool(access, e, &on_cols, &combined, session)?
+                    } else {
+                        true
+                    };
+                    if keep {
+                        next.push(combine(left, &right.values));
+                        matched = true;
+                    }
+                }
+            } else {
+                for (ri, right) in right_rows.iter().enumerate() {
+                    let keep = if merge_join {
+                        pairs.iter().all(|(li, rj)| {
+                            let lv = left.get(*li).unwrap_or(&Value::Null);
+                            let rv = right.values.get(*rj).unwrap_or(&Value::Null);
+                            !lv.is_null()
+                                && !rv.is_null()
+                                && cmp_values(lv, rv) == Some(Ordering::Equal)
+                        })
+                    } else if let Some(e) = &join.on {
+                        let mut combined = Vec::with_capacity(on_cols.len());
+                        combined.extend_from_slice(left);
+                        combined.extend_from_slice(&right.values);
+                        eval_bool(access, e, &on_cols, &combined, session)?
+                    } else {
+                        true
+                    };
+                    if keep {
+                        next.push(combine(left, &right.values));
+                        matched = true;
+                        right_matched[ri] = true;
+                    }
                 }
             }
             if !matched && join.kind == JoinKind::Left {
@@ -8789,27 +10134,70 @@ fn order_key_value(
 fn exec_show_tables(
     access: &dyn TableAccess,
     session: &Session,
+    db: Option<&str>,
     like: Option<&str>,
     full: bool,
 ) -> SqlResult<Outcome> {
-    let col_name = format!("Tables_in_{}", session.db_name());
-    let mut entries: Vec<(String, &'static str)> = access
-        .list_tables()
-        .into_iter()
-        .map(|t| (t.name, "BASE TABLE"))
-        .collect();
-    for v in access.list_views() {
-        let (_, logical) = split_table(&v.name);
-        entries.push((logical.to_string(), "VIEW"));
+    let target_db = db.unwrap_or_else(|| session.db_name()).to_string();
+    if !is_information_schema(Some(&target_db)) && !access.database_exists(&target_db) {
+        return Err(MysqlError::new(
+            1049,
+            "42000",
+            format!("Unknown database '{}'", target_db),
+        ));
     }
+    if !is_superuser(session) {
+        let u = current_user_def(access, session).unwrap_or(UserDef {
+            name: session.user.clone(),
+            host: "localhost".to_string(),
+            password: String::new(),
+            grants: Vec::new(),
+        });
+        if !user_can_see_db(&u, &target_db) {
+            return Err(db_denied(&session.user, &target_db));
+        }
+    }
+    let col_name = format!("Tables_in_{}", target_db);
+    let prefix = format!("{}.", target_db.to_ascii_lowercase());
+    let mut entries: Vec<(String, &'static str)> = Vec::new();
+    if is_information_schema(Some(&target_db)) {
+        for name in [
+            "columns",
+            "referential_constraints",
+            "routines",
+            "schemata",
+            "statistics",
+            "tables",
+            "table_constraints",
+            "triggers",
+            "views",
+        ] {
+            entries.push((name.to_string(), "BASE TABLE"));
+        }
+    } else {
+        for t in access.all_tables() {
+            if let Some((d, name)) = t.name.split_once('.') {
+                if d.eq_ignore_ascii_case(&target_db) {
+                    entries.push((name.to_string(), "BASE TABLE"));
+                }
+            }
+        }
+        for v in access.all_views() {
+            if let Some((d, name)) = v.name.split_once('.') {
+                if d.eq_ignore_ascii_case(&target_db) {
+                    entries.push((name.to_string(), "VIEW"));
+                }
+            }
+        }
+    }
+    let _ = prefix;
     entries.retain(|(n, _)| match like {
         Some(pat) => like_match(n, pat),
         None => true,
     });
     if !is_superuser(session) {
         if let Some(u) = current_user_def(access, session) {
-            let db = session.db_name().to_string();
-            entries.retain(|(n, _)| user_can_access_table(&u, &db, n));
+            entries.retain(|(n, _)| user_can_access_table(&u, &target_db, n));
         } else {
             entries.clear();
         }
@@ -8972,9 +10360,10 @@ pub fn prepare_stmt(
             }
             plan_projection(&cols, sel.table.is_some(), &sel.items)?.0
         }
-        Stmt::ShowTables { full, .. } => {
+        Stmt::ShowTables { db, full, .. } => {
+            let target_db = db.as_deref().unwrap_or_else(|| session.db_name());
             let mut cols = vec![Column::new(
-                &format!("Tables_in_{}", session.db_name()),
+                &format!("Tables_in_{}", target_db),
                 DataType::VarChar(64),
             )];
             if *full {
@@ -11478,7 +12867,9 @@ mod tests {
         assert_eq!(cell(&rows[0], 3), "const", "primary key equality uses the index");
         assert_eq!(cell(&rows[0], 5), "PRIMARY");
         assert_eq!(cell(&rows[0], 6), "1");
-        assert_eq!(cell(&rows[0], 7), "Using index");
+        assert_eq!(cell(&rows[0], 7), "", "non-covering SELECT * has no Using index");
+        let (_, rows) = db.rows("EXPLAIN SELECT id FROM t WHERE id = 2");
+        assert_eq!(cell(&rows[0], 7), "Using index", "PK-only projection is covering");
 
         // a non-indexed predicate falls back to a full scan and reports the row count
         let (_, rows) = db.rows("EXPLAIN SELECT * FROM t WHERE name = 'alice'");
@@ -12598,10 +13989,29 @@ mod tests {
         assert_eq!(rows[0][3], s("ref"));
         assert_eq!(rows[0][5], s("idx_a"));
         assert_eq!(rows[0][6], Value::Int(20));
-        assert_eq!(rows[0][7], s("Using index condition"));
+        assert_eq!(rows[0][7], s(""));
         let (_, got) = db.rows("SELECT id FROM ix WHERE a = 2 ORDER BY id");
         assert_eq!(got.len(), 20);
         assert_eq!(got[0], vec![Value::Int(2)]);
+        // Covering index scan (only indexed column projected) reports Using index
+        let (_, rows) = db.rows("EXPLAIN SELECT a FROM ix WHERE a = 2");
+        assert_eq!(rows[0][3], s("ref"));
+        assert_eq!(rows[0][5], s("idx_a"));
+        assert_eq!(rows[0][7], s("Using index"));
+        // Real index-condition pushdown: residual predicate on indexed column a
+        let (_, rows) = db.rows("EXPLAIN SELECT * FROM ix WHERE a = 2 AND a + 0 = 2");
+        assert_eq!(rows[0][5], s("idx_a"));
+        assert_eq!(rows[0][7], s("Using index condition"));
+        let (_, got) = db.rows("SELECT id FROM ix WHERE a = 2 AND a + 0 = 2 ORDER BY id");
+        assert_eq!(got.len(), 20);
+        // Index-ordered scan avoids filesort and reports it in EXPLAIN
+        let (_, rows) = db.rows("EXPLAIN SELECT id FROM ix ORDER BY a DESC");
+        assert_eq!(rows[0][3], s("index"));
+        assert_eq!(rows[0][5], s("idx_a"));
+        assert_eq!(rows[0][7], s("Using index for order by"));
+        let (_, got) = db.rows("SELECT a FROM ix ORDER BY a DESC LIMIT 2");
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0][0], Value::Int(4));
 
         let (_, rows) = db.rows("EXPLAIN SELECT * FROM ix WHERE a = 2 AND b BETWEEN 20 AND 40");
         assert_eq!(rows[0][3], s("range"));
@@ -12629,6 +14039,28 @@ mod tests {
         let (_, rows) = db.rows("EXPLAIN SELECT * FROM ix WHERE b + 0 = 50");
         assert_eq!(rows[0][3], s("ALL"));
         assert_eq!(rows[0][6], Value::Int(100));
+
+        // Join path selection + EXPLAIN shows every table in the join
+        db.run("CREATE TABLE ja (id INT PRIMARY KEY, v INT)");
+        db.run("INSERT INTO ja VALUES (1,10),(2,20)");
+        db.run("CREATE TABLE jb (id INT PRIMARY KEY, a_id INT, note VARCHAR(8))");
+        db.run("INSERT INTO jb VALUES (10,1,'x'),(11,2,'y'),(12,2,'z')");
+        db.run("CREATE INDEX idx_jb_a ON jb (a_id)");
+        let (_, rows) = db.rows("EXPLAIN SELECT ja.id, jb.note FROM ja JOIN jb ON jb.a_id = ja.id WHERE ja.id = 1");
+        assert_eq!(rows.len(), 2, "EXPLAIN join must show both tables");
+        assert_eq!(rows[0][2], s("ja"));
+        assert_eq!(rows[0][3], s("const"));
+        assert_eq!(rows[0][5], s("PRIMARY"));
+        assert_eq!(rows[1][2], s("jb"));
+        assert_eq!(rows[1][3], s("ref"));
+        assert_eq!(rows[1][5], s("idx_jb_a"));
+        assert_eq!(rows[1][6], Value::Int(1));
+        let (_, got) = db.rows("SELECT ja.id, jb.note FROM ja JOIN jb ON jb.a_id = ja.id WHERE ja.id = 1");
+        assert_eq!(got, vec![vec![Value::Int(1), s("x")]]);
+        let (_, got) = db.rows("SELECT ja.id, jb.note FROM ja JOIN jb ON jb.a_id = ja.id ORDER BY jb.id");
+        assert_eq!(got.len(), 3);
+        let (_, got) = db.rows("SELECT ja.id, jb.note FROM ja LEFT JOIN jb ON jb.a_id = ja.id WHERE ja.id = 2 ORDER BY jb.id");
+        assert_eq!(got.len(), 2);
 
         // Index maintenance on UPDATE/DELETE and unique enforcement.
         db.run("UPDATE ix SET a = 9 WHERE id = 2");
@@ -13099,6 +14531,58 @@ mod tests {
             h.join().unwrap();
         }
         assert_eq!(vals(&mut admin, "SELECT n FROM lockctr WHERE id = 1")[0], Value::Int(32));
+    }
+
+    #[test]
+    fn set_operations_types_and_show_tables_from() {
+        let mut db = Db::new();
+        db.run("CREATE DATABASE d1");
+        db.run("CREATE DATABASE d2");
+        db.run("CREATE TABLE d1.a (x INT)");
+        db.run("CREATE TABLE d2.b (x INT)");
+        let (cols, rows) = db.rows("SHOW TABLES FROM d1");
+        assert_eq!(cols, vec!["Tables_in_d1"]);
+        assert_eq!(rows, vec![vec![s("a")]]);
+        let (cols, rows) = db.rows("SHOW FULL TABLES IN d2");
+        assert_eq!(cols, vec!["Tables_in_d2", "Table_type"]);
+        assert_eq!(rows, vec![vec![s("b"), s("BASE TABLE")]]);
+        let (cols, rows) = db.rows("SHOW TABLES FROM d1 LIKE 'a%'");
+        assert_eq!(cols, vec!["Tables_in_d1"]);
+        assert_eq!(rows, vec![vec![s("a")]]);
+        assert_eq!(db.err("SHOW TABLES FROM nope").code, 1049);
+
+        // Set-operation types are unified before duplicate elimination:
+        // numeric/decimal promotion and numeric/string promotion.
+        let (_, rows) = db.rows("SELECT 1 AS x UNION SELECT 1.0 AS x");
+        assert_eq!(rows.len(), 1, "1 UNION 1.0 must dedup after type promotion");
+        assert_eq!(rows[0][0].as_f64(), Some(1.0));
+        let (_, rows) = db.rows("SELECT 1 AS x UNION SELECT '1' AS x");
+        assert_eq!(rows.len(), 1, "1 UNION '1' must dedup after string promotion");
+        assert_eq!(rows[0][0], s("1"));
+        let (_, rows) = db.rows("SELECT 1 AS x UNION ALL SELECT 1.0 AS x");
+        assert_eq!(rows.len(), 2, "UNION ALL preserves both typed branches");
+        let (_, rows) = db.rows("SELECT 1 AS x UNION SELECT 2 AS x");
+        assert_eq!(rows.len(), 2);
+
+        // Parenthesized branches retain their own ORDER BY / LIMIT.
+        let (_, rows) = db.rows("(SELECT 1 AS x LIMIT 0) UNION SELECT 2 AS x");
+        assert_eq!(rows, vec![vec![Value::Int(2)]]);
+        db.run("CREATE TABLE p (id INT)");
+        db.run("INSERT INTO p VALUES (1),(2),(3),(4),(5)");
+        let (_, rows) = db.rows(
+            "(SELECT id FROM p ORDER BY id DESC LIMIT 1) UNION (SELECT id FROM p ORDER BY id ASC LIMIT 1)",
+        );
+        let mut ids: Vec<i64> = rows.iter().map(|r| r[0].as_i64().unwrap()).collect();
+        ids.sort();
+        assert_eq!(ids, vec![1, 5]);
+        let (_, rows) = db.rows(
+            "(SELECT 1 AS x UNION SELECT 2 AS x ORDER BY x LIMIT 1) UNION SELECT 3 AS x",
+        );
+        let mut xs: Vec<i64> = rows.iter().map(|r| r[0].as_i64().unwrap()).collect();
+        xs.sort();
+        assert_eq!(xs, vec![1, 3]);
+        let (_, rows) = db.rows("SELECT 1 AS x UNION SELECT 2 AS x ORDER BY x LIMIT 1");
+        assert_eq!(rows, vec![vec![Value::Int(1)]]);
     }
 
 }

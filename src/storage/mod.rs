@@ -667,6 +667,29 @@ pub trait Storage: Send + Sync {
         Ok(None)
     }
 
+    /// Ordered index entries `(row_id, partial_row_values)` at `snapshot`.
+    /// `partial_row_values` has schema positions populated for indexed columns
+    /// (others NULL), enabling covering scans and ICP without full row fetch.
+    #[allow(clippy::too_many_arguments)]
+    fn index_entries_at(
+        &self,
+        table: &str,
+        cols: &[usize],
+        prefix_values: &[Value],
+        lo: Option<(&Value, bool)>,
+        hi: Option<(&Value, bool)>,
+        snapshot: u64,
+        desc: bool,
+    ) -> Option<Vec<(RowId, Vec<Value>)>> {
+        let _ = (table, cols, prefix_values, lo, hi, snapshot, desc);
+        None
+    }
+
+    /// Estimated/basic table row count used by the cost optimizer and EXPLAIN.
+    fn table_row_count(&self, table: &str) -> u64 {
+        self.row_count(table)
+    }
+
     /// Track an active snapshot so GC keeps versions it can still see.
     fn register_snapshot(&self, ts: u64) {
         let _ = ts;

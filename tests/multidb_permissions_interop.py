@@ -90,6 +90,13 @@ def setup():
     cur.execute("INSERT INTO yasql.t VALUES (1, 'base')")
     expect_error("qualified unknown database 1049", cur, "CREATE TABLE nodb.t (a INT)", 1049)
 
+    cur.execute("SHOW TABLES FROM appdb")
+    check("SHOW TABLES FROM column", cur.description[0][0], "Tables_in_appdb")
+    check("SHOW TABLES FROM appdb rows", [r[0] for r in cur.fetchall()], ["t", "v"])
+    cur.execute("SHOW FULL TABLES IN appdb")
+    check("SHOW FULL TABLES IN appdb", sorted(cur.fetchall()), [("t", "BASE TABLE"), ("v", "VIEW")])
+    expect_error("SHOW TABLES FROM unknown db 1049", cur, "SHOW TABLES FROM nodb", 1049)
+
     want_dbs = {"appdb", "emptydb", "yasql", "information_schema"}
     got_dbs = {r[0] for r in rows(cur, "SHOW DATABASES")}
     check("SHOW DATABASES root", want_dbs <= got_dbs, True)
@@ -149,6 +156,8 @@ def setup():
     check("granted SELECT on appdb", rows(al, "SELECT v FROM t"), [("changed",)])
     check("granted SELECT through view", rows(al, "SELECT v FROM v"), [("changed",)])
     check("SHOW TABLES filtered", rows(al, "SHOW TABLES"), [("t",), ("v",)])
+    check("SHOW TABLES FROM granted db", rows(al, "SHOW TABLES FROM appdb"), [("t",), ("v",)])
+    expect_error("SHOW TABLES FROM denied db 1044", al, "SHOW TABLES FROM yasql", 1044)
     check(
         "SHOW DATABASES filtered",
         rows(al, "SHOW DATABASES"),
