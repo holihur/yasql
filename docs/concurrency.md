@@ -161,6 +161,13 @@ S2 单 applier 组提交 1555 / 43.8ms；MVCC + 融合插入 + 扫描下推历�
    CPU/分配开销。
 2. **组提交调度**：评估自适应窗口/空闲提前 flush/批处理与 apply 流水，缩短每批
    ~2.11ms 周期中除 fsync 外的 ~1.4ms 等待与处理成本，同时监测批大小和 p99。
+### 增量批次记录
+
+| 批次 | 改动 | 门禁/压测结果（连续 3 次） | 结论 |
+| --- | --- | --- | --- |
+| 基线 `0b73ada` | — | `tests/load.sh` QPS 10525.5 / 11131.7 / 11272.9，中位 11131.7；p99 8444 / 7463 / 6960us；`scripts/profile_load.sh` 3 次中位 11025.2；只写 4693.2 QPS | 基准 |
+| 批次 1 | WAL 物理零预分配 1MB（ext4 块原地覆盖）+ `pwrite` 去掉 `lseek` + 线程本地 WAL 编码缓冲复用 | `tests/load.sh` QPS 12129.1 / 12241.8 / 12164.2，中位 **12164.2（+9.3%）**；p99 8886 / 8137 / 7539us；`profile_load.sh` 3 次 12563.9 / 10682.7 / 12275.5（中位 12275.5），只写 6037.6 QPS（+28.6%）；`cargo test` 190、clippy、policy、`STORAGE=wal-fast` recovery 12/12、kill9 7/7、shutdown 13/13、schema_objects 15 checks 全过 | 保留 |
+
 3. **服务端/协议/读路径**：`PacketIo` 与 deferred ACK 写包、计划/元数据缓存命中
    开销、读路径锁与临时分配；针对本轮目标只保留有统计显著提升的改动。
 4. **逐批门禁**：每批运行 `cargo test`、`cargo clippy --all-targets -- -D warnings`、

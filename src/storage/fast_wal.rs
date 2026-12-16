@@ -20,7 +20,8 @@
 //! writers serialise (single-writer semantics, matching the goal).
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Seek, SeekFrom, Write};
+use std::io::{self, Write};
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -1153,20 +1154,47 @@ struct WalFile {
     records: u64,
 }
 
-const WAL_PREALLOC_MIN: u64 = 64 * 1024;
+const WAL_PREALLOC_MIN: u64 = 1024 * 1024;
+const WAL_ZERO_CHUNK: usize = 32 * 1024;
+
+fn wal_cap_for(len: u64) -> u64 {
+    let mut cap = len.max(1).next_power_of_two();
+    if cap < WAL_PREALLOC_MIN {
+        cap = WAL_PREALLOC_MIN;
+    }
+    cap
+}
+
+/// Extend the WAL file to `to` and write zeroes over `[from, to)` so the
+/// following appends overwrite already-materialised ext4 blocks in place
+/// instead of allocating new extents on every fdatasync.
+fn preallocate_zeroed(file: &File, from: u64, to: u64) -> io::Result<()> {
+    if to <= from {
+        return Ok(());
+    }
+    file.set_len(to)?;
+    let zeros = [0u8; WAL_ZERO_CHUNK];
+    let mut pos = from;
+    while pos < to {
+        let n = ((to - pos) as usize).min(WAL_ZERO_CHUNK);
+        file.write_all_at(&zeros[..n], pos)?;
+        pos += n as u64;
+    }
+    Ok(())
+}
 
 fn wal_write_synced(guard: &mut WalFile, buf: &[u8]) -> SqlResult<()> {
     let end = guard.len + buf.len() as u64;
     if end > guard.cap {
-        let new_cap = (end + WAL_PREALLOC_MIN).next_power_of_two();
-        guard.file.set_len(new_cap).map_err(io_err)?;
+        let new_cap = wal_cap_for(end);
+        let from = guard.cap;
+        preallocate_zeroed(&guard.file, from, new_cap).map_err(io_err)?;
         guard.cap = new_cap;
     }
     guard
         .file
-        .seek(SeekFrom::Start(guard.len))
+        .write_all_at(buf, guard.len)
         .map_err(io_err)?;
-    guard.file.write_all(buf).map_err(io_err)?;
     guard.file.sync_data().map_err(io_err)?;
     guard.len = end;
     guard.syncs += 1;
@@ -1215,26 +1243,39 @@ fn closed() -> MysqlError {
     MysqlError::new(1105, "HY000", "storage is shutting down")
 }
 
+thread_local! {
+    static WAL_ENCODE_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+fn append_encoded<F>(wal: &Mutex<WalFile>, count: usize, encode: F) -> SqlResult<()>
+where
+    F: FnOnce(&mut Vec<u8>),
+{
+    WAL_ENCODE_BUF.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        buf.clear();
+        encode(&mut buf);
+        let mut guard = wal.lock().unwrap_or_else(|e| e.into_inner());
+        wal_write_synced(&mut guard, &buf)?;
+        guard.records += count.saturating_sub(1) as u64;
+        Ok(())
+    })
+}
+
 fn append_batch(wal: &Mutex<WalFile>, recs: &[WalRecord]) -> SqlResult<()> {
-    let mut buf = Vec::new();
-    for rec in recs {
-        append_frame(&mut buf, rec);
-    }
-    let mut guard = wal.lock().unwrap_or_else(|e| e.into_inner());
-    wal_write_synced(&mut guard, &buf)?;
-    guard.records += recs.len().saturating_sub(1) as u64;
-    Ok(())
+    append_encoded(wal, recs.len(), |buf| {
+        for rec in recs {
+            append_frame(buf, rec);
+        }
+    })
 }
 
 fn append_batch_refs(wal: &Mutex<WalFile>, recs: &[&WalRecord]) -> SqlResult<()> {
-    let mut buf = Vec::new();
-    for rec in recs {
-        append_frame(&mut buf, rec);
-    }
-    let mut guard = wal.lock().unwrap_or_else(|e| e.into_inner());
-    wal_write_synced(&mut guard, &buf)?;
-    guard.records += recs.len().saturating_sub(1) as u64;
-    Ok(())
+    append_encoded(wal, recs.len(), |buf| {
+        for rec in recs {
+            append_frame(buf, rec);
+        }
+    })
 }
 
 #[derive(Debug)]
@@ -1983,9 +2024,8 @@ impl FastWalStorage {
         // Trim any garbage after the valid prefix and preallocate a sparse
         // zero tail so appends do not grow the file (and therefore do not
         // force metadata journal commits on every fdatasync).
-        file.set_len(good_len as u64)?;
-        let cap = ((good_len as u64) + WAL_PREALLOC_MIN).next_power_of_two();
-        file.set_len(cap)?;
+        let cap = wal_cap_for(good_len as u64);
+        preallocate_zeroed(&file, good_len as u64, cap)?;
 
         let max_ts = state.current_ts();
         let state_has_views = !state.views.is_empty();
