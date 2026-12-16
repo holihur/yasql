@@ -24,6 +24,7 @@ are limited to the audited allow-list `rustls`, `rustls-pemfile` and `serde_json
 cargo build --release
 ./target/release/yasql                         # 127.0.0.1:3306, root, empty password, memory storage
 ./target/release/yasql --storage wal --data-dir ./data
+./target/release/yasql --storage wal-fast --data-dir ./data   # specialized high-throughput WAL engine
 ./target/release/yasql --user alice --password 'strong-secret'
 ./target/release/yasql --tls-cert server.crt --tls-key server.key
 
@@ -89,9 +90,11 @@ rollback policy.
 
 ## Status & limitations
 
-- Impacted scope: **single-node**, low-to-moderate concurrency, tens of
-  milliseconds tail latency; WAL append+fsync and ordered MVCC apply remain the
-  global commit point.
+- Deployment scope: single-node process. The specialized `wal-fast` engine's
+  measured baseline (8 writers / 16 readers × 1000, 10% concurrent UPDATE,
+  2 vCPU) is ~10.3–10.6k QPS with p99 ~7–9 ms; the generic `wal` engine's
+  baseline is ~2100–2250 QPS with p99 ~28–34 ms. WAL append+fsync and ordered
+  MVCC apply remain the global commit point.
 - Not supported: replication/binlog/GTID, distributed transactions, clustering/
   sharding, the full charset/collation matrix, GIS/spatial, fulltext, vector,
   events, `LOAD DATA`, generated columns, Go-harness-only plan assertions.
@@ -108,13 +111,13 @@ rollback policy.
   fixtures. The real `mysql-connector-python` runner uses strict comparison of
   column names/order, typed row values, NULL/BLOB/temporal values, error codes,
   affected rows and insert IDs.
-- Current coverage: **179** Rust tests (`cargo test`, including protocol, fuzz and
+- Current coverage: **190** Rust tests (`cargo test`, including protocol, fuzz and
   concurrency suites), and **3445 enabled / 0 failing** of **6201** upstream
   candidates with **2756** individually classified skip/xfail entries and a
   cumulative **3445-ID historical-pass regression gate**.
 - Gates include cargo test, clippy `-D warnings`, crash recovery, kill -9
-  durability, real mysql/mariadb client interop, TLS, views/triggers/routines,
-  joins/subqueries, foreign keys, indexes/optimizer/EXPLAIN,
+  durability, real mysql/mariadb client interop, TLS, views/triggers/routines (both `wal` and `wal-fast` crash-recovery drills),
+  joins/subqueries, foreign keys (both engines), indexes/optimizer/EXPLAIN,
   databases/users/permissions, isolation/locks/deadlocks, self-authored +
   official mysql-test subset, go-mysql-server gate, graceful shutdown,
   mysqldump round-trip, load gate, real drivers (mysql-connector + SQLAlchemy)

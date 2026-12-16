@@ -130,7 +130,7 @@ pub(crate) fn prepare_foreign_keys(
                 .columns
                 .iter()
                 .filter(|c| c.primary_key)
-                .map(|c| c.name.clone())
+                .map(|c| c.name.to_string())
                 .collect();
             if ref_columns.is_empty() {
                 return Err(MysqlError::new(
@@ -1140,7 +1140,7 @@ pub(crate) fn exec_alter_table(
                     let idx_col_names: Vec<String> = idx
                         .columns
                         .iter()
-                        .filter_map(|c| schema.columns.get(*c).map(|c| c.name.clone()))
+                        .filter_map(|c| schema.columns.get(*c).map(|c| c.name.to_string()))
                         .collect();
                     let used_by_fk = schema.foreign_keys.iter().any(|fk| {
                         idx_col_names.len() >= fk.columns.len()
@@ -1435,7 +1435,7 @@ pub(crate) fn exec_drop_index(
         let col_names: Vec<String> = dropped
             .columns
             .iter()
-            .filter_map(|c| schema.columns.get(*c).map(|c| c.name.clone()))
+            .filter_map(|c| schema.columns.get(*c).map(|c| c.name.to_string()))
             .collect();
         for t in access.all_tables() {
             for fk in &t.foreign_keys {
@@ -1577,7 +1577,7 @@ pub(crate) fn render_create_table(schema: &TableSchema) -> String {
         let ty = if c.type_name.is_empty() {
             c.ty.sql_name()
         } else {
-            c.type_name.clone()
+            c.type_name.to_string()
         };
         let mut s = format!("`{}` {}", c.name, ty);
         if !c.nullable {
@@ -1646,9 +1646,9 @@ pub(crate) fn render_create_table(schema: &TableSchema) -> String {
         let name = schema
             .columns
             .get(group[0])
-            .map(|c| c.name.clone())
+            .map(|c| c.name.to_string())
             .unwrap_or_else(|| format!("uk_{}", gi + 1));
-        secondary.push((name, true, cols.join(",")));
+        secondary.push((name.to_string(), true, cols.join(",")));
     }
     secondary.sort_by_key(|x| x.0.to_ascii_lowercase());
     for (name, unique, cols) in secondary {
@@ -1728,10 +1728,10 @@ pub(crate) fn describe_outcome(schema: &TableSchema) -> Outcome {
             let typ = if c.type_name.is_empty() {
                 c.ty.sql_name()
             } else {
-                c.type_name.clone()
+                c.type_name.to_string()
             };
             vec![
-                Value::Str(c.name.clone()),
+                Value::Str(c.name.to_string()),
                 Value::Str(typ),
                 Value::Str(if c.nullable { "YES" } else { "NO" }.to_string()),
                 Value::Str(key.to_string()),
@@ -1780,14 +1780,14 @@ pub(crate) fn show_full_columns_outcome(schema: &TableSchema) -> Outcome {
             let typ = if c.type_name.is_empty() {
                 c.ty.sql_name()
             } else {
-                c.type_name.clone()
+                c.type_name.to_string()
             };
             let coll = match c.ty {
                 DataType::VarChar(_) | DataType::Text => Value::Str("utf8mb4_0900_bin".to_string()),
                 _ => Value::Null,
             };
             vec![
-                Value::Str(c.name.clone()),
+                Value::Str(c.name.to_string()),
                 Value::Str(typ),
                 coll,
                 Value::Str(if c.nullable { "YES" } else { "NO" }.to_string()),
@@ -1795,7 +1795,7 @@ pub(crate) fn show_full_columns_outcome(schema: &TableSchema) -> Outcome {
                 c.default.clone().unwrap_or(Value::Null),
                 Value::Str(if c.auto_increment { "auto_increment" } else { "" }.to_string()),
                 Value::Str(String::new()),
-                Value::Str(c.comment.clone()),
+                Value::Str(c.comment.to_string()),
             ]
         })
         .collect();
@@ -1823,7 +1823,7 @@ pub(crate) fn show_index_outcome(schema: &TableSchema) -> Outcome {
     let mut rows = Vec::new();
     let row = |label: &str, non_unique: i64, seq: usize, col: usize, idx_type: &str| -> Vec<Value> {
         let c = schema.columns.get(col);
-        let name = c.map(|c| c.name.clone()).unwrap_or_default();
+        let name = c.map(|c| c.name.to_string()).unwrap_or_default();
         let nullable = c.map(|c| c.nullable).unwrap_or(true);
         vec![
             Value::Str(schema.name.clone()),

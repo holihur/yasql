@@ -32,7 +32,7 @@ Options:
   -P, --port <PORT>       Port to listen on           [default: 3306]
   -u, --user <NAME>       Accepted user name          [default: root]
   -p, --password <PASS>   Accepted password           [default: empty]
-      --storage <KIND>    Storage backend: memory|wal[default: memory]
+      --storage <KIND>    Storage backend: memory|wal|wal-fast [default: memory]
       --data-dir <PATH>   Data directory (wal backend) [default: ./data]
       --tls-cert <PEM>    Certificate chain; enables TLS with --tls-key
       --tls-key <PEM>     Private key; enables TLS with --tls-cert
@@ -161,7 +161,7 @@ fn apply_flag(cfg: &mut Config, flag: &str, value: &str) -> Result<(), String> {
         "-p" | "--password" => cfg.password = value.to_string(),
         "--storage" => {
             cfg.storage = StorageKind::parse(value).ok_or_else(|| {
-                format!("unknown storage backend '{}' (expected memory or wal)", value)
+                format!("unknown storage backend '{}' (expected memory, wal or wal-fast)", value)
             })?
         }
         "--data-dir" => cfg.data_dir = Some(value.to_string()),

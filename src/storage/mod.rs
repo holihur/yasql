@@ -23,8 +23,10 @@ use crate::types::{parse_i64, Column, ForeignKey, IsolationLevel, MysqlError, Sq
 
 pub mod memory;
 pub(crate) mod state;
+pub(crate) mod fast_state;
 pub mod locks;
 pub mod wal;
+pub mod fast_wal;
 
 #[cfg(test)]
 pub mod conformance;
@@ -127,7 +129,7 @@ impl TableSchema {
             let label = group
                 .first()
                 .and_then(|c| self.columns.get(*c))
-                .map(|c| c.name.clone())
+                .map(|c| c.name.to_string())
                 .unwrap_or_else(|| format!("uk_{}", i + 1));
             out.push((label, group.clone()));
         }
@@ -279,6 +281,7 @@ pub struct RoutineDef {
 pub enum StorageKind {
     Memory,
     Wal,
+    FastWal,
 }
 
 impl StorageKind {
@@ -286,6 +289,7 @@ impl StorageKind {
         match s.to_ascii_lowercase().as_str() {
             "memory" | "mem" | "volatile" => Some(StorageKind::Memory),
             "wal" | "disk" | "persistent" => Some(StorageKind::Wal),
+            "wal-fast" | "wal_fast" | "fast" => Some(StorageKind::FastWal),
             _ => None,
         }
     }
@@ -294,6 +298,7 @@ impl StorageKind {
         match self {
             StorageKind::Memory => "memory",
             StorageKind::Wal => "wal",
+            StorageKind::FastWal => "wal-fast",
         }
     }
 }
@@ -414,6 +419,9 @@ pub fn validate_unique_state(
     Ok(())
 }
 
+/// Deferred acknowledgement for accepted writes: `(affected_rows, last_insert_id)`.
+pub type InsertAck = Box<dyn FnOnce(SqlResult<(u64, u64)>) + Send>;
+
 /// The contract every storage engine must satisfy.
 ///
 /// All methods take `&self`: implementations are responsible for their own
@@ -433,6 +441,10 @@ pub trait Storage: Send + Sync {
     fn list_tables(&self) -> Vec<TableSchema>;
 
     fn schema(&self, table: &str) -> Option<TableSchema>;
+    /// Shared schema reference; avoids cloning metadata on hot read paths.
+    fn schema_arc(&self, table: &str) -> Option<Arc<TableSchema>> {
+        self.schema(table).map(Arc::new)
+    }
 
     /// Create an empty table. Returns `ERROR 1050` when it already exists.
     fn create_table(&self, schema: TableSchema) -> SqlResult<()>;
@@ -491,6 +503,56 @@ pub trait Storage: Send + Sync {
     ) -> SqlResult<u64> {
         let _ = snapshot_ts;
         self.update(table, changes)
+    }
+
+    /// Enqueue an auto-increment insert whose acknowledgement is delivered by
+    /// the engine's commit pipeline via `ack` (used by the specialized engine
+    /// to avoid blocking the connection thread until commit). Returns
+    /// `Ok(false)` when unsupported (caller falls back to `insert_auto`).
+    fn insert_auto_deferred(
+        &self,
+        table: &str,
+        rows: Vec<Vec<Value>>,
+        auto_col: usize,
+        ack: InsertAck,
+    ) -> SqlResult<bool> {
+        let _ = (table, rows, auto_col, ack);
+        Ok(false)
+    }
+
+    fn supports_deferred_insert(&self) -> bool {
+        false
+    }
+
+    /// Deferred-ack variant of `increment_by_unique`.
+    fn increment_by_unique_deferred(
+        &self,
+        table: &str,
+        key_cols: &[usize],
+        key_values: &[Value],
+        increments: &[(usize, i64)],
+        ack: Box<dyn FnOnce(SqlResult<u64>) + Send>,
+    ) -> SqlResult<bool> {
+        let _ = (table, key_cols, key_values, increments, ack);
+        Ok(false)
+    }
+
+    fn supports_deferred_increment(&self) -> bool {
+        false
+    }
+
+    /// Optimistically add integer deltas to an existing row selected by a
+    /// unique key, applying against the latest committed value. Returns
+    /// `Ok(None)` when the engine does not support this fast path.
+    fn increment_by_unique(
+        &self,
+        table: &str,
+        key_cols: &[usize],
+        key_values: &[Value],
+        increments: &[(usize, i64)],
+    ) -> SqlResult<Option<u64>> {
+        let _ = (table, key_cols, key_values, increments);
+        Ok(None)
     }
 
     fn delete(&self, table: &str, ids: &[RowId]) -> SqlResult<u64>;
@@ -555,6 +617,17 @@ pub trait Storage: Send + Sync {
     fn release_locks(&self, conn_id: u32) {
         let _ = conn_id;
     }
+    /// True when any persistent row/table lock exists. Storage engines that
+    /// can answer this cheaply (specialized engines) let autocommit statements
+    /// skip ephemeral lock manager operations when no lock is held.
+    fn has_active_locks(&self) -> bool {
+        true
+    }
+    /// Metadata/schema version when the engine can validate cached query plans
+    /// cheaply; `None` disables plan caching.
+    fn metadata_version(&self) -> Option<u64> {
+        None
+    }
 
     // -- databases / users / grants ----------------------------------------
     fn create_database(&self, name: &str, if_not_exists: bool) -> SqlResult<()>;
@@ -573,6 +646,11 @@ pub trait Storage: Send + Sync {
     fn drop_view(&self, name: &str) -> SqlResult<()>;
     fn get_view(&self, name: &str) -> Option<ViewDef>;
     fn list_views(&self) -> Vec<ViewDef>;
+    /// Cheap hint for read queries: false means no views exist so the engine
+    /// can skip view materialisation lookups entirely.
+    fn has_views(&self) -> bool {
+        true
+    }
 
     fn create_trigger(&self, def: TriggerDef) -> SqlResult<()>;
     fn drop_trigger(&self, name: &str) -> SqlResult<()>;
@@ -635,6 +713,19 @@ pub trait Storage: Send + Sync {
         let _ = snapshot;
         self.get_row(table, id)
     }
+    /// Lookup + fetch under one storage lock when supported.
+    fn unique_row_at(
+        &self,
+        table: &str,
+        cols: &[usize],
+        key: &[Value],
+        snapshot: u64,
+    ) -> SqlResult<Option<StoredRow>> {
+        match self.lookup_unique_at(table, cols, key, snapshot)? {
+            Some(id) => self.get_row_at(table, id, snapshot),
+            None => Ok(None),
+        }
+    }
 
     fn lookup_range_at(
         &self,
@@ -691,6 +782,25 @@ pub trait Storage: Send + Sync {
     }
 
     /// Estimated/basic table row count used by the cost optimizer and EXPLAIN.
+    /// Fast path for `WHERE <index cols> = ... ORDER BY <single PK> [ASC|DESC] LIMIT k`.
+    /// Returns rows already ordered/truncated, or `None` when the engine cannot
+    /// serve it directly (caller falls back to the generic scan/sort path).
+    #[allow(clippy::too_many_arguments)]
+    fn index_eq_topk_by_col_at(
+        &self,
+        table: &str,
+        cols: &[usize],
+        values: &[Value],
+        snapshot: u64,
+        order_col: usize,
+        desc: bool,
+        limit: usize,
+    ) -> Option<Vec<StoredRow>> {
+        let _ = (table, cols, values, snapshot, order_col, desc, limit);
+        None
+    }
+
+    /// Fast path for `WHERE <index cols> = ... ORDER BY <single PK> [ASC|DESC] LIMIT k`.
     fn table_row_count(&self, table: &str) -> u64 {
         self.row_count(table)
     }
@@ -850,6 +960,13 @@ pub fn open(kind: StorageKind, data_dir: Option<&str>) -> SqlResult<Arc<dyn Stor
             let dir = data_dir.unwrap_or("./data");
             let engine = wal::WalStorage::open(Path::new(dir)).map_err(|e| {
                 MysqlError::new(1105, "HY000", format!("cannot open wal storage at '{}': {}", dir, e))
+            })?;
+            Ok(Arc::new(engine))
+        }
+        StorageKind::FastWal => {
+            let dir = data_dir.unwrap_or("./data");
+            let engine = fast_wal::FastWalStorage::open(Path::new(dir)).map_err(|e| {
+                MysqlError::new(1105, "HY000", format!("cannot open wal-fast storage at '{}': {}", dir, e))
             })?;
             Ok(Arc::new(engine))
         }

@@ -404,6 +404,9 @@ impl Txn {
 
 pub trait TableAccess {
     fn schema(&self, table: &str) -> Option<TableSchema>;
+    fn schema_arc(&self, table: &str) -> Option<std::sync::Arc<TableSchema>> {
+        self.schema(table).map(std::sync::Arc::new)
+    }
     fn list_tables(&self) -> Vec<TableSchema>;
     fn scan(&self, table: &str) -> SqlResult<Vec<StoredRow>>;
     /// Scan returning only rows accepted by `pred`. Storage-backed access
@@ -492,6 +495,19 @@ pub trait TableAccess {
         let _ = (table, cols, prefix_values, lo, hi, desc);
         Ok(None)
     }
+    #[allow(clippy::too_many_arguments)]
+    fn index_eq_topk_by_col(
+        &self,
+        table: &str,
+        cols: &[usize],
+        values: &[Value],
+        order_col: usize,
+        desc: bool,
+        limit: usize,
+    ) -> SqlResult<Option<Vec<StoredRow>>> {
+        let _ = (table, cols, values, order_col, desc, limit);
+        Ok(None)
+    }
     fn table_row_count(&self, table: &str) -> u64 {
         let _ = table;
         0
@@ -541,6 +557,10 @@ pub trait TableAccess {
     fn release_locks(&self, conn_id: u32) {
         let _ = conn_id;
     }
+    /// True when the access might currently have persistent locks to respect.
+    fn locks_active(&self) -> bool {
+        true
+    }
     fn is_transactional(&self) -> bool {
         false
     }
@@ -567,6 +587,9 @@ pub trait TableAccess {
     fn list_views(&self) -> Vec<ViewDef>;
     fn all_views(&self) -> Vec<ViewDef> {
         self.list_views()
+    }
+    fn has_views(&self) -> bool {
+        true
     }
     fn triggers_for_table(&self, table: &str) -> Vec<TriggerDef>;
     fn has_triggers(&self, table: &str) -> bool {
@@ -617,6 +640,17 @@ pub trait TableAccess {
         let _ = snapshot;
         self.get_row(table, id)
     }
+    fn lookup_unique_row(
+        &self,
+        table: &str,
+        cols: &[usize],
+        key: &[Value],
+    ) -> SqlResult<Option<StoredRow>> {
+        match self.lookup_unique(table, cols, key)? {
+            Some(id) => self.get_row(table, id),
+            None => Ok(None),
+        }
+    }
     /// Pin a fresh snapshot timestamp for the duration of a statement.
     fn pin_snapshot(&mut self) -> u64 {
         0
@@ -634,6 +668,16 @@ pub trait TableAccess {
     ) -> SqlResult<u64> {
         let _ = snapshot;
         self.update(table, changes)
+    }
+    fn increment_by_unique(
+        &mut self,
+        table: &str,
+        key_cols: &[usize],
+        key_values: &[Value],
+        increments: &[(usize, i64)],
+    ) -> SqlResult<Option<u64>> {
+        let _ = (table, key_cols, key_values, increments);
+        Ok(None)
     }
 }
 
@@ -666,6 +710,9 @@ impl TableAccess for StoreAccess<'_> {
             s.name = Self::logical(&s.name);
             s
         })
+    }
+    fn schema_arc(&self, table: &str) -> Option<std::sync::Arc<TableSchema>> {
+        self.storage.schema_arc(&self.qual(table))
     }
 
     fn list_tables(&self) -> Vec<TableSchema> {
@@ -782,6 +829,9 @@ impl TableAccess for StoreAccess<'_> {
     fn release_locks(&self, conn_id: u32) {
         self.storage.release_locks(conn_id);
     }
+    fn locks_active(&self) -> bool {
+        self.storage.has_active_locks()
+    }
 
     fn probe_row(
         &self,
@@ -896,6 +946,28 @@ impl TableAccess for StoreAccess<'_> {
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn index_eq_topk_by_col(
+        &self,
+        table: &str,
+        cols: &[usize],
+        values: &[Value],
+        order_col: usize,
+        desc: bool,
+        limit: usize,
+    ) -> SqlResult<Option<Vec<StoredRow>>> {
+        let ts = self.storage.current_ts();
+        Ok(self.storage.index_eq_topk_by_col_at(
+            &self.qual(table),
+            cols,
+            values,
+            ts,
+            order_col,
+            desc,
+            limit,
+        ))
+    }
+
     fn table_row_count(&self, table: &str) -> u64 {
         self.storage.table_row_count(&self.qual(table))
     }
@@ -926,6 +998,16 @@ impl TableAccess for StoreAccess<'_> {
     fn get_row_at(&self, table: &str, id: RowId, snapshot: u64) -> SqlResult<Option<StoredRow>> {
         self.storage.get_row_at(&self.qual(table), id, snapshot)
     }
+    fn lookup_unique_row(
+        &self,
+        table: &str,
+        cols: &[usize],
+        key: &[Value],
+    ) -> SqlResult<Option<StoredRow>> {
+        let ts = self.storage.current_ts();
+        self.storage
+            .unique_row_at(&self.qual(table), cols, key, ts)
+    }
 
     fn pin_snapshot(&mut self) -> u64 {
         self.storage.pin_snapshot()
@@ -943,6 +1025,21 @@ impl TableAccess for StoreAccess<'_> {
     ) -> SqlResult<u64> {
         self.storage
             .update_checked(&self.qual(table), changes, snapshot)
+    }
+
+    fn increment_by_unique(
+        &mut self,
+        table: &str,
+        key_cols: &[usize],
+        key_values: &[Value],
+        increments: &[(usize, i64)],
+    ) -> SqlResult<Option<u64>> {
+        self.storage.increment_by_unique(
+            &self.qual(table),
+            key_cols,
+            key_values,
+            increments,
+        )
     }
 
     fn databases(&self) -> Vec<String> {
@@ -993,6 +1090,9 @@ impl TableAccess for StoreAccess<'_> {
 
     fn all_views(&self) -> Vec<ViewDef> {
         self.storage.list_views()
+    }
+    fn has_views(&self) -> bool {
+        self.storage.has_views()
     }
 
     fn triggers_for_table(&self, table: &str) -> Vec<TriggerDef> {

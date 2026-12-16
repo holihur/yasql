@@ -1,0 +1,43 @@
+name: perf-weekly
+
+on:
+  schedule:
+    # Weekly performance test (Mondays 03:00 UTC); not run per commit.
+    - cron: "0 3 * * 1"
+  workflow_dispatch:
+
+jobs:
+  load-gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-perf-${{ hashFiles('Cargo.lock') }}
+
+      - name: Install MySQL client
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mariadb-client
+
+      - name: Run load gate (wal-fast, 8 writers x 16 readers x 1000)
+        run: |
+          set -o pipefail
+          bash tests/load.sh 3360 2>&1 | tee load-gate.log
+
+      - name: Upload load gate log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: load-gate-${{ github.run_id }}
+          path: load-gate.log

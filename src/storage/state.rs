@@ -521,7 +521,7 @@ impl State {
             let t = self.tables.get_mut(&k).unwrap();
             if columns_changed {
                 let old_names: Vec<String> =
-                    t.schema.columns.iter().map(|c| c.name.clone()).collect();
+                    t.schema.columns.iter().map(|c| c.name.to_string()).collect();
                 let new_cols = schema.columns.clone();
                 for hist in t.rows.values_mut() {
                     for vals in hist.values_mut().flatten() {

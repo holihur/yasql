@@ -1,6 +1,7 @@
 //! Shared value / column / error types used by both the SQL engine and the
 //! wire protocol layer.
 
+use std::sync::Arc;
 use std::cmp::Ordering;
 use std::fmt;
 
@@ -562,10 +563,10 @@ impl DataType {
 pub struct Column {
     /// Table alias/name this column came from (empty for schema columns).
     /// Runtime only: never persisted.
-    pub qualifier: String,
+    pub qualifier: Arc<str>,
     /// Full database.table qualifier of this column (runtime only).
-    pub qualifier_full: String,
-    pub name: String,
+    pub qualifier_full: Arc<str>,
+    pub name: Arc<str>,
     pub ty: DataType,
     pub nullable: bool,
     pub auto_increment: bool,
@@ -575,9 +576,9 @@ pub struct Column {
     pub unique: bool,
     pub default: Option<Value>,
     /// Declared SQL type spelling for SHOW CREATE/DESCRIBE/information_schema.
-    pub type_name: String,
+    pub type_name: Arc<str>,
     /// Column COMMENT text.
-    pub comment: String,
+    pub comment: Arc<str>,
     /// Runtime-only: column is an original USING/NATURAL column kept for
     /// qualified references; hidden from SELECT * and unqualified lookup.
     pub merged_away: bool,
@@ -586,34 +587,34 @@ pub struct Column {
 impl Column {
     pub fn new(name: &str, ty: DataType) -> Column {
         Column {
-            qualifier: String::new(),
-            qualifier_full: String::new(),
-            name: name.to_string(),
+            qualifier: Arc::from(""),
+            qualifier_full: Arc::from(""),
+            name: Arc::from(name),
             ty,
             nullable: true,
             auto_increment: false,
             primary_key: false,
             unique: false,
             default: None,
-            type_name: String::new(),
-            comment: String::new(),
+            type_name: Arc::from(""),
+            comment: Arc::from(""),
             merged_away: false,
         }
     }
 
     pub fn with_flags(name: &str, ty: DataType, nullable: bool, auto_increment: bool) -> Column {
         Column {
-            qualifier: String::new(),
-            qualifier_full: String::new(),
-            name: name.to_string(),
+            qualifier: Arc::from(""),
+            qualifier_full: Arc::from(""),
+            name: Arc::from(name),
             ty,
             nullable,
             auto_increment,
             primary_key: false,
             unique: false,
             default: None,
-            type_name: String::new(),
-            comment: String::new(),
+            type_name: Arc::from(""),
+            comment: Arc::from(""),
             merged_away: false,
         }
     }

@@ -35,14 +35,15 @@ id	name
 ```bash
 cargo build --release
 ./target/release/yasql                      # 默认 127.0.0.1:3306、root、空密码、memory 引擎
-./target/release/yasql --storage wal --data-dir ./data   # 崩溃安全持久化
+./target/release/yasql --storage wal --data-dir ./data   # 崩溃安全持久化（通用）
+./target/release/yasql --storage wal-fast --data-dir ./data # 专用高吞吐 WAL 引擎
 ./target/release/yasql --port 3307 --user alice --password s3cret
 
 # TLS
 ./target/release/yasql --tls-cert server.crt --tls-key server.key
 ```
 
-常用选项：`--storage memory|wal`、`--data-dir PATH`、`--tls-cert/--tls-key`、
+常用选项：`--storage memory|wal|wal-fast`、`--data-dir PATH`、`--tls-cert/--tls-key`、
 `--config FILE`、`--log-level`、`--log-file PATH`（JSON 日志文件，支持按
 `--log-max-size` 大小与 `--log-rotate-secs` 时间滚动、`--log-keep-files` 保留历史）、
 `--slow-query-ms`、`--max-connections`。
@@ -94,15 +95,16 @@ cargo build --release
 - **运维面**：`--config` 配置文件、stderr JSON 日志（`query_error`/`slow_query`）、
   连接上限（ERROR 1040）、`SHUTDOWN`/`SIGTERM`/`SIGINT`/`SIGHUP` 优雅关闭
   （checkpoint 后退出码 0）、`mysqldump` 导出导入 round-trip。
-- **并发与压测**：多写者 leader 选举组提交（无专用单 applier 线程；连接线程并行执行
+- **并发与压测**：通用 `wal` 多写者 leader 选举组提交（无专用单 applier 线程；专用 `wal-fast` 使用提交 applier 线程 + deferred ack；连接线程并行执行
   与准备，按表自增分配器锁/全局 row-id 原子分配，选中 leader 在 ~250µs 聚合窗口内
   批校验并一次 fsync，再按日志顺序应用；仅 WAL append+fsync 与有序状态应用为串行点）、
   行/表锁管理器（表意向锁+行共享/排他锁、等待超时 1205、死锁检测 1213、自动提交
   行锁 probe 不阻塞组提交）、全表扫描谓词下推（`FastPred` + `scan_filtered_at`）、
   `ORDER BY ... LIMIT` top-K 与索引序扫描。8 写 16 读 × 1000（写者混入 10% 并发
-  UPDATE 共享计数器，结束校验无丢失更新；WAL，本机 2 vCPU / fdatasync ~2.25ms，
-  loadgen 为热点读谓词 `w` 建二级索引）实测 **~2100–2250 QPS、p99 ~28–34ms、0 错误**；
-  门禁 `tests/load.sh` 要求 QPS ≥ 2000、p99 ≤ 60ms 且 `verify updates=800 counter=800 ok`。
+  UPDATE 共享计数器，结束校验无丢失更新；专用 `wal-fast` 引擎，本机 2 vCPU，
+  loadgen 为热点读谓词 `w` 建二级索引）实测 **~10.3–11.4k QPS、p99 ~6.5–9ms、0 错误**；
+  门禁 `tests/load.sh` 要求 QPS ≥ 10000、p99 ≤ 60ms 且 `verify updates=800 counter=800 ok`。
+  通用 `wal` 引擎仍提供原有通用语义，其基线约 ~2100–2250 QPS、p99 ~28–34ms（见 concurrency.md）。
 
 ## 文档
 
@@ -112,8 +114,8 @@ cargo build --release
 | [`docs/sql.md`](docs/sql.md) | SQL 支持矩阵、列类型、表达式/函数、系统变量、事务语义、不支持项与已知行为 |
 | [`docs/protocol.md`](docs/protocol.md) | 协议支持矩阵、认证、TLS、预处理参数绑定、多库与 `information_schema`、错误码 |
 | [`docs/operations.md`](docs/operations.md) | CLI 选项、配置文件、日志、优雅关闭/信号、备份恢复、Docker 部署、压测基线 |
-| [`docs/concurrency.md`](docs/concurrency.md) | 并发模型、组提交/MVCC、压测历史与本机 10k QPS 不可达的硬件推导、后续路线 |
-| [`docs/testing.md`](docs/testing.md) | 179 项测试清单、门禁脚本（含 TLS、视图/触发器/存储程序、JOIN/子查询、外键、索引/优化器、多库/权限、隔离/锁/死锁 WAL 重启、Docker 卷持久化）、自撰 mtr 套件、官方 mysql-test 子集与 go-mysql-server 移植套件、CI |
+| [`docs/concurrency.md`](docs/concurrency.md) | 并发模型、组提交/MVCC、专用 `wal-fast` 引擎 10k QPS 优化、压测历史与后续路线 |
+| [`docs/testing.md`](docs/testing.md) | 190 项测试清单、门禁脚本（含 TLS、视图/触发器/存储程序、JOIN/子查询、外键、索引/优化器、多库/权限、隔离/锁/死锁 WAL 重启、Docker 卷持久化）、自撰 mtr 套件、官方 mysql-test 子集与 go-mysql-server 移植套件、CI |
 | [`COMPATIBILITY.md`](COMPATIBILITY.md) | 自动生成的兼容性矩阵、覆盖统计与明确产品边界 |
 | [`docs/security.md`](docs/security.md) / [`SECURITY.md`](SECURITY.md) | 威胁模型、默认安全行为、部署加固与漏洞私密报告流程 |
 | [`docs/release.md`](docs/release.md) | 版本策略、Linux 发布资产/校验和/SBOM、GHCR 镜像与升级回滚流程 |
@@ -125,8 +127,10 @@ cargo build --release
 
 ## 状态与限制
 
-定位：**单机、低并发、可接受几十毫秒尾延迟**的内部工具 / CI 测试库 / 协议与引擎
-教学实验；**不是高并发 OLTP，不应以"生产数据库"宣称**。
+部署形态与能力边界：单机进程，适用于本地开发、CI 测试库与协议/引擎实验。
+专用 `wal-fast` 引擎在 8 写 16 读 × 1000（含 10% 并发 UPDATE，2 vCPU）下实测约
+10.3–10.6k QPS、p99 ~7–9ms；通用 `wal` 引擎基线约 2100–2250 QPS、p99 ~28–34ms。
+未实现复制/binlog/GTID、分布式事务与集群。
 
 - 多写者并行执行/准备与行表锁按行/表隔离冲突，WAL append+fsync 与有序 MVCC 状态应用仍是全局提交点（崩溃安全与单条 `Txn` 原子要求）；未实现 next-key/gap 锁与完整 MVCC 多版本读视图池。
 - 索引支持等值/范围/左前缀复合查询、覆盖索引（仅限显式索引声明的列，不含 InnoDB 隐式附带主键列）、索引序扫描、索引条件下推与 JOIN 内表索引嵌套循环；无索引合并/直方图/连接顺序重排；结果集一次性在内存构包。
@@ -134,15 +138,15 @@ cargo build --release
   MySQL 8.0.46 `mysql-test` 套件 vendored 的官方子集（`tests/official_mtr/`，
   33 例：30 通过、3 skip 9.1% 并逐条给出理由，diff 官方 `.result`）；见
   [`docs/testing.md`](docs/testing.md#mysql-test-子集)。
-- 本机 10k QPS 不可达的硬件推导与后续结构性路线（流式扫描、二级索引、
-  `Arc<State>` 快照读与更细 gap 锁）见 [`docs/concurrency.md`](docs/concurrency.md)。
+- 专用 `wal-fast` 引擎的结构性优化（二级索引 Top-K、增量更新、批量 WAL 组提交、
+  快速路径与元数据缓存）及后续路线见 [`docs/concurrency.md`](docs/concurrency.md)。
 - 完整方言与协议边界见 [`docs/sql.md`](docs/sql.md#不支持项明确边界) 与
   [`docs/protocol.md`](docs/protocol.md)。
 
 ## 测试
 
 ```bash
-cargo test                           # 179 项单元/集成/并发/协议/fuzz 测试
+cargo test                           # 190 项单元/集成/并发/协议/fuzz 测试
 tests/recovery_drill.sh 3307         # WAL 崩溃恢复演练（3 轮，12/12）
 tests/kill9_load.sh 3370             # 并发 kill -9 持久性（7/7）
 tests/interop.sh 3306                # 真实 mysql/mariadb 客户端（23/23）

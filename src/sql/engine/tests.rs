@@ -34,7 +34,7 @@
         fn rows(&mut self, sql: &str) -> (Vec<String>, Vec<Vec<Value>>) {
             match self.run(sql) {
                 Outcome::Rows { columns, rows } => {
-                    (columns.into_iter().map(|c| c.name).collect(), rows)
+                    (columns.into_iter().map(|c| c.name.to_string()).collect(), rows)
                 }
                 other => panic!("{:?} returned no rows: {:?}", sql, other),
             }
@@ -1362,7 +1362,7 @@
         db.seed();
         let (n, cols) = prepare(&db.storage, &db.session, "SELECT id, name FROM t WHERE id = ?").unwrap();
         assert_eq!(n, 1);
-        assert_eq!(cols.iter().map(|c| c.name.clone()).collect::<Vec<_>>(), vec!["id", "name"]);
+        assert_eq!(cols.iter().map(|c| c.name.to_string()).collect::<Vec<_>>(), vec!["id", "name"]);
 
         let (n, cols) = prepare(&db.storage, &db.session, "INSERT INTO t (name) VALUES (?)").unwrap();
         assert_eq!(n, 1);
@@ -3048,3 +3048,83 @@ fn gms_round15_auditor_regressions() {
         }));
     }
 }
+
+    #[test]
+    fn fast_wal_engine_fast_paths_and_wal_recovery() {
+        use crate::storage::{open, StorageKind};
+        let dir = std::env::temp_dir().join(format!(
+            "yasql-fast-engine-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        {
+            let storage = open(StorageKind::FastWal, Some(dir.to_str().unwrap())).expect("open");
+            let mut session = Session::new(1, "root");
+            execute_sql(storage.as_ref(), &mut session, "CREATE TABLE load (id INT PRIMARY KEY AUTO_INCREMENT, w INT, v VARCHAR(32))").unwrap();
+            execute_sql(storage.as_ref(), &mut session, "CREATE INDEX idx_load_w ON load (w)").unwrap();
+            execute_sql(storage.as_ref(), &mut session, "CREATE TABLE ctr (id INT PRIMARY KEY, n INT)").unwrap();
+            execute_sql(storage.as_ref(), &mut session, "INSERT INTO ctr VALUES (1, 0)").unwrap();
+            for i in 0..8 {
+                execute_sql(
+                    storage.as_ref(),
+                    &mut session,
+                    &format!("INSERT INTO load (w, v) VALUES ({}, 'row-{}')", i % 2, i),
+                )
+                .unwrap();
+            }
+            let Outcome::Rows { rows, .. } = execute_sql(
+                storage.as_ref(),
+                &mut session,
+                "SELECT v FROM load WHERE w = 0 ORDER BY id DESC LIMIT 3",
+            )
+            .unwrap() else { panic!("expected rows") };
+            assert_eq!(rows, vec![vec![s("row-6")], vec![s("row-4")], vec![s("row-2")]]);
+            let Outcome::Rows { rows, .. } = execute_sql(
+                storage.as_ref(),
+                &mut session,
+                "SELECT id, v FROM load WHERE id = 2",
+            )
+            .unwrap() else { panic!("expected rows") };
+            assert_eq!(rows, vec![vec![Value::Int(2), s("row-1")]]);
+            for _ in 0..3 {
+                execute_sql(
+                    storage.as_ref(),
+                    &mut session,
+                    "UPDATE ctr SET n = n + 1 WHERE id = 1",
+                )
+                .unwrap();
+            }
+            let Outcome::Rows { rows, .. } = execute_sql(
+                storage.as_ref(),
+                &mut session,
+                "SELECT n FROM ctr WHERE id = 1",
+            )
+            .unwrap() else { panic!("expected rows") };
+            assert_eq!(rows, vec![vec![Value::Int(3)]]);
+            // Simulate a crash before checkpoint: drop without running Drop so
+            // recovery must replay the persisted WAL frames.
+            std::mem::forget(storage);
+        }
+        {
+            let storage = open(StorageKind::FastWal, Some(dir.to_str().unwrap())).expect("reopen");
+            let mut session = Session::new(2, "root");
+            let Outcome::Rows { rows, .. } = execute_sql(
+                storage.as_ref(),
+                &mut session,
+                "SELECT n FROM ctr WHERE id = 1",
+            )
+            .unwrap() else { panic!("expected rows") };
+            assert_eq!(rows, vec![vec![Value::Int(3)]]);
+            let Outcome::Rows { rows, .. } = execute_sql(
+                storage.as_ref(),
+                &mut session,
+                "SELECT COUNT(*) FROM load",
+            )
+            .unwrap() else { panic!("expected rows") };
+            assert_eq!(rows, vec![vec![Value::Int(8)]]);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }

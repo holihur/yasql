@@ -295,11 +295,11 @@ pub(crate) fn load_joined_sources(
         let mut cols = columns;
         if !sel.table_alias_cols.is_empty() && sel.table_alias_cols.len() == cols.len() {
             for (c, n) in cols.iter_mut().zip(sel.table_alias_cols.iter()) {
-                c.name = n.clone();
+                c.name = (n.clone()).into();
             }
         }
         for c in &mut cols {
-            c.qualifier = base_qualifier.clone();
+            c.qualifier = (base_qualifier.clone()).into();
         }
         let stored: Vec<StoredRow> = rows
             .into_iter()
@@ -324,7 +324,7 @@ pub(crate) fn load_joined_sources(
         }
     } else if let Some((mut cols, base_rows)) = info_base {
         for c in &mut cols {
-            c.qualifier = base_qualifier.clone();
+            c.qualifier = (base_qualifier.clone()).into();
         }
         let base_where = if all_inner {
             conjuncts_matching_cols(&sel.filter, &cols)
@@ -345,7 +345,7 @@ pub(crate) fn load_joined_sources(
     } else if let Some(vt) = vt_opt {
         let mut cols = vt.columns;
         for c in &mut cols {
-            c.qualifier = base_qualifier.clone();
+            c.qualifier = (base_qualifier.clone()).into();
         }
         let base_where = if all_inner {
             conjuncts_matching_cols(&sel.filter, &cols)
@@ -371,7 +371,7 @@ pub(crate) fn load_joined_sources(
             .iter()
             .map(|c| {
                 let mut c = c.clone();
-                c.qualifier = base_qualifier.clone();
+                c.qualifier = (base_qualifier.clone()).into();
                 c
             })
             .collect();
@@ -394,7 +394,7 @@ pub(crate) fn load_joined_sources(
         (cols, base_rows)
     };
     for c in &mut cols {
-        c.qualifier_full = base_full_qual.clone();
+        c.qualifier_full = (base_full_qual.clone()).into();
     }
     let mut rows: Vec<Vec<Value>> = base_rows.into_iter().map(|r| r.values).collect();
 
@@ -425,7 +425,7 @@ pub(crate) fn load_joined_sources(
         let (right_cols, mut right_rows): (Vec<Column>, Vec<StoredRow>) = if let Some(vt) = rvt_opt {
             let mut cols = vt.columns;
             for c in &mut cols {
-                c.qualifier = qualifier.clone();
+                c.qualifier = (qualifier.clone()).into();
             }
             (cols, vt.rows)
         } else if join_is_info {
@@ -435,11 +435,11 @@ pub(crate) fn load_joined_sources(
             };
             if !sel.table_alias_cols.is_empty() && sel.table_alias_cols.len() == cols.len() {
                 for (c, n) in cols.iter_mut().zip(sel.table_alias_cols.iter()) {
-                    c.name = n.clone();
+                    c.name = (n.clone()).into();
                 }
             }
             for c in &mut cols {
-                c.qualifier = qualifier.clone();
+                c.qualifier = (qualifier.clone()).into();
             }
             let stored = rows
                 .into_iter()
@@ -456,7 +456,7 @@ pub(crate) fn load_joined_sources(
                 .iter()
                 .map(|c| {
                     let mut c = c.clone();
-                    c.qualifier = qualifier.clone();
+                    c.qualifier = (qualifier.clone()).into();
                     c
                 })
                 .collect();
@@ -480,7 +480,7 @@ pub(crate) fn load_joined_sources(
         };
         let mut right_cols = right_cols;
         for c in &mut right_cols {
-            c.qualifier_full = join_full_qual.clone();
+            c.qualifier_full = (join_full_qual.clone()).into();
         }
         // Right-side WHERE predicates (if any) are pushed to both fixed scan
         // and index join-lookup candidates.
@@ -577,7 +577,7 @@ pub(crate) fn load_joined_sources(
             // columns, then remaining right columns.
             for &(li, ri) in &pairs {
                 let mut c = cols[li].clone();
-                c.qualifier.clear();
+                c.qualifier = "".into();
                 c.merged_away = false;
                 c.primary_key = false;
                 c.unique = false;

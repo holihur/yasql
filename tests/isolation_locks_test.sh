@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Isolation levels, row locks, deadlock detection and WAL restart drill.
 set -uo pipefail
+STORAGE="${STORAGE:-wal}"
 PORT="${1:-3390}"
 HOST="127.0.0.1"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -25,7 +26,7 @@ echo "== build =="
 ( cd "$ROOT" && cargo build --release ) || { echo "build failed"; exit 1; }
 
 start() {
-    "$BIN" --host "$HOST" --port "$PORT" --storage wal --data-dir "$DATA" >>"$LOG" 2>&1 &
+    "$BIN" --host "$HOST" --port "$PORT" --storage "$STORAGE" --data-dir "$DATA" >>"$LOG" 2>&1 &
     SRV=$!
     for _ in $(seq 1 100); do
         if mysql -h "$HOST" -P "$PORT" -u root --skip-ssl --batch -e "SELECT 1" >/dev/null 2>&1; then

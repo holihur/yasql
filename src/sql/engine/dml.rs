@@ -10,7 +10,14 @@ pub(crate) fn exec_insert(
     rows: &[Vec<Expr>],
 ) -> SqlResult<Outcome> {
     access.touch(table_name)?;
-    let schema = require_schema(&*access, table_name, session)?;
+    let schema_arc = access.schema_arc(table_name);
+    let schema_owned;
+    let schema: &TableSchema = if let Some(a) = &schema_arc {
+        a
+    } else {
+        schema_owned = require_schema(&*access, table_name, session)?;
+        &schema_owned
+    };
     let cols = &schema.columns;
 
     let indices: Vec<usize> = match columns {
@@ -33,6 +40,66 @@ pub(crate) fn exec_insert(
     };
 
     let auto_idx = schema.auto_increment_column();
+    // Fast path for common autocommit single-row literal INSERTs with no
+    // triggers/FKs/prefix-unique indexes: validate/coerce directly and commit
+    // once, falling back to the general path on any unusual case/error.
+    if !access.is_transactional()
+        && !access.locks_active()
+        && rows.len() == 1
+        && rows[0].iter().all(|e| matches!(e, Expr::Lit(_)))
+        && !schema
+            .indexes
+            .iter()
+            .any(|ix| ix.unique && ix.prefixes.iter().any(|p| p.is_some()))
+        && schema.foreign_keys.is_empty()
+        && !access.has_triggers(table_name)
+    {
+        let exprs = &rows[0];
+        if exprs.len() == indices.len() {
+            let mut row: Vec<Value> = cols
+                .iter()
+                .map(|c| c.default.clone().unwrap_or(Value::Null))
+                .collect();
+            let mut ok = true;
+            for (expr, idx) in exprs.iter().zip(indices.iter()) {
+                if let Expr::Lit(v) = expr {
+                    match coerce_value(v.clone(), &cols[*idx]) {
+                        Ok(cv) => row[*idx] = cv,
+                        Err(_) => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if ok {
+                for (i, c) in cols.iter().enumerate() {
+                    if !c.nullable && row[i].is_null() && !c.auto_increment {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                return match auto_idx {
+                    Some(ai) => {
+                        let outcome = access.insert_auto(table_name, vec![row], ai)?;
+                        let last_insert_id = outcome
+                            .auto_ids
+                            .last()
+                            .copied()
+                            .unwrap_or(0)
+                            .max(0) as u64;
+                        Ok(Outcome::ok(1, last_insert_id))
+                    }
+                    None => {
+                        access.insert(table_name, vec![row])?;
+                        Ok(Outcome::ok(1, 0))
+                    }
+                };
+            }
+        }
+    }
     let mut new_rows: Vec<Vec<Value>> = Vec::with_capacity(rows.len());
     let mut needs_auto = 0usize;
 
@@ -109,7 +176,9 @@ pub(crate) fn exec_insert(
             }
         }
     }
-    lock_table_for(&*access, session, table_name, DbLockMode::IntentionExclusive)?;
+    if access.locks_active() {
+        lock_table_for(&*access, session, table_name, DbLockMode::IntentionExclusive)?;
+    }
     let triggers_active = access.has_triggers(table_name);
     let fk_child = !schema.foreign_keys.is_empty();
     if triggers_active || fk_child {
@@ -139,7 +208,7 @@ pub(crate) fn exec_insert(
             }
             let final_row = before_slot.unwrap();
             if fk_child {
-                fk_validate_row_parents(access, &schema, &table_qualified, &final_row)?;
+                fk_validate_row_parents(access, schema, &table_qualified, &final_row)?;
             }
             access.insert(table_name, vec![final_row.clone()])?;
             count += 1;
@@ -329,7 +398,7 @@ pub(crate) fn qualified_schema_columns(schema: &TableSchema, table_name: &str) -
         .iter()
         .map(|c| {
             let mut c = c.clone();
-            c.qualifier = qualifier.clone();
+            c.qualifier = (qualifier.clone()).into();
             c
         })
         .collect()
@@ -603,6 +672,61 @@ pub(crate) fn exec_update_join(
     Ok(Outcome::ok(affected, 0))
 }
 
+/// Recognise a SET list consisting solely of `col = col +/- integer_literal`
+/// over non-indexed integer columns, suitable for the storage fast path that
+/// applies deltas directly against the latest committed row.
+fn increment_specs(
+    schema: &TableSchema,
+    cols: &[crate::types::Column],
+    targets: &[(usize, &Expr)],
+) -> Option<Vec<(usize, i64)>> {
+    if targets.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(targets.len());
+    let mut seen: Vec<usize> = Vec::new();
+    for (idx, expr) in targets {
+        let expr = *expr;
+        let col = schema.columns.get(*idx)?;
+        if !matches!(col.ty, DataType::Int | DataType::BigInt) {
+            return None;
+        }
+        if col.primary_key || col.unique || col.auto_increment {
+            return None;
+        }
+        if schema.uniques.iter().any(|g| g.contains(idx))
+            || schema.indexes.iter().any(|ix| ix.columns.contains(idx))
+            || seen.contains(idx)
+        {
+            return None;
+        }
+        seen.push(*idx);
+        let delta = match expr {
+            Expr::Bin(l, BinOp::Add, r) => match (&**l, &**r) {
+                (Expr::Col(c), Expr::Lit(Value::Int(n))) => {
+                    if find_column(cols, c) != Some(*idx) {
+                        return None;
+                    }
+                    *n
+                }
+                _ => return None,
+            },
+            Expr::Bin(l, BinOp::Sub, r) => match (&**l, &**r) {
+                (Expr::Col(c), Expr::Lit(Value::Int(n))) => {
+                    if find_column(cols, c) != Some(*idx) || *n == i64::MIN {
+                        return None;
+                    }
+                    -*n
+                }
+                _ => return None,
+            },
+            _ => return None,
+        };
+        out.push((*idx, delta));
+    }
+    Some(out)
+}
+
 pub(crate) fn exec_update(
     access: &mut dyn TableAccess,
     session: &mut Session,
@@ -625,7 +749,9 @@ pub(crate) fn exec_update(
         validate_expr(f, cols)?;
     }
 
-    lock_table_for(&*access, session, table_name, DbLockMode::IntentionExclusive)?;
+    if access.locks_active() {
+        lock_table_for(&*access, session, table_name, DbLockMode::IntentionExclusive)?;
+    }
     let triggers_active = access.has_triggers(table_name);
     let fks_active = !schema.foreign_keys.is_empty() || access.has_fk_involvement(table_name);
     let row_path = triggers_active || fks_active;
@@ -634,6 +760,17 @@ pub(crate) fn exec_update(
     } else {
         String::new()
     };
+    if !row_path && !access.is_transactional() && !access.locks_active() {
+        if let Some((_, key_col, key_val)) = indexed_equality(&schema, filter) {
+            if let Some(incs) = increment_specs(&schema, cols, &targets) {
+                if let Some(affected) =
+                    access.increment_by_unique(table_name, &[key_col], &[key_val], &incs)?
+                {
+                    return Ok(Outcome::ok(affected, 0));
+                }
+            }
+        }
+    }
     // Optimistic concurrency: read at a snapshot, then let storage reject the
     // write with 1213 if a target row changed meanwhile; retry on conflict so
     // concurrent `UPDATE ... SET c = c + 1` never loses updates.
@@ -666,7 +803,7 @@ pub(crate) fn exec_update(
             for id in &candidates {
                 if access.is_transactional() {
                     lock_row_for(&*access, session, table_name, *id, DbLockMode::Exclusive)?;
-                } else {
+                } else if access.locks_active() {
                     access.probe_row(
                         session.conn_id,
                         table_name,
@@ -801,7 +938,9 @@ pub(crate) fn exec_delete(
     if let Some(f) = filter {
         validate_expr(f, cols)?;
     }
-    lock_table_for(&*access, session, table_name, DbLockMode::IntentionExclusive)?;
+    if access.locks_active() {
+        lock_table_for(&*access, session, table_name, DbLockMode::IntentionExclusive)?;
+    }
 
     let source_rows = match indexed_equality(&schema, filter) {
         Some((_, idx, value)) => match access.lookup_unique(table_name, &[idx], &[value])? {
@@ -824,7 +963,7 @@ pub(crate) fn exec_delete(
     for id in &candidates {
         if access.is_transactional() {
             lock_row_for(&*access, session, table_name, *id, DbLockMode::Exclusive)?;
-        } else {
+        } else if access.locks_active() {
             access.probe_row(
                 session.conn_id,
                 table_name,

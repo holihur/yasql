@@ -29,6 +29,35 @@
 
 ## Unreleased
 
+### 专用存储引擎 `wal-fast` 与 10k QPS 性能门禁
+- 新增独立专用存储引擎 `--storage wal-fast`（通用 `memory`/`wal` 保持不变）：同 WAL
+  格式与 `Storage` 接口，稀疏预分配 WAL 避免追加触发 ext4 元数据日志，组提交按目标
+  批大小与窗口聚合；二级索引按 `(key, PK)` 排序支持 O(k) 反向 Top-K；非索引整数列
+  `SET c = c + n` 走增量 WAL 记录；紧凑 MVCC 版本链、KeyKey 内联键、`Arc<str>` 列
+  元数据、线程本地 schema/自增缓存；专用引擎提交 applier 线程 + 服务端单行
+  INSERT/UPDATE 的 deferred OK/ERR ack（提交完成后由提交线程直接写回响应，连接线程
+  不阻塞等待）。
+- 服务端与引擎快速路径：单行字面量 INSERT、简单单表 SELECT（索引等值 + PK 排序
+  Top-K / 唯一键单行查询）、简单增量 UPDATE、常量 SQL 解析缓存、`PacketIo` 读写缓冲
+  与直接打包写出、单条语句免分拆快速路径；`Cargo.toml` release 采用 opt-level=3 +
+  fat LTO + panic=abort。
+- `tests/load.sh` 改用 `wal-fast`，门禁提升为 QPS ≥ 10000、p99 ≤ 60ms、0 错误、
+  无丢失更新；本机 2 vCPU 实测 ~10.3–10.6k QPS、p99 ~7–9ms。
+- 修复 `wal-fast` 重放后 `has_views` 标志取反导致真实客户端 `autocommit=True`
+  查询重放视图报 1146 的缺陷；`checkpoint` 后保持 `wal.log` 为 0 字节（下次追加
+  再惰性预分配），对齐优雅关闭门禁。
+- 强化 `wal-fast` 回归：新增 `fast_wal.rs`/`fast_state.rs` 模块单测（WAL 记录往返、
+  视图/触发器/存储程序/用户/全局隔离重放、checkpoint、Top-K/MVCC/GC、批量唯一键
+  校验），`concurrency_it` 增加 `wal-fast` 并发自增/UPDATE 无丢失/多写者组提交
+  重放一致性，`wire_it` 增加视图/触发器/程序/唯一约束/外键级联/显式事务回归；
+  恢复类脚本支持 `STORAGE=wal|wal-fast`，CI 增加 `wal-fast` 崩溃恢复/隔离/约束/
+  权限/关闭门禁；修复快速 INSERT/SELECT 线程本地计划缓存未纳入当前数据库的问题
+  （`USE a/b` 或 `COM_INIT_DB` 切换同名表后可能跨库错读/错写），并补充 `wire_it`
+  与真实 mysql-connector 跨库缓存隔离回归（`tests/fast_wal_cross_db_test.sh`）。
+  `cargo test` 190 项。
+- 新增每周定时 GitHub Actions 性能工作流 `.github/workflows/perf-weekly.yml`
+  （cron 每周一，非每次提交触发）。
+
 ### 内置 JSON 日志滚动（时间 + 大小）
 - 新增 `--log-file PATH`（config 键 `log_file`）及选项 `--log-max-size`（支持
   `B/K/KB/M/MB/G/GB` 后缀，默认 10MB，0 关闭）、`--log-rotate-secs`（默认 86400s，

@@ -9,6 +9,7 @@
 # Usage: tests/shutdown_test.sh [port]   (default 3331)
 
 set -uo pipefail
+STORAGE="${STORAGE:-wal}"
 
 HOST="127.0.0.1"
 PORT="${1:-3331}"
@@ -41,7 +42,7 @@ echo "== build =="
 ( cd "$ROOT" && cargo build --release ) || { echo "build failed"; exit 1; }
 
 start() {
-    "$BIN" --host "$HOST" --port "$PORT" --storage wal --data-dir "$DATA" >>"$OUT" 2>&1 &
+    "$BIN" --host "$HOST" --port "$PORT" --storage "$STORAGE" --data-dir "$DATA" >>"$OUT" 2>&1 &
     SRV=$!
     for _ in $(seq 1 100); do
         if "$CLIENT" -h "$HOST" -P "$PORT" -u root --skip-ssl --batch -e "SELECT 1" >/dev/null 2>&1; then

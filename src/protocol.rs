@@ -4,6 +4,7 @@
 use crate::conn::Conn;
 use crate::types::{Column, DataType, Value};
 use std::io::{self, Read, Write};
+use std::net::TcpStream;
 
 // -- capability flags -------------------------------------------------------
 pub const CAP_LONG_PASSWORD: u32 = 0x0000_0001;
@@ -108,27 +109,86 @@ pub const AUTO_INCREMENT_FLAG: u16 = 0x0200;
 pub const CHARSET_UTF8: u8 = 33;
 pub const CHARSET_BINARY: u8 = 63;
 
+fn push_text_value(p: &mut Vec<u8>, v: &Value) {
+    match v {
+        Value::Null => p.push(0xfb),
+        Value::Bytes(b) => push_lenenc_bytes(p, b),
+        Value::Str(s) => push_lenenc_bytes(p, s.as_bytes()),
+        Value::Int(i) => {
+            let mut tmp = [0u8; 20];
+            let n = *i;
+            let neg = n < 0;
+            let mut pos = tmp.len();
+            if n == 0 {
+                pos -= 1;
+                tmp[pos] = b'0';
+            } else {
+                let mut mag = if neg { (n as i128).unsigned_abs() } else { n as u128 };
+                while mag > 0 {
+                    pos -= 1;
+                    tmp[pos] = b'0' + (mag % 10) as u8;
+                    mag /= 10;
+                }
+                if neg {
+                    pos -= 1;
+                    tmp[pos] = b'-';
+                }
+            }
+            push_lenenc_bytes(p, &tmp[pos..]);
+        }
+        other => match other.to_text() {
+            None => p.push(0xfb),
+            Some(s) => push_lenenc_bytes(p, s.as_bytes()),
+        },
+    }
+}
+
 /// Framed packet I/O over a TCP stream, tracking the sequence id.
+///
+/// Reads are buffered so a query header+payload typically arrives in one
+/// `read` syscall; writes are buffered until the next read/connection close so
+/// a multi-packet response (column defs + rows + EOFs) goes out in one write.
 pub struct PacketIo {
     stream: Option<Conn>,
     seq: u8,
+    rbuf: Vec<u8>,
+    rpos: usize,
+    rlen: usize,
+    wbuf: Vec<u8>,
 }
+
+const IO_BUF: usize = 16 * 1024;
+const WRITE_FLUSH_THRESHOLD: usize = 256 * 1024;
 
 impl PacketIo {
     pub fn new(stream: Conn) -> PacketIo {
         PacketIo {
             stream: Some(stream),
             seq: 0,
+            rbuf: vec![0u8; IO_BUF],
+            rpos: 0,
+            rlen: 0,
+            wbuf: Vec::with_capacity(1024),
         }
     }
 
     /// Remove the transport (used to upgrade it to TLS and swap it back).
     pub fn take_stream(&mut self) -> Option<Conn> {
+        let _ = self.flush_writes();
+        self.rpos = 0;
+        self.rlen = 0;
         self.stream.take()
     }
 
     pub fn set_stream(&mut self, stream: Conn) {
         self.stream = Some(stream);
+        self.rpos = 0;
+        self.rlen = 0;
+        self.wbuf.clear();
+    }
+
+    pub fn plain_clone_stream(&self) -> Option<TcpStream> {
+        self.stream.as_ref().and_then(|s| s.try_clone_plain())
     }
 
     pub fn is_tls(&self) -> bool {
@@ -143,39 +203,256 @@ impl PacketIo {
         self.seq
     }
 
+    fn flush_writes(&mut self) -> io::Result<()> {
+        if self.wbuf.is_empty() {
+            return Ok(());
+        }
+        let stream = self
+            .stream
+            .as_mut()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "connection closed"))?;
+        stream.write_all(&self.wbuf)?;
+        stream.flush()?;
+        self.wbuf.clear();
+        Ok(())
+    }
+
+    fn fill_read(&mut self) -> io::Result<()> {
+        if self.rpos < self.rlen {
+            return Ok(());
+        }
+        let PacketIo {
+            stream,
+            rbuf,
+            rpos,
+            rlen,
+            ..
+        } = self;
+        *rpos = 0;
+        *rlen = 0;
+        let stream = stream
+            .as_mut()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "connection closed"))?;
+        let n = stream.read(&mut rbuf[..])?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "connection closed by peer",
+            ));
+        }
+        *rlen = n;
+        Ok(())
+    }
+
+    fn read_exact_buffered(&mut self, mut out: &mut [u8]) -> io::Result<()> {
+        while !out.is_empty() {
+            if self.rpos >= self.rlen {
+                self.fill_read()?;
+            }
+            let avail = self.rlen - self.rpos;
+            let n = avail.min(out.len());
+            out[..n].copy_from_slice(&self.rbuf[self.rpos..self.rpos + n]);
+            self.rpos += n;
+            out = &mut out[n..];
+        }
+        Ok(())
+    }
+
+    /// Read one logical packet into a reusable buffer.
+    pub fn read_packet_into(&mut self, out: &mut Vec<u8>) -> io::Result<()> {
+        // Flush any response produced by the previous command before blocking.
+        self.flush_writes()?;
+        out.clear();
+        loop {
+            let mut hdr = [0u8; 4];
+            self.read_exact_buffered(&mut hdr)?;
+            let len = (hdr[0] as usize) | ((hdr[1] as usize) << 8) | ((hdr[2] as usize) << 16);
+            self.seq = hdr[3].wrapping_add(1);
+            let start = out.len();
+            out.resize(start + len, 0);
+            if len > 0 {
+                self.read_exact_buffered(&mut out[start..start + len])?;
+            }
+            if len < 0xff_ffff {
+                return Ok(());
+            }
+        }
+    }
+
     /// Read one logical packet, reassembling MAX_PACKET_SIZE continuations.
     pub fn read_packet(&mut self) -> io::Result<Vec<u8>> {
         let mut out: Vec<u8> = Vec::new();
-        loop {
-            let mut hdr = [0u8; 4];
-            {
-                let stream = self
-                    .stream
-                    .as_mut()
-                    .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "connection closed"))?;
-                stream.read_exact(&mut hdr)?;
+        self.read_packet_into(&mut out)?;
+        Ok(out)
+    }
+
+    fn begin_packet(&mut self) -> usize {
+        let start = self.wbuf.len();
+        self.wbuf.extend_from_slice(&[0u8; 4]);
+        start
+    }
+
+    fn finish_packet(&mut self, start: usize) -> io::Result<()> {
+        let payload_len = self.wbuf.len().saturating_sub(start + 4);
+        if payload_len < 0xff_ffff {
+            self.wbuf[start] = (payload_len & 0xff) as u8;
+            self.wbuf[start + 1] = ((payload_len >> 8) & 0xff) as u8;
+            self.wbuf[start + 2] = ((payload_len >> 16) & 0xff) as u8;
+            self.wbuf[start + 3] = self.seq;
+            self.seq = self.seq.wrapping_add(1);
+        } else {
+            let payload = self.wbuf.split_off(start + 4);
+            self.wbuf.truncate(start);
+            return self.write_packet(&payload);
+        }
+        if self.wbuf.len() >= WRITE_FLUSH_THRESHOLD {
+            self.flush_writes()?;
+        }
+        Ok(())
+    }
+
+    pub fn write_ok_packet(
+        &mut self,
+        affected: u64,
+        last_insert_id: u64,
+        status: u16,
+        warnings: u16,
+        info: &str,
+    ) -> io::Result<()> {
+        let start = self.begin_packet();
+        self.wbuf.push(0x00);
+        push_lenenc_int(&mut self.wbuf, affected);
+        push_lenenc_int(&mut self.wbuf, last_insert_id);
+        self.wbuf.extend_from_slice(&status.to_le_bytes());
+        self.wbuf.extend_from_slice(&warnings.to_le_bytes());
+        self.wbuf.extend_from_slice(info.as_bytes());
+        self.finish_packet(start)
+    }
+
+    pub fn write_eof_packet(&mut self, warnings: u16, status: u16) -> io::Result<()> {
+        let start = self.begin_packet();
+        self.wbuf.push(0xfe);
+        self.wbuf.extend_from_slice(&warnings.to_le_bytes());
+        self.wbuf.extend_from_slice(&status.to_le_bytes());
+        self.finish_packet(start)
+    }
+
+    pub fn write_column_count(&mut self, n: u64) -> io::Result<()> {
+        let start = self.begin_packet();
+        push_lenenc_int(&mut self.wbuf, n);
+        self.finish_packet(start)
+    }
+
+    pub fn write_column_def(&mut self, col: &Column, table: &str) -> io::Result<()> {
+        let start = self.begin_packet();
+        {
+            let p = &mut self.wbuf;
+            push_lenenc_bytes(p, b"def");
+            push_lenenc_bytes(p, b"");
+            push_lenenc_bytes(p, table.as_bytes());
+            push_lenenc_bytes(p, table.as_bytes());
+            push_lenenc_bytes(p, col.name.as_bytes());
+            push_lenenc_bytes(p, col.name.as_bytes());
+            p.push(0x0c);
+            let charset: u8 = if matches!(col.ty, DataType::Blob) {
+                CHARSET_BINARY
+            } else {
+                CHARSET_UTF8
+            };
+            p.extend_from_slice(&(charset as u16).to_le_bytes());
+            p.extend_from_slice(&col.ty.column_length().to_le_bytes());
+            p.push(col.ty.mysql_type());
+            let mut flags = 0u16;
+            if !col.nullable {
+                flags |= NOT_NULL_FLAG;
             }
-            let len = (hdr[0] as usize) | ((hdr[1] as usize) << 8) | ((hdr[2] as usize) << 16);
-            self.seq = hdr[3].wrapping_add(1);
-            let mut buf = vec![0u8; len];
-            {
-                let stream = self
-                    .stream
-                    .as_mut()
-                    .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "connection closed"))?;
-                stream.read_exact(&mut buf)?;
+            if col.primary_key {
+                flags |= PRI_KEY_FLAG;
             }
-            out.extend_from_slice(&buf);
-            if len < 0xff_ffff {
-                return Ok(out);
+            if col.auto_increment {
+                flags |= AUTO_INCREMENT_FLAG;
+            }
+            if matches!(col.ty, DataType::Text | DataType::Blob) {
+                flags |= BINARY_FLAG;
+            }
+            p.extend_from_slice(&flags.to_le_bytes());
+            p.push(col.ty.decimals());
+            p.extend_from_slice(&[0u8, 0u8]);
+        }
+        self.finish_packet(start)
+    }
+
+    pub fn write_text_row(&mut self, values: &[Value]) -> io::Result<()> {
+        let start = self.begin_packet();
+        {
+        let p = &mut self.wbuf;
+        for v in values {
+            match v {
+                Value::Null => p.push(0xfb),
+                Value::Bytes(b) => push_lenenc_bytes(p, b),
+                Value::Str(s) => push_lenenc_bytes(p, s.as_bytes()),
+                Value::Int(i) => {
+                    let mut tmp = [0u8; 20];
+                    let n = *i;
+                    let neg = n < 0;
+                    let mut pos = tmp.len();
+                    if n == 0 {
+                        pos -= 1;
+                        tmp[pos] = b'0';
+                    } else {
+                        let mut mag = if neg { (n as i128).unsigned_abs() } else { n as u128 };
+                        while mag > 0 {
+                            pos -= 1;
+                            tmp[pos] = b'0' + (mag % 10) as u8;
+                            mag /= 10;
+                        }
+                        if neg {
+                            pos -= 1;
+                            tmp[pos] = b'-';
+                        }
+                    }
+                    push_lenenc_bytes(p, &tmp[pos..]);
+                }
+                other => match other.to_text() {
+                    None => p.push(0xfb),
+                    Some(s) => push_lenenc_bytes(p, s.as_bytes()),
+                },
             }
         }
+        }
+        self.finish_packet(start)
+    }
+
+    pub fn write_text_row_projected(
+        &mut self,
+        values: &[Value],
+        indices: &[usize],
+    ) -> io::Result<()> {
+        let start = self.begin_packet();
+        {
+            let p = &mut self.wbuf;
+            for idx in indices {
+                push_text_value(p, values.get(*idx).unwrap_or(&Value::Null));
+            }
+        }
+        self.finish_packet(start)
+    }
+
+    pub fn write_text_row_refs(&mut self, values: &[&Value]) -> io::Result<()> {
+        let start = self.begin_packet();
+        {
+            let p = &mut self.wbuf;
+            for v in values {
+                push_text_value(p, v);
+            }
+        }
+        self.finish_packet(start)
     }
 
     pub fn write_packet(&mut self, payload: &[u8]) -> io::Result<()> {
         let mut offset = 0usize;
         loop {
-            let remaining = payload.len() - offset;
+            let remaining = payload.len().saturating_sub(offset);
             let chunk = remaining.min(0xff_ffff);
             let hdr = [
                 (chunk & 0xff) as u8,
@@ -184,24 +461,24 @@ impl PacketIo {
                 self.seq,
             ];
             self.seq = self.seq.wrapping_add(1);
-            {
-                let stream = self
-                    .stream
-                    .as_mut()
-                    .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "connection closed"))?;
-                stream.write_all(&hdr)?;
-                stream.write_all(&payload[offset..offset + chunk])?;
-            }
+            self.wbuf.extend_from_slice(&hdr);
+            self.wbuf
+                .extend_from_slice(&payload[offset..offset + chunk]);
             offset += chunk;
             if chunk < 0xff_ffff {
                 break;
             }
         }
-        let stream = self
-            .stream
-            .as_mut()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "connection closed"))?;
-        stream.flush()
+        if self.wbuf.len() >= WRITE_FLUSH_THRESHOLD {
+            self.flush_writes()?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for PacketIo {
+    fn drop(&mut self) {
+        let _ = self.flush_writes();
     }
 }
 

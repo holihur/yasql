@@ -819,17 +819,17 @@ impl<'a> Reader<'a> {
         let type_name = self.str()?;
         let comment = self.str()?;
         Ok(Column {
-            qualifier: String::new(),
-            qualifier_full: String::new(),
-            name,
+            qualifier: Arc::from(""),
+            qualifier_full: Arc::from(""),
+            name: name.into(),
             ty,
             nullable: flags & 0b001 != 0,
             auto_increment: flags & 0b010 != 0,
             primary_key: flags & 0b100 != 0,
             unique: flags & 0b1000 != 0,
             default,
-            type_name,
-            comment,
+            type_name: type_name.into(),
+            comment: comment.into(),
             merged_away: false,
         })
     }

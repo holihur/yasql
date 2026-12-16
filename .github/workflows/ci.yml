@@ -79,6 +79,18 @@ jobs:
       - name: Isolation levels, row locks, deadlocks + WAL restart drill
         run: tests/isolation_locks_test.sh 3390
 
+      - name: Fast WAL engine crash-recovery and interop drills
+        run: |
+          STORAGE=wal-fast tests/schema_objects_test.sh 3394
+          STORAGE=wal-fast tests/recovery_drill.sh 3395
+          STORAGE=wal-fast tests/kill9_load.sh 3396
+          STORAGE=wal-fast tests/isolation_locks_test.sh 3397
+          STORAGE=wal-fast tests/foreign_keys_test.sh 3398
+          STORAGE=wal-fast tests/multidb_permissions_test.sh 3399
+          STORAGE=wal-fast tests/shutdown_test.sh 3400
+          STORAGE=wal-fast tests/fast_wal_cross_db_test.sh 3401
+          STORAGE=wal tests/fast_wal_cross_db_test.sh 3402
+
       - name: mysql-test format subset
         run: tests/mtr_subset.sh 3340
 

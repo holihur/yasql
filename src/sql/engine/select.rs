@@ -352,18 +352,22 @@ pub(crate) fn exec_select_single(
                     let qualifier = sel.table_alias.clone().unwrap_or_else(|| table.to_string());
                     let mut cols = vt.columns.clone();
                     for c in &mut cols {
-                        c.qualifier = qualifier.clone();
-                        c.qualifier_full = name.to_string();
+                        c.qualifier = (qualifier.clone()).into();
+                        c.qualifier_full = (name.to_string()).into();
                     }
                     Some((cols, vt.rows.clone()))
-                } else if let Some(vt) = materialize_view(access, session, name, virtuals)? {
-                    let qualifier = sel.table_alias.clone().unwrap_or_else(|| table.to_string());
-                    let mut cols = vt.columns;
-                    for c in &mut cols {
-                        c.qualifier = qualifier.clone();
-                        c.qualifier_full = name.to_string();
+                } else if access.has_views() {
+                    if let Some(vt) = materialize_view(access, session, name, virtuals)? {
+                        let qualifier = sel.table_alias.clone().unwrap_or_else(|| table.to_string());
+                        let mut cols = vt.columns;
+                        for c in &mut cols {
+                            c.qualifier = qualifier.clone().into();
+                            c.qualifier_full = name.to_string().into();
+                        }
+                        Some((cols, vt.rows))
+                    } else {
+                        None
                     }
-                    Some((cols, vt.rows))
                 } else {
                     None
                 }
@@ -427,11 +431,11 @@ pub(crate) fn exec_select_single(
                             ));
                         }
                         for (c, n) in cols.iter_mut().zip(sel.table_alias_cols.iter()) {
-                            c.name = n.clone();
+                            c.name = (n.clone()).into();
                         }
                     }
                     for c in &mut cols {
-                        c.qualifier = alias.clone();
+                        c.qualifier = (alias.clone()).into();
                     }
                     let stored = rows
                         .into_iter()
@@ -505,7 +509,7 @@ pub(crate) fn exec_select_single(
                     return Err(MysqlError::new(1136, "21S01", "Column count doesn't match value count"));
                 }
                 for (c, n) in cols.iter_mut().zip(sel.table_alias_cols.iter()) {
-                    c.name = n.clone();
+                    c.name = (n.clone()).into();
                 }
             }
             let single_full = if sel.table_alias.is_some() {
@@ -514,8 +518,8 @@ pub(crate) fn exec_select_single(
                 qualify_table_name(session, name)
             };
             for c in &mut cols {
-                c.qualifier = qualifier.clone();
-                c.qualifier_full = single_full.clone();
+                c.qualifier = (qualifier.clone()).into();
+                c.qualifier_full = (single_full.clone()).into();
             }
             let rows = match plan {
                 Plan::IndexOrder {
@@ -584,6 +588,91 @@ pub(crate) fn exec_select_single(
                     ..
                 } => {
                     let desc = meta.order_desc.unwrap_or(false);
+                    let topk = if meta.pushed.is_none()
+                        && meta.post.is_none()
+                        && sel.lock.is_none()
+                        && !sel.distinct
+                        && sel.group_by.is_empty()
+                        && sel.having.is_none()
+                        && sel.offset == 0
+                        && sel.order.len() == 1
+                        && sel.limit.is_some()
+                        && aggregate_specs(&sel.items, &sel.having).is_empty()
+                    {
+                        let (oname, asc) = &sel.order[0];
+                        if !oname.starts_with("__expr:") {
+                            find_column(&cols, oname).and_then(|oi| {
+                                let pk_count = cols.iter().filter(|c| c.primary_key).count();
+                                if pk_count == 1 && cols[oi].primary_key {
+                                    Some((oi, !*asc, sel.limit.unwrap() as usize))
+                                } else {
+                                    None
+                                }
+                            })
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some((order_col, order_desc, limit)) = topk {
+                        if let Some(rows) = access.index_eq_topk_by_col(
+                            name,
+                            &index_cols,
+                            &values,
+                            order_col,
+                            order_desc,
+                            limit,
+                        )? {
+                            preordered = true;
+                            rows
+                        } else {
+                            let entries = access.index_entries(
+                                name,
+                                &index_cols,
+                                &values,
+                                None,
+                                None,
+                                desc,
+                            )?;
+                            match entries {
+                                Some(mut entries) => {
+                                    if !meta.ordered {
+                                        entries.sort_by_key(|(id, _)| *id);
+                                    }
+                                    let mut out = Vec::with_capacity(entries.len());
+                                    for (id, partial) in entries {
+                                        if let Some(p) = &meta.pushed {
+                                            if !eval_bool(access, p, &cols, &partial, session)? {
+                                                continue;
+                                            }
+                                        }
+                                        if meta.using_index {
+                                            out.push(StoredRow::new(id, partial));
+                                        } else if let Some(row) = access.get_row(name, id)? {
+                                            out.push(row);
+                                        }
+                                    }
+                                    out
+                                }
+                                None => {
+                                    preordered = false;
+                                    match access.lookup_index_eq(name, &index_cols, &values)? {
+                                        Some(ids) => {
+                                            let mut out = Vec::with_capacity(ids.len());
+                                            for id in ids {
+                                                if let Some(row) = access.get_row(name, id)? {
+                                                    out.push(row);
+                                                }
+                                            }
+                                            out
+                                        }
+                                        None => access.scan(name)?,
+                                    }
+                                }
+                            }
+                        }
+                    } else {
                     let entries = access.index_entries(
                         name,
                         &index_cols,
@@ -627,6 +716,7 @@ pub(crate) fn exec_select_single(
                                 None => access.scan(name)?,
                             }
                         }
+                    }
                     }
                 }
                 Plan::Range {

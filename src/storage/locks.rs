@@ -1,6 +1,7 @@
 //! Row/table lock manager with wait timeout (1205) and deadlock detection (1213).
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -41,6 +42,7 @@ struct LockState {
 pub struct LockManager {
     state: Mutex<LockState>,
     cond: Condvar,
+    entries_held: AtomicUsize,
 }
 
 fn abs_error(code: u16, state: &'static str, msg: impl Into<String>) -> MysqlError {
@@ -105,13 +107,15 @@ impl LockManager {
         }
     }
 
-    fn grant(st: &mut LockState, conn: u32, key: &LockKey, mode: DbLockMode) {
+    fn grant(st: &mut LockState, conn: u32, key: &LockKey, mode: DbLockMode) -> bool {
+        let is_new_entry = !st.entries.contains_key(key);
         let entry = st.entries.entry(key.clone()).or_default();
         let merged = match entry.holders.get(&conn) {
             Some(old) => merge_mode(*old, mode),
             None => mode,
         };
         entry.holders.insert(conn, merged);
+        is_new_entry
     }
 
     fn blockers(st: &LockState, node: u32) -> Vec<u32> {
@@ -160,7 +164,9 @@ impl LockManager {
         loop {
             if LockManager::can_grant(&st, conn, &key, mode) {
                 st.waiting.remove(&conn);
-                LockManager::grant(&mut st, conn, &key, mode);
+                if LockManager::grant(&mut st, conn, &key, mode) {
+                    self.entries_held.fetch_add(1, Ordering::Relaxed);
+                }
                 self.cond.notify_all();
                 return Ok(());
             }
@@ -181,6 +187,11 @@ impl LockManager {
             st = guard;
             let _ = res;
         }
+    }
+
+    /// True when any connection currently holds a persistent lock entry.
+    pub fn has_entries(&self) -> bool {
+        self.entries_held.load(Ordering::Relaxed) > 0
     }
 
     pub fn lock_table(
@@ -223,11 +234,16 @@ impl LockManager {
         let key = LockKey::Row(table.to_ascii_lowercase(), row);
         self.acquire(conn, key.clone(), mode, wait_ms)?;
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut removed_entry = false;
         if let Some(entry) = st.entries.get_mut(&key) {
             entry.holders.remove(&conn);
             if entry.holders.is_empty() {
-                st.entries.remove(&key);
+                removed_entry = true;
             }
+        }
+        if removed_entry {
+            st.entries.remove(&key);
+            self.entries_held.fetch_sub(1, Ordering::Relaxed);
         }
         self.cond.notify_all();
         Ok(())
@@ -243,8 +259,12 @@ impl LockManager {
                 empty.push(key.clone());
             }
         }
+        let removed = empty.len();
         for k in empty {
             st.entries.remove(&k);
+        }
+        if removed > 0 {
+            self.entries_held.fetch_sub(removed, Ordering::Relaxed);
         }
         self.cond.notify_all();
     }

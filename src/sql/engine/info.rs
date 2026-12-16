@@ -343,7 +343,7 @@ pub(crate) fn information_schema_rows(
                 let tname = if c.type_name.is_empty() {
                     c.ty.sql_name()
                 } else {
-                    c.type_name.clone()
+                    c.type_name.to_string()
                 };
                 let base = tname
                     .split(['(', ' '])
@@ -426,7 +426,7 @@ pub(crate) fn information_schema_rows(
                     Value::Str("def".to_string()),
                     Value::Str(sdb.to_string()),
                     Value::Str(name.to_string()),
-                    Value::Str(c.name.clone()),
+                    Value::Str(c.name.to_string()),
                     Value::Int(i as i64 + 1),
                     c.default.clone().unwrap_or(Value::Null),
                     Value::Str(if c.nullable { "YES" } else { "NO" }.to_string()),
@@ -454,7 +454,7 @@ pub(crate) fn information_schema_rows(
                         String::new()
                     }),
                     Value::Str("select,insert,update,references".to_string()),
-                    Value::Str(c.comment.clone()),
+                    Value::Str(c.comment.to_string()),
                     Value::Str(String::new()),
                 ]);
             }
@@ -646,7 +646,7 @@ pub(crate) fn information_schema_rows(
                         Value::Str(label.clone()),
                         Value::Str(schema_name.clone()),
                         Value::Str(name.to_string()),
-                        Value::Str(column),
+                        Value::Str(column.to_string()),
                         Value::Int(seq as i64 + 1),
                         Value::Null,
                         Value::Null,

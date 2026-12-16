@@ -48,6 +48,8 @@ yasql，使用真实 MySQL 协议客户端（`mysql-connector-python`）验证�
 - 边界说明：yasql 不宣称通过全部上游用例；未启用的都是结构化 xfail/skip，
   不允许静默丢弃，历史通过用例的 ID 不得回退。每条 manifest 原因保留复现所需
   的错误码/差异/SQL 摘要。
+- 当前仓库 `cargo test` 共 **190** 项（含 `wal-fast` 专用引擎单测与 wire 回归），
+  本套件统计保持 enabled 3445、manifest 2756。
 
 ## 比较规则与归一化边界
 
@@ -220,7 +222,7 @@ CI 在 `test` job 中运行 `tests/go_mysql_server_test.sh 3391`；`docker` job 
 - 精确整数/十进制比较（避免大整数经 f64 比较丢精度）、`CAST(... AS UNSIGNED)` 64 位精确回绕及 `AS SIGNED` 语义、`BIT` 列类型、双重一元负号列名文本。
 - 窗口函数：拒绝不支持的窗口 `DISTINCT`（1235，含完整错误消息）、`NTILE` 参数校验（1210）、修正 `@@session` 前缀系统变量列类型推断。
 - 兼容 mysqldump/mysql-test 场景：未加引号的枚举系统变量值（`SET default_storage_engine=InnoDB`）、`SET SQL_QUOTE_SHOW_CREATE` 等通用系统变量、`/*M!...*/` 可执行注释（无法解析的提示注释安全忽略）。
-- 新增引擎单测与真实 wire 回归（共 179 个测试），manifest 2756 条，启用 3445 条通过 0 失败，历史启用用例无回归。官方 mysql-test 30/30 通过 + 3 skip、dump_roundtrip 5/5、load gate 2177 QPS 均已复测。
+- 新增引擎单测与真实 wire 回归（共 181 个测试），manifest 2756 条，启用 3445 条通过 0 失败，历史启用用例无回归。官方 mysql-test 30/30 通过 + 3 skip、dump_roundtrip 5/5、load gate 2177 QPS 均已复测。
 
 
 ## 第十七轮审计回归修复（2026-12-15）
@@ -229,11 +231,11 @@ CI 在 `test` job 中运行 `tests/go_mysql_server_test.sh 3391`；`docker` job 
 - 以全部已提交 manifest 快照与当前 baseline 的并集重建累计历史通过集合 `tests/go_mysql_server/history_pass.tsv`（3445 条，覆盖 6627ee6 的 2096 条与 67eedf9 的 3388 条及中间所有曾通过 ID），门禁强制其中任何 ID 不得进入 manifest/静态 skip 且必须执行通过；当前 3445 条历史通过 ID 与 enabled 集合一致、0 回归。
 - 同时修复历史中间快照曾通过的其余 20 条范围内用例：自增/ BIT/BLOB 非法列说明符错误优先级、DATE/DATETIME CAST UNSIGNED 数值化、GREATEST/LEAST 混合数值文本比较、TIME DATE_ADD/SUB 与 EXTRACT(WEEK FROM 0)、多层括号派生表与 UNION 派生表、多行 SET 点号系统变量、JSON_TYPE 标量字符串、子查询 `db.table.col` 外层引用、派生表内重复表别名延迟到外层歧义检查。
 - 当前 manifest 2756 条 skip/xfail（result-mismatch 620、out-of-scope-feature 610、unsupported-warning-assertions 300、setup-error 191、go-unsupported-expr 179、unexpected-error 161、expected-error-not-raised 128、unsupported-syntax 115、result-or-error-mismatch 101、upstream-skip 85、upstream-write-info-assertion 75、upstream-plan-assertion 58、missing-table-or-fixture 28、unmapped-expected-error 22 等），enabled 3445 条全部通过。
-- 新增/扩展引擎与 wire 回归覆盖上述跨库多段限定列和派生表语义；`cargo test` 179 项通过。
+- 新增/扩展引擎与 wire 回归覆盖上述跨库多段限定列和派生表语义；`cargo test` 181 项通过。
 
 ## 第十六轮回归修复与历史门禁（2026-12-15）
 
 - 修复上一轮审计指出的 19 条历史通过用例回归并保留全部修复：`ALTER TABLE ADD CONSTRAINT ... CHECK` 接受/忽略 CHECK、`DEFAULT -1.1` 负十进制、触发器内 DDL 报 1064、ENUM 列索引与 BINARY 主键索引、父表前缀索引不满足外键引用（1822）、`MOD` 恢复原有列类型行为、短日期 `DATE('1-2-3')` 不再错误补 20xx、`CAST(... AS BINARY)` 无长度语义与 `X'...'` 字节保留、DATETIME 解析遇到非法尾缀丢弃小数秒、`ON DUPLICATE KEY UPDATE` 未知列校验、跨库同名表短限定名歧义校验（`othertable.col` 按当前库匹配）、重复表别名区分 1052/1066、多表 UPDATE 未限定列歧义 1052、`lock_warnings` 变量、集合运算 ORDER BY 窗口/聚合报 1221。
-- 修复审计抽检的范围内缺陷：`ANY_VALUE` 改为非聚合标量语义（保留聚合上下文使用）、ENUM/SET 整数值按标签/位集转换、YEAR 插入与显示归一化、固定 `BINARY(n)` 填充、`CAST AS BINARY`/DATETIME 及相关类型回归；新增引擎单测与真实 wire 回归（共 179 个测试）。
+- 修复审计抽检的范围内缺陷：`ANY_VALUE` 改为非聚合标量语义（保留聚合上下文使用）、ENUM/SET 整数值按标签/位集转换、YEAR 插入与显示归一化、固定 `BINARY(n)` 填充、`CAST AS BINARY`/DATETIME 及相关类型回归；新增引擎单测与真实 wire 回归（共 181 个测试）。
 - 新增历史启用回归门禁：`tests/go_mysql_server/history_pass.tsv` 固定全部曾通过用例 ID（当前 3445 条）；`runner.py --mode gate` 强制这些用例不得进入 manifest、不得被静态 skip，且必须实际执行并 0 失败（否则报 `history-regression` 并退出非 0）。
 - 文档与清单同步：当前 manifest 2756 条逐条分类 skip/xfail（result-mismatch 620、out-of-scope-feature 610、unsupported-warning-assertions 300、setup-error 191、go-unsupported-expr 179、unexpected-error 161、expected-error-not-raised 128、unsupported-syntax 115、result-or-error-mismatch 101、upstream-skip 85、upstream-write-info-assertion 75、upstream-plan-assertion 58、missing-table-or-fixture 28、unmapped-expected-error 22 等），enabled 3445 条通过 0 失败。

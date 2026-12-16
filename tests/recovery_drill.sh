@@ -10,6 +10,7 @@
 # Exits non-zero on the first failed expectation.
 
 set -uo pipefail
+STORAGE="${STORAGE:-wal}"
 
 HOST="127.0.0.1"
 PORT="${1:-${PORT:-3307}}"
@@ -56,7 +57,7 @@ wait_ready() {
 }
 
 start_server() {
-    "$BIN" --host "$HOST" --port "$PORT" --storage wal --data-dir "$DATA" >>"$LOG" 2>&1 &
+    "$BIN" --host "$HOST" --port "$PORT" --storage "$STORAGE" --data-dir "$DATA" >>"$LOG" 2>&1 &
     SRV=$!
     wait_ready
 }

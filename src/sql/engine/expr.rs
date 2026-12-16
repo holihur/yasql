@@ -45,7 +45,7 @@ pub fn prepare_stmt(
                 };
                 cols.extend(source_columns.into_iter().map(|c| {
                     let mut c = c;
-                    c.qualifier = qualifier.clone();
+                    c.qualifier = (qualifier.clone()).into();
                     c
                 }));
                 for join in &sel.joins {
@@ -66,7 +66,7 @@ pub fn prepare_stmt(
                     };
                     cols.extend(source_columns.into_iter().map(|c| {
                         let mut c = c;
-                        c.qualifier = qualifier.clone();
+                        c.qualifier = (qualifier.clone()).into();
                         c
                     }));
                 }

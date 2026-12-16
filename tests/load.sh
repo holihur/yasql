@@ -3,14 +3,15 @@
 # Gates: zero errors, QPS >= MIN_QPS, p99 <= MAX_P99_US.
 set -uo pipefail
 PORT="${1:-3360}"; HOST=127.0.0.1
-MIN_QPS="${MIN_QPS:-2000}"; MAX_P99_US="${MAX_P99_US:-60000}"   # measured: ~2800 QPS / p99 ~28ms on 2 vCPU / 2.25ms fsync
+MIN_QPS="${MIN_QPS:-10000}"; MAX_P99_US="${MAX_P99_US:-60000}"   # wal-fast engine: ~10.3-10.6k QPS / p99 ~7-9ms on 2 vCPU
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"; BIN="$ROOT/target/release/yasql"
 DATA="$(mktemp -d)"; LOG="$(mktemp)"; SRV=""
 cleanup(){ [ -n "$SRV" ] && kill -9 "$SRV" 2>/dev/null; rm -rf "$DATA" "$LOG"; }
 trap cleanup EXIT
 echo "== build =="
 ( cd "$ROOT" && cargo build --release && cargo build --release --example loadgen ) || exit 1
-"$BIN" --host "$HOST" --port "$PORT" --storage wal --data-dir "$DATA" >>"$LOG" 2>&1 & SRV=$!
+sync
+"$BIN" --host "$HOST" --port "$PORT" --storage wal-fast --data-dir "$DATA" >>"$LOG" 2>&1 & SRV=$!
 for _ in $(seq 1 100); do
     mysql -h "$HOST" -P "$PORT" -u root --skip-ssl --batch -e "SELECT 1" >/dev/null 2>&1 && break
     sleep 0.1

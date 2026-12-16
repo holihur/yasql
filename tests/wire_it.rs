@@ -2171,3 +2171,198 @@ fn gms_round15_auditor_regressions_over_the_wire() {
         }));
     }
 }
+
+#[test]
+fn fast_wal_engine_fast_insert_select_increment_wire() {
+    let dir = std::env::temp_dir().join(format!(
+        "yasql-fast-wire-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let server = start(&Config {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        storage: yasql::storage::StorageKind::FastWal,
+        data_dir: Some(dir.to_string_lossy().into_owned()),
+        ..Config::default()
+    })
+    .expect("start fast server");
+    let addr = server.addr;
+    // keep the accept loop alive for the duration of the test process
+    std::mem::forget(server);
+    let mut c = Client::connect(addr, "root", "");
+    c.query("CREATE TABLE fload (id INT PRIMARY KEY AUTO_INCREMENT, w INT, v VARCHAR(32))");
+    c.query("CREATE INDEX idx_fload_w ON fload (w)");
+    let (affected, insert_id) = c.query("INSERT INTO fload (w, v) VALUES (0, 'row-0')").ok();
+    assert_eq!(affected, 1);
+    assert_eq!(insert_id, 1);
+    for i in 1..8 {
+        c.query(&format!(
+            "INSERT INTO fload (w, v) VALUES ({}, 'row-{}')",
+            i % 2,
+            i
+        ));
+    }
+    let r = c.query("SELECT v FROM fload WHERE w = 0 ORDER BY id DESC LIMIT 3");
+    assert_eq!(
+        r.rows(),
+        &vec![
+            vec![Some("row-6".to_string())],
+            vec![Some("row-4".to_string())],
+            vec![Some("row-2".to_string())],
+        ]
+    );
+    let r = c.query("SELECT id, v FROM fload WHERE id = 2");
+    assert_eq!(
+        r.rows(),
+        &vec![vec![Some("2".to_string()), Some("row-1".to_string())]]
+    );
+    c.query("CREATE TABLE fctr (id INT PRIMARY KEY, n INT)");
+    c.query("INSERT INTO fctr VALUES (1, 0)");
+    c.query("UPDATE fctr SET n = n + 1 WHERE id = 1");
+    c.query("UPDATE fctr SET n = n + 1 WHERE id = 1");
+    let r = c.query("SELECT n FROM fctr WHERE id = 1");
+    assert_eq!(r.rows(), &vec![vec![Some("2".to_string())]]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+
+#[test]
+fn fast_wal_schema_objects_transactions_constraints_wire() {
+    let dir = std::env::temp_dir().join(format!(
+        "yasql-fast-wire-objects-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let server = start(&Config {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        storage: yasql::storage::StorageKind::FastWal,
+        data_dir: Some(dir.to_string_lossy().into_owned()),
+        ..Config::default()
+    })
+    .expect("start fast server");
+    let addr = server.addr;
+    std::mem::forget(server);
+    let mut c = Client::connect(addr, "root", "");
+    c.query("CREATE TABLE ft (id INT PRIMARY KEY AUTO_INCREMENT, code VARCHAR(16) UNIQUE, n INT)");
+    c.query("INSERT INTO ft (code, n) VALUES ('a', 1), ('b', 2)");
+    let (code, _) = c.query("INSERT INTO ft (code, n) VALUES ('a', 9)").err();
+    assert_eq!(code, 1062);
+    c.query("CREATE VIEW fv AS SELECT id, code, n * 2 AS d FROM ft");
+    let r = c.query("SELECT code, d FROM fv ORDER BY id");
+    assert_eq!(
+        r.rows(),
+        &vec![
+            vec![Some("a".to_string()), Some("2".to_string())],
+            vec![Some("b".to_string()), Some("4".to_string())],
+        ]
+    );
+    c.query("CREATE TABLE faudit (ev VARCHAR(8), tid INT)");
+    c.query("CREATE TRIGGER ftr AFTER INSERT ON ft FOR EACH ROW INSERT INTO faudit VALUES ('ins', NEW.id)");
+    c.query("INSERT INTO ft (code, n) VALUES ('c', 3)");
+    let r = c.query("SELECT ev, tid FROM faudit");
+    assert_eq!(r.rows(), &vec![vec![Some("ins".to_string()), Some("4".to_string())]]);
+    c.query("CREATE PROCEDURE fp(OUT x INT) BEGIN SET x = 42; END");
+    c.query("SET @x = 0");
+    c.query("CALL fp(@x)");
+    let r = c.query("SELECT @x");
+    assert_eq!(r.rows(), &vec![vec![Some("42".to_string())]]);
+    c.query("CREATE FUNCTION fdouble(n INT) RETURNS INT BEGIN RETURN n * 2; END");
+    let r = c.query("SELECT fdouble(21)");
+    assert_eq!(r.rows(), &vec![vec![Some("42".to_string())]]);
+
+    c.query("BEGIN");
+    c.query("INSERT INTO ft (code, n) VALUES ('rollback', 7)");
+    c.query("ROLLBACK");
+    let r = c.query("SELECT COUNT(*) FROM ft WHERE code = 'rollback'");
+    assert_eq!(r.rows(), &vec![vec![Some("0".to_string())]]);
+    c.query("BEGIN");
+    c.query("INSERT INTO ft (code, n) VALUES ('committed', 8)");
+    c.query("COMMIT");
+    let r = c.query("SELECT n FROM ft WHERE code = 'committed'");
+    assert_eq!(r.rows(), &vec![vec![Some("8".to_string())]]);
+    c.query("UPDATE ft SET n = n + 1 WHERE code = 'committed'");
+    let r = c.query("SELECT n FROM ft WHERE code = 'committed'");
+    assert_eq!(r.rows(), &vec![vec![Some("9".to_string())]]);
+    c.query("DELETE FROM ft WHERE code = 'committed'");
+    let r = c.query("SELECT COUNT(*) FROM ft");
+    assert_eq!(r.rows(), &vec![vec![Some("3".to_string())]]);
+
+    c.query("CREATE TABLE fk_p (id INT PRIMARY KEY)");
+    c.query("CREATE TABLE fk_c (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES fk_p(id) ON DELETE CASCADE)");
+    c.query("INSERT INTO fk_p VALUES (1)");
+    c.query("INSERT INTO fk_c VALUES (10, 1)");
+    let (code, _) = c.query("INSERT INTO fk_c VALUES (11, 99)").err();
+    assert_eq!(code, 1452);
+    c.query("DELETE FROM fk_p WHERE id = 1");
+    let r = c.query("SELECT COUNT(*) FROM fk_c");
+    assert_eq!(r.rows(), &vec![vec![Some("0".to_string())]]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+
+#[test]
+fn fast_wal_cross_database_use_cache_isolation_wire() {
+    let dir = std::env::temp_dir().join(format!(
+        "yasql-fast-wire-crossdb-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let server = start(&Config {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        storage: yasql::storage::StorageKind::FastWal,
+        data_dir: Some(dir.to_string_lossy().into_owned()),
+        ..Config::default()
+    })
+    .expect("start fast server");
+    let addr = server.addr;
+    std::mem::forget(server);
+    let mut c = Client::connect(addr, "root", "");
+    c.query("CREATE DATABASE a");
+    c.query("CREATE DATABASE b");
+    c.query("USE a");
+    c.query("CREATE TABLE t (id INT PRIMARY KEY, v INT)");
+    c.query("INSERT INTO t VALUES (1, 111)");
+    c.query("USE b");
+    c.query("CREATE TABLE t (id INT PRIMARY KEY, v INT)");
+    c.query("INSERT INTO t VALUES (1, 222)");
+    c.query("USE a");
+    let r = c.query("SELECT v FROM t WHERE id = 1");
+    assert_eq!(r.rows(), &vec![vec![Some("111".to_string())]]);
+    c.query("USE b");
+    let r = c.query("SELECT v FROM t WHERE id = 1");
+    assert_eq!(r.rows(), &vec![vec![Some("222".to_string())]]);
+    c.query("USE a");
+    c.query("INSERT INTO t VALUES (2, 333)");
+    c.query("USE b");
+    let r = c.query("SELECT COUNT(*) FROM t");
+    assert_eq!(r.rows(), &vec![vec![Some("1".to_string())]]);
+    let r = c.query("SELECT v FROM t WHERE id = 1");
+    assert_eq!(r.rows(), &vec![vec![Some("222".to_string())]]);
+    c.query("USE a");
+    let r = c.query("SELECT COUNT(*) FROM t");
+    assert_eq!(r.rows(), &vec![vec![Some("2".to_string())]]);
+    // COM_INIT_DB must isolate the cached plans too.
+    assert_eq!(c.init_db("b").ok().0, 0);
+    let r = c.query("SELECT COUNT(*) FROM t");
+    assert_eq!(r.rows(), &vec![vec![Some("1".to_string())]]);
+    c.query("INSERT INTO t VALUES (2, 444)");
+    assert_eq!(c.init_db("a").ok().0, 0);
+    let r = c.query("SELECT v FROM t WHERE id = 2");
+    assert_eq!(r.rows(), &vec![vec![Some("333".to_string())]]);
+    assert_eq!(c.init_db("b").ok().0, 0);
+    let r = c.query("SELECT v FROM t WHERE id = 2");
+    assert_eq!(r.rows(), &vec![vec![Some("444".to_string())]]);
+    let _ = std::fs::remove_dir_all(&dir);
+}

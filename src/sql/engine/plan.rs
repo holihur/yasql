@@ -660,7 +660,7 @@ pub(crate) fn explain_cols_for(schema: &TableSchema, qualifier: &str) -> Vec<Col
         .iter()
         .map(|c| {
             let mut c = c.clone();
-            c.qualifier = qualifier.to_string();
+            c.qualifier = (qualifier.to_string()).into();
             c
         })
         .collect()
@@ -839,7 +839,7 @@ pub(crate) fn explain_outcome(
                         right_cols
                             .iter()
                             .filter(|c| left_cols.iter().any(|lc| lc.name.eq_ignore_ascii_case(&c.name)))
-                            .map(|c| c.name.clone())
+                            .map(|c| c.name.to_string())
                             .collect()
                     };
                     for name in names {

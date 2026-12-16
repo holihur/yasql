@@ -18,6 +18,14 @@ impl Conn {
         matches!(self, Conn::Tls(_))
     }
 
+    /// Clone the underlying plain TCP stream (used for deferred OK/ERR acks).
+    pub fn try_clone_plain(&self) -> Option<TcpStream> {
+        match self {
+            Conn::Plain(stream) => stream.try_clone().ok(),
+            Conn::Tls(_) => None,
+        }
+    }
+
     /// Perform the server side of the TLS handshake and return the upgraded
     /// connection. The caller must ensure no application-level bytes have been
     /// exchanged yet (the SSLRequest packet is consumed before this call).

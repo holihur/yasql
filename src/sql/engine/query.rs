@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use super::*;
 
 // -- SELECT -----------------------------------------------------------------
@@ -104,7 +105,7 @@ pub(crate) fn plan_projection(
                     proj.push(Proj::Source(idx));
                     let mut c = src_cols[idx].clone();
                     // `SELECT t.col` exposes the unqualified column name.
-                    c.name = name.rsplit('.').next().unwrap_or(name).to_string();
+                    c.name = (name.rsplit('.').next().unwrap_or(name).to_string()).into();
                     out_cols.push(c);
                     dyn_cols.push(false);
                 }
@@ -433,6 +434,9 @@ pub(crate) struct VirtualTable {
 pub(crate) type VirtualMap = HashMap<String, VirtualTable>;
 
 pub(crate) fn lookup_virtual<'a>(virtuals: &'a VirtualMap, name: &str) -> Option<&'a VirtualTable> {
+    if virtuals.is_empty() {
+        return None;
+    }
     let logical = split_table(name).1.to_ascii_lowercase();
     virtuals
         .get(&logical)
@@ -450,9 +454,9 @@ pub(crate) fn outcome_to_virtual(out: Outcome, aliases: &[String]) -> SqlResult<
                 ));
             }
             for (i, c) in columns.iter_mut().enumerate() {
-                c.qualifier.clear();
+                c.qualifier = "".into();
                 if let Some(name) = aliases.get(i) {
-                    c.name = name.clone();
+                    c.name = (name.clone()).into();
                 }
             }
             let rows = rows
@@ -1852,10 +1856,174 @@ pub(crate) fn exec_select_into_values(
     Ok(())
 }
 
+/// Fast path for the common autocommit single-table projection:
+/// `SELECT col, ... FROM t WHERE k = literal [ORDER BY pk DESC] [LIMIT n]`.
+/// Returns `Ok(None)` for any shape it does not fully cover so the normal
+/// resolver/planner/executor handles it with full semantics.
+fn try_fast_select(
+    access: &mut dyn TableAccess,
+    session: &mut Session,
+    sel: &SelectStmt,
+) -> SqlResult<Option<Outcome>> {
+    if access.is_transactional()
+        || access.locks_active()
+        || access.has_views()
+        || session.isolation == IsolationLevel::Serializable
+        || crate::storage::dirty_view_conn().is_some()
+    {
+        return Ok(None);
+    }
+    if !sel.ctes.is_empty()
+        || !sel.set_ops.is_empty()
+        || sel.left_branch.is_some()
+        || sel.derived.is_some()
+        || sel.values.is_some()
+        || !sel.joins.is_empty()
+        || sel.table.is_none()
+        || sel.table_alias.is_some()
+        || !sel.table_alias_cols.is_empty()
+        || sel.distinct
+        || !sel.group_by.is_empty()
+        || sel.having.is_some()
+        || sel.lock.is_some()
+        || sel.into.is_some()
+        || sel.limit_param.is_some()
+        || sel.offset_param.is_some()
+        || sel.offset != 0
+    {
+        return Ok(None);
+    }
+    let table_name = sel.table.as_deref().unwrap();
+    if split_table(table_name).0.is_some() {
+        return Ok(None);
+    }
+    // Projection: only plain column references.
+    let mut select_cols: Vec<(String, usize)> = Vec::with_capacity(sel.items.len());
+    // Filter: single equality between a column and a non-NULL literal.
+    let Some(filter) = sel.filter.as_ref() else {
+        return Ok(None);
+    };
+    let (filter_name, filter_val) = match filter {
+        Expr::Bin(l, BinOp::Eq, r) => match (&**l, &**r) {
+            (Expr::Col(c), Expr::Lit(v)) => (c.as_str(), v),
+            (Expr::Lit(v), Expr::Col(c)) => (c.as_str(), v),
+            _ => return Ok(None),
+        },
+        _ => return Ok(None),
+    };
+    if filter_val.is_null() {
+        return Ok(None);
+    }
+    let Some(schema_arc) = access.schema_arc(table_name) else {
+        return Ok(None);
+    };
+    let schema: &TableSchema = &schema_arc;
+    let Some(filter_col) = find_column(&schema.columns, filter_name)
+        .or_else(|| find_column(&schema.columns, split_table(filter_name).1))
+    else {
+        return Ok(None);
+    };
+    let filter_value = match coerce_value(filter_val.clone(), &schema.columns[filter_col]) {
+        Ok(v) => v,
+        Err(_) => return Ok(None),
+    };
+    for item in &sel.items {
+        let SelectItem::Col(name) = item else {
+            return Ok(None);
+        };
+        let idx = match find_column(&schema.columns, name)
+            .or_else(|| find_column(&schema.columns, split_table(name).1))
+        {
+            Some(i) => i,
+            None => return Ok(None),
+        };
+        select_cols.push((name.clone(), idx));
+    }
+    if select_cols.is_empty() {
+        return Ok(None);
+    }
+    let pk_count = schema.columns.iter().filter(|c| c.primary_key).count();
+    let is_unique_single = (pk_count == 1 && schema.columns[filter_col].primary_key)
+        || schema.column_is_unique(filter_col);
+    let rows: Vec<StoredRow> = if sel.order.is_empty() {
+        if sel.limit.is_some() || !is_unique_single {
+            return Ok(None);
+        }
+        access
+            .lookup_unique_row(table_name, &[filter_col], &[filter_value])?
+            .into_iter()
+            .collect()
+    } else {
+        let Some(limit) = sel.limit else {
+            return Ok(None);
+        };
+        if sel.order.len() != 1 || pk_count != 1 {
+            return Ok(None);
+        }
+        let (order_name, asc) = &sel.order[0];
+        if order_name.starts_with("__expr:") || order_name.parse::<usize>().is_ok() {
+            return Ok(None);
+        }
+        let Some(order_col) = find_column(&schema.columns, order_name)
+            .or_else(|| find_column(&schema.columns, split_table(order_name).1))
+        else {
+            return Ok(None);
+        };
+        if !schema.columns[order_col].primary_key {
+            return Ok(None);
+        }
+        match access.index_eq_topk_by_col(
+            table_name,
+            &[filter_col],
+            &[filter_value],
+            order_col,
+            !*asc,
+            limit as usize,
+        )? {
+            Some(r) => r,
+            None => return Ok(None),
+        }
+    };
+    let qualifier: Arc<str> = table_name.to_string().into();
+    let full_qual: Arc<str> = qualify_table_name(session, table_name).into();
+    let mut out_cols: Vec<Column> = Vec::with_capacity(select_cols.len());
+    for (name, idx) in &select_cols {
+        let mut c = schema.columns[*idx].clone();
+        c.qualifier = qualifier.clone();
+        c.qualifier_full = full_qual.clone();
+        c.name = name.rsplit('.').next().unwrap_or(name).to_string().into();
+        out_cols.push(c);
+    }
+    let mut out_rows: Vec<Vec<Value>> = Vec::with_capacity(rows.len());
+    if select_cols.len() == 1 {
+        let idx = select_cols[0].1;
+        for mut row in rows {
+            let v = row
+                .values
+                .get_mut(idx)
+                .map(|slot| std::mem::replace(slot, Value::Null))
+                .unwrap_or(Value::Null);
+            out_rows.push(vec![v]);
+        }
+    } else {
+        for row in rows {
+            let mut values = Vec::with_capacity(select_cols.len());
+            for (_, idx) in &select_cols {
+                values.push(row.values.get(*idx).cloned().unwrap_or(Value::Null));
+            }
+            out_rows.push(values);
+        }
+    }
+    Ok(Some(Outcome::Rows { columns: out_cols, rows: out_rows }))
+}
+
 pub(crate) fn exec_select(access: &mut dyn TableAccess, session: &mut Session, sel: &SelectStmt) -> SqlResult<Outcome> {
     if sel.into.is_some() {
         exec_select_into_values(access, session, sel, None, None)?;
         return Ok(Outcome::ok_empty());
+    }
+    if let Some(out) = try_fast_select(access, session, sel)? {
+        return Ok(out);
     }
     let virtuals: VirtualMap = HashMap::new();
     exec_select_query(access, session, sel, &virtuals)

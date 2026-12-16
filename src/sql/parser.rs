@@ -1694,7 +1694,7 @@ impl Parser {
         let name = self.ident()?;
         let (ty, type_name) = self.parse_data_type_named()?;
         let mut col = Column::new(&name, ty);
-        col.type_name = type_name;
+        col.type_name = type_name.into();
         let mut inline_fk: Option<ForeignKey> = None;
         loop {
             if self.is_word("NOT") && self.peek_at(1).map(|t| tok_is_word(t, "NULL")).unwrap_or(false)
@@ -1731,7 +1731,7 @@ impl Parser {
             } else if self.eat_any_word(&["UNSIGNED", "SIGNED", "ZEROFILL", "VISIBLE", "INVISIBLE"]) {
                 // ignored modifiers
             } else if self.eat_word("COMMENT") {
-                col.comment = self.parse_string_literal()?;
+                col.comment = self.parse_string_literal()?.into();
             } else if self.eat_word("COLLATE") {
                 self.ident()?;
             } else if self.eat_word("CHARACTER") {
@@ -4702,7 +4702,7 @@ mod tests {
                 assert_eq!(name, "t");
                 assert!(if_not_exists);
                 assert_eq!(columns.len(), 3);
-                assert_eq!(columns[0].name, "id");
+                assert_eq!(columns[0].name.as_ref(), "id");
                 assert_eq!(columns[0].ty, DataType::Int);
                 assert!(!columns[0].nullable);
                 assert!(columns[0].auto_increment);

@@ -3,6 +3,7 @@
 # SIGKILLed. After restart, every id the writers saw acknowledged must exist,
 # and the table must be consistent (no partial rows, no corruption).
 set -uo pipefail
+STORAGE="${STORAGE:-wal}"
 PORT="${1:-3370}"; H=127.0.0.1
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"; BIN="$ROOT/target/release/yasql"
 DATA="$(mktemp -d)"; LOG="$(mktemp)"; ACK="$(mktemp -d)"
@@ -16,7 +17,7 @@ trap cleanup EXIT
 echo "== build =="
 ( cd "$ROOT" && cargo build --release ) || exit 1
 
-start(){ "$BIN" --host "$H" --port "$PORT" --storage wal --data-dir "$DATA" >>"$LOG" 2>&1 & SRV=$!
+start(){ "$BIN" --host "$H" --port "$PORT" --storage "$STORAGE" --data-dir "$DATA" >>"$LOG" 2>&1 & SRV=$!
   for _ in $(seq 1 100); do mysql -h "$H" -P "$PORT" -u root --skip-ssl --batch -e "SELECT 1" >/dev/null 2>&1 && return 0; sleep 0.1; done
   echo "server failed:"; cat "$LOG"; return 1; }
 

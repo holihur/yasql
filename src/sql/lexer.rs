@@ -319,6 +319,15 @@ fn routine_statement_open(sql: &str) -> bool {
 
 /// Split a multi-statement string on top-level semicolons.
 pub fn split_statements(sql: &str) -> Vec<String> {
+    // Fast path: no semicolon at all means a single statement (also avoids
+    // the char-vector copy for the common single-query case).
+    if !sql.as_bytes().contains(&b';') {
+        let trimmed = sql.trim();
+        if trimmed.is_empty() {
+            return Vec::new();
+        }
+        return vec![trimmed.to_string()];
+    }
     let mut out = Vec::new();
     let mut current = String::new();
     let chars: Vec<char> = sql.chars().collect();

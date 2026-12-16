@@ -241,7 +241,7 @@ pub fn execute(storage: &dyn Storage, session: &mut Session, stmt: &Stmt) -> Sql
                     }
                     _ => false,
                 };
-                if may_hold_locks {
+                if may_hold_locks && access.locks_active() {
                     storage.release_locks(session.conn_id);
                 }
                 result

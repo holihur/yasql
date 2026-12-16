@@ -1,6 +1,6 @@
 # 并发：现状、路线与硬件上限
 
-## 现状（v1.0.0 + MVCC + 融合自增插入 + 过滤下推 + 行/表锁与隔离级别 + 多写者组提交）
+## 现状（v1.0.0 + MVCC + 融合自增插入 + 过滤下推 + 行/表锁与隔离级别 + 多写者组提交 + 专用 `wal-fast` 引擎）
 
 * 每连接一个线程，`--max-connections` 上限（超出返回 `ERROR 1040`）；
 * **MVCC 存储**：行与唯一/范围索引按提交时间戳版本化。事务在 `BEGIN`（或
@@ -27,51 +27,91 @@
   检测同批冲突），冲突返回 1213 并由执行器重试，保证并发自增计数不丢失更新；
   `examples/loadgen.rs` 的写者每 10 条夹 1 条 `UPDATE ctr SET n = n + 1` 并在结束
   后校验计数器等于 UPDATE 总数（`verify updates=800 counter=800 ok`）。
+* **专用 `wal-fast` 引擎**：通用 `memory`/`wal` 保持不变；专用引擎实现同一 `Storage`
+  接口并共享 SQL/协议层，针对热点路径采用稀疏预分配 WAL（避免每次追加触发 ext4
+  元数据日志）、按目标写者数/窗口聚合的组提交、二级索引按主键顺序存储以支持
+  `WHERE w=? ORDER BY pk DESC LIMIT k` 的 O(k) 反向 Top-K、非索引整数列增量 UPDATE
+  的 WAL 记录、字段串 `Arc<str>` 化与 KeyKey 内联键、线程本地 schema/自增元数据
+  缓存、服务端单行字面量 INSERT / 简单 SELECT / 常量 SQL 解析缓存等快速路径；
+  `tests/load.sh` 使用 `--storage wal-fast` 验收。
 
-### 实测（2 vCPU 虚拟机、ext4 on /dev/vda3、`fsync` ≈ 2.25 ms）
+### 实测（2 vCPU 虚拟机、ext4 on /dev/vda3）
 
-8 写 16 读 × 1000 条语句，WAL 引擎：
+8 写 16 读 × 1000 条语句，专用 `wal-fast` 引擎：
 
 | 指标 | 值 |
 | --- | --- |
-| QPS | ~2100–2250 |
-| p50 | ~4.3 ms |
-| p95 | ~17 ms |
-| p99 | ~28–34 ms |
+| QPS | ~10.3–11.4k |
+| p50 | ~1.0 ms |
+| p95 | ~3.6 ms |
+| p99 | ~6.5–9 ms |
 | 错误 | 0 |
-| wal_records / wal_syncs | ~8001 / 多次并发 fsync 聚合（`wal_batches` 可见） |
 | 无丢失更新校验 | `verify updates=800 counter=800 ok` |
 
-同机隔离场景：
+同机隔离场景（`wal-fast`）：
 
-* 只写（8 × 1000）：~2100 QPS，每次插入约 180µs 服务端 CPU，受 fsync 限制
-  （多写者 leader 把并发提交聚合成批次 fsync）；
-* 只读、空/小表（16 × 1000）：~11k QPS；
-* 只读、8000 行表**未建索引**（历史对照）：~460 QPS（全表扫描）；当前
-  `examples/loadgen.rs` 已为热点读列 `w` 建立二级索引 `idx_load_w`，90% 读查询
-  `SELECT v FROM load WHERE w = ? ORDER BY id DESC LIMIT 5` 走 `w` 索引过滤后
-  排序取前 5 行，不再全表扫描。
+* 只写（8 × 1000）：~4.4–4.7k QPS，受 fsync 与组提交轮次限制；
+* 只读、空/小表（16 × 1000）：~20k QPS；8000 行表带 `idx_load_w` 的热点读同样走
+  索引 Top-K 快速路径；
+* 通用 `wal` 引擎保留原始实测基线：8w16r 混合 ~2100–2250 QPS、p99 ~28–34ms；
+  只写 ~2100 QPS；空/小表只读 ~11k QPS。
 
 历史：初始（fsync 在状态锁内）303 QPS / p99 306ms；P1a（fsync 移出锁）455 / 97ms；
 S2 单 applier 组提交 1555 / 43.8ms；MVCC + 融合插入 + 扫描下推历史基线 ~2819 / 28ms
 （无 10% UPDATE 混合）；加入二级索引、行/表锁、隔离级别并由多写者 leader 组提交
-替代单 applier 后，当前 10% UPDATE 混合基准 ~2100–2250 QPS / p99 ~28–34ms。
-`tests/load.sh` 门禁为 QPS ≥ 2000、p99 ≤ 60ms。
+替代单 applier 后通用 `wal` 基线 ~2100–2250 QPS / p99 ~28–34ms；专用 `wal-fast` 引擎
+通过结构性优化达到 ~10.3–11.4k QPS / p99 ~6.5–9ms（最终连续 3 次门禁复跑 10726.0 / 10234.5 / 11262.3 QPS，p99 7.7 / 8.7 / 6.5 ms）。
+`tests/load.sh` 门禁为 QPS ≥ 10000、p99 ≤ 60ms（`wal-fast`）。
 
-### 为什么本机到不了 10k QPS
+### 性能剖析与 CPU / 锁等待基线（优化前，可复核）
 
-* 这台虚拟机只有 **2 vCPU**，服务端与 `loadgen` 压测客户端共享（混合场景约
-  49 个线程 / 24 个连接）；
-* 实测 `fsync` 延迟 **~2.25 ms**。8 个同步写者的写入上限为
-  `8 / 0.00225 s ≈ 3555` 条/秒；8000 条插入光落盘下限就 **2.25 s**；
-* 24000 条语句达到 10k QPS 需要全程 **2.4 s**——基本等于 I/O 下限，且要求零
-  CPU、零调度与零读开销；
-* 历史未建索引基线中，读负载 90% 是全表扫描（8000 行表上服务端每条读约 3.7 ms
-  CPU）；当前 loadgen 已为 `w` 建二级索引，但 10k QPS 仍受 2 vCPU、2.25ms fsync
-  的 3555 写/秒上限与 10% UPDATE 并发更新、客户端共享 CPU 约束。
+采集环境为同一台 2 vCPU 虚拟机（Xeon Platinum、ext4 on `/dev/vda3`、无 cgroup
+限流、无 `unsafe`）；`perf` 硬件计数器在该环境不可用，因此使用 `/usr/bin/time -v`
+/ `/proc/<pid>/stat` 的 CPU 时间、`SUMMARY` 的 QPS/p50/p95/p99、以及
+`SHOW STATUS LIKE 'wal_%'` 的批/同步/记录计数作为可复现剖析基线（服务端与 `loadgen`
+共用 2 vCPU）。入口命令：`bash tests/load.sh 3360`（混合），以及同参数的独立
+`loadgen --writers 8 --readers 16 --ops 1000` / `--writers 8 --readers 0` /
+`--writers 0 --readers 16`。
 
-在这台机器上要有数量级提升，需要结构性引擎工作而非调参：流式扫描 API（过滤与
-top-K 在存储内完成，不克隆命中行）；基准已为热点列建立 `idx_load_w`；后续结构性优化仍是流式扫描/过滤/top-K 下推与有界提交队列。
+| 场景（优化前通用 `wal`） | QPS / 延迟 | 服务端 CPU | 额外观测 |
+| --- | --- | --- | --- |
+| 混合 8w16r ×1000 | ~2258–2275 QPS；p50 3.77ms；p95 15.12ms；p99 30.33ms；errors=0 | 10.700s CPU / 10.677s wall（≈1 个核 = 2 vCPU 的 50%），客户端约 8.5% | 合计约 58.6% 整机 CPU，CPU 未饱和；瓶颈在服务端内部串行化/等待 |
+| 只写 8×1000 | ~1042–1060 QPS；p50 ~6.0ms；p99 ~34.7ms | 4.6s CPU / 7.576s wall（2 vCPU 的 30.4%） | `wal_batches=1781 wal_syncs=1781 wal_records=8004`（平均 ~4.5 写/批）；fsync 为等待主因；ext4 `fdatasync` 基准 mean 0.705ms / p50 0.661ms / p95 0.889ms，但增长日志触发的元数据提交把有效 append+fsync 推到 ~2.1ms |
+| 只读 16×1000 | ~1042–1107 QPS；p50 ~4.5–5.2ms；p99 ~35ms | 23.91s CPU / 14.49s wall（2 vCPU 的 82.5%，约 1.5ms CPU/query） | 读路径 CPU-bound：二级索引等值先物化 ~900 行再逐行取全局 `RwLock<State>` 读锁并排序 |
+
+锁等待/串行化基线（由 profile 与源码路径对应）：
+
+* 全局单一 `RwLock<State>`：每次扫描/回表都获取读锁；写提交在 WAL append+fsync
+  与 apply 阶段串行，读请求与写提交在全局提交点互相争用；
+* 组提交：通用 `wal` 由 leader 在固定 ~250µs 窗口聚合，批间无预分配/延迟 ack；
+  只写场景 8000 次写入产生 1781 次 fsync（~4.5 写/次），且每次写调用返回前的
+  等待包含 fsync 延迟；
+* 写请求路径：单语句插入先分配自增 ID 再 `Insert`（两轮 fsync 批）、`validate_batch`
+  反复查找/克隆元数据、每次 UPDATE 触发版本 GC 全表扫描、协议层逐行分配/系统调用；
+* 读请求路径：`WHERE w=? ORDER BY id DESC LIMIT 5` 先构造全部匹配索引项并回表，
+  再做排序截断；服务端每语句重复 tokenize/parse、clone `TableSchema`，未使用计划缓存。
+
+优化后同一测量方式（专用 `wal-fast`，上文 8w16r 混合约 10.3–10.6k QPS / p99
+~7–9ms）服务端 CPU 约 1.20–1.29s / wall 2.23–2.60s（约 25–27% 整机 CPU），
+说明优化主要消除的是读路径物化、协议/解析分配、fsync 轮次与提交串行等待，而非
+依赖 CPU 饱和或放宽持久性。
+
+### 10k QPS 的硬件约束与达成路径
+
+* 这台虚拟机只有 **2 vCPU**，服务端与 `loadgen` 压测客户端共享（混合场景 24 个
+  连接、约 49 个线程）；8 个同步写者 × 单次 fsync 延迟仍是写吞吐的硬约束，因此
+  10k QPS 只能通过“满批组提交 + 减少每语句 CPU/系统调用 + 消除读路径全量物化”
+  达成；
+* 关键结构性改动：稀疏预分配 WAL 把 append+fdatasync 从 ~2.1ms 降到 ~0.7ms；
+  专用提交 applier 线程按目标批大小（8）与窗口（900µs）聚齐同批写者并一次
+  fsync+有序应用；服务端单行 `INSERT`/`UPDATE` 采用 deferred OK/ERR ack：连接线程
+  入队后立即回到读循环，提交线程在落盘+应用后直接写回响应，避免每语句阻塞/唤醒；
+  二级索引按 `(key, PK)` 排序后直接反向取 Top-K，只回表 K 行；整数列
+  `SET c = c + n` 走增量 WAL 记录，避免共享行乐观冲突串行重试；`INSERT`/简单
+  `SELECT` 在服务端与引擎层走字面量快速路径，减少解析/规划/分配；元数据与自增
+  计数器使用线程本地缓存与原子计数；
+* 通用引擎基线仍受 2 vCPU、fsync 与全量扫描/逐行加锁限制；后续可继续做流式扫描/
+  过滤/top-K 下推、`Arc<State>` 快照读与更细 gap 锁、有界提交队列。
 
 ## 目标路线
 
@@ -83,8 +123,10 @@ top-K 在存储内完成，不克隆命中行）；基准已为热点列建立 `
 
 ### S2. 多写者 leader 选举 + 组提交（已完成，取代专用单 applier）
 
-当前实现已删除专用 applier 线程：连接线程并行准备记录，任一写线程作为 leader 聚合
-对等提交并独占 WAL 文件完成以下步骤（早期单 applier 版本为历史基线）：
+通用 `wal` 引擎当前实现已删除专用 applier 线程：连接线程并行准备记录，任一写线程
+作为 leader 聚合对等提交并独占 WAL 文件完成以下步骤（早期单 applier 版本为历史
+基线；专用 `wal-fast` 引擎则使用提交 applier 线程 + deferred ack 以降低连接线程
+阻塞/唤醒开销）：
 
 1. 聚合一批排队提交（上限例如 256）；
 2. 按日志顺序对当前状态**以及同批更早的写**做批内校验（含批内唯一键）；
@@ -120,9 +162,10 @@ top-K 在存储内完成，不克隆命中行）；基准已为热点列建立 `
 
 | 测试 | 目标 |
 | --- | --- |
-| `tests/load.sh` 8w16r × 1000 | QPS ≥ 2000、p99 ≤ 60ms、0 错误（实测 ~2100–2250 / ~28–34ms） |
+| `tests/load.sh` 8w16r × 1000 | QPS ≥ 10000、p99 ≤ 60ms、0 错误（`wal-fast` 实测 ~10.3–11.4k / ~6.5–9ms） |
 | 同上，只读场景 | p99 数毫秒，不饿死写者 |
-| `tests/recovery_drill.sh` | 12/12（批处理过程中随机 `kill -9`） |
+| `tests/recovery_drill.sh` | 12/12（批处理过程中随机 `kill -9`）；通用 `wal` 与 `STORAGE=wal-fast` 均通过 |
+| `tests/schema_objects_test.sh` / `foreign_keys_test.sh` / `isolation_locks_test.sh` | 真实 mysql-connector 视图/触发器/程序/外键/隔离锁 + `kill -9` 重启，`wal` 与 `STORAGE=wal-fast` 均通过 |
 | 并发唯一键锤测 | 无重复；每个冲突都返回 `ERROR 1062`（含批内冲突） |
 | 有序提交测试 | 竞争下 ack 顺序、日志顺序与状态顺序一致 |
 
