@@ -1,0 +1,122 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-release-${{ hashFiles('Cargo.lock') }}
+
+      - name: Verify
+        run: |
+          cargo test --locked
+          cargo clippy --all-targets --locked -- -D warnings
+          bash tests/repo_policy_check.sh
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Package release assets
+        run: |
+          set -eu
+          VERSION="${GITHUB_REF_NAME#v}"
+          if [ "${GITHUB_REF_TYPE:-}" != "tag" ]; then VERSION="dev"; fi
+          ARCH="$(uname -m)"
+          DIST="dist"
+          rm -rf "$DIST"
+          mkdir -p "$DIST/yasql-${VERSION}-linux-${ARCH}"
+          cp target/release/yasql "$DIST/yasql-${VERSION}-linux-${ARCH}/"
+          cp README.md README.en.md COMPATIBILITY.md CHANGELOG.md LICENSE NOTICE THIRD_PARTY_LICENSES.md "$DIST/yasql-${VERSION}-linux-${ARCH}/"
+          cp -r docs "$DIST/yasql-${VERSION}-linux-${ARCH}/" || true
+          python3 scripts/generate_sbom.py "$DIST/sbom.cdx.json"
+          cp "$DIST/sbom.cdx.json" "$DIST/yasql-${VERSION}-linux-${ARCH}/sbom.cdx.json"
+          tar -C "$DIST" -czf "$DIST/yasql-${VERSION}-linux-${ARCH}.tar.gz" "yasql-${VERSION}-linux-${ARCH}"
+          (cd "$DIST" && sha256sum "yasql-${VERSION}-linux-${ARCH}.tar.gz" > SHA256SUMS)
+          ls -lh "$DIST"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: yasql-release-${{ github.ref_name }}
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          TAG="${GITHUB_REF_NAME}"
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "yasql ${TAG#v}" --generate-notes
+          fi
+          gh release upload "$TAG" dist/*.tar.gz dist/SHA256SUMS dist/sbom.cdx.json --clobber
+
+  docker:
+    needs: build-release
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest
+
+      - name: Build and push image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          push: true
+          platforms: linux/amd64
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

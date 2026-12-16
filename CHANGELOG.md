@@ -1,5 +1,23 @@
 # Changelog
 
+## 开源产品化补充（Linux 发布 / 安全 / 协作 / 英文入口）
+
+- 发布与分发：新增 `.github/workflows/release.yml`（tag `v*` 触发测试/策略检查/
+  Linux 二进制打包/SHA256SUMS/CycloneDX SBOM/GitHub Release/GHCR Linux amd64 镜像），
+  新增 `docs/release.md`、`NOTICE`、`THIRD_PARTY_LICENSES.md`，`Cargo.toml` 补充
+  repository/license/readme/keywords/categories 元数据，Dockerfile 增加 OCI labels 与
+  `STOPSIGNAL SIGTERM`；当前发布物**仅提供 Linux 版本**（macOS/Windows 暂无）。
+- 安全基线：新增 `SECURITY.md`、`docs/security.md`（漏洞私密报告、默认仅回环/
+  空密码仅开发、TLS、WAL 不静态加密、资源限制、威胁模型与已知限制）；
+  新增 `tests/repo_policy_check.sh` 并接入 CI，检查零 Rust `unsafe`、依赖白名单、
+  上游 provenance hash 一致性、无跟踪 Python bytecode 与兼容性矩阵文档未漂移。
+- 协作入口：新增 `CONTRIBUTING.md`、`CODE_OF_CONDUCT.md`、Issue 模板与 PR 模板，
+  明确本地门禁、依赖/unsafe 约束、历史通过门禁与文档同步要求；README 修正笔误与
+  依赖描述。
+- 英文入口与兼容矩阵：新增 `README.en.md`（Quickstart/安装/TLS/Docker/限制/边界）
+  与自动生成的根目录 `COMPATIBILITY.md`（`scripts/generate_compat.py` 从 manifest/
+  history/库存/源码测试计数生成，CI `--check` 防漂移），并补充 `scripts/generate_sbom.py`。
+
 ## Unreleased
 
 ### go-mysql-server `enginetest/queries` 移植（Phase 1→2→3）

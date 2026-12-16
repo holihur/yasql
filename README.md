@@ -1,10 +1,21 @@
 # yasql 1.0.0
 
+[English](README.en.md) | 中文
+
+[![CI](https://github.com/holihur/yasql/actions/workflows/ci.yml/badge.svg)](https://github.com/holihur/yasql/actions/workflows/ci.yml)
+
 单机 **MySQL 协议兼容服务端**：核心（存储引擎、WAL、MVCC、索引、SQL 解析与执行、
-MySQL 协议、SHA-1）全部自研，第三方 crate 只有白名单里的 `rustls` +
-`rustls-pemfile`（TLS）；**Rust 代码无 `unsafe`**（信号处理由 `build.rs` 编译
-链接的极小 C 桩写入标志文件实现）。`mysql` / `mariadb` 客户端及 MySQL 驱动可以
-像连真 MySQL 一样连上来执行 SQL。
+MySQL 协议、SHA-1）全部自研，第三方 crate 仅白名单中的 `rustls`、
+`rustls-pemfile`（TLS）与 `serde_json`（JSON 函数）；**Rust 代码无 `unsafe`**
+（信号处理由 `build.rs` 编译链接的极小 C 桩写入标志文件实现）。`mysql` /
+`mariadb` 客户端及 MySQL 驱动可以像连真 MySQL 一样连上来执行 SQL。
+
+> 定位：单机 MySQL 协议兼容 SQL 服务，适合本地开发、CI/测试库、嵌入式场景与
+> 协议/引擎实验；不是完整 MySQL 替代品，不支持复制/binlog/分布式/完整
+> charset-collation 矩阵等（见 [COMPATIBILITY.md](COMPATIBILITY.md)）。
+> 当前发布物仅提供 **Linux** 版本（GitHub Release Linux 二进制与 GHCR Linux
+> amd64 镜像）；默认 root 空密码仅用于本地开发，共享部署请设置密码并启用 TLS，
+> 见 [SECURITY.md](SECURITY.md)。
 
 ```
 $ cargo build --release
@@ -99,6 +110,11 @@ cargo build --release
 | [`docs/operations.md`](docs/operations.md) | CLI 选项、配置文件、日志、优雅关闭/信号、备份恢复、Docker 部署、压测基线 |
 | [`docs/concurrency.md`](docs/concurrency.md) | 并发模型、组提交/MVCC、压测历史与本机 10k QPS 不可达的硬件推导、后续路线 |
 | [`docs/testing.md`](docs/testing.md) | 179 项测试清单、门禁脚本（含 TLS、视图/触发器/存储程序、JOIN/子查询、外键、索引/优化器、多库/权限、隔离/锁/死锁 WAL 重启、Docker 卷持久化）、自撰 mtr 套件、官方 mysql-test 子集与 go-mysql-server 移植套件、CI |
+| [`COMPATIBILITY.md`](COMPATIBILITY.md) | 自动生成的兼容性矩阵、覆盖统计与明确产品边界 |
+| [`docs/security.md`](docs/security.md) / [`SECURITY.md`](SECURITY.md) | 威胁模型、默认安全行为、部署加固与漏洞私密报告流程 |
+| [`docs/release.md`](docs/release.md) | 版本策略、Linux 发布资产/校验和/SBOM、GHCR 镜像与升级回滚流程 |
+| [`CONTRIBUTING.md`](CONTRIBUTING.md) / [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md) | 本地开发、门禁约束、go-mysql-server 覆盖维护与协作规范 |
+| [`NOTICE`](NOTICE) / [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md) | 上游测试文件 Apache-2.0 归属与 Rust 第三方依赖许可说明 |
 | [`CHANGELOG.md`](CHANGELOG.md) | 版本变更记录 |
 
 ## 状态与限制
@@ -140,13 +156,17 @@ python3 tests/driver_interop.py 3306        # mysql-connector
 python3 tests/sqlalchemy_interop.py 3306    # SQLAlchemy
 ```
 
-更多测试说明、CI 配置与排查见 [`docs/testing.md`](docs/testing.md)。
+更多测试说明、CI 配置与排查见 [`docs/testing.md`](docs/testing.md)。go-mysql-server
+上游兼容性套件固定 commit `d483d117d2d7e7624c86f3d21afd2b1657d21221`（Apache-2.0），
+当前覆盖统计与自动生成矩阵见 [`COMPATIBILITY.md`](COMPATIBILITY.md)。
 
 ## 依赖与许可
 
-- 第三方 crate：`rustls`、`rustls-pemfile`（TLS 1.2/1.3，ring 后端）与 `serde_json`（JSON 函数）；；
+- 第三方 crate：`rustls`、`rustls-pemfile`（TLS 1.2/1.3，ring 后端）与 `serde_json`（JSON 函数）；
   `Cargo.lock` 共 28 个包（含 ring/getrandom 等传递依赖）。未启用 TLS 时不触发。
 - Rust 代码不含 `unsafe`：SIGTERM/SIGINT/SIGHUP 由 `build.rs` 用系统 `cc` 编译的
   `src/signal_helper.c` 安装 handler（只创建 `/tmp/yasql-shutdown-<pid>` 标志
   文件），`src/signals.rs` 用安全 `std::fs` 轮询。
-- 许可证：MIT（见 [`LICENSE`](LICENSE)）。
+- 许可证：MIT（见 [`LICENSE`](LICENSE)）；vendor 的上游测试文件为 Apache-2.0，
+  详见 [`NOTICE`](NOTICE) 与 [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md)。
+- 当前发布平台：仅 **Linux**（详见 [`docs/release.md`](docs/release.md)）。

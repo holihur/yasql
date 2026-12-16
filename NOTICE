@@ -1,0 +1,18 @@
+yasql
+Copyright (c) 2026 yasql contributors
+
+This project is licensed under the MIT License (see LICENSE).
+
+Vendored test fixtures
+----------------------
+The directory tests/go_mysql_server/upstream/ vendors unmodified test queries and
+setup data from dolthub/go-mysql-server at commit
+d483d117d2d7e7624c86f3d21afd2b1657d21221 (https://github.com/dolthub/go-mysql-server),
+licensed under the Apache License, Version 2.0. The upstream license text is kept at
+tests/go_mysql_server/upstream/LICENSE.
+
+Third-party Rust crates
+-----------------------
+yasql links third-party crates listed in Cargo.lock. Direct dependencies are rustls,
+rustls-pemfile and serde_json (with their transitive dependencies pinned in Cargo.lock).
+See THIRD_PARTY_LICENSES.md and the generated SBOM in release artifacts.

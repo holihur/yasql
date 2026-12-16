@@ -2,7 +2,12 @@
 name = "yasql"
 version = "1.0.0"
 edition = "2021"
-description = "A zero-dependency MySQL protocol compatible server written in pure Rust std"
+description = "Single-node MySQL-protocol-compatible SQL server in Rust with WAL durability, MVCC and TLS"
+repository = "https://github.com/holihur/yasql"
+license = "MIT"
+readme = "README.md"
+keywords = ["mysql", "sql", "database", "wal", "server"]
+categories = ["database", "command-line-utilities"]
 
 [dependencies]
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12", "logging"] }

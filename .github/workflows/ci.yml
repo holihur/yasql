@@ -41,6 +41,9 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
 
+      - name: Repository policy and generated compatibility checks
+        run: bash tests/repo_policy_check.sh
+
       - name: Crash recovery drill (WAL)
         run: tests/recovery_drill.sh 3307
 

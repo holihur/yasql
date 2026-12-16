@@ -1,0 +1,152 @@
+# yasql 1.0.0
+
+[English](README.en.md) | [中文](README.md)
+
+[![CI](https://github.com/holihur/yasql/actions/workflows/ci.yml/badge.svg)](https://github.com/holihur/yasql/actions/workflows/ci.yml)
+
+A **single-node MySQL-protocol-compatible SQL server** written in Rust. The core
+(storage engines, WAL, MVCC, indexes, SQL lexer/parser/executor, MySQL protocol,
+SHA-1 authentication) is implemented in this repository. Third-party Rust crates
+are limited to the audited allow-list `rustls`, `rustls-pemfile` and `serde_json`
+(with their locked transitive dependencies); there is **no Rust `unsafe` code**
+(POSIX signal registration uses a tiny C stub compiled by `build.rs`).
+
+> **Scope:** yasql is a focused, crash-safe single-node SQL server for local
+> development, CI/test databases, embedded scenarios and protocol/engine
+> experimentation. It is **not** a drop-in replacement for a full production
+> MySQL cluster. See [COMPATIBILITY.md](COMPATIBILITY.md) for the capability
+> matrix and explicit non-goals (replication/binlog, distributed transactions,
+> full charset/collation matrix, GIS, fulltext, vector, events, etc.).
+
+## Quick start (Linux)
+
+```bash
+cargo build --release
+./target/release/yasql                         # 127.0.0.1:3306, root, empty password, memory storage
+./target/release/yasql --storage wal --data-dir ./data
+./target/release/yasql --user alice --password 'strong-secret'
+./target/release/yasql --tls-cert server.crt --tls-key server.key
+
+mysql -h 127.0.0.1 -P 3306 -u root -e \
+  "CREATE TABLE t(id INT PRIMARY KEY, name VARCHAR(32)); \
+   INSERT INTO t VALUES (1,'a'),(2,'b'); SELECT * FROM t ORDER BY id;"
+```
+
+Default `root` with an empty password is for local development only. For any
+shared or production-like deployment, set a non-empty password, restrict network
+access and enable TLS. See [SECURITY.md](SECURITY.md) and
+[docs/security.md](docs/security.md).
+
+### Published builds (Linux only for now)
+
+Prebuilt artifacts and container images are currently provided **for Linux only**:
+
+- GitHub Releases: Linux binary tarball (`yasql-<version>-linux-x86_64.tar.gz`)
+  with `SHA256SUMS` and an SBOM (`sbom.cdx.json`).
+- Docker image: Linux `amd64`, non-root user, persistent volume at `/data`,
+  published to GHCR on tagged releases (`ghcr.io/<owner>/yasql`).
+- macOS and Windows binaries are not provided at this time; source builds may
+  work, but are outside the current release promise.
+
+See [docs/release.md](docs/release.md) for versioning, artifacts, upgrade and
+rollback policy.
+
+## Features
+
+- **Durability:** `wal` engine appends CRC32-framed WAL records and calls
+  `fdatasync` before ACK; group commit batches fsyncs. Crash recovery truncates
+  torn tails, replays idempotently and supports checkpoints. `memory` engine is
+  volatile for tests.
+- **Transactions & concurrency:** `BEGIN`/`COMMIT`/`ROLLBACK`, MVCC snapshots,
+  `READ UNCOMMITTED`/`READ COMMITTED`/`REPEATABLE READ`/`SERIALIZABLE`,
+  `SELECT ... FOR UPDATE`/`FOR SHARE`, row/table locks, `1205` lock timeout,
+  `1213`/`40001` deadlock detection, leader-elected multi-writer group commit.
+- **SQL:** aggregates + `GROUP BY`/`HAVING`, `DISTINCT`, `CASE`/`CAST`,
+  string/numeric/date/JSON functions, `INNER/LEFT/RIGHT/NATURAL/USING JOIN`,
+  scalar/correlated subqueries, `UNION`/`INTERSECT`/`EXCEPT`, `WITH [RECURSIVE]`
+  CTEs, window functions, real `DECIMAL`/`DATE`/`DATETIME`/`TIME`/`BLOB` types.
+- **Constraints & indexes:** PRIMARY KEY, UNIQUE, NOT NULL, AUTO_INCREMENT,
+  composite/prefix/secondary indexes, cost-based access path selection, covering
+  index, index condition pushdown, index-order scans, `EXPLAIN`, `rows_scanned`,
+  foreign keys with cascades and metadata.
+- **Metadata & privileges:** multi-database catalog, `information_schema`,
+  CREATE USER / GRANT / REVOKE / SHOW GRANTS, SHOW TABLES/INDEX/COLUMNS/CREATE/
+  VARIABLES/STATUS.
+- **Stored objects:** views, triggers, stored procedures/functions, user variables.
+- **Operations:** config file, JSON stderr logs, slow-query logging,
+  `SHUTDOWN`/SIGTERM/SIGINT/SIGHUP graceful shutdown, `mysqldump` export/import
+  round-trip.
+- **Protocol:** handshake v10, `mysql_native_password`, text/binary result sets,
+  multi-statements, binary prepared statements with AST-level binding, rustls
+  TLS 1.2/1.3.
+
+## Status & limitations
+
+- Impacted scope: **single-node**, low-to-moderate concurrency, tens of
+  milliseconds tail latency; WAL append+fsync and ordered MVCC apply remain the
+  global commit point.
+- Not supported: replication/binlog/GTID, distributed transactions, clustering/
+  sharding, the full charset/collation matrix, GIS/spatial, fulltext, vector,
+  events, `LOAD DATA`, generated columns, Go-harness-only plan assertions.
+- SQL support is a curated MySQL subset; unsupported cases are tracked
+  individually with reasons in the compatibility report and manifest rather than
+  silently ignored. See [COMPATIBILITY.md](COMPATIBILITY.md),
+  [docs/sql.md](docs/sql.md), and [docs/protocol.md](docs/protocol.md).
+
+## Compatibility & testing
+
+- Upstream compatibility suite: unmodified `dolthub/go-mysql-server`
+  `enginetest/queries` files pinned at commit
+  `d483d117d2d7e7624c86f3d21afd2b1657d21221` (Apache-2.0), plus upstream setup
+  fixtures. The real `mysql-connector-python` runner uses strict comparison of
+  column names/order, typed row values, NULL/BLOB/temporal values, error codes,
+  affected rows and insert IDs.
+- Current coverage: **179** Rust tests (`cargo test`, including protocol, fuzz and
+  concurrency suites), and **3445 enabled / 0 failing** of **6201** upstream
+  candidates with **2756** individually classified skip/xfail entries and a
+  cumulative **3445-ID historical-pass regression gate**.
+- Gates include cargo test, clippy `-D warnings`, crash recovery, kill -9
+  durability, real mysql/mariadb client interop, TLS, views/triggers/routines,
+  joins/subqueries, foreign keys, indexes/optimizer/EXPLAIN,
+  databases/users/permissions, isolation/locks/deadlocks, self-authored +
+  official mysql-test subset, go-mysql-server gate, graceful shutdown,
+  mysqldump round-trip, load gate, real drivers (mysql-connector + SQLAlchemy)
+  and Docker volume persistence in GitHub Actions.
+
+```bash
+cargo test
+cargo clippy --all-targets -- -D warnings
+bash tests/repo_policy_check.sh
+python3 scripts/generate_compat.py --check
+tests/go_mysql_server_test.sh 3391
+```
+
+## Documentation
+
+- [COMPATIBILITY.md](COMPATIBILITY.md) — auto-generated compatibility matrix and
+  boundary summary.
+- [docs/architecture.md](docs/architecture.md) — components, storage/WAL, MVCC,
+  read/write paths, dependency and upstream-suite architecture.
+- [docs/sql.md](docs/sql.md) — SQL/type/function/transaction support and limits.
+- [docs/protocol.md](docs/protocol.md) — protocol/auth/TLS/prepared statements.
+- [docs/operations.md](docs/operations.md) — CLI/config/logging/backup/Docker/load.
+- [docs/security.md](docs/security.md) — threat model and hardening checklist.
+- [docs/release.md](docs/release.md) — versioning, release artifacts, upgrade
+  and rollback policy.
+- [docs/testing.md](docs/testing.md) — detailed test and gate inventory (Chinese).
+- [CHANGELOG.md](CHANGELOG.md) — release history.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md) and
+[CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md). Security issues should be reported
+privately via GitHub Security Advisories, not public issues. Please keep Rust
+`unsafe` at zero, respect the dependency allow-list, preserve WAL durability and
+existing gates, and never mask enabled upstream cases by moving them into the
+skip/xfail manifest.
+
+## License
+
+Project code is MIT-licensed (see [LICENSE](LICENSE)). Vendored upstream test
+fixtures are Apache-2.0; see [NOTICE](NOTICE) and
+[THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).

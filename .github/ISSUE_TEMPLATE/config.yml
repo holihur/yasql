@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security vulnerability / 安全漏洞
+    url: https://github.com/holihur/yasql/security/advisories/new
+    about: 请走私密披露，不要公开提交安全漏洞 Issue。
+  - name: Compatibility matrix / 兼容性矩阵
+    url: https://github.com/holihur/yasql/blob/main/COMPATIBILITY.md
+    about: 提交前请确认功能是否属于当前支持范围或明确边界外。
+  - name: Contributing guide / 贡献指南
+    url: https://github.com/holihur/yasql/blob/main/CONTRIBUTING.md
+    about: 本地构建、测试门禁、依赖白名单与 PR 要求。
