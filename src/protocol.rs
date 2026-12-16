@@ -449,6 +449,18 @@ impl PacketIo {
         self.finish_packet(start)
     }
 
+    /// Append a prebuilt result-set header (column count + column defs +
+    /// column EOF) when the connection is at the start of a response. Returns
+    /// false when the sequence state does not match the cached template.
+    pub fn try_write_result_header(&mut self, bytes: &[u8], next_seq: u8) -> bool {
+        if self.seq != 1 || !self.wbuf.is_empty() {
+            return false;
+        }
+        self.wbuf.extend_from_slice(bytes);
+        self.seq = next_seq;
+        true
+    }
+
     pub fn write_packet(&mut self, payload: &[u8]) -> io::Result<()> {
         let mut offset = 0usize;
         loop {

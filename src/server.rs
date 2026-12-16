@@ -1191,12 +1191,18 @@ struct FastSelectPlan {
     db: String,
     sql: String,
     qual: String,
+    table: String,
+    proj_names: Vec<String>,
     proj_idx: Vec<usize>,
     out_cols: Vec<Column>,
     filter_col: usize,
+    filter_name: String,
     filter_key: Value,
+    order_name: Option<String>,
     order: Option<(usize, bool)>,
     limit: Option<usize>,
+    header: Vec<u8>,
+    next_seq: u8,
 }
 
 thread_local! {
@@ -1212,14 +1218,38 @@ fn store_select_plan(plan: Rc<FastSelectPlan>) {
     });
 }
 
+fn push_select_header_packet(buf: &mut Vec<u8>, seq: &mut u8, payload: &[u8]) {
+    let len = payload.len();
+    buf.push((len & 0xff) as u8);
+    buf.push(((len >> 8) & 0xff) as u8);
+    buf.push(((len >> 16) & 0xff) as u8);
+    buf.push(*seq);
+    *seq = seq.wrapping_add(1);
+    buf.extend_from_slice(payload);
+}
+
+fn build_select_header(cols: &[Column], status: u16) -> (Vec<u8>, u8) {
+    let mut buf = Vec::with_capacity(128);
+    let mut seq = 1u8;
+    let mut count = Vec::with_capacity(9);
+    push_lenenc_int(&mut count, cols.len() as u64);
+    push_select_header_packet(&mut buf, &mut seq, &count);
+    for c in cols {
+        push_select_header_packet(&mut buf, &mut seq, &column_def_packet(c, ""));
+    }
+    push_select_header_packet(&mut buf, &mut seq, &eof_packet(0, status));
+    (buf, seq)
+}
+
 fn execute_select_plan(
     io: &mut PacketIo,
     storage: &dyn Storage,
     session: &Session,
     plan: &FastSelectPlan,
+    filter_key: &Value,
 ) -> io::Result<()> {
     let ts = storage.current_ts();
-    let key = std::slice::from_ref(&plan.filter_key);
+    let key = std::slice::from_ref(filter_key);
     let rows = if let Some((order_col, desc)) = plan.order {
         storage
             .index_eq_topk_by_col_at(
@@ -1239,15 +1269,231 @@ fn execute_select_plan(
         }
     };
     let status = session_status(session);
-    io.write_column_count(plan.out_cols.len() as u64)?;
-    for c in &plan.out_cols {
-        io.write_column_def(c, "")?;
+    if status != SERVER_STATUS_AUTOCOMMIT
+        || !io.try_write_result_header(&plan.header, plan.next_seq)
+    {
+        io.write_column_count(plan.out_cols.len() as u64)?;
+        for c in &plan.out_cols {
+            io.write_column_def(c, "")?;
+        }
+        io.write_eof_packet(0, status)?;
     }
-    io.write_eof_packet(0, status)?;
     for row in &rows {
         io.write_text_row_projected(&row.values, &plan.proj_idx)?;
     }
     io.write_eof_packet(0, status)
+}
+
+/// Text-level fast path for the common literal single-table SELECT form
+/// (`SELECT c... FROM t WHERE col = int [ORDER BY pk [DESC|ASC] LIMIT n]`).
+/// It avoids AST parsing/query-cache moves and, for repeated structural
+/// queries with different literal keys, reuses a schema-validated plan.
+fn fast_root_select_text(
+    io: &mut PacketIo,
+    storage: &dyn Storage,
+    session: &Session,
+    sql: &str,
+) -> Option<io::Result<()>> {
+    if !session.autocommit
+        || session.txn.is_some()
+        || !session.user.eq_ignore_ascii_case("root")
+        || session.isolation == crate::types::IsolationLevel::Serializable
+        || session.isolation == crate::types::IsolationLevel::ReadUncommitted
+        || crate::storage::dirty_view_conn().is_some()
+        || storage.has_views()
+        || storage.has_active_locks()
+    {
+        return None;
+    }
+    let sid = (storage as *const dyn Storage) as *const () as usize;
+    let version = storage.metadata_version();
+    if let Some(ver) = version {
+        let cached = FAST_SELECT_PLANS.with(|c| {
+            c.borrow()
+                .iter()
+                .find(|p| {
+                    p.storage == sid
+                        && p.version == ver
+                        && p.sql == sql
+                        && p.db == session.db_name()
+                })
+                .cloned()
+        });
+        if let Some(plan) = cached {
+            return Some(execute_select_plan(
+                io,
+                storage,
+                session,
+                &plan,
+                &plan.filter_key,
+            ));
+        }
+    }
+    let mut sc = SimpleInsertScan {
+        b: sql.as_bytes(),
+        i: 0,
+    };
+    if !sc.kw("SELECT") {
+        return None;
+    }
+    let mut proj_names = [""; 16];
+    let mut nproj = 0usize;
+    loop {
+        let name = sc.ident()?;
+        if nproj >= proj_names.len() {
+            return None;
+        }
+        proj_names[nproj] = name;
+        nproj += 1;
+        if sc.byte(b',') {
+            continue;
+        }
+        break;
+    }
+    if !sc.kw("FROM") {
+        return None;
+    }
+    let table = sc.ident()?;
+    if !sc.kw("WHERE") {
+        return None;
+    }
+    let filter_name = sc.ident()?;
+    if !sc.byte(b'=') {
+        return None;
+    }
+    let filter_int = match sc.value()? {
+        Value::Int(n) => n,
+        _ => return None,
+    };
+    let order_opt = if sc.kw("ORDER") {
+        if !sc.kw("BY") {
+            return None;
+        }
+        let oname = sc.ident()?;
+        let desc = if sc.kw("DESC") {
+            true
+        } else {
+            let _ = sc.kw("ASC");
+            false
+        };
+        if !sc.kw("LIMIT") {
+            return None;
+        }
+        let limit = match sc.value()? {
+            Value::Int(n) if n >= 0 => n as usize,
+            _ => return None,
+        };
+        Some((oname, desc, limit))
+    } else {
+        None
+    };
+    sc.ws();
+    if sc.i != sc.b.len() {
+        return None;
+    }
+    if let Some(ver) = version {
+        let cached = FAST_SELECT_PLANS.with(|c| {
+            let cache = c.borrow();
+            cache
+                .iter()
+                .find(|p| {
+                    if p.storage != sid
+                        || p.version != ver
+                        || p.db != session.db_name()
+                        || p.table != table
+                        || p.filter_name != filter_name
+                        || p.order_name.as_deref() != order_opt.map(|o| o.0)
+                        || p.proj_names.len() != nproj
+                        || !p
+                            .proj_names
+                            .iter()
+                            .zip(proj_names[..nproj].iter())
+                            .all(|(a, b)| a == b)
+                    {
+                        return false;
+                    }
+                    match (p.order.as_ref(), order_opt) {
+                        (None, None) => p.limit.is_none(),
+                        (Some((_, pd)), Some((_, desc, lim))) => *pd == desc && p.limit == Some(lim),
+                        _ => false,
+                    }
+                })
+                .cloned()
+        });
+        if let Some(plan) = cached {
+            let key = Value::Int(filter_int);
+            return Some(execute_select_plan(io, storage, session, &plan, &key));
+        }
+    }
+    let qual = format!("{}.{}", session.db_name(), table);
+    let schema = storage.schema_arc(&qual)?;
+    let filter_col = schema.find_column(filter_name)?;
+    if !matches!(
+        schema.columns[filter_col].ty,
+        DataType::Int | DataType::BigInt
+    ) {
+        return None;
+    }
+    let mut proj_idx: Vec<usize> = Vec::with_capacity(nproj);
+    let mut out_cols: Vec<Column> = Vec::with_capacity(nproj);
+    for &name in &proj_names[..nproj] {
+        let idx = schema.find_column(name)?;
+        let mut c = schema.columns[idx].clone();
+        if c.name.as_ref() != name {
+            c.name = name.into();
+        }
+        proj_idx.push(idx);
+        out_cols.push(c);
+    }
+    let order_info = match order_opt {
+        None => {
+            let pk_count = schema.columns.iter().filter(|c| c.primary_key).count();
+            let unique_single = (pk_count == 1 && schema.columns[filter_col].primary_key)
+                || schema.column_is_unique(filter_col);
+            if !unique_single {
+                return None;
+            }
+            None
+        }
+        Some((oname, desc, limit)) => {
+            let pk_count = schema.columns.iter().filter(|c| c.primary_key).count();
+            if pk_count != 1 {
+                return None;
+            }
+            let order_col = schema.find_column(oname)?;
+            if !schema.columns[order_col].primary_key {
+                return None;
+            }
+            Some((order_col, desc, limit))
+        }
+    };
+    let status = session_status(session);
+    let (header, next_seq) = build_select_header(&out_cols, status);
+    let order_name = order_opt.map(|o| o.0.to_string());
+    let plan = Rc::new(FastSelectPlan {
+        storage: sid,
+        version: version.unwrap_or(0),
+        db: session.db_name().to_string(),
+        sql: sql.to_string(),
+        qual,
+        table: table.to_string(),
+        proj_names: proj_names[..nproj].iter().map(|s| s.to_string()).collect(),
+        proj_idx,
+        out_cols,
+        filter_col,
+        filter_name: filter_name.to_string(),
+        filter_key: Value::Int(filter_int),
+        order_name,
+        order: order_info.as_ref().map(|(oc, desc, _)| (*oc, *desc)),
+        limit: order_info.as_ref().map(|(_, _, l)| *l),
+        header,
+        next_seq,
+    });
+    if version.is_some() {
+        store_select_plan(plan.clone());
+    }
+    let key = Value::Int(filter_int);
+    Some(execute_select_plan(io, storage, session, &plan, &key))
 }
 
 /// Fast path for root autocommit simple single-table SELECTs after the
@@ -1286,7 +1532,13 @@ fn fast_root_select(
                 .cloned()
         });
         if let Some(plan) = cached {
-            return Some(execute_select_plan(io, storage, session, &plan));
+            return Some(execute_select_plan(
+                io,
+                storage,
+                session,
+                &plan,
+                &plan.filter_key,
+            ));
         }
     }
     let crate::sql::ast::Stmt::Select(sel) = stmt else {
@@ -1394,23 +1646,44 @@ fn fast_root_select(
         }
         out_cols.push(c);
     }
+    let status = session_status(session);
+    let (header, next_seq) = build_select_header(&out_cols, status);
     let plan = Rc::new(FastSelectPlan {
         storage: sid,
         version: storage.metadata_version().unwrap_or(0),
         db: session.db_name().to_string(),
         sql: sql.to_string(),
         qual,
+        table: table.to_string(),
+        proj_names: sel
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                crate::sql::ast::SelectItem::Col(name) => Some(name.clone()),
+                _ => None,
+            })
+            .collect(),
         proj_idx,
         out_cols,
         filter_col,
+        filter_name: filter_col_name.to_string(),
         filter_key: Value::Int(filter_int),
+        order_name: sel.order.first().map(|(name, _)| name.clone()),
         order: order_info.map(|(oc, desc, _)| (oc, desc)),
         limit: order_info.map(|(_, _, l)| l),
+        header,
+        next_seq,
     });
     if storage.metadata_version().is_some() {
         store_select_plan(plan.clone());
     }
-    Some(execute_select_plan(io, storage, session, &plan))
+    Some(execute_select_plan(
+        io,
+        storage,
+        session,
+        &plan,
+        &plan.filter_key,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1483,6 +1756,14 @@ fn run_query(
                         write_err(io, &e)
                     }
                 };
+            }
+        }
+        let is_select = b.len() >= 7
+            && b[..6].eq_ignore_ascii_case(b"SELECT")
+            && b[6].is_ascii_whitespace();
+        if is_select && cfg.slow_query_ms == 0 {
+            if let Some(res) = fast_root_select_text(io, storage, session, trimmed) {
+                return res;
             }
         }
         let is_explain = b.len() >= 7 && b[..7].eq_ignore_ascii_case(b"EXPLAIN");
