@@ -269,9 +269,14 @@ impl PacketIo {
             let len = (hdr[0] as usize) | ((hdr[1] as usize) << 8) | ((hdr[2] as usize) << 16);
             self.seq = hdr[3].wrapping_add(1);
             let start = out.len();
-            out.resize(start + len, 0);
-            if len > 0 {
-                self.read_exact_buffered(&mut out[start..start + len])?;
+            if self.rlen - self.rpos >= len {
+                out.extend_from_slice(&self.rbuf[self.rpos..self.rpos + len]);
+                self.rpos += len;
+            } else {
+                out.resize(start + len, 0);
+                if len > 0 {
+                    self.read_exact_buffered(&mut out[start..start + len])?;
+                }
             }
             if len < 0xff_ffff {
                 return Ok(());

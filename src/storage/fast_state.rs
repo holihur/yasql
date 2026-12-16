@@ -1666,6 +1666,34 @@ impl FastState {
                 }
             }
             if let Some(index) = index_opt.as_mut() {
+                if old.is_none() {
+                    for (gi, cols) in groups.iter().enumerate() {
+                        if let Some(nk) = unique_key_key(&values, cols) {
+                            if let Some(m) = index.groups.get_mut(gi) {
+                                set_hash(m, nk, ts, Some(id));
+                            }
+                        }
+                        if cols.len() == 1 {
+                            let part =
+                                super::key_part(values.get(cols[0]).unwrap_or(&Value::Null));
+                            if part != KeyPart::Null {
+                                if let Some(m) = index.ranges.get_mut(gi) {
+                                    set_btree(m, part, ts, Some(id));
+                                }
+                            }
+                        }
+                    }
+                    let new_sk = pk_sort_key(pk_col, id, &values);
+                    for (si, cols) in sec_cols.iter().enumerate() {
+                        let new_key = index_key(&values, cols);
+                        if let Some(m) = index.secondary.get_mut(si) {
+                            let rh = m.entry(new_key).or_default();
+                            set_btree(rh, new_sk.clone(), ts, true);
+                        }
+                    }
+                    set_btree(&mut t.rows, id, ts, Some(values));
+                    continue;
+                }
                 for (gi, cols) in groups.iter().enumerate() {
                     let old_key = old.as_ref().and_then(|r| unique_key_key(r, cols));
                     let new_key = unique_key_key(&values, cols);
@@ -2493,8 +2521,78 @@ impl FastState {
         self.validate_batch_refs(&refs)
     }
 
-    pub fn validate_batch_refs(&self, recs: &[&super::fast_wal::WalRecord]) -> SqlResult<()> {
+    #[allow(clippy::needless_lifetimes)]
+    pub fn validate_batch_refs<'r>(&self, recs: &[&'r super::fast_wal::WalRecord]) -> SqlResult<()> {
         use super::fast_wal::WalRecord;
+
+        if !recs.is_empty() && recs.iter().all(|r| matches!(r, WalRecord::Insert { .. })) {
+            struct InsertTable<'a, 'r> {
+                key: &'r str,
+                t: &'a MemTable,
+                index: Option<&'a TableIndex>,
+                seen: Vec<Vec<KeyKey>>,
+                rows_cap: usize,
+            }
+            let mut tables: Vec<InsertTable> = Vec::with_capacity(1);
+            let ts = self.commit_ts;
+            for rec in recs {
+                let WalRecord::Insert { table, rows } = *rec else {
+                    continue;
+                };
+                let pos = match tables
+                    .iter()
+                    .position(|tb| tb.key.eq_ignore_ascii_case(table))
+                {
+                    Some(pos) => pos,
+                    None => {
+                        let k = key_dir(table);
+                        let t = self
+                            .tables
+                            .get(&k)
+                            .ok_or_else(|| table_not_found("yasql", table))?;
+                        let index = self.indexes.get(&k);
+                        tables.push(InsertTable {
+                            key: table,
+                            t,
+                            index,
+                            seen: Vec::new(),
+                            rows_cap: rows.len(),
+                        });
+                        tables.len() - 1
+                    }
+                };
+                if tables[pos].seen.is_empty() {
+                    let ngroups = tables[pos].t.unique_specs.len();
+                    let cap = tables[pos].rows_cap;
+                    for _ in 0..ngroups {
+                        tables[pos].seen.push(Vec::with_capacity(cap));
+                    }
+                }
+                let tb = &mut tables[pos];
+                for (_id, values) in rows {
+                    for (gi, (label, cols)) in tb.t.unique_specs.iter().enumerate() {
+                        let Some(key) = unique_key_key(values, cols) else {
+                            continue;
+                        };
+                        if tb.seen[gi].iter().any(|k| k == &key) {
+                            return Err(duplicate_error(table, label, values, cols));
+                        }
+                        let live = tb
+                            .index
+                            .and_then(|idx| idx.groups.get(gi))
+                            .and_then(|m| m.get(&key))
+                            .and_then(|h| hist_at(h, ts))
+                            .map(|rid| tb.t.visible_at(rid, ts).is_some())
+                            .unwrap_or(false);
+                        if live {
+                            return Err(duplicate_error(table, label, values, cols));
+                        }
+                        tb.seen[gi].push(key);
+                    }
+                }
+            }
+            return Ok(());
+        }
 
         // Only tables touched by update/delete in this batch need inserted rows
         // materialised in the simulator.

@@ -167,6 +167,40 @@ S2 单 applier 组提交 1555 / 43.8ms；MVCC + 融合插入 + 扫描下推历�
 | --- | --- | --- | --- |
 | 基线 `0b73ada` | — | `tests/load.sh` QPS 10525.5 / 11131.7 / 11272.9，中位 11131.7；p99 8444 / 7463 / 6960us；`scripts/profile_load.sh` 3 次中位 11025.2；只写 4693.2 QPS | 基准 |
 | 批次 1 | WAL 物理零预分配 1MB（ext4 块原地覆盖）+ `pwrite` 去掉 `lseek` + 线程本地 WAL 编码缓冲复用 | `tests/load.sh` QPS 12129.1 / 12241.8 / 12164.2，中位 **12164.2（+9.3%）**；p99 8886 / 8137 / 7539us；`profile_load.sh` 3 次 12563.9 / 10682.7 / 12275.5（中位 12275.5），只写 6037.6 QPS（+28.6%）；`cargo test` 190、clippy、policy、`STORAGE=wal-fast` recovery 12/12、kill9 7/7、shutdown 13/13、schema_objects 15 checks 全过 | 保留 |
+| 批次 2 | 尝试直接 OK 写包、apply fresh 分支、只写 insert 校验快路径 | paired 对比无统计显著收益（噪声内），部分复杂改动回退 | 回退 |
+| 批次 3 | 结果集列头模板缓存 + 字面量 SELECT 文本快路径（绕过通用 parser/query_cache 对重复结构的解析与计划构造） | `tests/load.sh` QPS 12023.9 / 12011.3 / 12181.7，中位 12011.3；p99 7767 / 6791 / 5430us；server user CPU 明显下降 | 保留 |
+| 批次 4 | 有序异步 ACK 线程（FIFO 保持状态/apply/ACK 顺序）+ 组提交 wake 标志减少无谓 futex + 直接 raw OK 包 | 3 组 paired 略优于批次 3（例如 12700 vs 12616、12659 vs 12246）；`cargo test`/clippy/policy 全过 | 保留 |
+| 批次 5 | 自适应组提交窗口（4000us 上限 + 单批 probe300us）+ 零拷贝行 visitor（Stage 结果直接写 PacketIo，避免每行 clone `Vec<Value>`） | profile 2 次 12615.5 / 13040.7 QPS，服务端 CPU 从 ~1.19s 降至 ~1.01-1.06s；只读 25835 QPS；`cargo test`/clippy/policy 全过 | 保留 |
+| 批次 6-9 | 尝试自适应 probe 门控、CRC 表、向量预分配、校验/apply 快路径、accept 轮询、reader gate 等 | reader gate 明显回退（11957/11558/9944 vs 12784/12222/12901）已回退；其余部分与噪声混杂，仅保留经 paired 不劣化的部分 | 部分回退 |
+| 批次 10 | 增量 apply+ACK 流水（WAL fsync 后按序逐条 apply 并把回调送入 ACK 队列，保持 log/apply/ACK 顺序）+ CRC 表 + 若干分配削减 | `tests/load.sh` QPS 12476.0 / 12333.4 / 12401.8，中位 12401.8；p99 6831 / 6976 / 5449us；paired 优于批次 5 | 保留 |
+| 批次 11 | 自建 FIFO `AckQueue`（Mutex+Condvar+VecDeque 替代每回调 mpsc 分配）+ 批次 10 改动 | `tests/load.sh` QPS 12690.2 / 12380.5 / 10162.6（第 3 次受系统 load 波动影响），中位 12380.5；paired 中位 12656 vs 批次 5 12410；`cargo test` 190、clippy、policy、`STORAGE=wal-fast` recovery 12/12、kill9 7/7、shutdown 13/13、schema_objects 15、cross-db 9 全过 | 保留（当前最佳） |
+
+### 当前阻塞与下界分析（未达到 20% 增量门禁）
+
+* 上表最佳官方门禁中位为 **12401.8 QPS**（批次 10；批次 11 为 12380.5），相对基线 11131.7
+  提升约 **11.4%**，距 20% 门槛 13358.04 仍约 **7.7%**；p99 5.4–7.0ms、0 错误、
+  `verify updates=800 counter=800 ok` 均满足。
+* 实测硬件/工作负载下界：
+  * 8000 条写语句在 8 个同步写者上限下最少 1000 个组提交；`fdatasync` 实测
+    mean≈0.70ms（p50≈0.66ms），仅 fsync 即约 **0.70s** 串行下界；
+  * 严格「日志顺序 = apply 顺序 = ACK 顺序」下，8 个 ACK 必须由单一逻辑顺序发出；
+    当前 ACK 写包+调度实测约 0.17–0.20ms/批（总 ~0.18–0.20s）；
+  * 只读场景服务端 CPU ~0.40s、客户端 CPU ~0.65s（loadgen 每结果集逐包
+    `read_exact`，~13–18 次 syscall/查询），客户端开销不可由服务端消除；混合场景
+    在读/写重叠期两核被占满，fsync 唤醒与 ACK 写调度延迟被放大；
+  * 当前版本在写读混合下总 wall ~1.9s（目标 24000/13358 ≈ **1.796s**），剩余差距约
+    0.10–0.12s，主要落在上述调度/ACK 串行与只读客户端固定 CPU，而不是可继续消除的
+    服务端算法开销。
+* 机器上存在其它无关进程（load average 1.6–3.5、其它 `pi`/浏览器/服务占用 CPU），
+  使 3 次门禁波动可达 ~10%（例如批次 11 第 3 次 10162.6 QPS）；即使安静时 paired
+  基准也仅约 12.6–12.9k，仍未达到 13.36k。
+* 可选方案（均需放宽当前约束或改变硬件/工作负载，未擅自采用）：
+  1. 允许同批 ACK 并行写（保留批次间顺序与 WAL/apply 顺序，放宽同批内全局 ACK 顺序）
+     预计可消掉 0.10s 以上 ACK 串行预占；
+  2. 允许系统级线程优先级/CPU 亲和（如单独核心运行 applier/ACK，或提升进程优先级）
+     可消除与其余进程的调度竞争，但属于系统级配置且依赖环境；
+  3. 更换低 fsync 延迟存储/增加 vCPU；
+  4. 调整 20% 门禁目标或负载形态。
 
 3. **服务端/协议/读路径**：`PacketIo` 与 deferred ACK 写包、计划/元数据缓存命中
    开销、读路径锁与临时分配；针对本轮目标只保留有统计显著提升的改动。

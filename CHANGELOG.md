@@ -57,6 +57,12 @@
   `cargo test` 190 项。
 - 新增每周定时 GitHub Actions 性能工作流 `.github/workflows/perf-weekly.yml`
   （cron 每周一，非每次提交触发）。
+- 第二轮 20% 增量优化（基线 `0b73ada`，基线中位 11131.7 QPS）：保留 WAL 物理零预分配 +
+  `pwrite` + 编码缓冲复用、结果头模板与字面量 SELECT 文本快路径、有序 FIFO 异步 ACK
+  线程与自建 `AckQueue`、自适应组提交窗口、零拷贝行 visitor、增量 apply+ACK 流水、
+  CRC 表与校验/apply 快路径等改动；最佳官方门禁中位约 12401.8 QPS（+11.4%），
+  p99 5.4–7.0ms、0 错误；未达到 13358 的 20% 门槛，阻塞分析、实测下界与可选方案记录在
+  `docs/concurrency.md` “当前阻塞与下界分析” 一节。
 
 ### 内置 JSON 日志滚动（时间 + 大小）
 - 新增 `--log-file PATH`（config 键 `log_file`）及选项 `--log-max-size`（支持

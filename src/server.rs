@@ -755,16 +755,17 @@ impl<'a> SimpleInsertScan<'a> {
         self.ws();
         if self.b.get(self.i) == Some(&b'\'') {
             self.i += 1;
-            let mut out = Vec::new();
+            let start = self.i;
             while let Some(&c) = self.b.get(self.i) {
-                self.i += 1;
                 if c == b'\'' {
-                    return String::from_utf8(out).ok().map(Value::Str);
+                    let s = std::str::from_utf8(&self.b[start..self.i]).ok()?.to_string();
+                    self.i += 1;
+                    return Some(Value::Str(s));
                 }
                 if c == b'\\' {
                     return None;
                 }
-                out.push(c);
+                self.i += 1;
             }
             return None;
         }
@@ -1029,8 +1030,12 @@ fn fast_root_insert(
         }
         let idx = seen[nvals];
         let col = &cols[idx];
-        let tn = col.type_name.to_ascii_lowercase();
-        if tn.starts_with("set(") || tn.starts_with("enum(") || tn.starts_with("year") {
+        let tn = col.type_name.as_bytes();
+        let starts_ci = |prefix: &str| {
+            tn.len() >= prefix.len()
+                && tn[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+        };
+        if starts_ci("set(") || starts_ci("enum(") || starts_ci("year") {
             return None;
         }
         row[idx] = match (col.ty, val) {

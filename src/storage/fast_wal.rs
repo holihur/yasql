@@ -63,15 +63,31 @@ fn corruption(msg: impl Into<String>) -> MysqlError {
     MysqlError::new(1105, "HY000", format!("wal: corrupt record: {}", msg.into()))
 }
 
+const CRC32_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut j = 0;
+        while j < 8 {
+            if crc & 1 != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320;
+            } else {
+                crc >>= 1;
+            }
+            j += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+};
+
 /// CRC-32 (IEEE 802.3), used to detect torn or bit-rotted records.
 pub fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
-    for byte in data {
-        crc ^= *byte as u32;
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
+    for &byte in data {
+        crc = CRC32_TABLE[((crc ^ byte as u32) & 0xFF) as usize] ^ (crc >> 8);
     }
     !crc
 }
@@ -1217,10 +1233,86 @@ fn wal_write_synced(guard: &mut WalFile, buf: &[u8]) -> SqlResult<()> {
     Ok(())
 }
 
-enum AckMsg {
-    Callbacks(Vec<(AckFn, SqlResult<OkVal>)>),
+enum AckItem {
+    Callback(AckFn, SqlResult<OkVal>),
     Flush(std::sync::mpsc::Sender<()>),
-    Shutdown,
+}
+
+struct AckQueueState {
+    items: std::collections::VecDeque<AckItem>,
+    closed: bool,
+}
+
+struct AckQueue {
+    state: Mutex<AckQueueState>,
+    cv: std::sync::Condvar,
+}
+
+impl AckQueue {
+    fn new() -> AckQueue {
+        AckQueue {
+            state: Mutex::new(AckQueueState {
+                items: std::collections::VecDeque::new(),
+                closed: false,
+            }),
+            cv: std::sync::Condvar::new(),
+        }
+    }
+
+    fn push_callback(&self, cb: AckFn, res: SqlResult<OkVal>) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let was_empty = st.items.is_empty();
+        st.items.push_back(AckItem::Callback(cb, res));
+        if was_empty {
+            self.cv.notify_one();
+        }
+    }
+
+    fn push_callbacks(&self, callbacks: Vec<(AckFn, SqlResult<OkVal>)>) {
+        if callbacks.is_empty() {
+            return;
+        }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let was_empty = st.items.is_empty();
+        for (cb, res) in callbacks {
+            st.items.push_back(AckItem::Callback(cb, res));
+        }
+        if was_empty {
+            self.cv.notify_one();
+        }
+    }
+
+    fn flush(&self) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let was_empty = st.items.is_empty();
+            st.items.push_back(AckItem::Flush(tx));
+            if was_empty {
+                self.cv.notify_one();
+            }
+        }
+        let _ = rx.recv();
+    }
+
+    fn close(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.closed = true;
+        self.cv.notify_all();
+    }
+
+    fn pop(&self) -> Option<AckItem> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(item) = st.items.pop_front() {
+                return Some(item);
+            }
+            if st.closed {
+                return None;
+            }
+            st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+    }
 }
 
 struct Inner {
@@ -1236,7 +1328,7 @@ struct Inner {
     applier_cv: std::sync::Condvar,
     result_cv: std::sync::Condvar,
     applier: Mutex<Option<std::thread::JoinHandle<()>>>,
-    ack_tx: std::sync::mpsc::Sender<AckMsg>,
+    ack_queue: Arc<AckQueue>,
     ack_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     /// Global monotonic row-id allocator (row ids are internal identities; a
     /// process-wide counter avoids a global lock on the insert hot path).
@@ -1314,6 +1406,8 @@ thread_local! {
         RefCell::new((0, HashMap::new()));
     static AUTO_TL: RefCell<(u64, HashMap<String, Arc<AtomicI64>>)> =
         RefCell::new((0, HashMap::new()));
+    static AUTO_LAST_TL: RefCell<Option<(u64, String, Arc<AtomicI64>)>> =
+        const { RefCell::new(None) };
 }
 
 fn build_meta_map(state: &State) -> HashMap<String, Arc<TableMeta>> {
@@ -1582,7 +1676,8 @@ fn reply_result(payload: JobPayload, n: u64) -> OkVal {
 /// Process a batch of prepared single-statement / optimistic-update jobs with
 /// one WAL append+fsync when the whole batch validates.
 fn process_prepared_batch(inner: &Arc<Inner>, jobs: Vec<Job>, outbox: &mut Outbox) {
-    let mut planned: Vec<(WalRecord, JobPayload, Reply)> = Vec::new();
+    let job_count = jobs.len();
+    let mut planned: Vec<(WalRecord, JobPayload, Reply)> = Vec::with_capacity(job_count);
     let mut errors: Vec<(Reply, SqlResult<OkVal>)> = Vec::new();
     let valid = {
         let state = inner.state.read().unwrap_or_else(|e| e.into_inner());
@@ -1706,6 +1801,49 @@ fn process_prepared_batch(inner: &Arc<Inner>, jobs: Vec<Job>, outbox: &mut Outbo
                 }
                 WalRecord::Txn(_) => {}
             }
+        }
+        let incremental = errors.is_empty()
+            && !has_ddl
+            && reset_tables.is_empty()
+            && !planned.is_empty()
+            && planned.iter().all(|(rec, _, reply)| {
+                matches!(reply, Reply::Callback(_))
+                    && matches!(rec, WalRecord::Insert { .. } | WalRecord::Increment { .. })
+            });
+        if incremental {
+            let mut st = inner.state.write().unwrap_or_else(|e| e.into_inner());
+            let meta_map = inner.meta.read().unwrap_or_else(|e| e.into_inner());
+            for (rec, payload, reply) in planned {
+                let (n, inserted_table, inserted_count) = match rec {
+                    WalRecord::Insert { table, rows } => {
+                        let sql_len = rows.len() as u64;
+                        let _ = st.insert_with_ids_unchecked(&table, rows);
+                        (sql_len, Some(table), sql_len)
+                    }
+                    other => (
+                        apply_record_owned(&mut st, other).unwrap_or(0),
+                        None,
+                        0,
+                    ),
+                };
+                inner
+                    .commit_ts
+                    .store(st.current_ts(), std::sync::atomic::Ordering::Relaxed);
+                if let Some(table) = inserted_table {
+                    let kc = super::fast_state::table_key(&table);
+                    if let Some(meta) = meta_map.get(kc.as_ref()) {
+                        meta.row_count
+                            .fetch_add(inserted_count, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+                let out = reply_result(payload, n);
+                if let Reply::Callback(cb) = reply {
+                    inner.ack_queue.push_callback(cb, Ok(out));
+                }
+            }
+            drop(meta_map);
+            drop(st);
+            return;
         }
         {
             let mut st = inner.state.write().unwrap_or_else(|e| e.into_inner());
@@ -1837,7 +1975,7 @@ fn process_txn_job(inner: &Arc<Inner>, commits: Vec<TableCommit>, snapshot_ts: u
 fn process_jobs(inner: &Arc<Inner>, jobs: Vec<Job>) {
     let total = jobs.len();
     let mut outbox: Outbox = Vec::with_capacity(total);
-    let mut prepared = Vec::new();
+    let mut prepared = Vec::with_capacity(total);
     for job in jobs {
         let Job { id, body, payload } = job;
         match body {
@@ -1870,9 +2008,7 @@ fn process_jobs(inner: &Arc<Inner>, jobs: Vec<Job>) {
     if has_sync_reply {
         // Preserve ordering with any earlier async ACKs before releasing a
         // synchronous result to its waiting connection thread.
-        let (tx, rx) = std::sync::mpsc::channel();
-        let _ = inner.ack_tx.send(AckMsg::Flush(tx));
-        let _ = rx.recv();
+        inner.ack_queue.flush();
         for (reply, res) in outbox {
             match reply {
                 Reply::Id(id) => {
@@ -1906,18 +2042,9 @@ fn process_jobs(inner: &Arc<Inner>, jobs: Vec<Job>) {
         cs.inflight = cs.inflight.saturating_sub(total);
         drop(cs);
         if !callbacks.is_empty() {
-            if let Err(std::sync::mpsc::SendError(AckMsg::Callbacks(cbs))) =
-                inner.ack_tx.send(AckMsg::Callbacks(callbacks))
-            {
-                // Ack worker unexpectedly gone: fall back to synchronous ACK.
-                for (cb, res) in cbs {
-                    cb(res);
-                }
-            }
-            inner.result_cv.notify_all();
-        } else {
-            inner.result_cv.notify_all();
+            inner.ack_queue.push_callbacks(callbacks);
         }
+        inner.result_cv.notify_all();
         let closed_done = {
             let cs = inner.commit.lock().unwrap_or_else(|e| e.into_inner());
             cs.closed && cs.inflight == 0 && cs.jobs.is_empty()
@@ -2001,6 +2128,7 @@ fn submit_deferred(
 fn applier_loop(inner: &Arc<Inner>) {
     let target = inner.group_target;
     let window_us = inner.group_window_us;
+    let mut last_batch_single = true;
     loop {
         let jobs = {
             let mut cs = inner.commit.lock().unwrap_or_else(|e| e.into_inner());
@@ -2023,7 +2151,7 @@ fn applier_loop(inner: &Arc<Inner>) {
                 let probe_us = inner.group_probe_us;
                 let first = cs.first_job_at.unwrap_or_else(std::time::Instant::now);
                 let max_deadline = first + std::time::Duration::from_micros(window_us);
-                let mut probing = cs.jobs.len() <= 1;
+                let mut probing = last_batch_single && cs.jobs.len() <= 1;
                 let probe_deadline = if probing {
                     Some(std::time::Instant::now() + std::time::Duration::from_micros(probe_us))
                 } else {
@@ -2057,6 +2185,7 @@ fn applier_loop(inner: &Arc<Inner>) {
             cs.first_job_at = None;
             jobs
         };
+        last_batch_single = jobs.len() <= 1;
         process_jobs(inner, jobs);
     }
 }
@@ -2137,7 +2266,7 @@ impl FastWalStorage {
             .filter_map(|t| t.rows.keys().next_back().copied())
             .max()
             .unwrap_or(0);
-        let (ack_tx, ack_rx) = std::sync::mpsc::channel::<AckMsg>();
+        let ack_queue = Arc::new(AckQueue::new());
         let inner = Arc::new(Inner {
             state: RwLock::new(state),
             wal: Mutex::new(WalFile {
@@ -2163,7 +2292,7 @@ impl FastWalStorage {
             applier_cv: std::sync::Condvar::new(),
             result_cv: std::sync::Condvar::new(),
             applier: Mutex::new(None),
-            ack_tx,
+            ack_queue: ack_queue.clone(),
             ack_thread: Mutex::new(None),
             next_row: AtomicU64::new(max_row + 1),
             auto_allocs: RwLock::new(HashMap::new()),
@@ -2185,17 +2314,12 @@ impl FastWalStorage {
         let ack_handle = std::thread::Builder::new()
             .name("yasql-fast-ack".to_string())
             .spawn(move || {
-                while let Ok(msg) = ack_rx.recv() {
-                    match msg {
-                        AckMsg::Callbacks(callbacks) => {
-                            for (cb, res) in callbacks {
-                                cb(res);
-                            }
-                        }
-                        AckMsg::Flush(tx) => {
+                while let Some(item) = ack_queue.pop() {
+                    match item {
+                        AckItem::Callback(cb, res) => cb(res),
+                        AckItem::Flush(tx) => {
                             let _ = tx.send(());
                         }
-                        AckMsg::Shutdown => break,
                     }
                 }
             })?;
@@ -2344,6 +2468,14 @@ impl FastWalStorage {
             .load(std::sync::atomic::Ordering::Relaxed);
         let kc = super::fast_state::table_key(table);
         let k = kc.as_ref();
+        if let Some(hit) = AUTO_LAST_TL.with(|c| {
+            c.borrow()
+                .as_ref()
+                .filter(|(v, name, _)| *v == ver && name == k)
+                .map(|(_, _, counter)| counter.clone())
+        }) {
+            return Ok(hit);
+        }
         let cached = AUTO_TL.with(|c| {
             let mut c = c.borrow_mut();
             if c.0 != ver {
@@ -2353,6 +2485,9 @@ impl FastWalStorage {
             c.1.get(k).cloned()
         });
         if let Some(cur) = cached {
+            AUTO_LAST_TL.with(|c| {
+                *c.borrow_mut() = Some((ver, k.to_string(), cur.clone()));
+            });
             return Ok(cur);
         }
         let counter = self.auto_ref_slow(table)?;
@@ -2360,6 +2495,9 @@ impl FastWalStorage {
             let mut c = c.borrow_mut();
             c.0 = ver;
             c.1.insert(k.to_string(), counter.clone());
+        });
+        AUTO_LAST_TL.with(|c| {
+            *c.borrow_mut() = Some((ver, k.to_string(), counter.clone()));
         });
         Ok(counter)
     }
@@ -2462,7 +2600,7 @@ impl Drop for FastWalStorage {
         {
             let _ = handle.join();
         }
-        let _ = self.inner.ack_tx.send(AckMsg::Shutdown);
+        self.inner.ack_queue.close();
         if let Some(handle) = self
             .inner
             .ack_thread
