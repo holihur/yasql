@@ -29,6 +29,17 @@
 
 ## Unreleased
 
+### 内置 JSON 日志滚动（时间 + 大小）
+- 新增 `--log-file PATH`（config 键 `log_file`）及选项 `--log-max-size`（支持
+  `B/K/KB/M/MB/G/GB` 后缀，默认 10MB，0 关闭）、`--log-rotate-secs`（默认 86400s，
+  0 关闭）、`--log-keep-files`（默认 7）；在写每条 JSON 事件前同时检查大小与时间，
+  同目录重命名历史文件 `<stem>-UTC时间-NNN.<ext>` 并清理最旧历史，写后 flush、写入
+  失败回退 stderr；`start`/`serve` 启动前初始化校验日志路径，父目录自动创建。
+- 新增 `src/logging.rs`、`tests/log_rotation_test.sh 3393`（按大小与按时间 12/12
+  检查）并接入 CI；`src/main.rs` 配置解析单测补充新键/大小后缀/非法值；文档
+  `docs/operations.md`、`docs/error-analysis.md`、`docs/security.md`、`docs/testing.md`、
+  `README.md`、`README.en.md` 与 `COMPATIBILITY.md` 同步。
+
 ### 编译期错误收集与分析（Cargo feature `error-analysis`）
 - 新增编译期配置：`[features] default = []`、`error-analysis = []`；默认构建所有
   采集入口编译为 no-op，不分配全局状态。启用（`--features error-analysis`）后

@@ -14,6 +14,10 @@
 | `--tls-key <PEM>` | 私钥（PEM） | 未启用 |
 | `--config <FILE>` | key=value 配置文件（CLI 参数优先） | 无 |
 | `--log-level <LVL>` | `error` / `warn` / `info` / `debug` | `info` |
+| `--log-file <PATH>` | JSON 事件日志文件；设置后启用内置滚动（未设置写 stderr，不内置滚动） | 未设置 |
+| `--log-max-size <SZ>` | 按大小滚动阈值（字节，支持 `B/K/KB/M/MB/G/GB`；0 关闭） | `10485760`（10MB） |
+| `--log-rotate-secs <N>` | 按时间间隔滚动秒数（0 关闭） | `86400` |
+| `--log-keep-files <N>` | 保留的历史滚动文件数 | `7` |
 | `--slow-query-ms <N>` | 慢查询阈值（毫秒，0=关闭） | `0` |
 | `--max-connections <N>` | 并发连接上限，超出返回 `ERROR 1040` | `256` |
 | `--help` / `--version` | 帮助 / 版本 | |
@@ -25,8 +29,9 @@
 （文件作为默认值先加载，再应用命令行）。
 
 支持的键：`host`、`port`、`user`、`password`、`storage`、`data-dir`、`tls-cert`、
-`tls-key`、`log-level`、`slow-query-ms`（别名 `slow-query`）、`max-connections`
-（别名 `max-conn`）。
+`tls-key`、`log-level`、`log-file`、`log-max-size`、`log-rotate-secs`（别名
+`log-rotate-seconds`）、`log-keep-files`（别名 `log-keep`）、`slow-query-ms`
+（别名 `slow-query`）、`max-connections`（别名 `max-conn`）。
 
 ```ini
 # yasql.conf
@@ -37,6 +42,10 @@ data_dir = /tmp/yasql-data
 slow_query_ms = 25
 log-level = warn
 max_connections = 128
+log_file = /var/log/yasql/events.jsonl
+log_max_size = 10MB
+log_rotate_secs = 86400
+log_keep_files = 7
 ```
 
 ```bash
@@ -52,9 +61,28 @@ max_connections = 128
   `category`/`severity`/`hint`，并在优雅关闭时输出 `error_analysis_summary`（info）。
 - `slow_query`（level `warn`，`--slow-query-ms > 0` 且执行耗时 ≥ 阈值）：字段
   `ms`、`db`、`sql`。
-- 级别过滤由 `--log-level` 控制：当前 JSON stderr 事件为 `error`（`query_error`）与
-  `warn`（`slow_query`），`info`/`debug` 作为阈值接受并保留；启动/关闭信息直接写到
-  stdout，不受 `--log-level` 过滤。
+- 级别过滤由 `--log-level` 控制：当前 JSON 事件为 `error`（`query_error`）与
+  `warn`（`slow_query`），`info`/`debug` 作为阈值接受并保留（启用 `error-analysis`
+  时另有 `info` 的 `error_analysis_summary`）；启动/关闭控制台信息直接写到 stdout，
+  不受 `--log-level` 过滤。未设置 `--log-file` 时 JSON 事件写 stderr；设置后只写该
+  滚动文件（不再重复写 stderr），控制台输出仍走 stdout/stderr。
+
+## 内置日志滚动（`--log-file`）
+
+- 只对 `--log-file` 指定的结构化 JSON 事件生效：按 **大小** 与 **时间** 两个条件
+  在每次写日志前检查，任一触发即滚动；默认 `10MB` 或 `86400s`（每天），两者均可通过
+  `--log-max-size 0` / `--log-rotate-secs 0` 单独关闭；`--log-keep-files` 保留最近
+  N 个历史文件（默认 7；0 表示不保留历史文件）。`--log-max-size` 支持纯字节数或
+  `K/KB/M/MB/G/GB` 后缀（1024 进制，也接受小写）。
+- 历史文件名格式：`<stem>-YYYYMMDD-HHMMSS-NNN.<ext>`（UTC 时间 + 三位序号防同秒冲突；
+  无扩展名时省略 `.<ext>`）；滚动采用同目录 `rename` 后重新打开活动文件，每行写入后
+  `flush`，不 `fsync`。超过保留数量时按文件名从旧到新删除（忽略非匹配文件）。
+- 启动时自动创建父目录并打开/校验日志文件；路径不可写或不存在会导致启动失败，不会
+  静默丢弃日志。写入失败回退到 stderr 输出并带 `yasql: cannot write log file` 前缀。
+- 该功能只滚动 JSON 日志文件；控制台 stdout/stderr 若由 shell 重定向到文件，仍需使用
+  外部 logrotate 或另行管理。时间滚动是自上次打开/滚动起的间隔，不是日历零点；且只在
+  有下一条日志写入时触发检查（空闲时不会定时轮转）。日志/历史文件不含自动压缩。
+- `--log-file` 与编译期 `error-analysis` feature 可独立使用。
 
 ## 优雅关闭与信号
 

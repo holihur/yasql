@@ -94,6 +94,14 @@ JSON 日志（stderr）：
 - `summary_fields()`：关闭摘要字段；
 - `snapshot_json()`：完整结构化快照（总数、按错误码/类别/SQLSTATE 分布、最近样本）。
 
+## 与日志滚动的关系
+
+启用 `--log-file` 时 `query_error` / `error_analysis_summary` 与其它 JSON 事件统一写入
+该文件，并受 `--log-max-size` / `--log-rotate-secs` / `--log-keep-files` 控制的内置
+滚动管理（见 [`docs/operations.md`](operations.md#内置日志滚动log-file)）。滚动不会
+清空内存统计（`Error_total` 等仍为进程内累计）；重启进程会重置统计。默认未设置
+`--log-file` 时仍写 stderr，无内置滚动。
+
 ## 隐私与限制
 
 - `message` 与 `sql` 原文会保存在内存最近样本并被 JSON 日志记录（各截断到 512 字符）；

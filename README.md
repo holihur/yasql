@@ -43,7 +43,9 @@ cargo build --release
 ```
 
 常用选项：`--storage memory|wal`、`--data-dir PATH`、`--tls-cert/--tls-key`、
-`--config FILE`、`--log-level`、`--slow-query-ms`、`--max-connections`。
+`--config FILE`、`--log-level`、`--log-file PATH`（JSON 日志文件，支持按
+`--log-max-size` 大小与 `--log-rotate-secs` 时间滚动、`--log-keep-files` 保留历史）、
+`--slow-query-ms`、`--max-connections`。
 完整选项、配置文件、日志、备份、Docker 部署与性能基线见
 [`docs/operations.md`](docs/operations.md)。错误收集/分析是**编译期配置**：
 默认关闭；需要时用 `cargo build --release --features error-analysis` 构建，详见

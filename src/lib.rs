@@ -3,6 +3,7 @@
 //! (`rustls`/`rustls-pemfile`/`serde_json`); optional error collection and
 //! analysis is controlled at compile time by the `error-analysis` feature.
 
+pub mod logging;
 pub mod conn;
 pub mod error_analysis;
 pub mod protocol;

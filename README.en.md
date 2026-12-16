@@ -73,9 +73,11 @@ rollback policy.
   CREATE USER / GRANT / REVOKE / SHOW GRANTS, SHOW TABLES/INDEX/COLUMNS/CREATE/
   VARIABLES/STATUS.
 - **Stored objects:** views, triggers, stored procedures/functions, user variables.
-- **Operations:** config file, structured JSON stderr events (`query_error` /
+- **Operations:** config file, structured JSON events (`query_error` /
   `slow_query`; SQL text is included, avoid sensitive literals or restrict log
-  access), `SHUTDOWN`/SIGTERM/SIGINT/SIGHUP graceful shutdown, `mysqldump`
+  access), optional `--log-file` with built-in size + time rotation
+  (`--log-max-size`, `--log-rotate-secs`, `--log-keep-files`),
+  `SHUTDOWN`/SIGTERM/SIGINT/SIGHUP graceful shutdown, `mysqldump`
   export/import round-trip. Optional **compile-time** `error-analysis` Cargo
   feature (off by default; `cargo build --release --features error-analysis`)
   collects bounded error statistics/analysis into `SHOW STATUS`, enriched logs

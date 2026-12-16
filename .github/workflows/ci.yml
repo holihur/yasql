@@ -85,6 +85,9 @@ jobs:
       - name: go-mysql-server enginetest queries gate
         run: tests/go_mysql_server_test.sh 3391
 
+      - name: Built-in log rotation (size + time)
+        run: tests/log_rotation_test.sh 3393
+
       - name: Graceful shutdown
         run: tests/shutdown_test.sh 3331
 

@@ -38,6 +38,10 @@ Options:
       --tls-key <PEM>     Private key; enables TLS with --tls-cert
       --config <FILE>     Read defaults from a key=value config file
       --log-level <LVL>   error|warn|info|debug                 [default: info]
+      --log-file <PATH>   Write JSON events to a rotating file (default stderr)
+      --log-max-size <SZ> Rotate log after bytes or K/M/G suffix (0=off) [default: 10M]
+      --log-rotate-secs <N> Rotate log after seconds (0=off)      [default: 86400]
+      --log-keep-files <N> Rotated log files to retain            [default: 7]
       --slow-query-ms <N> Log statements slower than N ms (0=off)  [default: 0]
       --max-connections <N> Concurrent connection cap            [default: 256]
       --help              Print this help
@@ -135,6 +139,10 @@ fn config_key_to_flag(key: &str) -> Result<&'static str, String> {
         "tls-cert" => "--tls-cert",
         "tls-key" => "--tls-key",
         "log-level" => "--log-level",
+        "log-file" => "--log-file",
+        "log-max-size" => "--log-max-size",
+        "log-rotate-secs" | "log-rotate-seconds" => "--log-rotate-secs",
+        "log-keep-files" | "log-keep" => "--log-keep-files",
         "slow-query-ms" | "slow-query" => "--slow-query-ms",
         "max-connections" | "max-conn" => "--max-connections",
         other => return Err(format!("unknown config key '{}'", other)),
@@ -176,9 +184,56 @@ fn apply_flag(cfg: &mut Config, flag: &str, value: &str) -> Result<(), String> {
                 .parse()
                 .map_err(|_| format!("invalid max-connections '{}'", value))?
         }
+        "--log-file" => {
+            if value.trim().is_empty() {
+                return Err("--log-file must not be empty".to_string());
+            }
+            cfg.log_file = Some(value.to_string());
+        }
+        "--log-max-size" => cfg.log_max_size = parse_size(value)?,
+        "--log-rotate-secs" => {
+            cfg.log_rotate_secs = value
+                .parse()
+                .map_err(|_| format!("invalid log-rotate-secs '{}'", value))?
+        }
+        "--log-keep-files" => {
+            cfg.log_keep_files = value
+                .parse()
+                .map_err(|_| format!("invalid log-keep-files '{}'", value))?
+        }
         other => return Err(format!("unknown option '{}'", other)),
     }
     Ok(())
+}
+
+fn parse_size(raw: &str) -> Result<u64, String> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return Err("invalid size ''".to_string());
+    }
+    let (num, mult) = if let Some(s) = lower.strip_suffix("gb") {
+        (s, 1024u64 * 1024 * 1024)
+    } else if let Some(s) = lower.strip_suffix('g') {
+        (s, 1024u64 * 1024 * 1024)
+    } else if let Some(s) = lower.strip_suffix("mb") {
+        (s, 1024u64 * 1024)
+    } else if let Some(s) = lower.strip_suffix('m') {
+        (s, 1024u64 * 1024)
+    } else if let Some(s) = lower.strip_suffix("kb") {
+        (s, 1024u64)
+    } else if let Some(s) = lower.strip_suffix('k') {
+        (s, 1024u64)
+    } else if let Some(s) = lower.strip_suffix('b') {
+        (s, 1u64)
+    } else {
+        (lower.as_str(), 1u64)
+    };
+    let n: u64 = num
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid size '{}'", raw))?;
+    n.checked_mul(mult)
+        .ok_or_else(|| format!("size overflow '{}'", raw))
 }
 
 #[cfg(test)]
@@ -198,6 +253,10 @@ mod tests {
         assert_eq!(cfg.password, "");
         assert_eq!(cfg.storage, StorageKind::Memory);
         assert_eq!(cfg.data_dir, None);
+        assert_eq!(cfg.log_file, None);
+        assert_eq!(cfg.log_max_size, 10 * 1024 * 1024);
+        assert_eq!(cfg.log_rotate_secs, 86_400);
+        assert_eq!(cfg.log_keep_files, 7);
     }
 
     #[test]
@@ -205,10 +264,10 @@ mod tests {
         let path = std::env::temp_dir().join(format!("yasql-conf-{}.conf", std::process::id()));
         std::fs::write(
             &path,
-            "# my config\nport = 3399\nhost = 0.0.0.0\nstorage = wal\ndata_dir = /tmp/yasql-conf-data\nslow_query_ms = 25\nlog-level: warn\n",
+            "# my config\nport = 3399\nhost = 0.0.0.0\nstorage = wal\ndata_dir = /tmp/yasql-conf-data\nslow_query_ms = 25\nlog-level: warn\nlog_file = /tmp/yasql-conf.log\nlog_max_size = 2MB\nlog_rotate_secs = 3600\nlog_keep_files = 5\n",
         )
         .unwrap();
-        let cfg = parse_args(args(&["--config", path.to_str().unwrap(), "-P", "3400"]))
+        let cfg = parse_args(args(&["--config", path.to_str().unwrap(), "-P", "3400", "--log-max-size", "4K"]))
             .unwrap()
             .unwrap();
         assert_eq!(cfg.port, 3400, "CLI overrides the config file");
@@ -217,6 +276,10 @@ mod tests {
         assert_eq!(cfg.data_dir.as_deref(), Some("/tmp/yasql-conf-data"));
         assert_eq!(cfg.slow_query_ms, 25);
         assert_eq!(cfg.log_level, "warn");
+        assert_eq!(cfg.log_file.as_deref(), Some("/tmp/yasql-conf.log"));
+        assert_eq!(cfg.log_max_size, 4096);
+        assert_eq!(cfg.log_rotate_secs, 3600);
+        assert_eq!(cfg.log_keep_files, 5);
         let _ = std::fs::remove_file(&path);
     }
 
@@ -233,6 +296,10 @@ mod tests {
         // TLS needs both halves
         assert!(parse_args(args(&["--tls-cert", "server.crt"])).is_err());
         assert!(parse_args(args(&["--tls-key", "server.key"])).is_err());
+        assert!(parse_args(args(&["--log-max-size", "abc"])).is_err());
+        assert!(parse_args(args(&["--log-rotate-secs", "x"])).is_err());
+        assert!(parse_args(args(&["--log-keep-files", "x"])).is_err());
+        assert!(parse_args(args(&["--log-file", ""])).is_err());
     }
 
     #[test]

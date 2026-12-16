@@ -36,6 +36,14 @@ pub struct Config {
     pub slow_query_ms: u64,
     /// Hard cap on concurrent connections (`--max-connections`).
     pub max_connections: usize,
+    /// Optional JSON log file sink (`--log-file`); None keeps stderr.
+    pub log_file: Option<String>,
+    /// Rotate active log file after this many bytes (`--log-max-size`; 0=off).
+    pub log_max_size: u64,
+    /// Rotate active log file after this many seconds (`--log-rotate-secs`; 0=off).
+    pub log_rotate_secs: u64,
+    /// Number of rotated log files to retain (`--log-keep-files`).
+    pub log_keep_files: usize,
 }
 
 impl Default for Config {
@@ -52,6 +60,10 @@ impl Default for Config {
             log_level: "info".to_string(),
             slow_query_ms: 0,
             max_connections: 256,
+            log_file: None,
+            log_max_size: 10 * 1024 * 1024,
+            log_rotate_secs: 86_400,
+            log_keep_files: 7,
         }
     }
 }
@@ -63,6 +75,12 @@ pub struct RunningServer {
 
 /// Bind and start accepting connections in a background thread.
 pub fn start(cfg: &Config) -> io::Result<RunningServer> {
+    crate::logging::init(
+        cfg.log_file.as_deref(),
+        cfg.log_max_size,
+        cfg.log_rotate_secs,
+        cfg.log_keep_files,
+    )?;
     let listener = TcpListener::bind((cfg.host.as_str(), cfg.port))?;
     let addr = listener.local_addr()?;
     let storage = storage::open(cfg.storage, cfg.data_dir.as_deref())
@@ -77,6 +95,12 @@ pub fn start(cfg: &Config) -> io::Result<RunningServer> {
 
 /// Bind and accept connections on the calling thread (never returns).
 pub fn serve(cfg: &Config) -> io::Result<()> {
+    crate::logging::init(
+        cfg.log_file.as_deref(),
+        cfg.log_max_size,
+        cfg.log_rotate_secs,
+        cfg.log_keep_files,
+    )?;
     let listener = TcpListener::bind((cfg.host.as_str(), cfg.port))?;
     let addr = listener.local_addr()?;
     println!("yasql {} listening on {}", engine::SERVER_VERSION, addr);
@@ -629,7 +653,13 @@ fn log_json(cfg: &Config, level: &str, event: &str, fields: &[(&str, String)]) {
         out.push_str(&format!(",\"{}\":{}", key, rendered));
     }
     out.push('}');
-    eprintln!("{}", out);
+    crate::logging::write_line(
+        cfg.log_file.as_deref(),
+        cfg.log_max_size,
+        cfg.log_rotate_secs,
+        cfg.log_keep_files,
+        &out,
+    );
 }
 
 fn log_query_error(cfg: &Config, e: &MysqlError, db: &str, sql: &str) {

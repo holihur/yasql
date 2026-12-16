@@ -32,6 +32,7 @@
 | `tests/dump_roundtrip.sh 3350 3351` | mysqldump 导出 → 新实例导入 → 逐行比对 | 5/5 |
 | `tests/load.sh 3360` | 8 写 16 读 × 1000（写者混入 10% UPDATE 共享计数器）：0 错误、无丢失更新、QPS ≥ 2000、p99 ≤ 60ms | PASS（~2100–2250 / ~28–34ms，verify updates=800 counter=800 ok） |
 | `tests/repo_policy_check.sh` | 仓库策略：零 Rust `unsafe`、依赖白名单、上游 provenance hash 一致、无跟踪 `.pyc`、`COMPATIBILITY.md` 未漂移、发布/许可文档存在 | PASS |
+| `tests/log_rotation_test.sh 3393` | `--log-file` 内置 JSON 日志滚动：按大小（900B/保留 2 文件）与按时间（1s）轮转、时间戳命名、活动/历史/新活动文件内容与保留数量 | 12/12 |
 | `python3 tests/driver_interop.py <port>` | mysql-connector-python：文本 + 预处理二进制协议、错误恢复、BLOB 二进制参数逐字节往返 | 全过 |
 | `python3 tests/sqlalchemy_interop.py <port>` | SQLAlchemy：DDL、事务/回滚、反射、DECIMAL/Numeric | 全过 |
 
@@ -118,7 +119,7 @@ cargo llvm-cov --lib --tests            # 覆盖率（需 cargo-llvm-cov）
 `.github/workflows/ci.yml` 两个 job（另有 `.github/workflows/release.yml` 在 `v*` tag 上构建 Linux 发布资产与 GHCR Linux amd64 镜像）：
 
 - `test`：`cargo build --release`、`cargo test`、Clippy（阻断门禁：
-  `cargo clippy --all-targets -- -D warnings`）、`tests/repo_policy_check.sh`、`recovery_drill.sh`、
+  `cargo clippy --all-targets -- -D warnings`）、`tests/repo_policy_check.sh`、`log_rotation_test.sh`、`recovery_drill.sh`、
   `kill9_load.sh`、`interop.sh`、`tls_test.sh`、`mtr_subset.sh`（自撰 + 官方 mysql-test 子集）、
   `schema_objects_test.sh`、`joins_subquery_test.sh`、`foreign_keys_test.sh`、`indexes_test.sh`、`multidb_permissions_test.sh`、`isolation_locks_test.sh`、`go_mysql_server_test.sh`、`shutdown_test.sh`、`dump_roundtrip.sh`、`load.sh`，以及真实驱动
   `driver_interop.py` + `sqlalchemy_interop.py`；
