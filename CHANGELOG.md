@@ -29,6 +29,12 @@
 
 ## Unreleased
 
+### 预处理语句 LIMIT/OFFSET 参数支持
+- `SELECT ... LIMIT ?`、`LIMIT ?, ?`、`LIMIT ? OFFSET ?` 等预处理参数（含 `:name`
+  占位）现已支持：解析器记录 `limit_param`/`offset_param`，在 AST 绑定阶段按
+  无符号整数校验并求值；未绑定占位符执行返回 `1210`，非法/负值返回 `1210`。
+  同步补充引擎单测、wire 二进制协议回归与文档说明。
+
 ### go-mysql-server `enginetest/queries` 移植（Phase 1→2→3）
 - 固定上游 `dolthub/go-mysql-server` commit `d483d117d2d7e7624c86f3d21afd2b1657d21221`
   （Apache-2.0），vendor 原始 93 个 `enginetest/queries/*.go` 与 48 个

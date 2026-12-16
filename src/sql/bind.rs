@@ -147,6 +147,14 @@ fn bind_select(sel: &SelectStmt, params: &[Value]) -> SqlResult<SelectStmt> {
         Some(lb) => Some(Box::new(bind_select(lb, params)?)),
         None => None,
     };
+    let limit = match sel.limit_param {
+        Some(i) => Some(bind_limit_param(i, params)?),
+        None => sel.limit,
+    };
+    let offset = match sel.offset_param {
+        Some(i) => bind_limit_param(i, params)?,
+        None => sel.offset,
+    };
     Ok(SelectStmt {
         ctes,
         set_ops,
@@ -174,8 +182,10 @@ fn bind_select(sel: &SelectStmt, params: &[Value]) -> SqlResult<SelectStmt> {
             None => None,
         },
         order: sel.order.clone(),
-        limit: sel.limit,
-        offset: sel.offset,
+        limit,
+        offset,
+        limit_param: None,
+        offset_param: None,
         group_by,
         having: match &sel.having {
             Some(h) => Some(bind_expr(h, params)?),
@@ -197,6 +207,19 @@ fn param_value(index: u32, params: &[Value]) -> SqlResult<Value> {
                 format!("No value supplied for parameter {}", index + 1),
             )
         })
+}
+
+fn bind_limit_param(index: u32, params: &[Value]) -> SqlResult<u64> {
+    let v = param_value(index, params)?;
+    let n = match v {
+        Value::Int(i) if i >= 0 => Some(i as u64),
+        Value::Decimal(d, s) if d >= 0 => Some(crate::types::decimal_f64(d, s) as u64),
+        Value::Double(d) if d >= 0.0 && d.is_finite() => Some(d as u64),
+        Value::Str(ref s) => s.trim().parse::<u64>().ok(),
+        Value::Bytes(ref b) => String::from_utf8_lossy(b).trim().parse::<u64>().ok(),
+        _ => None,
+    };
+    n.ok_or_else(|| MysqlError::new(1210, "HY000", "Incorrect arguments to LIMIT"))
 }
 
 fn bind_expr(e: &Expr, params: &[Value]) -> SqlResult<Expr> {

@@ -51,7 +51,8 @@ mysql --ssl -h 127.0.0.1 -P 3306 -u root -e "status" | grep -i cipher
 - `COM_STMT_PREPARE` 只解析 SQL 并推导列元数据/参数个数（按 schema 与投影计划，
   不执行语句、无副作用）。
 - `COM_STMT_EXECUTE` 按参数类型解码二进制值（`Value::Int/Double/Str/Null/Decimal`），
-  再在 **AST 层**把 `Expr::Param(i)` 替换为 `Expr::Lit(value)`（`src/sql/bind.rs`），
+  再在 **AST 层**把 `Expr::Param(i)` 替换为 `Expr::Lit(value)`，SELECT 的
+  `LIMIT ?`/`OFFSET ?` 参数也在 `bind_select` 中解析为无符号整数（`src/sql/bind.rs`），
   不拼接 SQL 文本，不受引号/转义注入影响。
 - 每次 `EXECUTE` 返回自己的列定义，客户端看到的类型与本次响应一致。
 - `COM_STMT_CLOSE` / `COM_STMT_RESET` 释放或重置语句；重连/`COM_RESET_CONNECTION`

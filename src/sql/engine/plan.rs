@@ -645,6 +645,8 @@ pub(crate) fn explain_dummy_sel() -> SelectStmt {
         order: Vec::new(),
         limit: None,
         offset: 0,
+        limit_param: None,
+        offset_param: None,
         group_by: Vec::new(),
         having: None,
         into: None,

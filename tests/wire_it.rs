@@ -2126,4 +2126,19 @@ fn gms_round15_auditor_regressions_over_the_wire() {
     assert_eq!(code, 1221);
     let (code, _) = c.query("CREATE TABLE tp (v VARCHAR(100)); CREATE TABLE tc (v VARCHAR(100), FOREIGN KEY (v) REFERENCES tp(v))").err();
     assert!(code == 1064 || code == 1822);
+
+    // Binary-protocol prepared LIMIT / OFFSET with parameters.
+    c.query("CREATE TABLE wlimit (id INT PRIMARY KEY)");
+    c.query("INSERT INTO wlimit VALUES (1),(2),(3),(4)");
+    let (id, nparams, _) = c.prepare("SELECT id FROM wlimit ORDER BY id LIMIT ? OFFSET ?");
+    assert_eq!(nparams, 2);
+    let r = c.execute(id, &[Param::Int(2), Param::Int(1)]);
+    assert_eq!(
+        r.rows(),
+        &vec![vec![Some("2".to_string())], vec![Some("3".to_string())]]
+    );
+    let (id, nparams, _) = c.prepare("SELECT id FROM wlimit ORDER BY id LIMIT ?, ?");
+    assert_eq!(nparams, 2);
+    let r = c.execute(id, &[Param::Int(2), Param::Int(1)]);
+    assert_eq!(r.rows(), &vec![vec![Some("3".to_string())]]);
 }

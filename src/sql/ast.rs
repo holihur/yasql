@@ -178,6 +178,9 @@ pub struct SelectStmt {
     pub order: Vec<(String, bool)>,
     pub limit: Option<u64>,
     pub offset: u64,
+    /// Unbound parameter index for `LIMIT ?` / `OFFSET ?` (resolved by bind).
+    pub limit_param: Option<u32>,
+    pub offset_param: Option<u32>,
     /// `GROUP BY` expressions (empty when absent).
     pub group_by: Vec<Expr>,
     pub having: Option<Expr>,

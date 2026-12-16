@@ -553,6 +553,8 @@ pub(crate) fn resolve_select(
         order: sel.order.clone(),
         limit: sel.limit,
         offset: sel.offset,
+        limit_param: sel.limit_param,
+        offset_param: sel.offset_param,
         group_by,
         having,
         into: sel.into.clone(),

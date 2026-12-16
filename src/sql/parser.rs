@@ -68,6 +68,14 @@ pub fn parse_with_params(sql: &str) -> SqlResult<(Stmt, u32)> {
     Ok((stmt, p.params))
 }
 
+#[derive(Default)]
+struct ParsedLimit {
+    limit: Option<u64>,
+    offset: u64,
+    limit_param: Option<u32>,
+    offset_param: Option<u32>,
+}
+
 struct Parser {
     toks: Vec<Tok>,
     pos: usize,
@@ -2176,7 +2184,7 @@ impl Parser {
                 break;
             }
         }
-        let (limit, offset) = self.parse_limit()?;
+        let lim = self.parse_limit()?;
         let mut lock = None;
         loop {
             if self.eat_word("FOR") {
@@ -2210,10 +2218,17 @@ impl Parser {
             }
             break;
         }
-        if !order.is_empty() || limit.is_some() || offset != 0 {
+        if !order.is_empty()
+            || lim.limit.is_some()
+            || lim.limit_param.is_some()
+            || lim.offset != 0
+            || lim.offset_param.is_some()
+        {
             sel.order = order;
-            sel.limit = limit;
-            sel.offset = offset;
+            sel.limit = lim.limit;
+            sel.offset = lim.offset;
+            sel.limit_param = lim.limit_param;
+            sel.offset_param = lim.offset_param;
         }
         if lock.is_some() {
             sel.lock = lock;
@@ -2227,7 +2242,9 @@ impl Parser {
             && left.ctes.is_empty()
             && left.order.is_empty()
             && left.limit.is_none()
-            && left.offset == 0;
+            && left.limit_param.is_none()
+            && left.offset == 0
+            && left.offset_param.is_none();
         let branch = SetBranch {
             op,
             all,
@@ -2239,16 +2256,22 @@ impl Parser {
             left
         } else {
             let mut left = left;
-            let (order, limit, offset) = if !left.set_ops.is_empty()
-                && (!left.order.is_empty() || left.limit.is_some() || left.offset != 0)
+            let (order, limit, offset, limit_param, offset_param) = if !left.set_ops.is_empty()
+                && (!left.order.is_empty()
+                    || left.limit.is_some()
+                    || left.limit_param.is_some()
+                    || left.offset != 0
+                    || left.offset_param.is_some())
             {
                 (
                     std::mem::take(&mut left.order),
                     left.limit.take(),
                     std::mem::replace(&mut left.offset, 0),
+                    left.limit_param.take(),
+                    left.offset_param.take(),
                 )
             } else {
-                (Vec::new(), None, 0)
+                (Vec::new(), None, 0, None, None)
             };
             SelectStmt {
                 ctes: Vec::new(),
@@ -2266,6 +2289,8 @@ impl Parser {
                 order,
                 limit,
                 offset,
+                limit_param,
+                offset_param,
                 group_by: Vec::new(),
                 having: None,
                 into: None,
@@ -2391,6 +2416,8 @@ impl Parser {
             order: Vec::new(),
             limit: None,
             offset: 0,
+            limit_param: None,
+            offset_param: None,
             group_by: Vec::new(),
             having: None,
             into: None,
@@ -2548,6 +2575,8 @@ impl Parser {
             order: Vec::new(),
             limit: None,
             offset: 0,
+            limit_param: None,
+            offset_param: None,
             group_by,
             having,
             into,
@@ -2814,19 +2843,58 @@ impl Parser {
         Ok(name)
     }
 
-    fn parse_limit(&mut self) -> SqlResult<(Option<u64>, u64)> {
-        if !self.eat_word("LIMIT") {
-            return Ok((None, 0));
+    fn parse_limit_value(&mut self) -> SqlResult<(Option<u64>, Option<u32>)> {
+        match self.peek().cloned() {
+            Some(Tok::Placeholder) => {
+                self.advance();
+                let idx = self.params;
+                self.params += 1;
+                Ok((None, Some(idx)))
+            }
+            Some(Tok::Sym(s)) if s == ":" => {
+                self.advance();
+                if matches!(self.peek(), Some(Tok::Word(_)) | Some(Tok::QuotedIdent(_))) {
+                    self.advance();
+                    let idx = self.params;
+                    self.params += 1;
+                    Ok((None, Some(idx)))
+                } else {
+                    Err(self.syntax_near("a bind variable name"))
+                }
+            }
+            _ => Ok((Some(self.parse_u64()?), None)),
         }
-        let first = self.parse_u64()?;
+    }
+
+    fn parse_limit(&mut self) -> SqlResult<ParsedLimit> {
+        if !self.eat_word("LIMIT") {
+            return Ok(ParsedLimit::default());
+        }
+        let (first_n, first_p) = self.parse_limit_value()?;
         if self.eat_sym(",") {
-            let count = self.parse_u64()?;
-            Ok((Some(count), first))
+            let (count_n, count_p) = self.parse_limit_value()?;
+            // MySQL `LIMIT offset, count`
+            Ok(ParsedLimit {
+                limit: count_n,
+                offset: first_n.unwrap_or(0),
+                limit_param: count_p,
+                offset_param: first_p,
+            })
         } else if self.eat_word("OFFSET") {
-            let off = self.parse_u64()?;
-            Ok((Some(first), off))
+            let (off_n, off_p) = self.parse_limit_value()?;
+            Ok(ParsedLimit {
+                limit: first_n,
+                offset: off_n.unwrap_or(0),
+                limit_param: first_p,
+                offset_param: off_p,
+            })
         } else {
-            Ok((Some(first), 0))
+            Ok(ParsedLimit {
+                limit: first_n,
+                offset: 0,
+                limit_param: first_p,
+                offset_param: None,
+            })
         }
     }
 
@@ -2956,12 +3024,17 @@ impl Parser {
                 }
             }
         }
-        let (limit, _offset) = self.parse_limit()?;
+        let lim = self.parse_limit()?;
+        if lim.limit_param.is_some() || lim.offset_param.is_some() {
+            return Err(MysqlError::syntax(
+                "parameter placeholders are not supported in DELETE LIMIT",
+            ));
+        }
         Ok(Stmt::Delete {
             table,
             filter,
             order_by,
-            limit,
+            limit: lim.limit,
         })
     }
 
@@ -4841,6 +4914,16 @@ mod tests {
         assert!(matches!(p("COMMIT"), Stmt::Commit));
         assert!(matches!(p("ROLLBACK"), Stmt::Rollback));
         assert!(matches!(p("START TRANSACTION"), Stmt::Begin));
+        let (stmt, nparams) = parse_with_params("SELECT * FROM t ORDER BY id LIMIT ? OFFSET ?")
+            .expect("parse parameterized LIMIT/OFFSET");
+        assert_eq!(nparams, 2);
+        match stmt {
+            Stmt::Select(sel) => {
+                assert_eq!(sel.limit_param, Some(0));
+                assert_eq!(sel.offset_param, Some(1));
+            }
+            other => panic!("expected select, got {:?}", other),
+        }
     }
 
     #[test]

@@ -3005,4 +3005,17 @@ fn gms_round15_auditor_regressions() {
         "SELECT id,v FROM su WHERE id=1 UNION ALL SELECT id,v FROM su WHERE id=2 ORDER BY ROW_NUMBER() OVER (ORDER BY id)",
     );
     assert_eq!(e.code, 1221);
+
+    // Parameterized LIMIT / OFFSET through SQL-level PREPARE/EXECUTE.
+    db.run("CREATE TABLE lim_t (id INT PRIMARY KEY)");
+    db.run("INSERT INTO lim_t VALUES (1),(2),(3),(4)");
+    db.run("PREPARE lim_s FROM 'SELECT id FROM lim_t ORDER BY id LIMIT ? OFFSET ?'");
+    let (_, rows) = db.rows("EXECUTE lim_s USING 2, 1");
+    assert_eq!(rows, vec![vec![Value::Int(2)], vec![Value::Int(3)]]);
+    db.run("PREPARE lim_s2 FROM 'SELECT id FROM lim_t ORDER BY id LIMIT ?, ?'");
+    let (_, rows) = db.rows("EXECUTE lim_s2 USING 1, 1");
+    assert_eq!(rows, vec![vec![Value::Int(2)]]);
+    db.run("PREPARE lim_s3 FROM 'SELECT id FROM lim_t ORDER BY id LIMIT 1 OFFSET ?'");
+    let (_, rows) = db.rows("EXECUTE lim_s3 USING 3");
+    assert_eq!(rows, vec![vec![Value::Int(4)]]);
 }

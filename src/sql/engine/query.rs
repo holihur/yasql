@@ -1675,6 +1675,13 @@ pub(crate) fn exec_select_query(
     sel: &SelectStmt,
     outer: &VirtualMap,
 ) -> SqlResult<Outcome> {
+    if sel.limit_param.is_some() || sel.offset_param.is_some() {
+        return Err(MysqlError::new(
+            1210,
+            "HY000",
+            "unbound parameter: prepared statements must be executed with COM_STMT_EXECUTE",
+        ));
+    }
     let mut virtuals = outer.clone();
     for cte in &sel.ctes {
         let vt = if cte.recursive {
@@ -1703,6 +1710,8 @@ pub(crate) fn exec_select_query(
         core.order.clear();
         core.limit = None;
         core.offset = 0;
+        core.limit_param = None;
+        core.offset_param = None;
         exec_select_single(access, session, &core, &virtuals)?
     };
     let Outcome::Rows {
