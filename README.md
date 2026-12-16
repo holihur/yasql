@@ -86,7 +86,7 @@ cargo build --release
 - **多库与权限**：显式数据库目录 `CREATE/DROP DATABASE [IF NOT EXISTS|IF EXISTS]`（`1007`/`1008`、`USE` 未知库 `1049`、非空库 DROP 级联清理表/视图/触发器/存储程序、`SHOW DATABASES`/`information_schema.schemata/tables/columns` 按库与权限过滤）；用户与授权 `CREATE USER/DROP USER`（`IDENTIFIED BY`）、`GRANT/REVOKE`（`*.*`/`db.*`/`db.table` 作用域、`SELECT/INSERT/UPDATE/DELETE/CREATE/DROP/ALTER/INDEX/REFERENCES/...` 与 `ALL`、`WITH GRANT OPTION`）、`SHOW GRANTS [FOR user]`；认证失败 `1045`、库权限 `1044`、表级 `1142`、用户/授权管理 `1227`/`1396`/`1141`；数据库/用户/授权目录随 WAL/快照持久化。
 - **外键**：`CREATE TABLE` 表级/列级 `FOREIGN KEY ... REFERENCES`（`CONSTRAINT` 命名、复合键、省略引用列默认父表主键）与 `ALTER TABLE ADD/DROP FOREIGN KEY`；`ON DELETE/UPDATE` 支持 `CASCADE`/`RESTRICT`/`NO ACTION`/`SET NULL`（含多级级联、自引用、非主键唯一列）；DML 约束错误码 `1451`/`1452`，删父表 `3730`、截断被引用表 `1701`；`SHOW CREATE TABLE` 与 `information_schema.referential_constraints/table_constraints/key_column_usage/columns` 元数据；随 WAL/快照持久化。
 - **SQL 对象**：视图（`CREATE [OR REPLACE] VIEW` / `DROP VIEW` / `SHOW CREATE VIEW`，嵌套视图、列别名、`SHOW FULL TABLES` 标 `VIEW`、`information_schema.views`）；触发器（`BEFORE/AFTER INSERT/UPDATE/DELETE FOR EACH ROW`，`OLD/NEW`、`SET NEW`、多触发器按创建顺序、错误回滚语句/隐式事务、`information_schema.triggers`）；存储过程/函数（`CREATE/DROP PROCEDURE/FUNCTION`、`CALL`、`IN/OUT/INOUT`、`BEGIN...END`/`DECLARE`/`SET`/`IF`/`WHILE`/`LEAVE`/`ITERATE`/`RETURN`、`SELECT ... INTO`、`information_schema.routines`）；用户变量 `SET @v = ...` / `SELECT @v`。
-- **SQL 兼容补充**：多表 `DROP TABLE a, b`、`ANALYZE/CHECK/OPTIMIZE/REPAIR TABLE`、`SELECT ... FOR UPDATE [NOWAIT|SKIP LOCKED]`（行锁/意图锁，NOWAIT/SKIP LOCKED 解析忽略）、`SLEEP()`、mysqldump 版本化注释（`/*M!...*/` 忽略、`/*!NNNNN ...*/` 按 80000 版本执行）。
+- **SQL 兼容补充**：多表 `DROP TABLE a, b`、`ANALYZE/CHECK/OPTIMIZE/REPAIR TABLE`、`SELECT ... FOR UPDATE [NOWAIT|SKIP LOCKED]`（行锁/意图锁，NOWAIT/SKIP LOCKED 解析忽略）、`SLEEP()`、mysqldump 版本化注释（顶层整体 `/*M!...*/` 在内部可解析时执行，否则忽略；`/*!NNNNN ...*/` 在版本 ≤ 80000 时展开执行内容）。
 - **运维面**：`--config` 配置文件、stderr JSON 日志（`query_error`/`slow_query`）、
   连接上限（ERROR 1040）、`SHUTDOWN`/`SIGTERM`/`SIGINT`/`SIGHUP` 优雅关闭
   （checkpoint 后退出码 0）、`mysqldump` 导出导入 round-trip。
@@ -159,12 +159,13 @@ python3 tests/sqlalchemy_interop.py 3306    # SQLAlchemy
 
 更多测试说明、CI 配置与排查见 [`docs/testing.md`](docs/testing.md)。go-mysql-server
 上游兼容性套件固定 commit `d483d117d2d7e7624c86f3d21afd2b1657d21221`（Apache-2.0），
-当前覆盖统计与自动生成矩阵见 [`COMPATIBILITY.md`](COMPATIBILITY.md)。
+当前 6201 条候选中启用 **3445** 条全部通过、**2756** 条逐条分类 skip/xfail，累计历史
+通过门禁 **3445** 个 ID；自动生成矩阵见 [`COMPATIBILITY.md`](COMPATIBILITY.md)。
 
 ## 依赖与许可
 
 - 第三方 crate：`rustls`、`rustls-pemfile`（TLS 1.2/1.3，ring 后端）与 `serde_json`（JSON 函数）；
-  `Cargo.lock` 共 28 个包（含 ring/getrandom 等传递依赖）。未启用 TLS 时不触发。
+  `Cargo.lock` 共 39 个包（含 yasql 自身与 38 个传递依赖，如 ring/getrandom 等）。未启用 TLS 时不触发。
 - Rust 代码不含 `unsafe`：SIGTERM/SIGINT/SIGHUP 由 `build.rs` 用系统 `cc` 编译的
   `src/signal_helper.c` 安装 handler（只创建 `/tmp/yasql-shutdown-<pid>` 标志
   文件），`src/signals.rs` 用安全 `std::fs` 轮询。

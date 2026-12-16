@@ -19,7 +19,7 @@ State (storage/state.rs)：MVCC 行/索引版本、唯一键校验、GC
 
 - **零核心依赖**：存储引擎、WAL、MVCC、索引、SQL 解析与执行、MySQL 协议、
   SHA-1 全部自研。第三方 crate 只有白名单里的 `rustls` + `rustls-pemfile`（TLS）与 `serde_json`（JSON 函数）；
-  `Cargo.lock` 共 28 个包（含 ring/getrandom 等传递依赖）。
+  `Cargo.lock` 共 39 个包（含 yasql 自身与 38 个传递依赖，如 ring/getrandom 等）。
 - **Rust 代码无 `unsafe`**：`SIGTERM/SIGINT/SIGHUP` 由 `build.rs` 调用系统 `cc`
   编译 `src/signal_helper.c` 并链接进二进制；C handler 只创建
   `/tmp/yasql-shutdown-<pid>` 标志文件，`src/signals.rs` 用安全 `std::fs` 轮询。
@@ -75,7 +75,7 @@ WAL 记录类型：`CreateTable`、`DropTable`、`Truncate`、`Insert`（显式 
 `Update`（row id + 列下标补丁）、`Delete`（row id 列表）、`AllocateIds`（预占自增）、
 `Txn(Vec<WalRecord>)`（整笔事务，共享一个提交时间戳），以及目录对象
 `CreateView`/`ReplaceView`/`DropView`、`CreateTrigger`/`DropTrigger`、
-`CreateRoutine`/`DropRoutine`、`AlterTable`（`ALTER TABLE` 更新表 schema，如外键）、
+`CreateRoutine`/`DropRoutine`、`AlterTable`（`ALTER TABLE` 更新/替换表 schema，如列、索引、外键与注释）、
 `CreateDatabase`/`DropDatabase`、`CreateUser`/`DropUser`/`ReplaceUser`、
 `SetGlobalIsolation`（全局隔离级别）。
 `TableSchema` 随表保存 `foreign_keys`（列、引用表/列、ON DELETE/UPDATE 动作）。
@@ -232,3 +232,6 @@ WAL 记录类型：`CreateTable`、`DropTable`、`Truncate`、`Insert`（显式 
   静默丢弃或放宽比较。Phase 1/2/3 范围内缺陷已在 yasql 引擎/执行器/类型/DDL/DML/
   优化器/索引/外键/程序对象代码中修复，并在 `src/sql/engine/tests.rs` 与
   `tests/wire_it.rs` 固化回归；所有既有本地门禁与 Docker 卷持久化验证保持全绿。
+- **开源交付与迭代**：发布/安全检查脚本与 Linux 发布流程见 `docs/release.md`、
+  `SECURITY.md`、`tests/repo_policy_check.sh`；AI 原生迭代闭环见
+  `docs/iteration-model.md`、`AGENTS.md`、`scripts/iterate.py`。

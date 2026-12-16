@@ -37,7 +37,7 @@ Options:
       --tls-cert <PEM>    Certificate chain; enables TLS with --tls-key
       --tls-key <PEM>     Private key; enables TLS with --tls-cert
       --config <FILE>     Read defaults from a key=value config file
-      --log-level <LVL>   error|warn|info                       [default: info]
+      --log-level <LVL>   error|warn|info|debug                 [default: info]
       --slow-query-ms <N> Log statements slower than N ms (0=off)  [default: 0]
       --max-connections <N> Concurrent connection cap            [default: 256]
       --help              Print this help

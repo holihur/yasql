@@ -14,6 +14,11 @@
 - 协作入口：新增 `CONTRIBUTING.md`、`CODE_OF_CONDUCT.md`、Issue 模板与 PR 模板，
   明确本地门禁、依赖/unsafe 约束、历史通过门禁与文档同步要求；README 修正笔误与
   依赖描述。
+- 文档逐条校准：日志级别补 `debug` 并区分 stderr JSON 事件/stdout 启动输出；修正
+  空密码语义、`query_error`/`slow_query` 含原始 SQL 的安全说明、运行中物理拷贝风险、
+  `Cargo.lock` 包数（39）、SQL 矩阵（ALTER/CTAS/LIKE/前缀索引/SHOW/SET/PREPARE/
+  窗口 DISTINCT/ENUM/SET/BIT/YEAR/JSON 函数/UUID_SHORT 未支持等），并让策略检查校验
+  文档统计与依赖包数一致性。
 - 英文入口与兼容矩阵：新增 `README.en.md`（Quickstart/安装/TLS/Docker/限制/边界）
   与自动生成的根目录 `COMPATIBILITY.md`（`scripts/generate_compat.py` 从 manifest/
   history/库存/源码测试计数生成，CI `--check` 防漂移），并补充 `scripts/generate_sbom.py`。
@@ -283,7 +288,8 @@
   FROM/JOIN/标量与 IN 子查询（resolve 阶段物化 CTE 供子查询展开）。
 - 窗口函数：`OVER (PARTITION BY ... ORDER BY ... ROWS/RANGE frame)`，覆盖
   `ROW_NUMBER`/`RANK`/`DENSE_RANK`/`LEAD`/`LAG`/`FIRST_VALUE`/`LAST_VALUE`/
-  `NTH_VALUE` 与窗口聚合 `SUM/AVG/COUNT/MIN/MAX`（含 DISTINCT），支持与
+  `NTH_VALUE` 与窗口聚合 `SUM/AVG/COUNT/MIN/MAX`（当前 `MIN/MAX(DISTINCT ...)` 支持，
+  `COUNT/SUM/AVG(DISTINCT ...)` 按 MySQL 8 返回 `1235`），支持与
   `GROUP BY` 组合及 HAVING 后窗口计算；WHERE/HAVING/GROUP BY 中使用返回
   `ERROR 3593`。新增引擎、wire 协议与自撰 mtr 真实客户端回归（152 项测试、
   mtr 自撰 34 例）。
@@ -314,7 +320,8 @@
 - 支持多表 `DROP TABLE a, b`、`ANALYZE/CHECK/OPTIMIZE/REPAIR TABLE` 结果行、
   `SELECT ... FOR UPDATE [NOWAIT|SKIP LOCKED]` / `LOCK IN SHARE MODE`（按 MVCC
   快照读解析忽略）、`SLEEP()`；函数名在结果列名中保留原始大小写。
-- 词法：`/*M!...*/`（MariaDB 注释）忽略，`/*!NNNNN ...*/` 仅当版本 ≤ 80000 时
+- 词法：`/*!NNNNN ...*/` 仅当版本 ≤ 80000 时展开执行；顶层 `/*M!...*/` 内部可解析时
+  执行，否则作为注释忽略，
   执行；纯注释/空语句返回 OK（修复 mysqldump 头部探测语句与 CI 往返导入）。
 - `SET AUTOCOMMIT=@var` 接受为 no-op（mysqldump 恢复会话变量）。
 

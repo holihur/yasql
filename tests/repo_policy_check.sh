@@ -64,6 +64,30 @@ if git ls-files | grep -qE '(^|/)__pycache__/|\.pyc$'; then
 fi
 echo "  ok   no tracked Python bytecode"
 
+python3 - <<'DOCPY'
+import collections, glob, json, pathlib, re
+root = pathlib.Path('.')
+manifest = [line for line in (root / 'tests/go_mysql_server/manifest.tsv').read_text(encoding='utf-8').splitlines() if line.strip() and not line.startswith('#')]
+history = [line for line in (root / 'tests/go_mysql_server/history_pass.tsv').read_text(encoding='utf-8').splitlines() if line.strip() and not line.startswith('#')]
+total = int(json.loads((root / 'tests/go_mysql_server/inventory.json').read_text(encoding='utf-8'))['counts']['cases'])
+enabled = total - len(manifest)
+tests = 0
+for f in glob.glob('src/**/*.rs', recursive=True) + glob.glob('tests/*.rs'):
+    tests += len(re.findall(r'(?m)^\s*#\[test\]', pathlib.Path(f).read_text(encoding='utf-8')))
+lock_pkgs = sum(1 for line in (root / 'Cargo.lock').read_text(encoding='utf-8').splitlines() if line.strip() == '[[package]]')
+for rel in ['README.md', 'README.en.md', 'docs/testing.md', 'docs/architecture.md', 'CHANGELOG.md', 'tests/go_mysql_server/README.md']:
+    text = (root / rel).read_text(encoding='utf-8')
+    for value in (enabled, len(manifest), tests):
+        if str(value) not in text:
+            raise SystemExit(f'FAIL: {rel} is missing current statistic {value} (enabled={enabled}, manifest={len(manifest)}, tests={tests})')
+for rel in ['README.md', 'docs/architecture.md']:
+    text = (root / rel).read_text(encoding='utf-8')
+    if f'共 {lock_pkgs} 个包' not in text:
+        raise SystemExit(f'FAIL: {rel} is missing Cargo.lock package count 共 {lock_pkgs} 个包')
+if len(history) != enabled:
+    raise SystemExit(f'FAIL: history_pass count {len(history)} != enabled {enabled}')
+print(f'  ok   docs synchronized (enabled={enabled}, manifest={len(manifest)}, tests={tests}, lock_packages={lock_pkgs})')
+DOCPY
 python3 scripts/generate_compat.py --check
 test -f NOTICE
 test -f THIRD_PARTY_LICENSES.md

@@ -67,11 +67,15 @@ mysql --ssl -h 127.0.0.1 -P 3306 -u root -e "status" | grep -i cipher
 - `SHOW TABLES` 列出当前库的表与视图；`SHOW FULL TABLES` 第二列区分
   `BASE TABLE` / `VIEW`。视图转义的 `db.view` 名称按当前库过滤。
 - `information_schema` 为只读虚拟库（`SELECT ... FROM information_schema.<view>`），
-  实现的视图：
-  - `tables`（含 `VIEW` 行）、`columns`（含 `COLUMN_KEY=PRI/UNI/MUL`）、`schemata`、
-    `views`、`triggers`、`routines`、`statistics`（约束 `HASH` + 显式索引 `BTREE`、
-    `NON_UNIQUE`/`INDEX_NAME` 等）、`table_constraints`、`key_column_usage`、
-    `referential_constraints`、`events`（固定空表；其余返回 `ERROR 1146`）。
+  已实现有数据的视图：`tables`（含 `VIEW` 行与 79 个系统表名）、`columns`
+  （含 `COLUMN_KEY=PRI/UNI/MUL`）、`schemata`、`views`、`triggers`、`routines`、
+  `statistics`（约束 `HASH` + 显式索引 `BTREE`、`NON_UNIQUE`/`INDEX_NAME` 等）、
+  `table_constraints`、`key_column_usage`、`referential_constraints`、`collations`、
+  `collation_character_set_applicability`、`engines`；`events` 及一批常见 MySQL
+  元数据/`innodb_*` 表为固定空表（按通用列集合返回 0 行）；未定义表返回 `ERROR 1146`。
+  `SHOW TABLES FROM information_schema` 暴露核心 9 个表（`columns`、
+  `referential_constraints`、`routines`、`schemata`、`statistics`、`tables`、
+  `table_constraints`、`triggers`、`views`）。
 - 视图定义、触发器、存储过程/函数存放在目录中并按当前会话库限定。数据库与用户/
   授权目录随 WAL/快照持久化；`CREATE/DROP DATABASE`、`CREATE/DROP USER`、
   `GRANT/REVOKE/SHOW GRANTS` 语义与错误码见 [`sql.md`](sql.md#多库与用户权限)。

@@ -4,33 +4,33 @@
 
 | 语句 | 说明 |
 | --- | --- |
-| `CREATE TABLE [IF NOT EXISTS] name (...)` | 列定义、`NOT NULL`、`DEFAULT`、`AUTO_INCREMENT`、`PRIMARY KEY`、表级 `PRIMARY KEY (...)`、`UNIQUE`、列级/表级 `[CONSTRAINT name] FOREIGN KEY (cols) REFERENCES parent [(cols)] [ON DELETE/UPDATE action]`；表选项（`ENGINE=`、`CHARSET=` 等）解析后忽略 |
+| `CREATE TABLE [IF NOT EXISTS] name (...)` / `CREATE TABLE ... LIKE other` / `CREATE TABLE ... AS SELECT ...` | 列定义（`NOT NULL`、`DEFAULT`、`AUTO_INCREMENT`、`PRIMARY KEY`、`UNIQUE`、`COMMENT`、`COLLATE`、`ENUM/SET/YEAR/BIT` 等）、表级 `PRIMARY KEY`/`UNIQUE`/外键/内联 `KEY|INDEX`/`CHECK`（CHECK 接受并忽略）、索引前缀 `col(n)`；`LIKE` 复制表结构与索引，`AS SELECT` 由查询结果建表并填充数据；表选项（`ENGINE=`、`CHARSET=` 等）解析后忽略 |
 | `DROP TABLE [IF EXISTS] name [, name ...]` | 支持一次删除多张表（被外键引用且未同时删除子表时返回 `ERROR 3730`） |
-| `ALTER TABLE t ADD [CONSTRAINT name] FOREIGN KEY (cols) REFERENCES parent [(cols)] [ON DELETE/UPDATE action]` / `ALTER TABLE t DROP FOREIGN KEY|CONSTRAINT name` | 列级 `REFERENCES`、复合外键；`ADD` 会校验现有子表行（孤儿行返回 `1452`），`DROP` 不存在返回 `1091`；其它 `ALTER TABLE` 形态接受为 no-op |
-| `CREATE [UNIQUE] INDEX name ON t (col [, col ...])` / `DROP INDEX name ON t` | 普通/唯一/复合索引（`USING BTREE` 解析忽略）；唯一索引创建时校验现有行重复（`1062`），重名 `1061`、未知列 `1072`、删除不存在 `1091`、删除被外键引用的唯一索引 `1553`；索引随 `ALTER TABLE` schema 记录与快照持久化 |
+| `ALTER TABLE t ...` | 支持 `ADD/DROP/MODIFY/CHANGE COLUMN`、`ADD/DROP INDEX|KEY`、`ADD/DROP PRIMARY KEY`、`ADD/DROP FOREIGN KEY|CONSTRAINT`、`ADD CONSTRAINT ... CHECK`（接受忽略）、`COMMENT = '...'`；外键 `ADD` 校验现有子表行（孤儿行 `1452`）、`DROP` 不存在 `1091`；其它未识别形态按 no-op 处理 |
+| `CREATE [UNIQUE] INDEX name ON t (col[(len)] [ASC|DESC], ...)` / `DROP INDEX name ON t` | 普通/唯一/复合索引与前缀索引（`USING BTREE`、`ASC/DESC` 解析按普通语义处理）；唯一索引创建时校验现有行重复（`1062`），重名 `1061`、未知列 `1072`、BLOB/TEXT 无前缀 `1170`、非法前缀 `1071/1089`、删除不存在 `1091`、删除被外键引用的唯一索引 `1553`；索引（含前缀）随 `ALTER TABLE` schema 记录与快照持久化 |
 | `TRUNCATE TABLE name` | 清空行并把自增计数复位（MVCC 下记时间戳，旧快照仍可见截断前行）；被外键引用的表返回 `ERROR 1701` |
 | `CREATE [OR REPLACE] VIEW name [(cols)] AS SELECT ...` / `DROP VIEW [IF EXISTS] name [, ...]` / `SHOW CREATE VIEW name` | 视图在执行查询时展开；支持嵌套视图、列别名、`OR REPLACE`；重复创建 `1050`、删除不存在 `1051`、列数不一致 `1353`、循环引用 `1462` |
 | `CREATE TRIGGER name {BEFORE|AFTER} {INSERT|UPDATE|DELETE} ON t FOR EACH ROW body` / `DROP TRIGGER [IF EXISTS] name` | 行级触发器；单个语句或 `BEGIN ... END` 复合体；`OLD.col`/`NEW.col`、`SET NEW.col = ...`；同一表同一时机/事件多个触发器按创建顺序执行；重复 `1359`、不存在 `1360`、AFTER 里 `SET NEW` `1362`、INSERT 用 OLD/DELETE 用 NEW `1363` |
 | `CREATE PROCEDURE|FUNCTION name(params) [RETURNS type] body` / `DROP PROCEDURE|FUNCTION [IF EXISTS] name` / `CALL name(args)` | 参数 `IN`/`OUT`/`INOUT`；复合语句 `BEGIN...END`、`DECLARE`、`SET`（局部/用户变量）、`IF ... ELSEIF ... ELSE ... END IF`、`WHILE ... DO ... END WHILE`、`LEAVE`/`ITERATE`（带标签）、`RETURN`、基本 SQL 与 `SELECT ... INTO`；重复 `1304`、不存在/未知函数 `1305`、参数个数 `1318`、OUT/INOUT 非变量 `1414` |
-| `INSERT INTO t [(cols)] VALUES (...), (...)` / `INSERT INTO t SET a=1` | 多行插入，省略的列取 `DEFAULT`；`NULL`/`0` 自增列自动分配 |
+| `INSERT INTO t [(cols)] VALUES (...), (...)` / `INSERT INTO t SET a=1` / `INSERT ... SELECT` / `ON DUPLICATE KEY UPDATE` | 多行插入，省略的列取 `DEFAULT`；`NULL`/`0` 自增列按顺序分配；`INSERT ... SELECT` 插入查询结果，`ON DUPLICATE KEY UPDATE` 按唯一/主键冲突更新（校验赋值列存在）；`VALUES()` 可在更新表达式中引用待插入值 |
 | `SELECT ... [FROM t] [WHERE ...] [GROUP BY ...] [HAVING ...] [ORDER BY ...] [LIMIT ...]` | 支持无 `FROM` 的单行查询 |
 | `SELECT DISTINCT ...` | 结果集去重 |
 | `UNION [ALL]` / `INTERSECT [ALL]` / `EXCEPT [ALL]` | 集合运算（`INTERSECT` 优先级高于 `UNION`/`EXCEPT`，同级左结合）；列数不一致返回 `ERROR 1222`；合并前按跨分支公共类型归并（数值/整数+小数提升为 DECIMAL/DOUBLE、含字符串/二进制/日期时提升为字符串/二进制）再强制转换并去重；括号分支保留自己的 `ORDER BY`/`LIMIT`/`OFFSET`，最外层 `ORDER BY`/`LIMIT`/`OFFSET` 作用于整个合并结果；支持嵌套 |
 | `WITH [RECURSIVE] name [(cols)] AS (...)` | 多 CTE、列别名、普通/递归 CTE（`UNION [ALL]` 递归项；`UNION ALL` 超过 1000 轮返回 `ERROR 3636`）；CTE 可用于 FROM/JOIN 与子查询，列数不一致返回 `ERROR 1353` |
-| 窗口函数 `func(...) OVER ([PARTITION BY ...] [ORDER BY ...] [ROWS|RANGE ...])` | `ROW_NUMBER`、`RANK`、`DENSE_RANK`、`LEAD`、`LAG`、`FIRST_VALUE`、`LAST_VALUE`、`NTH_VALUE` 及窗口聚合 `SUM/AVG/COUNT/MIN/MAX`（含 DISTINCT）；支持 `ROWS`/`RANGE` 帧与 `UNBOUNDED/CURRENT ROW/n PRECEDING/FOLLOWING`；可与 `GROUP BY` 组合（窗口参数/排序中嵌套聚合）；窗口函数出现在 WHERE/HAVING/GROUP BY 返回 `ERROR 3593` |
-| 聚合 `COUNT/SUM/AVG/MIN/MAX`、`COUNT(DISTINCT x)` | 无 `GROUP BY` 时整表一组；与 `GROUP BY`/`HAVING` 配合 |
+| 窗口函数 `func(...) OVER ([PARTITION BY ...] [ORDER BY ...] [ROWS|RANGE ...])` | `ROW_NUMBER`、`RANK`、`DENSE_RANK`、`NTILE`、`PERCENT_RANK`、`CUME_DIST`、`LEAD`、`LAG`、`FIRST_VALUE`、`LAST_VALUE`、`NTH_VALUE` 及窗口聚合 `SUM/AVG/COUNT/MIN/MAX`（`MIN/MAX(DISTINCT ...)` 支持；`COUNT/SUM/AVG(DISTINCT ...)` 返回 `1235`）；支持 `ROWS`/`RANGE` 帧与 `UNBOUNDED/CURRENT ROW/n PRECEDING/FOLLOWING`；可与 `GROUP BY` 组合（窗口参数/排序中嵌套聚合）；窗口函数出现在 WHERE/HAVING/GROUP BY 返回 `ERROR 3593`；命名 `WINDOW` 子句不支持 |
+| 聚合 `COUNT/SUM/AVG/MIN/MAX`、`COUNT(DISTINCT x)`、`GROUP_CONCAT`、`BIT_AND/BIT_OR/BIT_XOR`、`STD/STDDEV/VAR*`、`ANY_VALUE` | 无 `GROUP BY` 时整表一组；与 `GROUP BY`/`HAVING` 配合；`ANY_VALUE` 为非聚合标量语义（在含聚合查询中取组内代表值）；`GROUP_CONCAT` 支持 `DISTINCT/ORDER BY/SEPARATOR` |
 | `[INNER\|CROSS] JOIN t [AS a] [ON ... \| USING (cols)]` / `LEFT\|RIGHT [OUTER] JOIN` / `NATURAL [LEFT\|RIGHT] [OUTER] JOIN` | 表别名、`ON`、`USING (col, ...)` 列合并（公共列只输出一次、裸列名唯一、`t.col` 限定仍指向原表列、外连接合并列取 `COALESCE`）、`NATURAL` 自动取同名公共列；歧义 `1052`、USING 列不存在 `1054`、NATURAL 带 ON/USING `1064`；`FULL`/`STRAIGHT_JOIN`/`LATERAL` 返回 `1235` |
 | `expr [NOT] IN (SELECT ...)`、`[NOT] EXISTS (SELECT ...)`、标量 `(SELECT ...)` | 非相关与相关子查询：支持引用外层列（可多层嵌套、限定/非限定、别名、内外层同名时内层优先），可用于 SELECT/WHERE/HAVING/聚合/JOIN ON 与 DML 的 WHERE/SET；标量子查询 0 行→`NULL`、多行→`1242`、多列→`1241`；`IN`/`NOT IN` 遵循 NULL/空集的 SQL 三值逻辑；未知列 `1054`、外层歧义 `1052` |
 | `CASE [expr] WHEN ... THEN ... [ELSE ...] END`、`CAST(x AS SIGNED/CHAR/DECIMAL/...)` | |
 | `UPDATE t SET c = expr, ... [WHERE ...]` | 表达式可引用旧值 |
 | `DELETE FROM t [WHERE ...] [ORDER BY col [ASC\|DESC], ...] [LIMIT n]` | 按过滤结果排序后删除前 n 行（`ORDER BY` 引用未知列 `1054`） |
 | `SELECT ... FOR UPDATE [OF ...] [NOWAIT\|SKIP LOCKED]` / `FOR SHARE` / `LOCK IN SHARE MODE` | 表意向锁 + 命中行排他/共享行锁，锁持有到事务结束；锁定读为当前读（获取锁后刷新快照并重读最新已提交行，超时 `1205`、死锁 `1213`）；`NOWAIT`/`SKIP LOCKED` 解析后忽略（按等待处理） |
-| `SHOW TABLES [FROM\|IN db] [LIKE 'p%']`、`SHOW FULL TABLES [FROM\|IN db]`、`SHOW DATABASES`、`SHOW VARIABLES [LIKE ...]`、`SHOW WARNINGS`、`SHOW CREATE TABLE t`、`SHOW COLUMNS FROM t` | `SHOW TABLES FROM db` 按目标库返回表/视图（列名 `Tables_in_<db>`，`FULL` 带 `Table_type`），校验库存在 `1049` 与权限 `1044`，元数据按库过滤 |
+| `SHOW` 系列 | `SHOW DATABASES`、`SHOW TABLES [FULL] [FROM\|IN db] [LIKE/WHERE ...]`、`SHOW COLUMNS/FULL COLUMNS [FROM t] [LIKE/WHERE]`、`SHOW CREATE TABLE/VIEW/DATABASE/TRIGGER`、`SHOW INDEX/KEYS [FROM t] [WHERE]`（15 列，含 `Sub_part`/`Collation`/`Index_type`）、`SHOW VARIABLES [LIKE/WHERE]`、`SHOW STATUS [LIKE/WHERE]`、`SHOW TABLE STATUS`、`SHOW PLUGINS`、`SHOW WARNINGS`、`SHOW FUNCTION/PROCEDURE STATUS`、`SHOW GRANTS [FOR ...]`；`SHOW TABLES FROM db` 校验库存在 `1049` 与权限 `1044` 并按库过滤 |
 | `DESCRIBE t` / `DESC t` / `EXPLAIN t` | 输出 `Field/Type/Null/Key/Default/Extra` |
 | `EXPLAIN SELECT ...` | 单表输出一行、JOIN 按连接路径逐表输出一行：`type=const`（唯一/主键完整等值）、`ref`/`eq_ref`（索引左前缀等值，`eq_ref` 为完整唯一键连接查找）、`range`（索引范围/等值前缀+范围）、`index`（索引序全/前缀扫描）或 `ALL`（全表扫描）；`possible_keys`/`key`、命中索引、行数/扫描估计 `rows`、`Extra` 仅在真实发生对应优化时输出（覆盖索引 `Using index`、回表前过滤索引列残余谓词 `Using index condition`、剩余回表/连接后过滤 `Using where`、避免排序的索引序扫描 `Using index for order by`） |
 | `SHOW INDEX FROM t` | 主键/唯一约束（`HASH`）与显式索引（`BTREE`）的索引元数据；`information_schema.statistics` 同步展示 |
 | `ANALYZE/CHECK/OPTIMIZE/REPAIR TABLE t [, t2 ...]` | 返回 MySQL 形态的 `Table/Op/Msg_type/Msg_text` 结果行（`status\tOK`，`OPTIMIZE` 附带 note 行） |
-| `SHOW STATUS [LIKE 'p%']` | 引擎指标：`tables`、`rows`、`bytes`、`wal_bytes`/`wal_syncs`/`wal_records`/`wal_batches`、`rows_scanned` 等 |
+| `SHOW STATUS [LIKE ...] [WHERE ...]` | 引擎指标：`tables`、`rows`、`bytes`、`wal_bytes`/`wal_syncs`/`wal_records`/`wal_batches`、`rows_scanned` 等；支持大小写不敏感过滤与排序 |
 | `SELECT ... FROM information_schema.*` | 只读虚拟视图（`tables` 含 `VIEW` 行、`views`、`triggers`、`routines` 等），见 [`protocol.md`](protocol.md#多库与-information_schema) |
 | `SET @user = expr` / `SELECT @user` | 会话级用户变量；未赋值读取为 `NULL`，不跨连接持久化；`SET @x := expr` 同样支持 |
 | `SELECT ... INTO var[, var]` | 顶层 `SELECT ... INTO @user` 或存储程序内 `INTO local`；多行返回 `1172` |
@@ -44,7 +44,7 @@
 | `CREATE USER [IF NOT EXISTS] 'u'[@'h'] [IDENTIFIED [WITH plugin] BY 'pw']` / `DROP USER [IF EXISTS] 'u'[@'h'] [, ...]` | 用户目录与密码认证数据；用户名大小写不敏感，host 记录/展示但连接认证不按来源地址过滤；重复创建/删除不存在 `1396` |
 | `GRANT priv_list ON [*.* \| db.* \| db.table] TO 'u'[@'h'] [WITH GRANT OPTION]` / `REVOKE priv_list ... FROM 'u'[@'h']` | 支持 `ALL [PRIVILEGES]`、`SELECT/INSERT/UPDATE/DELETE/CREATE/DROP/ALTER/INDEX/REFERENCES/CREATE VIEW/SHOW VIEW/TRIGGER/CREATE ROUTINE/ALTER ROUTINE/EXECUTE` 等；`GRANT` 不存在用户（无 `IDENTIFIED BY` 自动创建时）`1410`，无 `GRANT OPTION` `1227`，`REVOKE` 缺失用户 `1141` |
 | `SHOW GRANTS [FOR 'u'[@'h']]` | 输出当前用户或指定用户的 `GRANT ... ON ... TO ...` 行（无授权显示 `GRANT USAGE ON *.*`） |
-| 其它 `SET ...`、`FLUSH ...`、`LOCK/UNLOCK` | 接受但无实际操作 |
+| 多赋值 `SET`、`SET NAMES`、`SET CHARACTER SET`/`CHARSET`、`SET TRANSACTION ... READ ONLY/WRITE`、`PREPARE/EXECUTE/DEALLOCATE PREPARE` | 支持 `SET @@a=..., b=...` / `SET @u=..., @v=...` 顺序求值；系统变量作用域 `@@session.`/`@@global.`、校验错误 `1193/1229/1231/1238/1265`；`sql_mode` 规范化；SQL 级 PREPARE/EXECUTE（含 `?`/`:name` 占位与 `USING`、DDL 校验）；其它未识别 `SET`、`FLUSH`、`LOCK/UNLOCK` 接受但无实际操作 |
 
 ## 列类型
 
@@ -60,7 +60,10 @@
 | `TEXT/TINYTEXT/MEDIUMTEXT/LONGTEXT/JSON` | String | `MYSQL_TYPE_BLOB` |
 | `BLOB/TINYBLOB/MEDIUMBLOB/LONGBLOB/BINARY/VARBINARY` | `Vec<u8>`（原始字节，UTF-8 无效字节也逐字节保真） | `MYSQL_TYPE_BLOB`（二进制 charset 63） |
 | `DATE` / `DATETIME` / `TIMESTAMP` / `TIME` | 规范化字符串 | `MYSQL_TYPE_DATE` / `DATETIME` / `TIME`（二进制行为 MySQL 打包格式） |
-| `YEAR` | 字符串 | `MYSQL_TYPE_VAR_STRING` |
+| `YEAR` | 字符串（`0`、`1..69 → 2001..2069`、`70..99 → 1970..1999`、`1901..2155`） | `MYSQL_TYPE_VAR_STRING` |
+| `BIT` | i64（按整数列处理） | `MYSQL_TYPE_LONG` |
+| `ENUM/SET` | 字符串（`type_name` 保留 `enum(...)`/`set(...)` 声明；整数输入按标签/位集转换） | 同 TEXT（`MYSQL_TYPE_BLOB`） |
+| `BOOLEAN/BOOL` | i64（0/1） | `MYSQL_TYPE_LONG` |
 
 `DECIMAL` 按声明 scale 四舍五入（`12.345 → 12.35`），超出精度返回 `ERROR 1264`；
 非法日期/小数返回 `ERROR 1292`。`DATE/DATETIME/TIME` 在二进制协议里按 4/7/8 字节
@@ -68,7 +71,8 @@
 `BLOB` 列按字节数组存储与返回：二进制预处理参数、`0x...` 十六进制字面量与
 `X'...'`/`_binary'...'` 字面量均逐字节保真，`LENGTH()` 返回字节数，
 `SHOW COLUMNS`/`DESCRIBE` 报告类型 `blob`；`tests/driver_interop.py`、
-`src/protocol.rs`、`src/sql/engine.rs` 有回归用例。
+`src/protocol.rs`、`src/sql/engine/` 下的引擎单测有回归用例；`BINARY(n)` 插入按定长
+补零、`VARCHAR`/`CHAR` 尾随空格按当前近似语义处理。
 
 ## 表达式与函数
 
@@ -77,24 +81,40 @@
 算术 `+ - * / %`、括号、字面量（数字/字符串/`NULL`/`TRUE`/`FALSE`）、列引用
 （可带 `t.col` 前缀）、`ORDER BY` 列名或序号。
 
-**内建函数**：
+**内建函数（常用已实现，非穷尽）**：
 
-- 字符串：`CONCAT`、`CONCAT_WS`、`UPPER`/`LOWER`、`LENGTH`、`CHAR_LENGTH`、
-  `SUBSTRING`/`SUBSTR`、`LEFT`、`RIGHT`、`TRIM`/`LTRIM`/`RTRIM`、`REPLACE`、
-  `LPAD`/`RPAD`。
-- 数值：`ABS`、`ROUND`、`CEIL`/`CEILING`、`FLOOR`、`MOD`、`POW`/`POWER`、`SQRT`。
-- 日期：`NOW`/`CURRENT_TIMESTAMP`、`CURDATE`、`CURTIME`、`YEAR`、`MONTH`、`DAY`、
-  `HOUR`、`MINUTE`、`SECOND`、`DATEDIFF`、`DATE_ADD`/`DATE_SUB`（`INTERVAL n DAY|
-  MONTH|YEAR|HOUR|MINUTE|SECOND`）、`DATE_FORMAT`（`%Y %m %d %H %i %s %M %b %a %W %T`）。
+- 字符串：`CONCAT`、`CONCAT_WS`、`UPPER`/`LOWER`、`LENGTH`/`OCTET_LENGTH`、
+  `CHAR_LENGTH`、`SUBSTRING`/`SUBSTR`/`MID`、`LEFT`、`RIGHT`、`TRIM`/`LTRIM`/`RTRIM`、
+  `REPLACE`、`LPAD`/`RPAD`、`SUBSTRING_INDEX`、`LOCATE`/`POSITION`/`INSTR`、`INSERT`、
+  `HEX`/`UNHEX`、`OCT`、`ASCII`/`ORD`、`MAKE_SET`、`EXPORT_SET`、`FROM_BASE64`/`TO_BASE64`、
+  `STR_TO_DATE`、`TIME_FORMAT`、`FORMAT`、`CONV`、`SPACE`、`REVERSE`、`REPEAT` 等。
+- 数值：`ABS`、`ROUND`、`CEIL`/`CEILING`、`FLOOR`、`MOD`、`TRUNCATE`、`SIGN`、
+  `POW`/`POWER`、`SQRT`、`PI`、`SIN`/`COS`/`TAN`/`ASIN`/`ACOS`/`ATAN`/`COT`、
+  `DEGREES`/`RADIANS`、`EXP`/`LN`/`LOG`/`LOG2`/`LOG10`、`GREATEST`/`LEAST` 等。
+- 日期：`NOW`/`CURRENT_TIMESTAMP`、`UTC_TIMESTAMP`、`CURDATE`/`CURRENT_DATE`、
+  `CURTIME`/`CURRENT_TIME`、`UNIX_TIMESTAMP`/`FROM_UNIXTIME`、`YEAR`/`MONTH`/`DAY`、
+  `HOUR`/`MINUTE`/`SECOND`、`DATEDIFF`、`DATE_ADD`/`DATE_SUB`/`ADDDATE`/`SUBDATE`
+  （`INTERVAL` 支持年/季/月/周/日/时/分/秒等）、`TIMESTAMPADD`/`TIMESTAMPDIFF`、
+  `DATE_FORMAT`/`TIME_FORMAT`（`%Y %m %d %H %i %s %M %b %a %W %T` 等）、`DATE`/`TIME`、
+  `EXTRACT`、`QUARTER`/`DAYOFYEAR`/`DAYOFWEEK`/`WEEKDAY`/`DAYNAME`/`MONTHNAME`/`YEARWEEK`。
+- JSON（部分）：`JSON_TYPE`、`JSON_VALID`、`JSON_EXTRACT`、`JSON_UNQUOTE`、`JSON_QUOTE`、
+  `JSON_CONTAINS`、`JSON_OVERLAPS`、`JSON_LENGTH`、`JSON_DEPTH`、`JSON_KEYS`、
+  `JSON_OBJECT`、`JSON_ARRAY`；`JSON_SEARCH`/`JSON_VALUE`/`JSON_ARRAYAGG` 等未实现
+  （未知函数 `1305` 或按参数校验错误返回）。
 - 系统/会话：`VERSION()`、`DATABASE()`、`CONNECTION_ID()`、`USER()` /
-  `CURRENT_USER()`、`ASCII()` / `ORD()`。
+  `CURRENT_USER()`、`UUID()`、`INET_ATON`/`INET_NTOA`/`INET6_ATON`/
+  `INET6_NTOA`、`IS_IPV4`/`IS_IPV6`/`IS_IPV4_COMPAT`/`IS_IPV4_MAPPED`、`FIND_IN_SET`、
+  `STRCMP`、`COERCIBILITY` 等。
 
-**系统变量**（`SELECT @@x` / `@@session.x`）：`version`、`version_comment`、
+**系统变量**（`SELECT @@x` / `@@session.x` / `@@global.x`）：`version`、`version_comment`、
 `character_set_*`、`collation_*`、`autocommit`、`sql_mode`、`max_allowed_packet`、
-`lower_case_table_names`、`transaction_isolation`、`tx_isolation`、`hostname`、
-`port`、`server_id`、`wait_timeout`、`interactive_timeout`、`sql_auto_is_null`、
-`auto_increment_increment`、`foreign_key_checks`、`have_ssl`、`protocol_version` 等；
-未知变量返回 `ERROR 1193`。
+`lower_case_table_names`、`transaction_isolation`/`tx_isolation`、
+`transaction_read_only`、`hostname`、`port`、`server_id`、`wait_timeout`、
+`interactive_timeout`、`sql_auto_is_null`、`sql_safe_updates`、`sql_notes`、
+`auto_increment_increment`、`sql_select_limit`、`foreign_key_checks`、`unique_checks`、
+`lc_messages`、`have_ssl`、`protocol_version`、`sql_quote_show_create`、
+`lock_warnings`、`max_statement_time`、`innodb_lock_wait_timeout` 等；会话覆盖会
+反映在读取中，未知或非法取值返回 `1193/1231/1265` 等错误。
 
 ## 事务
 
@@ -118,8 +138,8 @@ ROLLBACK;                                -- 丢弃；或者 COMMIT 落库
   检测（任何行版本晚于快照 → `ERROR 1213`/SQLSTATE 40001），再在最新已提交
   状态上复检主键/唯一键（冲突 `ERROR 1062`，不写入任何表），最后统一落盘。
 - **GC**：旧版本按最老活跃快照裁剪；无活跃快照时每 256 次提交顺带回收。
-- **DDL 隐式提交**：`CREATE TABLE` / `DROP TABLE` / `TRUNCATE`，以及视图/触发器/
-  存储过程/函数相关 DDL 会先提交当前事务（与 MySQL 一致）。
+- **DDL 隐式提交**：`CREATE/ALTER/DROP TABLE`、`CREATE/DROP INDEX`、`CREATE/DROP DATABASE`、
+  `CREATE/DROP VIEW`、触发器与存储过程/函数相关 DDL 会先提交当前事务（与 MySQL 一致）。
 - **带触发器的 DML 原子性**：自动提交下，命中触发器的表上 DML 在隐式事务中执行，
   触发器中途失败会回滚整条语句；显式事务中语句失败只回滚该语句自身（事务继续），
   `COMMIT` 时触发器中写入的其他表变更一并提交或回滚。
@@ -210,13 +230,14 @@ ROLLBACK;                                -- 丢弃；或者 COMMIT 落库
 - **SQL 方言边界**：命名 `WINDOW` 子句、`FULL`/`STRAIGHT_JOIN`/`LATERAL` JOIN、
   `MATCH FULL/PARTIAL` 与 `ON DELETE/UPDATE SET DEFAULT` 返回 `ERROR 1235`
   （未知函数为 `ERROR 1305`）；窗口函数只能出现在 SELECT 列表
-  （WHERE/HAVING/GROUP BY 返回 `ERROR 3593`），`ORDER BY` 仅支持列名/别名/序号。
+  （WHERE/HAVING/GROUP BY 返回 `ERROR 3593`）；普通 SELECT 的 `ORDER BY` 支持列名/
+  别名/序号及表达式，集合运算的 `ORDER BY` 出现窗口/聚合表达式返回 `ERROR 1221`。
 - **JOIN 限制**：支持 `INNER`/`LEFT`/`RIGHT`/`NATURAL`/`USING`；单表侧 WHERE 谓词
   可先用索引访问路径过滤，`INNER`/`LEFT` 连接在右表等值连接键有索引时使用内表
   索引嵌套循环（`ref`/`eq_ref`，`EXPLAIN` 逐表展示），`RIGHT JOIN` 保留右表驱动
   扫描；未实现连接顺序重排/基于行数统计的完整连接代价搜索。
 - **相关子查询**：逐外层行执行（不做去关联/物化优化），结果正确但大表上可能较慢；
-  相关子查询引用的外层列在运行时解析。
+  相关子查询引用的外层列在运行时解析；派生表内可延迟重复表别名检查到外层歧义校验。
 - **索引与优化器**：主键/唯一约束（含复合）用于唯一性校验与等值/范围访问；显式
   `CREATE [UNIQUE] INDEX` 支持单列/复合普通/唯一索引、左前缀等值/范围与复合查询。
   优化器以表行数与选择率估计（等值每列约 1/10、范围约 1/4、完整唯一键 1 行、索引

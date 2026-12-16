@@ -7,13 +7,13 @@
 | `-h, --host <ADDR>` | 监听地址 | `127.0.0.1` |
 | `-P, --port <PORT>` | 监听端口 | `3306` |
 | `-u, --user <NAME>` | 接受的用户名 | `root` |
-| `-p, --password <PASS>` | 接受的密码（空表示任何密码都通过） | 空 |
+| `-p, --password <PASS>` | 期望密码；空表示仅接受空密码响应/空口令 scramble（不支持任意密码） | 空 |
 | `--storage <KIND>` | 存储引擎：`memory`（易失）/ `wal`（崩溃安全） | `memory` |
 | `--data-dir <PATH>` | `wal` 引擎的数据目录 | `./data` |
 | `--tls-cert <PEM>` | 证书链（PEM）；与 `--tls-key` 同时给出才启用 TLS | 未启用 |
 | `--tls-key <PEM>` | 私钥（PEM） | 未启用 |
 | `--config <FILE>` | key=value 配置文件（CLI 参数优先） | 无 |
-| `--log-level <LVL>` | `error` / `warn` / `info` | `info` |
+| `--log-level <LVL>` | `error` / `warn` / `info` / `debug` | `info` |
 | `--slow-query-ms <N>` | 慢查询阈值（毫秒，0=关闭） | `0` |
 | `--max-connections <N>` | 并发连接上限，超出返回 `ERROR 1040` | `256` |
 | `--help` / `--version` | 帮助 / 版本 | |
@@ -47,11 +47,13 @@ max_connections = 128
 
 结构化 JSON 行写到 stderr：
 
-- `query_error`（level `error`）：字段 `code`、`state`、`message`、`db`、`sql`（覆盖
-  单语句与多语句路径）。
+- `query_error`（level `error`）：字段 `code`、`state`、`message`、`db`、`sql`（逐语句
+  执行路径含 `db`；多语句预处理阶段的静默错误路径含 `code/state/message/sql`）。
 - `slow_query`（level `warn`，`--slow-query-ms > 0` 且执行耗时 ≥ 阈值）：字段
   `ms`、`db`、`sql`。
-- 级别过滤由 `--log-level` 控制（`error` 只输出错误，`warn` 含慢查询，`info` 含启动信息）。
+- 级别过滤由 `--log-level` 控制：当前 JSON stderr 事件为 `error`（`query_error`）与
+  `warn`（`slow_query`），`info`/`debug` 作为阈值接受并保留；启动/关闭信息直接写到
+  stdout，不受 `--log-level` 过滤。
 
 ## 优雅关闭与信号
 
@@ -68,8 +70,9 @@ max_connections = 128
 
 - **逻辑备份**：`mysqldump` 直接可用（`--skip-ssl --no-tablespaces --skip-lock-tables`），
   导出→导入由 `tests/dump_roundtrip.sh` 验证逐行一致。
-- **物理备份**：停服后复制整个 `--data-dir`（`wal.log` + `snapshot.dat`）；任何
-  时刻的目录副本都能启动（重放 WAL + 截断撕裂尾部）。
+- **物理备份**：停服后复制整个 `--data-dir`（`wal.log` + `snapshot.dat`）；停服时
+  checkpoint 完成后的副本可直接启动（重放 WAL + 截断撕裂尾部）。运行中直接复制
+  文件不保证快照与 WAL 一致，不推荐作为备份方式。
 - **checkpoint**：`SHUTDOWN`/SIGTERM 会折叠 WAL 写快照；正常停机后再复制目录最小。
 - **限制**：没有增量备份/时间点恢复，也没有在线热备。
 
@@ -82,7 +85,7 @@ cargo build --release
 ./target/release/yasql --storage wal --data-dir /var/lib/yasql
 ```
 
-**Docker**（镜像内必须监听 0.0.0.0，发布时仍建议只绑本机）
+**Docker**（当前发布镜像仅 **Linux amd64**；镜像内必须监听 0.0.0.0，发布时仍建议只绑本机）
 
 ```bash
 docker build -t yasql:1.0.0 .
@@ -90,7 +93,14 @@ docker run -d --name yasql \
   -p 127.0.0.1:3306:3306 \
   -v yasql-data:/data \
   yasql:1.0.0
+
+# 或使用 GitHub Release 发布的 GHCR 镜像（tag 发布时推送）
+docker pull ghcr.io/holihur/yasql:<version>
+docker run --rm -p 127.0.0.1:3306:3306 -v yasql-data:/data ghcr.io/holihur/yasql:<version>
 ```
+
+GitHub Release 的分发资产（Linux 二进制 tarball、`SHA256SUMS`、SBOM）与版本/升级
+策略见 [`docs/release.md`](release.md)。
 
 镜像为多阶段构建（`rust:1-bookworm` → `debian:bookworm-slim`），以 uid 10001 的
 `yasql` 用户运行，`/data` 是卷，默认参数 `--storage wal --data-dir /data`。

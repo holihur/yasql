@@ -73,9 +73,10 @@ rollback policy.
   CREATE USER / GRANT / REVOKE / SHOW GRANTS, SHOW TABLES/INDEX/COLUMNS/CREATE/
   VARIABLES/STATUS.
 - **Stored objects:** views, triggers, stored procedures/functions, user variables.
-- **Operations:** config file, JSON stderr logs, slow-query logging,
-  `SHUTDOWN`/SIGTERM/SIGINT/SIGHUP graceful shutdown, `mysqldump` export/import
-  round-trip.
+- **Operations:** config file, structured JSON stderr events (`query_error` /
+  `slow_query`; SQL text is included, avoid sensitive literals or restrict log
+  access), `SHUTDOWN`/SIGTERM/SIGINT/SIGHUP graceful shutdown, `mysqldump`
+  export/import round-trip.
 - **Protocol:** handshake v10, `mysql_native_password`, text/binary result sets,
   multi-statements, binary prepared statements with AST-level binding, rustls
   TLS 1.2/1.3.
