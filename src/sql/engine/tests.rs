@@ -2957,6 +2957,10 @@ fn gms_round15_auditor_regressions() {
     db.run("CREATE DATABASE db2");
     db.run("CREATE TABLE db1.ot (s2 INT)");
     db.run("CREATE TABLE db2.ot (txt VARCHAR(10))");
+    db.run("INSERT INTO db1.ot VALUES (1)");
+    db.run("INSERT INTO db2.ot VALUES ('x')");
+    let (_, rows) = db.rows("SELECT db2.ot.txt FROM db1.ot JOIN db2.ot ON db1.ot.s2 = 1");
+    assert_eq!(rows, vec![vec![s("x")]]);
     db.run("USE db1");
     assert_eq!(
         db.err("SELECT * FROM db1.ot JOIN db2.ot ON ot.txt = 'x'").code,

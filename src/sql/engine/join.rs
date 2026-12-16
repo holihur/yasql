@@ -260,6 +260,10 @@ pub(crate) fn load_joined_sources(
                 base.clone()
             }
         });
+    let base_full_qual = sel
+        .table_alias
+        .clone()
+        .unwrap_or_else(|| qualify_table_name(session, &base));
     let info_base: Option<(Vec<Column>, Vec<StoredRow>)> = {
         let (db, t) = split_table(&base);
         if is_information_schema(db) {
@@ -282,6 +286,7 @@ pub(crate) fn load_joined_sources(
         }
     };
     let (mut cols, base_rows): (Vec<Column>, Vec<StoredRow>) = if let Some(sub) = sel.derived.as_deref() {
+        let _derived_guard = DerivedGuard::enter();
         let resolved = resolve_select(access, session, sub, virtuals)?;
         let out = exec_select_query(access, session, &resolved, virtuals)?;
         let Outcome::Rows { columns, rows } = out else {
@@ -388,6 +393,9 @@ pub(crate) fn load_joined_sources(
         )?;
         (cols, base_rows)
     };
+    for c in &mut cols {
+        c.qualifier_full = base_full_qual.clone();
+    }
     let mut rows: Vec<Vec<Value>> = base_rows.into_iter().map(|r| r.values).collect();
 
     for join in &sel.joins {
@@ -403,6 +411,10 @@ pub(crate) fn load_joined_sources(
                     join.table.clone()
                 }
             });
+        let join_full_qual = join
+            .alias
+            .clone()
+            .unwrap_or_else(|| qualify_table_name(session, &join.table));
         let mut rvt_opt = lookup_virtual(virtuals, &join.table).cloned();
         if rvt_opt.is_none() {
             rvt_opt = materialize_view(access, session, &join.table, virtuals)?;
@@ -466,6 +478,10 @@ pub(crate) fn load_joined_sources(
             )?;
             (cols, right_rows)
         };
+        let mut right_cols = right_cols;
+        for c in &mut right_cols {
+            c.qualifier_full = join_full_qual.clone();
+        }
         // Right-side WHERE predicates (if any) are pushed to both fixed scan
         // and index join-lookup candidates.
         let right_where = if all_inner && right_schema_opt.is_some() {

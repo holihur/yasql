@@ -2106,6 +2106,14 @@ fn gms_round15_auditor_regressions_over_the_wire() {
     assert_eq!(r.rows(), &vec![vec![Some("1".into()), Some("3".into())]]);
     let r = c.query("SELECT MOD(5,2)");
     assert_eq!(r.rows(), &vec![vec![Some("1".into())]]);
+    c.query("CREATE DATABASE d1");
+    c.query("CREATE DATABASE d2");
+    c.query("CREATE TABLE d1.same (a INT)");
+    c.query("CREATE TABLE d2.same (b INT)");
+    c.query("INSERT INTO d1.same VALUES (7)");
+    c.query("INSERT INTO d2.same VALUES (7)");
+    let r = c.query("SELECT d1.same.a, d2.same.b FROM d1.same JOIN d2.same ON d1.same.a = d2.same.b");
+    assert_eq!(r.rows(), &vec![vec![Some("7".into()), Some("7".into())]]);
     let (code, _) = c.query("SELECT i FROM wa JOIN wa").err();
     assert_eq!(code, 1052);
     let (code, _) = c.query("SELECT * FROM wa JOIN wa").err();

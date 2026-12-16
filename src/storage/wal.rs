@@ -820,6 +820,7 @@ impl<'a> Reader<'a> {
         let comment = self.str()?;
         Ok(Column {
             qualifier: String::new(),
+            qualifier_full: String::new(),
             name,
             ty,
             nullable: flags & 0b001 != 0,

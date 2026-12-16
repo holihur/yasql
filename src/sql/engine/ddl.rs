@@ -565,6 +565,18 @@ pub(crate) fn exec_create_table(
     }
 
     for c in columns {
+        let tn = c.type_name.to_ascii_lowercase();
+        let non_int = !matches!(c.ty, DataType::Int | DataType::BigInt)
+            || tn.starts_with("bit");
+        if c.auto_increment && non_int {
+            return Err(MysqlError::new(
+                1063,
+                "42000",
+                format!("Incorrect column specifier for column '{}'", c.name),
+            ));
+        }
+    }
+    for c in columns {
         if col_is_blob_text(c) && (c.primary_key || c.unique) {
             return Err(MysqlError::new(
                 1170,

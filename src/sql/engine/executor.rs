@@ -436,13 +436,14 @@ pub(crate) fn resolve_select(
 ) -> SqlResult<SelectStmt> {
     // Duplicate table names/aliases in the same FROM/JOIN scope are errors.
     let mut seen_tables: HashSet<String> = HashSet::new();
+    let check_dups = !in_derived();
     if let Some(t) = &sel.table {
         let q = sel
             .table_alias
             .clone()
             .unwrap_or_else(|| qualify_table_name(session, t))
             .to_ascii_lowercase();
-        if !seen_tables.insert(q.clone()) {
+        if !seen_tables.insert(q.clone()) && check_dups {
             return Err(duplicate_table_error(sel, &q));
         }
     } else if let Some(a) = &sel.table_alias {
@@ -454,7 +455,7 @@ pub(crate) fn resolve_select(
             .clone()
             .unwrap_or_else(|| qualify_table_name(session, &j.table))
             .to_ascii_lowercase();
-        if !seen_tables.insert(q.clone()) {
+        if !seen_tables.insert(q.clone()) && check_dups {
             return Err(duplicate_table_error(sel, &q));
         }
     }

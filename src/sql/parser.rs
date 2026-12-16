@@ -2453,7 +2453,11 @@ impl Parser {
         if self.eat_word("FROM") {
             if self.at_sym("(") {
                 self.advance();
-                if self.is_word("SELECT") || self.is_word("WITH") || self.is_word("VALUES") {
+                if self.is_word("SELECT")
+                    || self.is_word("WITH")
+                    || self.is_word("VALUES")
+                    || self.at_sym("(")
+                {
                     let sub = self.parse_select()?;
                     self.expect_sym(")")?;
                     derived = Some(Box::new(sub));
@@ -3396,11 +3400,21 @@ impl Parser {
     fn parse_set_system_rest(&mut self, first_name: String, first_value: Expr) -> SqlResult<Stmt> {
         let mut items = vec![(first_name, first_value)];
         while self.eat_sym(",") {
-            let raw = match self.advance() {
+            let mut raw = match self.advance() {
                 Some(Tok::Word(w)) => w,
                 Some(Tok::QuotedIdent(q)) => q,
                 _ => return Err(self.syntax_near("a variable name")),
             };
+            while self.at_sym(".") {
+                self.advance();
+                let part = match self.advance() {
+                    Some(Tok::Word(w)) => w,
+                    Some(Tok::QuotedIdent(q)) => q,
+                    _ => return Err(self.syntax_near("a variable name")),
+                };
+                raw.push('.');
+                raw.push_str(&part);
+            }
             if !self.eat_sym("=") && !self.eat_sym(":=") {
                 return Err(self.syntax_near("="));
             }

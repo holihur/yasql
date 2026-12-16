@@ -563,6 +563,8 @@ pub struct Column {
     /// Table alias/name this column came from (empty for schema columns).
     /// Runtime only: never persisted.
     pub qualifier: String,
+    /// Full database.table qualifier of this column (runtime only).
+    pub qualifier_full: String,
     pub name: String,
     pub ty: DataType,
     pub nullable: bool,
@@ -585,6 +587,7 @@ impl Column {
     pub fn new(name: &str, ty: DataType) -> Column {
         Column {
             qualifier: String::new(),
+            qualifier_full: String::new(),
             name: name.to_string(),
             ty,
             nullable: true,
@@ -601,6 +604,7 @@ impl Column {
     pub fn with_flags(name: &str, ty: DataType, nullable: bool, auto_increment: bool) -> Column {
         Column {
             qualifier: String::new(),
+            qualifier_full: String::new(),
             name: name.to_string(),
             ty,
             nullable,

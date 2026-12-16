@@ -27,7 +27,7 @@
 | `tests/multidb_permissions_test.sh 3389` | 真实 mysql-connector + SQLAlchemy 验证 CREATE/DROP DATABASE（含非空库清理与 IF 规则）、库隔离、`SHOW TABLES FROM/IN db`（列名、库不存在 1049、按库过滤）、information_schema 元数据、CREATE USER/GRANT/REVOKE/SHOW GRANTS、1045/1044/1142/1227/1396 等错误码；WAL `kill -9` 重启后数据库/用户/授权恢复 | 53 + 20 checks |
 | `tests/isolation_locks_test.sh 3390` | 真实 mysql-connector 多连接/多线程：四种隔离级别可观察差异（RU 脏读/RC 不可重复读/RR 快照/SERIALIZABLE 阻写）、FOR UPDATE/FOR SHARE、1205 超时、1213/40001 死锁牺牲者回滚、并发 FOR UPDATE 递增与并行不同行更新、全局隔离级别 WAL `kill -9` 重启恢复 | 34 + 2 checks |
 | `tests/mtr_subset.sh 3340` | 自撰 mtr 形态套件（34 例）+ **官方 MySQL mysql-test 子集**（33 例，diff 官方 `.result`） | 34/34；官方 30/30 通过 + 3 skip（9%） |
-| `tests/go_mysql_server_test.sh 3391` | vendor 自 dolthub/go-mysql-server 固定 commit 的 `enginetest/queries` 6201 条候选（真实 mysql-connector 严格比较；结构化 manifest 逐条 skip/xfail 原因；enabled 用例 0 失败） | 3421 enabled 全过，2780 逐条分类 skip/xfail |
+| `tests/go_mysql_server_test.sh 3391` | vendor 自 dolthub/go-mysql-server 固定 commit 的 `enginetest/queries` 6201 条候选（真实 mysql-connector 严格比较；结构化 manifest 逐条 skip/xfail 原因；enabled 用例 0 失败） | 3445 enabled 全过，2756 逐条分类 skip/xfail |
 | `tests/shutdown_test.sh 3331` | `SHUTDOWN` / SIGTERM 优雅关闭、退出码 0、checkpoint 后重启一致 | 13/13 |
 | `tests/dump_roundtrip.sh 3350 3351` | mysqldump 导出 → 新实例导入 → 逐行比对 | 5/5 |
 | `tests/load.sh 3360` | 8 写 16 读 × 1000（写者混入 10% UPDATE 共享计数器）：0 错误、无丢失更新、QPS ≥ 2000、p99 ≤ 60ms | PASS（~2100–2250 / ~28–34ms，verify updates=800 counter=800 ok） |
@@ -91,16 +91,16 @@ cargo llvm-cov --lib --tests            # 覆盖率（需 cargo-llvm-cov）
   行值类型与内容、NULL、BLOB、日期时间、影响行数/InsertID 与错误码（Go error kind
   到 MySQL errno 映射表显式维护）；仅对 SQL 无顶层 ORDER BY 时的结果行做 multiset
   比较、`bool ↔ 0/1`、Go time/Timespan/OkResult 字面量做明确文档化归一化。
-- 门禁与清单：`manifest.tsv` 记录 2780 条 skip/xfail（每行 `id<TAB>category<TAB>reason`），
-  不在 manifest 的 3421 条 enabled 用例门禁要求 **0 失败**；当前分类主要包括
+- 门禁与清单：`manifest.tsv` 记录 2756 条 skip/xfail（每行 `id<TAB>category<TAB>reason`），
+  不在 manifest 的 3445 条 enabled 用例门禁要求 **0 失败**；当前分类主要包括
   `out-of-scope-feature` 610（GIS/JSON/全文/向量/事件/charset-collation 矩阵/
-  Load Data/生成列/表函数/时态表）、`unsupported-syntax` 120、`result-mismatch` 631、
-  `unexpected-error` 165、`expected-error-not-raised` 129、`setup-error` 192、
+  Load Data/生成列/表函数/时态表）、`unsupported-syntax` 115、`result-mismatch` 620、
+  `unexpected-error` 161、`expected-error-not-raised` 128、`setup-error` 191、
   `missing-table-or-fixture` 28、`unsupported-function:*` 按函数名分类、
   `unsupported-warning-assertions` 300、`upstream-plan-assertion` 58、
   `go-unsupported-expr` 179、`upstream-write-info-assertion` 75、
   `upstream-skip` 85、`unmapped-expected-error` 22 等；每条原因保留具体错误/差异/SQL 摘要。
-  历史启用回归门禁：`history_pass.tsv` 固定曾通过用例（当前 3421 条），`--mode gate`
+  历史启用回归门禁：`history_pass.tsv` 固定曾通过用例（当前 3445 条），`--mode gate`
   禁止这些 ID 进入 manifest 或被静态 skip，且必须执行并通过，否则报 `history-regression`。
 - 同步落地的产品修复：RFC3339/紧凑数字日期解析、BOOLEAN 别名、外键非唯一父索引、
   索引前缀语法、DUAL、`IF/DATE/TIME/STR_TO_DATE/UNIX_TIMESTAMP/FROM_UNIXTIME/

@@ -1,5 +1,26 @@
 use super::*;
 
+thread_local! {
+    static DERIVED_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) fn in_derived() -> bool {
+    DERIVED_DEPTH.with(|d| d.get() > 0)
+}
+
+pub(crate) struct DerivedGuard;
+impl DerivedGuard {
+    pub(crate) fn enter() -> DerivedGuard {
+        DERIVED_DEPTH.with(|d| d.set(d.get() + 1));
+        DerivedGuard
+    }
+}
+impl Drop for DerivedGuard {
+    fn drop(&mut self) {
+        DERIVED_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
+
 pub(crate) fn only_full_group_mode(session: &Session) -> bool {
     session
         .sql_mode
@@ -203,7 +224,7 @@ pub(crate) fn exec_select_single(
     virtuals: &VirtualMap,
 ) -> SqlResult<Outcome> {
     // Reject duplicate table/alias names in the same multi-table scope.
-    if !sel.joins.is_empty() {
+    if !sel.joins.is_empty() && !in_derived() {
         let has_unqualified_col = sel.items.iter().any(|it| match it {
             SelectItem::Col(n) => !n.contains('.'),
             SelectItem::Expr(Expr::Col(n), _) => !n.contains('.'),
@@ -332,6 +353,7 @@ pub(crate) fn exec_select_single(
                     let mut cols = vt.columns.clone();
                     for c in &mut cols {
                         c.qualifier = qualifier.clone();
+                        c.qualifier_full = name.to_string();
                     }
                     Some((cols, vt.rows.clone()))
                 } else if let Some(vt) = materialize_view(access, session, name, virtuals)? {
@@ -339,6 +361,7 @@ pub(crate) fn exec_select_single(
                     let mut cols = vt.columns;
                     for c in &mut cols {
                         c.qualifier = qualifier.clone();
+                        c.qualifier_full = name.to_string();
                     }
                     Some((cols, vt.rows))
                 } else {
@@ -387,6 +410,7 @@ pub(crate) fn exec_select_single(
                 (cols, stored)
             } else if let Some(sub) = sel.derived.as_deref() {
                 if sel.joins.is_empty() {
+                    let _derived_guard = DerivedGuard::enter();
                     let resolved = resolve_select(access, session, sub, virtuals)?;
                     let out = exec_select_query(access, session, &resolved, virtuals)?;
                     let Outcome::Rows { columns, rows } = out else {
@@ -484,8 +508,14 @@ pub(crate) fn exec_select_single(
                     c.name = n.clone();
                 }
             }
+            let single_full = if sel.table_alias.is_some() {
+                qualifier.clone()
+            } else {
+                qualify_table_name(session, name)
+            };
             for c in &mut cols {
                 c.qualifier = qualifier.clone();
+                c.qualifier_full = single_full.clone();
             }
             let rows = match plan {
                 Plan::IndexOrder {

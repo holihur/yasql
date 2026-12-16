@@ -146,7 +146,8 @@ pub fn find_column(cols: &[Column], name: &str) -> Option<usize> {
     if let Some((qualifier, column)) = name.rsplit_once('.') {
         if qualifier.contains('.') {
             return cols.iter().position(|c| {
-                c.qualifier.eq_ignore_ascii_case(qualifier)
+                (c.qualifier.eq_ignore_ascii_case(qualifier)
+                    || c.qualifier_full.eq_ignore_ascii_case(qualifier))
                     && c.name.eq_ignore_ascii_case(column)
             });
         }
@@ -1436,9 +1437,11 @@ pub(crate) fn eval_scalar_fn(
             } else {
                 shifted
             };
-            let ytxt = out.split('-').next().unwrap_or("");
-            if out.starts_with('-') || ytxt.len() > 4 || ytxt.parse::<i64>().map(|y| y > 9999).unwrap_or(true) {
-                return Ok(Some(Value::Null));
+            if !time_only {
+                let ytxt = out.split('-').next().unwrap_or("");
+                if out.starts_with('-') || ytxt.len() > 4 || ytxt.parse::<i64>().map(|y| y > 9999).unwrap_or(true) {
+                    return Ok(Some(Value::Null));
+                }
             }
             Ok(Some(Value::Str(out)))
         }
@@ -1561,10 +1564,21 @@ pub(crate) fn eval_scalar_fn(
         "UTC_TIMESTAMP" => Ok(Some(Value::Str(now_string()))),
         "GREATEST" | "LEAST" => {
             if args.is_empty() { return Ok(Some(Value::Null)); }
-            let mut best: Option<Value> = None;
+            let mut vals: Vec<Value> = Vec::with_capacity(args.len());
             for i in 0..args.len() {
                 let v = arg_value(access, args, i, cols, row, session)?;
                 if v.is_null() { return Ok(Some(Value::Null)); }
+                vals.push(v);
+            }
+            let has_text = vals.iter().any(|v| matches!(v, Value::Str(_) | Value::Bytes(_)));
+            let has_num = vals.iter().any(|v| matches!(v, Value::Int(_) | Value::Double(_) | Value::Decimal(..)));
+            if has_text && has_num {
+                let texts: Vec<String> = vals.iter().map(|v| v.to_text().unwrap_or_default()).collect();
+                let pick = if upper == "GREATEST" { texts.iter().max() } else { texts.iter().min() };
+                return Ok(Some(Value::Str(pick.cloned().unwrap_or_default())));
+            }
+            let mut best: Option<Value> = None;
+            for v in vals {
                 best = Some(match best {
                     None => v,
                     Some(b) => {
@@ -2332,7 +2346,14 @@ fn eval_extra_scalar_fn(
             let txt = v.to_text().unwrap_or_default();
             let parsed: serde_json::Value = match serde_json::from_str(&txt) {
                 Ok(p) => p,
-                Err(_) => return Ok(Some(Value::Null)),
+                Err(_) => {
+                    // JSON_EXTRACT unwraps scalar strings for text protocol
+                    // compatibility; a non-empty unquoted scalar is a STRING.
+                    if !txt.is_empty() && !txt.starts_with(['{', '[']) {
+                        return Ok(Some(Value::Str("STRING".to_string())));
+                    }
+                    return Ok(Some(Value::Null));
+                }
             };
             let t = match parsed {
                 serde_json::Value::Null => "NULL",
@@ -2527,8 +2548,14 @@ fn eval_extra_scalar_fn(
                 Value::Int(i) => *i as i128,
                 Value::Double(d) => *d as i128,
                 Value::Decimal(d, s) => crate::types::decimal_f64(*d, *s).trunc() as i128,
-                Value::Str(s) => s.trim().parse::<i128>().or_else(|_| s.trim().parse::<f64>().map(|f| f.trunc() as i128)).unwrap_or(0),
-                Value::Bytes(b) => String::from_utf8_lossy(b).trim().parse::<i128>().or_else(|_| String::from_utf8_lossy(b).trim().parse::<f64>().map(|f| f.trunc() as i128)).unwrap_or(0),
+                Value::Str(s) => {
+                    let txt = numeric_text_of(&Value::Str(s.clone()));
+                    txt.trim().parse::<i128>().or_else(|_| txt.trim().parse::<f64>().map(|f| f.trunc() as i128)).unwrap_or(0)
+                }
+                Value::Bytes(b) => {
+                    let txt = numeric_text_of(&Value::Bytes(b.clone()));
+                    txt.trim().parse::<i128>().or_else(|_| txt.trim().parse::<f64>().map(|f| f.trunc() as i128)).unwrap_or(0)
+                }
                 Value::Null => 0,
             } };
             let out = if n < 0 {
@@ -2773,6 +2800,9 @@ fn eval_extra_scalar_fn(
                 return Ok(Some(Value::Null));
             }
             let Some(p) = date_parts_of(&v) else {
+                if unit == "WEEK" {
+                    return Ok(Some(Value::Int(1)));
+                }
                 return Ok(Some(Value::Int(0)));
             };
             let val = match unit.as_str() {
