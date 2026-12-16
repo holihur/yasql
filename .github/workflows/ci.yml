@@ -41,6 +41,11 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
 
+      - name: Compile-time error-analysis feature build
+        run: |
+          cargo test --locked --features error-analysis
+          cargo clippy --all-targets --locked --features error-analysis -- -D warnings
+
       - name: Repository policy and generated compatibility checks
         run: bash tests/repo_policy_check.sh
 

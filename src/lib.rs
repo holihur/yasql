@@ -1,7 +1,10 @@
-//! yasql — a MySQL-protocol-compatible server written with only the Rust
-//! standard library (no crates, no build script).
+//! yasql — a single-node MySQL-protocol-compatible SQL server in Rust.
+//! Direct third-party dependencies are limited to the audited allow-list
+//! (`rustls`/`rustls-pemfile`/`serde_json`); optional error collection and
+//! analysis is controlled at compile time by the `error-analysis` feature.
 
 pub mod conn;
+pub mod error_analysis;
 pub mod protocol;
 pub mod server;
 pub mod sha1;

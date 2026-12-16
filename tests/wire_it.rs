@@ -2141,4 +2141,33 @@ fn gms_round15_auditor_regressions_over_the_wire() {
     assert_eq!(nparams, 2);
     let r = c.execute(id, &[Param::Int(2), Param::Int(1)]);
     assert_eq!(r.rows(), &vec![vec![Some("3".to_string())]]);
+
+    #[cfg(feature = "error-analysis")]
+    {
+        yasql::error_analysis::reset();
+        let (code, _) = c.query("SELECT * FROM ea_missing_table").err();
+        assert_eq!(code, 1146);
+        let r = c.query("SHOW STATUS");
+        let rows = r.rows();
+        let get = |name: &str| {
+            rows.iter()
+                .find(|row| row.first().and_then(|v| v.as_deref()) == Some(name))
+                .and_then(|row| row.get(1))
+                .and_then(|v| v.as_deref())
+        };
+        assert_eq!(get("Error_analysis_enabled"), Some("ON"));
+        assert_eq!(get("Error_code_1146"), Some("1"));
+        assert!(get("Error_total").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) >= 1);
+        assert!(yasql::error_analysis::snapshot_json().contains("ea_missing_table"));
+    }
+    #[cfg(not(feature = "error-analysis"))]
+    {
+        let r = c.query("SHOW STATUS");
+        assert!(!r.rows().iter().any(|row| {
+            row.first()
+                .and_then(|v| v.as_deref())
+                .map(|n| n.starts_with("Error_"))
+                .unwrap_or(false)
+        }));
+    }
 }

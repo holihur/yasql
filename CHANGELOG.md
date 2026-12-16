@@ -29,6 +29,16 @@
 
 ## Unreleased
 
+### 编译期错误收集与分析（Cargo feature `error-analysis`）
+- 新增编译期配置：`[features] default = []`、`error-analysis = []`；默认构建所有
+  采集入口编译为 no-op，不分配全局状态。启用（`--features error-analysis`）后
+  线程安全收集 SQL/预处理/认证/切库错误（错误码、SQLSTATE、分类、严重级别、提示、
+  最近 200 条截断样本），输出 `SHOW STATUS` 的 `Error_*` 行、`query_error` 增强
+  日志与关闭摘要 `error_analysis_summary`，并提供 `yasql::error_analysis` 库 API
+  （`ENABLED/analyze/record/status_rows/summary_fields/snapshot_json/reset`）。
+  文档见 `docs/error-analysis.md`；CI 增加 feature 开启构建的 test + clippy 检查；
+  引擎与 wire 测试在 feature 开启/关闭两种模式下均验证行为。
+
 ### 预处理语句 LIMIT/OFFSET 参数支持
 - `SELECT ... LIMIT ?`、`LIMIT ?, ?`、`LIMIT ? OFFSET ?` 等预处理参数（含 `:name`
   占位）现已支持：解析器记录 `limit_param`/`offset_param`，在 AST 绑定阶段按

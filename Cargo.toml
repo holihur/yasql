@@ -9,6 +9,10 @@ readme = "README.md"
 keywords = ["mysql", "sql", "database", "wal", "server"]
 categories = ["database", "command-line-utilities"]
 
+[features]
+default = []
+error-analysis = []
+
 [dependencies]
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rustls-pemfile = "2.2.0"

@@ -114,6 +114,13 @@ pub fn serve(cfg: &Config) -> io::Result<()> {
     if let Err(e) = storage.checkpoint() {
         eprintln!("yasql: checkpoint on shutdown failed: {}", e);
     }
+    #[cfg(feature = "error-analysis")]
+    {
+        let fields = crate::error_analysis::summary_fields();
+        if !fields.is_empty() {
+            log_json(cfg, "info", "error_analysis_summary", &fields);
+        }
+    }
     Ok(())
 }
 
@@ -283,7 +290,10 @@ fn handle_connection(
                 let db = String::from_utf8_lossy(data).to_string();
                 match engine::use_database(storage.as_ref(), &mut session, &db) {
                     Ok(()) => write_ok(&mut io, session_status(&session))?,
-                    Err(e) => write_err(&mut io, &e)?,
+                    Err(e) => {
+                        crate::error_analysis::record(e.code, e.state, &e.msg, &session.db, &format!("USE {}", db));
+                        write_err(&mut io, &e)?;
+                    }
                 }
             }
             COM_QUERY => {
@@ -321,7 +331,10 @@ fn handle_connection(
                         );
                         write_prepare_ok(&mut io, id, param_count, &columns)?;
                     }
-                    Err(e) => write_err(&mut io, &e)?,
+                    Err(e) => {
+                        crate::error_analysis::record(e.code, e.state, &e.msg, &session.db, &sql);
+                        write_err(&mut io, &e)?;
+                    }
                 }
             }
             COM_STMT_EXECUTE => {
@@ -503,15 +516,13 @@ fn handshake(
     };
 
     if expected_password.is_none() || !auth_ok {
-        io.write_packet(&err_packet(
-            1045,
-            "28000",
-            &format!(
-                "Access denied for user '{}'@'localhost' (using password: {})",
-                parsed.username,
-                if parsed.auth_response.is_empty() { "NO" } else { "YES" }
-            ),
-        ))?;
+        let msg = format!(
+            "Access denied for user '{}'@'localhost' (using password: {})",
+            parsed.username,
+            if parsed.auth_response.is_empty() { "NO" } else { "YES" }
+        );
+        crate::error_analysis::record(1045, "28000", &msg, "", "");
+        io.write_packet(&err_packet(1045, "28000", &msg))?;
         return Ok(None);
     }
 
@@ -621,6 +632,27 @@ fn log_json(cfg: &Config, level: &str, event: &str, fields: &[(&str, String)]) {
     eprintln!("{}", out);
 }
 
+fn log_query_error(cfg: &Config, e: &MysqlError, db: &str, sql: &str) {
+    crate::error_analysis::record(e.code, e.state, &e.msg, db, sql);
+    let fields: Vec<(&str, String)> = vec![
+        ("code", e.code.to_string()),
+        ("state", e.state.to_string()),
+        ("message", e.msg.clone()),
+        ("db", db.to_string()),
+        ("sql", sql.to_string()),
+    ];
+    #[cfg(feature = "error-analysis")]
+    let fields = {
+        let mut fields = fields;
+        let analysis = crate::error_analysis::analyze(e.code, e.state, &e.msg);
+        fields.push(("category", analysis.category.to_string()));
+        fields.push(("severity", analysis.severity.to_string()));
+        fields.push(("hint", analysis.hint.to_string()));
+        fields
+    };
+    log_json(cfg, "error", "query_error", &fields);
+}
+
 // -- query execution --------------------------------------------------------
 
 fn run_query(
@@ -652,17 +684,7 @@ fn run_query(
         for stmt in &parts {
             let result = engine::execute_sql(storage, session, stmt);
             if let Err(e) = result {
-                log_json(
-                    cfg,
-                    "error",
-                    "query_error",
-                    &[
-                        ("code", e.code.to_string()),
-                        ("state", e.state.to_string()),
-                        ("message", e.msg.clone()),
-                        ("sql", stmt.clone()),
-                    ],
-                );
+                log_query_error(cfg, &e, &session.db, stmt);
                 return write_err(io, &e);
             }
         }
@@ -696,18 +718,7 @@ fn run_query(
                 write_outcome(io, outcome, status)?;
             }
             Err(e) => {
-                log_json(
-                    cfg,
-                    "error",
-                    "query_error",
-                    &[
-                        ("code", e.code.to_string()),
-                        ("state", e.state.to_string()),
-                        ("message", e.msg.clone()),
-                        ("db", session.db.clone()),
-                        ("sql", stmt.clone()),
-                    ],
-                );
+                log_query_error(cfg, &e, &session.db, stmt);
                 return write_err(io, &e);
             }
         }
@@ -819,6 +830,7 @@ fn exec_prepared(
     let bound = match prepared_stmt {
         Ok(stmt) => stmt,
         Err(e) => {
+            crate::error_analysis::record(e.code, e.state, &e.msg, session.db_name(), "");
             write_err(io, &e)?;
             return Ok(false);
         }
@@ -841,7 +853,10 @@ fn exec_prepared(
             0,
             &info,
         ))?,
-        Err(e) => write_err(io, &e)?,
+        Err(e) => {
+            crate::error_analysis::record(e.code, e.state, &e.msg, session.db_name(), "");
+            write_err(io, &e)?;
+        }
     }
     Ok(true)
 }

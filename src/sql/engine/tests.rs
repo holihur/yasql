@@ -3018,4 +3018,33 @@ fn gms_round15_auditor_regressions() {
     db.run("PREPARE lim_s3 FROM 'SELECT id FROM lim_t ORDER BY id LIMIT 1 OFFSET ?'");
     let (_, rows) = db.rows("EXECUTE lim_s3 USING 3");
     assert_eq!(rows, vec![vec![Value::Int(4)]]);
+
+    #[cfg(feature = "error-analysis")]
+    {
+        crate::error_analysis::reset();
+        let a = crate::error_analysis::analyze(1062, "23000", "Duplicate entry");
+        assert_eq!(a.category, "constraint");
+        crate::error_analysis::record(1062, "23000", "Duplicate entry '1'", "db", "INSERT INTO t VALUES (1)");
+        crate::error_analysis::record(1064, "42000", "You have an error in your SQL syntax", "db", "SELEC 1");
+        let snap = crate::error_analysis::snapshot_json();
+        assert!(snap.contains("\"total\":2"), "snapshot: {}", snap);
+        assert!(snap.contains("\"category\":\"constraint\""));
+        let (_, rows) = db.rows("SHOW STATUS");
+        assert!(rows.iter().any(|r| r[0].to_text().as_deref() == Some("Error_analysis_enabled")
+            && r[1].to_text().as_deref() == Some("ON")));
+        assert!(rows.iter().any(|r| r[0].to_text().as_deref() == Some("Error_total")
+            && r[1].to_text().as_deref() == Some("2")));
+        assert!(rows.iter().any(|r| r[0].to_text().as_deref() == Some("Error_code_1062")
+            && r[1].to_text().as_deref() == Some("1")));
+        crate::error_analysis::reset();
+    }
+    #[cfg(not(feature = "error-analysis"))]
+    {
+        let (_, rows) = db.rows("SHOW STATUS");
+        assert!(!rows.iter().any(|r| {
+            r[0].to_text()
+                .map(|n| n.starts_with("Error_"))
+                .unwrap_or(false)
+        }));
+    }
 }

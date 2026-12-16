@@ -30,7 +30,7 @@
 | `EXPLAIN SELECT ...` | 单表输出一行、JOIN 按连接路径逐表输出一行：`type=const`（唯一/主键完整等值）、`ref`/`eq_ref`（索引左前缀等值，`eq_ref` 为完整唯一键连接查找）、`range`（索引范围/等值前缀+范围）、`index`（索引序全/前缀扫描）或 `ALL`（全表扫描）；`possible_keys`/`key`、命中索引、行数/扫描估计 `rows`、`Extra` 仅在真实发生对应优化时输出（覆盖索引 `Using index`、回表前过滤索引列残余谓词 `Using index condition`、剩余回表/连接后过滤 `Using where`、避免排序的索引序扫描 `Using index for order by`） |
 | `SHOW INDEX FROM t` | 主键/唯一约束（`HASH`）与显式索引（`BTREE`）的索引元数据；`information_schema.statistics` 同步展示 |
 | `ANALYZE/CHECK/OPTIMIZE/REPAIR TABLE t [, t2 ...]` | 返回 MySQL 形态的 `Table/Op/Msg_type/Msg_text` 结果行（`status\tOK`，`OPTIMIZE` 附带 note 行） |
-| `SHOW STATUS [LIKE ...] [WHERE ...]` | 引擎指标：`tables`、`rows`、`bytes`、`wal_bytes`/`wal_syncs`/`wal_records`/`wal_batches`、`rows_scanned` 等；支持大小写不敏感过滤与排序 |
+| `SHOW STATUS [LIKE ...] [WHERE ...]` | 引擎指标：`tables`、`rows`、`bytes`、`wal_bytes`/`wal_syncs`/`wal_records`/`wal_batches`、`rows_scanned` 等；编译期启用 `error-analysis` 时追加 `Error_analysis_enabled`/`Error_total`/`Error_unique_codes`/`Error_recent_samples`/`Error_category_*`/`Error_code_*`；支持大小写不敏感过滤与排序 |
 | `SELECT ... FROM information_schema.*` | 只读虚拟视图（`tables` 含 `VIEW` 行、`views`、`triggers`、`routines` 等），见 [`protocol.md`](protocol.md#多库与-information_schema) |
 | `SET @user = expr` / `SELECT @user` | 会话级用户变量；未赋值读取为 `NULL`，不跨连接持久化；`SET @x := expr` 同样支持 |
 | `SELECT ... INTO var[, var]` | 顶层 `SELECT ... INTO @user` 或存储程序内 `INTO local`；多行返回 `1172` |

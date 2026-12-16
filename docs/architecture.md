@@ -234,4 +234,6 @@ WAL 记录类型：`CreateTable`、`DropTable`、`Truncate`、`Insert`（显式 
   `tests/wire_it.rs` 固化回归；所有既有本地门禁与 Docker 卷持久化验证保持全绿。
 - **开源交付与迭代**：发布/安全检查脚本与 Linux 发布流程见 `docs/release.md`、
   `SECURITY.md`、`tests/repo_policy_check.sh`；AI 原生迭代闭环见
-  `docs/iteration-model.md`、`AGENTS.md`、`scripts/iterate.py`。
+  `docs/iteration-model.md`、`AGENTS.md`、`scripts/iterate.py`；编译期可选错误采集
+  分析见 `src/error_analysis.rs` 与 `docs/error-analysis.md`（`error-analysis` feature，
+  默认关闭、无全局状态开销）。

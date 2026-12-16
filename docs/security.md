@@ -40,7 +40,10 @@
 - 多表 JOIN 有中间结果行数保护上限；但仍应在网关/代理层设置查询超时和资源配额。
 - `query_error`/`slow_query` JSON 日志包含执行失败的 SQL/慢查询 SQL 原文（`sql` 字段），
   因此不要在 SQL 中写入明文密码等敏感字面量；请限制日志文件访问权限，敏感环境应
-  在网关/应用侧脱敏（当前实现不会自动脱敏 SQL 文本）。
+  在网关/应用侧脱敏（当前实现不会自动脱敏 SQL 文本）。编译期启用 `error-analysis`
+  feature 后，最近 200 条错误样本还会在进程内存中保存截断后的 `message`/`sql` 并
+  暴露 `SHOW STATUS` 计数（不落盘、重启清空）；默认构建不采集，详见
+  [`docs/error-analysis.md`](error-analysis.md)。
 
 ## 5. 已知限制
 

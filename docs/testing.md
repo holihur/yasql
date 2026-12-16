@@ -124,6 +124,10 @@ cargo llvm-cov --lib --tests            # 覆盖率（需 cargo-llvm-cov）
   `driver_interop.py` + `sqlalchemy_interop.py`；
 - `docker`：`docker build` → 带卷 `docker run` → kill/重启验证卷持久化。
 
+`test` job 另外运行编译期 `error-analysis` feature 的
+`cargo test --locked --features error-analysis` 与对应 clippy 检查（默认构建仍为零采集）；
+相关行为见 [`error-analysis.md`](error-analysis.md)。
+
 辅助迭代入口见 [`iteration-model.md`](iteration-model.md) 与 `AGENTS.md`：
 `python3 scripts/iterate.py triage` 分诊、`cases` 定向真实协议评测、`verify` 快速验证、
 `gate` 全量门禁；`scripts/generate_compat.py --check` 由策略检查调用。

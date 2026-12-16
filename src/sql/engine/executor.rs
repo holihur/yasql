@@ -1722,6 +1722,9 @@ pub(crate) fn execute_with(
                     Value::Str(value.to_string()),
                 ]);
             }
+            for (name, value) in crate::error_analysis::status_rows() {
+                rows.push(vec![Value::Str(name), Value::Str(value)]);
+            }
             let columns = vec![
                 Column::new("Variable_name", DataType::VarChar(64)),
                 Column::new("Value", DataType::VarChar(1024)),

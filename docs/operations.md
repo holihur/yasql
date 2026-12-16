@@ -47,8 +47,9 @@ max_connections = 128
 
 结构化 JSON 行写到 stderr：
 
-- `query_error`（level `error`）：字段 `code`、`state`、`message`、`db`、`sql`（逐语句
-  执行路径含 `db`；多语句预处理阶段的静默错误路径含 `code/state/message/sql`）。
+- `query_error`（level `error`）：字段 `code`、`state`、`message`、`db`、`sql`；
+  编译期启用 `error-analysis` feature（`--features error-analysis`）时额外输出
+  `category`/`severity`/`hint`，并在优雅关闭时输出 `error_analysis_summary`（info）。
 - `slow_query`（level `warn`，`--slow-query-ms > 0` 且执行耗时 ≥ 阈值）：字段
   `ms`、`db`、`sql`。
 - 级别过滤由 `--log-level` 控制：当前 JSON stderr 事件为 `error`（`query_error`）与
@@ -100,7 +101,8 @@ docker run --rm -p 127.0.0.1:3306:3306 -v yasql-data:/data ghcr.io/holihur/yasql
 ```
 
 GitHub Release 的分发资产（Linux 二进制 tarball、`SHA256SUMS`、SBOM）与版本/升级
-策略见 [`docs/release.md`](release.md)。
+策略见 [`docs/release.md`](release.md)。错误收集/分析为编译期 Cargo feature，默认关闭；
+启用方式、采集范围、`SHOW STATUS` 行与隐私边界见 [`docs/error-analysis.md`](error-analysis.md)。
 
 镜像为多阶段构建（`rust:1-bookworm` → `debian:bookworm-slim`），以 uid 10001 的
 `yasql` 用户运行，`/data` 是卷，默认参数 `--storage wal --data-dir /data`。

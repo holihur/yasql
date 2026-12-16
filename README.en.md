@@ -76,7 +76,11 @@ rollback policy.
 - **Operations:** config file, structured JSON stderr events (`query_error` /
   `slow_query`; SQL text is included, avoid sensitive literals or restrict log
   access), `SHUTDOWN`/SIGTERM/SIGINT/SIGHUP graceful shutdown, `mysqldump`
-  export/import round-trip.
+  export/import round-trip. Optional **compile-time** `error-analysis` Cargo
+  feature (off by default; `cargo build --release --features error-analysis`)
+  collects bounded error statistics/analysis into `SHOW STATUS`, enriched logs
+  and the `yasql::error_analysis` library API; see
+  [docs/error-analysis.md](docs/error-analysis.md).
 - **Protocol:** handshake v10, `mysql_native_password`, text/binary result sets,
   multi-statements, binary prepared statements with AST-level binding, rustls
   TLS 1.2/1.3.
@@ -136,6 +140,7 @@ tests/go_mysql_server_test.sh 3391
   and rollback policy.
 - [docs/testing.md](docs/testing.md) — detailed test and gate inventory (Chinese).
 - [docs/iteration-model.md](docs/iteration-model.md) / [AGENTS.md](AGENTS.md) — AI-native iteration model and fast triage/targeted-eval helper (`scripts/iterate.py`).
+- [docs/error-analysis.md](docs/error-analysis.md) — compile-time `error-analysis` Cargo feature: bounded error collection, classification hints, `SHOW STATUS` rows, logs and library API.
 - [CHANGELOG.md](CHANGELOG.md) — release history.
 
 ## Contributing

@@ -45,7 +45,9 @@ cargo build --release
 常用选项：`--storage memory|wal`、`--data-dir PATH`、`--tls-cert/--tls-key`、
 `--config FILE`、`--log-level`、`--slow-query-ms`、`--max-connections`。
 完整选项、配置文件、日志、备份、Docker 部署与性能基线见
-[`docs/operations.md`](docs/operations.md)。
+[`docs/operations.md`](docs/operations.md)。错误收集/分析是**编译期配置**：
+默认关闭；需要时用 `cargo build --release --features error-analysis` 构建，详见
+[`docs/error-analysis.md`](docs/error-analysis.md)。
 
 ## 特性概览
 
@@ -115,6 +117,7 @@ cargo build --release
 | [`docs/release.md`](docs/release.md) | 版本策略、Linux 发布资产/校验和/SBOM、GHCR 镜像与升级回滚流程 |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) / [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md) | 本地开发、门禁约束、go-mysql-server 覆盖维护与协作规范 |
 | [`docs/iteration-model.md`](docs/iteration-model.md) / [`AGENTS.md`](AGENTS.md) | AI 原生四层迭代模型、定向评测 `scripts/iterate.py` 与 AI agent 硬契约 |
+| [`docs/error-analysis.md`](docs/error-analysis.md) | 编译期 `error-analysis` Cargo feature：错误采集范围、分析分类、`SHOW STATUS`/日志/库 API 与隐私边界 |
 | [`NOTICE`](NOTICE) / [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md) | 上游测试文件 Apache-2.0 归属与 Rust 第三方依赖许可说明 |
 | [`CHANGELOG.md`](CHANGELOG.md) | 版本变更记录 |
 
