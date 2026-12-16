@@ -1,0 +1,75 @@
+# AGENTS.md — AI-native iteration contract
+
+This repository is developed with AI coding agents. Follow this fast, evidence-driven
+loop instead of long manual sweeps and post-hoc audits.
+
+## Fast loop (default)
+
+1. **Triage machine-readable state first**
+   ```bash
+   python3 scripts/iterate.py triage --top 20
+   ```
+   Pick one coherent group (one declaration/file/category). Do not pick a random
+   broad rewrite.
+2. **Start targeted red/green evaluation**
+   ```bash
+   python3 scripts/iterate.py cases --file function_queries.go --decl function_queries.go:FunctionQueryTests --build
+   # or one case:
+   python3 scripts/iterate.py cases --id queries.go:QueryTests:638
+   ```
+   The helper starts an isolated memory server, runs only selected cases with the
+   real MySQL-protocol runner, and prints the exact diff/error.
+3. **Fix product code** (not the comparator, not by widening skip lists). Add the
+   smallest engine unit regression in `src/sql/engine/tests.rs` and a wire/real-client
+   regression in `tests/wire_it.rs` or an existing interop script.
+4. **Fast verify after each batch** (seconds–minute):
+   ```bash
+   cargo test -q
+   cargo clippy --all-targets -- -D warnings
+   bash tests/repo_policy_check.sh
+   ```
+   For a repaired gms case, re-run the targeted `iterate.py cases ...` until green.
+5. **Update generated/shared artifacts**
+   - Remove fixed cases from `tests/go_mysql_server/manifest.tsv`; never add an
+     enabled/historical case to skip/xfail.
+   - Refresh `COMPATIBILITY.md` with `python3 scripts/generate_compat.py`.
+   - Sync any affected current-stat docs (`README.md`, `README.en.md`,
+     `docs/testing.md`, `docs/architecture.md`, `CHANGELOG.md`,
+     `tests/go_mysql_server/README.md`). Historical snapshots stay historical.
+6. **Run the full gate only at batch boundaries / before push**
+   ```bash
+   python3 scripts/iterate.py verify    # test + clippy + policy
+   python3 scripts/iterate.py gate      # full 6201-case gate (~100s)
+   ```
+   CI (`test` + `docker`) is the final independent verifier; don't repeat a full
+   gate for docs-only edits if `repo_policy_check.sh` and generated checks pass.
+
+## Hard invariants
+
+- Zero Rust `unsafe`; direct dependencies only `rustls`, `rustls-pemfile`, `serde`,
+  `serde_json`. No Go toolchain or extra Python packages.
+- WAL `fdatasync` before ACK stays intact; never trade crash safety for throughput.
+- Never weaken/delete existing tests or gates; never mask SQL differences with broad
+  normalization or by moving enabled cases into `manifest.tsv`.
+- `tests/go_mysql_server/history_pass.tsv` is cumulative: historical IDs must stay
+  enabled and passing. Fix root causes in product code.
+- Upstream vendor files under `tests/go_mysql_server/upstream/` stay byte-identical.
+- Release artifacts are Linux-only for now; update `docs/release.md` if that changes.
+- Docs are primarily Chinese (`README.en.md` is the English entry); keep stats in sync
+  with `COMPATIBILITY.md`, which is generated and CI-verified.
+
+## Parallel work / worktrees
+
+Independent modules (e.g. one SQL function family vs. a storage/index fix) can be
+developed in separate git worktrees/agent sessions. Keep shared files
+(`manifest.tsv`, `history_pass.tsv`, `COMPATIBILITY.md`, `CHANGELOG.md`) owned by the
+integrator or serialize their edits to avoid merge conflicts. Each session must leave
+a reproducible targeted command and pass/fail report in its PR summary.
+
+## Definition of done
+
+- Targeted cases are green; new unit + wire/real-client regressions exist.
+- `cargo test` (179 tests at time of writing), clippy, `repo_policy_check.sh` pass.
+- No historical pass ID regressed; manifest entries each have a concrete category/reason.
+- `COMPATIBILITY.md` regenerated; docs/release/security/provenance consistent.
+- Commit/push with concise summary, then confirm GitHub Actions `test` + `docker`.

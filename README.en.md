@@ -134,6 +134,7 @@ tests/go_mysql_server_test.sh 3391
 - [docs/release.md](docs/release.md) — versioning, release artifacts, upgrade
   and rollback policy.
 - [docs/testing.md](docs/testing.md) — detailed test and gate inventory (Chinese).
+- [docs/iteration-model.md](docs/iteration-model.md) / [AGENTS.md](AGENTS.md) — AI-native iteration model and fast triage/targeted-eval helper (`scripts/iterate.py`).
 - [CHANGELOG.md](CHANGELOG.md) — release history.
 
 ## Contributing

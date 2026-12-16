@@ -114,6 +114,7 @@ cargo build --release
 | [`docs/security.md`](docs/security.md) / [`SECURITY.md`](SECURITY.md) | 威胁模型、默认安全行为、部署加固与漏洞私密报告流程 |
 | [`docs/release.md`](docs/release.md) | 版本策略、Linux 发布资产/校验和/SBOM、GHCR 镜像与升级回滚流程 |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) / [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md) | 本地开发、门禁约束、go-mysql-server 覆盖维护与协作规范 |
+| [`docs/iteration-model.md`](docs/iteration-model.md) / [`AGENTS.md`](AGENTS.md) | AI 原生四层迭代模型、定向评测 `scripts/iterate.py` 与 AI agent 硬契约 |
 | [`NOTICE`](NOTICE) / [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md) | 上游测试文件 Apache-2.0 归属与 Rust 第三方依赖许可说明 |
 | [`CHANGELOG.md`](CHANGELOG.md) | 版本变更记录 |
 

@@ -20,6 +20,14 @@ cargo clippy --all-targets -- -D warnings
 bash tests/repo_policy_check.sh
 ```
 
+AI agent / 快速迭代请优先使用 `AGENTS.md` 与 [`docs/iteration-model.md`](docs/iteration-model.md) 中的四层闭环：
+
+```bash
+python3 scripts/iterate.py triage --top 20          # 机器可读分诊
+python3 scripts/iterate.py cases --file function_queries.go --build  # 定向真实协议评测
+python3 scripts/iterate.py verify                  # cargo test + clippy + policy
+```
+
 按修改范围运行相关门禁，例如：
 
 ```bash

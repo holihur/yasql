@@ -17,6 +17,10 @@
 - 英文入口与兼容矩阵：新增 `README.en.md`（Quickstart/安装/TLS/Docker/限制/边界）
   与自动生成的根目录 `COMPATIBILITY.md`（`scripts/generate_compat.py` 从 manifest/
   history/库存/源码测试计数生成，CI `--check` 防漂移），并补充 `scripts/generate_sbom.py`。
+- AI 原生迭代模型：新增 `AGENTS.md`、`docs/iteration-model.md` 与 `scripts/iterate.py`
+  （`triage` 分诊、`cases` 隔离定向评测、`verify`/`gate` 自动验证），把“分诊→定向修复→
+  引擎/wire 回归→快速策略检查→全量 CI 终审”固化为默认开发闭环，并用生成的兼容矩阵与
+  历史通过门禁防止回归漂移。
 
 ## Unreleased
 
