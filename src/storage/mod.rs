@@ -727,6 +727,20 @@ pub trait Storage: Send + Sync {
         }
     }
 
+    /// Visit the unique row for `key` without cloning it out of storage.
+    /// Returns `None` when the engine does not support the callback path.
+    fn visit_unique_row_at(
+        &self,
+        table: &str,
+        cols: &[usize],
+        key: &[Value],
+        snapshot: u64,
+        visit: &mut dyn FnMut(&[Value]) -> std::io::Result<()>,
+    ) -> Option<std::io::Result<()>> {
+        let _ = (table, cols, key, snapshot, visit);
+        None
+    }
+
     fn lookup_range_at(
         &self,
         table: &str,
@@ -801,6 +815,22 @@ pub trait Storage: Send + Sync {
     }
 
     /// Fast path for `WHERE <index cols> = ... ORDER BY <single PK> [ASC|DESC] LIMIT k`.
+    #[allow(clippy::too_many_arguments)]
+    fn visit_eq_topk_by_col_at(
+        &self,
+        table: &str,
+        cols: &[usize],
+        values: &[Value],
+        snapshot: u64,
+        order_col: usize,
+        desc: bool,
+        limit: usize,
+        visit: &mut dyn FnMut(&[Value]) -> std::io::Result<()>,
+    ) -> Option<std::io::Result<()>> {
+        let _ = (table, cols, values, snapshot, order_col, desc, limit, visit);
+        None
+    }
+
     fn table_row_count(&self, table: &str) -> u64 {
         self.row_count(table)
     }

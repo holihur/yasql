@@ -1291,24 +1291,6 @@ fn execute_select_plan(
 ) -> io::Result<()> {
     let ts = storage.current_ts();
     let key = std::slice::from_ref(filter_key);
-    let rows = if let Some((order_col, desc)) = plan.order {
-        storage
-            .index_eq_topk_by_col_at(
-                &plan.qual,
-                &[plan.filter_col],
-                key,
-                ts,
-                order_col,
-                desc,
-                plan.limit.unwrap_or(usize::MAX),
-            )
-            .unwrap_or_default()
-    } else {
-        match storage.unique_row_at(&plan.qual, &[plan.filter_col], key, ts) {
-            Ok(Some(r)) => vec![r],
-            _ => Vec::new(),
-        }
-    };
     let status = session_status(session);
     if status != SERVER_STATUS_AUTOCOMMIT
         || !io.try_write_result_header(&plan.header, plan.next_seq)
@@ -1319,8 +1301,50 @@ fn execute_select_plan(
         }
         io.write_eof_packet(0, status)?;
     }
-    for row in &rows {
-        io.write_text_row_projected(&row.values, &plan.proj_idx)?;
+    let visited = if let Some((order_col, desc)) = plan.order {
+        storage.visit_eq_topk_by_col_at(
+            &plan.qual,
+            &[plan.filter_col],
+            key,
+            ts,
+            order_col,
+            desc,
+            plan.limit.unwrap_or(usize::MAX),
+            &mut |vals| io.write_text_row_projected(vals, &plan.proj_idx),
+        )
+    } else {
+        storage.visit_unique_row_at(
+            &plan.qual,
+            &[plan.filter_col],
+            key,
+            ts,
+            &mut |vals| io.write_text_row_projected(vals, &plan.proj_idx),
+        )
+    };
+    if let Some(res) = visited {
+        res?;
+    } else {
+        let rows = if let Some((order_col, desc)) = plan.order {
+            storage
+                .index_eq_topk_by_col_at(
+                    &plan.qual,
+                    &[plan.filter_col],
+                    key,
+                    ts,
+                    order_col,
+                    desc,
+                    plan.limit.unwrap_or(usize::MAX),
+                )
+                .unwrap_or_default()
+        } else {
+            match storage.unique_row_at(&plan.qual, &[plan.filter_col], key, ts) {
+                Ok(Some(r)) => vec![r],
+                _ => Vec::new(),
+            }
+        };
+        for row in &rows {
+            io.write_text_row_projected(&row.values, &plan.proj_idx)?;
+        }
     }
     io.write_eof_packet(0, status)
 }

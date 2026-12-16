@@ -1507,6 +1507,100 @@ impl FastState {
         Some(out)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn visit_index_eq_topk_by_col_at(
+        &self,
+        table: &str,
+        cols: &[usize],
+        values: &[Value],
+        snap: Ts,
+        order_col: usize,
+        desc: bool,
+        limit: usize,
+        visit: &mut dyn FnMut(&[Value]) -> std::io::Result<()>,
+    ) -> Option<std::io::Result<()>> {
+        if values.is_empty() || values.iter().any(|v| v.is_null()) {
+            return Some(Ok(()));
+        }
+        let kc = table_key(table);
+        let k = kc.as_ref();
+        let t = self.tables.get(k)?;
+        if t.pk_col != Some(order_col) {
+            return None;
+        }
+        let index = self.indexes.get(k)?;
+        let pos = t
+            .secondary_cols
+            .iter()
+            .position(|c| c.as_slice() == cols)?;
+        let map = index.secondary.get(pos)?;
+        if limit == 0 {
+            return Some(Ok(()));
+        }
+        let prefix: KeyKey =
+            key_key_values(values).unwrap_or_else(|| KeyKey::Many(Vec::new()));
+        Some((|| -> std::io::Result<()> {
+            let mut count = 0usize;
+            if desc {
+                'desc: for (key, rowhist) in map.range(prefix.clone()..) {
+                    if !key.starts_with(&prefix) {
+                        break;
+                    }
+                    for (sk, hist) in rowhist.iter().rev() {
+                        if hist_at_bool(hist, snap) {
+                            if let Some(vals) = t.visible_at(sk.row, snap) {
+                                visit(vals.as_slice())?;
+                                count += 1;
+                                if count >= limit {
+                                    break 'desc;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                'asc: for (key, rowhist) in map.range(prefix.clone()..) {
+                    if !key.starts_with(&prefix) {
+                        break;
+                    }
+                    for (sk, hist) in rowhist.iter() {
+                        if hist_at_bool(hist, snap) {
+                            if let Some(vals) = t.visible_at(sk.row, snap) {
+                                visit(vals.as_slice())?;
+                                count += 1;
+                                if count >= limit {
+                                    break 'asc;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })())
+    }
+
+    pub fn visit_unique_row_at(
+        &self,
+        table: &str,
+        cols: &[usize],
+        key: &[Value],
+        snap: Ts,
+        visit: &mut dyn FnMut(&[Value]) -> std::io::Result<()>,
+    ) -> Option<std::io::Result<()>> {
+        let kc = table_key(table);
+        let k = kc.as_ref();
+        let t = self.tables.get(k)?;
+        let id = match self.lookup_unique_at(table, cols, key, snap) {
+            Some(id) => id,
+            None => return Some(Ok(())),
+        };
+        if let Some(vals) = t.visible_at(id, snap) {
+            return Some(visit(vals.as_slice()));
+        }
+        Some(Ok(()))
+    }
+
     /// Basic table row estimate (O(1), includes MVCC tombstones).
     pub fn table_row_count(&self, table: &str) -> u64 {
         self.tables

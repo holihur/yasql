@@ -1143,6 +1143,7 @@ struct CommitState {
     next_id: u64,
     waiting_empty: bool,
     waiting_batch: bool,
+    first_job_at: Option<std::time::Instant>,
 }
 
 fn take_wake(cs: &mut CommitState, target: usize, n: usize) -> bool {
@@ -1255,6 +1256,7 @@ struct Inner {
     meta_version: AtomicU64,
     group_target: usize,
     group_window_us: u64,
+    group_probe_us: u64,
 }
 
 pub struct FastWalStorage {
@@ -1932,6 +1934,9 @@ fn enqueue_job(inner: &Arc<Inner>, job: Job) -> SqlResult<()> {
         if cs.closed {
             return Err(closed());
         }
+        if cs.jobs.is_empty() {
+            cs.first_job_at = Some(std::time::Instant::now());
+        }
         cs.jobs.push(job);
         cs.inflight += 1;
         let n = cs.jobs.len();
@@ -1951,6 +1956,9 @@ fn submit_job(inner: &Arc<Inner>, body: JobBody, payload: JobPayload) -> SqlResu
         }
         let id = cs.next_id;
         cs.next_id = cs.next_id.wrapping_add(1);
+        if cs.jobs.is_empty() {
+            cs.first_job_at = Some(std::time::Instant::now());
+        }
         cs.jobs.push(Job {
             id: Reply::Id(id),
             body,
@@ -2012,23 +2020,42 @@ fn applier_loop(inner: &Arc<Inner>) {
                 return;
             }
             if cs.jobs.len() < target {
-                let deadline = std::time::Instant::now()
-                    + std::time::Duration::from_micros(window_us);
+                let probe_us = inner.group_probe_us;
+                let first = cs.first_job_at.unwrap_or_else(std::time::Instant::now);
+                let max_deadline = first + std::time::Duration::from_micros(window_us);
+                let mut probing = cs.jobs.len() <= 1;
+                let probe_deadline = if probing {
+                    Some(std::time::Instant::now() + std::time::Duration::from_micros(probe_us))
+                } else {
+                    None
+                };
                 while cs.jobs.len() < target && !cs.closed {
                     let now = std::time::Instant::now();
-                    if now >= deadline {
+                    if now >= max_deadline {
                         break;
                     }
+                    let wait_until = if probing && cs.jobs.len() <= 1 {
+                        let pd = probe_deadline.unwrap_or(now);
+                        if now >= pd {
+                            break;
+                        }
+                        pd.min(max_deadline)
+                    } else {
+                        probing = false;
+                        max_deadline
+                    };
                     cs.waiting_batch = true;
                     let (guard, _) = inner
                         .applier_cv
-                        .wait_timeout(cs, deadline - now)
+                        .wait_timeout(cs, wait_until - now)
                         .unwrap_or_else(|e| e.into_inner());
                     cs = guard;
                     cs.waiting_batch = false;
                 }
             }
-            std::mem::take(&mut cs.jobs)
+            let jobs = std::mem::take(&mut cs.jobs);
+            cs.first_job_at = None;
+            jobs
         };
         process_jobs(inner, jobs);
     }
@@ -2099,7 +2126,11 @@ impl FastWalStorage {
         let group_window_us: u64 = std::env::var("YASQL_GROUP_WINDOW_US")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(900);
+            .unwrap_or(4000);
+        let group_probe_us: u64 = std::env::var("YASQL_GROUP_PROBE_US")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(300);
         let max_row = state
             .tables
             .values()
@@ -2127,6 +2158,7 @@ impl FastWalStorage {
                 next_id: 1,
                 waiting_empty: false,
                 waiting_batch: false,
+                first_job_at: None,
             }),
             applier_cv: std::sync::Condvar::new(),
             result_cv: std::sync::Condvar::new(),
@@ -2142,6 +2174,7 @@ impl FastWalStorage {
             meta: RwLock::new(meta_map),
             group_target,
             group_window_us,
+            group_probe_us,
         });
 
         let applier_inner = inner.clone();
@@ -3315,6 +3348,27 @@ impl Storage for FastWalStorage {
             .index_eq_topk_by_col_at(table, cols, values, snapshot, order_col, desc, limit)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn visit_eq_topk_by_col_at(
+        &self,
+        table: &str,
+        cols: &[usize],
+        values: &[Value],
+        snapshot: u64,
+        order_col: usize,
+        desc: bool,
+        limit: usize,
+        visit: &mut dyn FnMut(&[Value]) -> std::io::Result<()>,
+    ) -> Option<std::io::Result<()>> {
+        self.inner
+            .state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .visit_index_eq_topk_by_col_at(
+                table, cols, values, snapshot, order_col, desc, limit, visit,
+            )
+    }
+
     fn table_row_count(&self, table: &str) -> u64 {
         self.meta_for(table)
             .map(|m| m.row_count.load(std::sync::atomic::Ordering::Relaxed))
@@ -3452,6 +3506,18 @@ impl Storage for FastWalStorage {
             None => return Ok(None),
         };
         Ok(st.row_by_id_at(table, id, snapshot))
+    }
+
+    fn visit_unique_row_at(
+        &self,
+        table: &str,
+        cols: &[usize],
+        key: &[Value],
+        snapshot: u64,
+        visit: &mut dyn FnMut(&[Value]) -> std::io::Result<()>,
+    ) -> Option<std::io::Result<()>> {
+        let st = self.inner.state.read().unwrap_or_else(|e| e.into_inner());
+        st.visit_unique_row_at(table, cols, key, snapshot, visit)
     }
     fn lookup_index_eq_at(
         &self,
