@@ -1141,6 +1141,20 @@ struct CommitState {
     inflight: usize,
     closed: bool,
     next_id: u64,
+    waiting_empty: bool,
+    waiting_batch: bool,
+}
+
+fn take_wake(cs: &mut CommitState, target: usize, n: usize) -> bool {
+    if n == 1 && cs.waiting_empty {
+        cs.waiting_empty = false;
+        return true;
+    }
+    if n >= target && cs.waiting_batch {
+        cs.waiting_batch = false;
+        return true;
+    }
+    false
 }
 
 struct WalFile {
@@ -1202,6 +1216,12 @@ fn wal_write_synced(guard: &mut WalFile, buf: &[u8]) -> SqlResult<()> {
     Ok(())
 }
 
+enum AckMsg {
+    Callbacks(Vec<(AckFn, SqlResult<OkVal>)>),
+    Flush(std::sync::mpsc::Sender<()>),
+    Shutdown,
+}
+
 struct Inner {
     state: RwLock<State>,
     wal: Mutex<WalFile>,
@@ -1215,6 +1235,8 @@ struct Inner {
     applier_cv: std::sync::Condvar,
     result_cv: std::sync::Condvar,
     applier: Mutex<Option<std::thread::JoinHandle<()>>>,
+    ack_tx: std::sync::mpsc::Sender<AckMsg>,
+    ack_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     /// Global monotonic row-id allocator (row ids are internal identities; a
     /// process-wide counter avoids a global lock on the insert hot path).
     next_row: AtomicU64,
@@ -1842,6 +1864,32 @@ fn process_jobs(inner: &Arc<Inner>, jobs: Vec<Job>) {
     if !prepared.is_empty() {
         process_prepared_batch(inner, prepared, &mut outbox);
     }
+    let has_sync_reply = outbox.iter().any(|(r, _)| matches!(r, Reply::Id(_)));
+    if has_sync_reply {
+        // Preserve ordering with any earlier async ACKs before releasing a
+        // synchronous result to its waiting connection thread.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _ = inner.ack_tx.send(AckMsg::Flush(tx));
+        let _ = rx.recv();
+        for (reply, res) in outbox {
+            match reply {
+                Reply::Id(id) => {
+                    let mut cs = inner.commit.lock().unwrap_or_else(|e| e.into_inner());
+                    cs.results.insert(id, res);
+                }
+                Reply::Callback(cb) => cb(res),
+            }
+        }
+        let mut cs = inner.commit.lock().unwrap_or_else(|e| e.into_inner());
+        cs.inflight = cs.inflight.saturating_sub(total);
+        let closed_done = cs.closed && cs.inflight == 0 && cs.jobs.is_empty();
+        drop(cs);
+        inner.result_cv.notify_all();
+        if closed_done {
+            inner.applier_cv.notify_all();
+        }
+        return;
+    }
     let mut callbacks: Vec<(AckFn, SqlResult<OkVal>)> = Vec::new();
     {
         let mut cs = inner.commit.lock().unwrap_or_else(|e| e.into_inner());
@@ -1855,10 +1903,19 @@ fn process_jobs(inner: &Arc<Inner>, jobs: Vec<Job>) {
         }
         cs.inflight = cs.inflight.saturating_sub(total);
         drop(cs);
-        for (cb, res) in callbacks {
-            cb(res);
+        if !callbacks.is_empty() {
+            if let Err(std::sync::mpsc::SendError(AckMsg::Callbacks(cbs))) =
+                inner.ack_tx.send(AckMsg::Callbacks(callbacks))
+            {
+                // Ack worker unexpectedly gone: fall back to synchronous ACK.
+                for (cb, res) in cbs {
+                    cb(res);
+                }
+            }
+            inner.result_cv.notify_all();
+        } else {
+            inner.result_cv.notify_all();
         }
-        inner.result_cv.notify_all();
         let closed_done = {
             let cs = inner.commit.lock().unwrap_or_else(|e| e.into_inner());
             cs.closed && cs.inflight == 0 && cs.jobs.is_empty()
@@ -1878,7 +1935,7 @@ fn enqueue_job(inner: &Arc<Inner>, job: Job) -> SqlResult<()> {
         cs.jobs.push(job);
         cs.inflight += 1;
         let n = cs.jobs.len();
-        n == 1 || n >= inner.group_target
+        take_wake(&mut cs, inner.group_target, n)
     };
     if wake {
         inner.applier_cv.notify_one();
@@ -1901,7 +1958,8 @@ fn submit_job(inner: &Arc<Inner>, body: JobBody, payload: JobPayload) -> SqlResu
         });
         cs.inflight += 1;
         let n = cs.jobs.len();
-        if n == 1 || n >= inner.group_target {
+        let wake = take_wake(&mut cs, inner.group_target, n);
+        if wake {
             inner.applier_cv.notify_one();
         }
         id
@@ -1942,11 +2000,13 @@ fn applier_loop(inner: &Arc<Inner>) {
                 return;
             }
             while cs.jobs.is_empty() && !cs.closed {
+                cs.waiting_empty = true;
                 let (guard, _) = inner
                     .applier_cv
                     .wait_timeout(cs, std::time::Duration::from_millis(50))
                     .unwrap_or_else(|e| e.into_inner());
                 cs = guard;
+                cs.waiting_empty = false;
             }
             if cs.jobs.is_empty() && cs.closed {
                 return;
@@ -1959,11 +2019,13 @@ fn applier_loop(inner: &Arc<Inner>) {
                     if now >= deadline {
                         break;
                     }
+                    cs.waiting_batch = true;
                     let (guard, _) = inner
                         .applier_cv
                         .wait_timeout(cs, deadline - now)
                         .unwrap_or_else(|e| e.into_inner());
                     cs = guard;
+                    cs.waiting_batch = false;
                 }
             }
             std::mem::take(&mut cs.jobs)
@@ -2044,6 +2106,7 @@ impl FastWalStorage {
             .filter_map(|t| t.rows.keys().next_back().copied())
             .max()
             .unwrap_or(0);
+        let (ack_tx, ack_rx) = std::sync::mpsc::channel::<AckMsg>();
         let inner = Arc::new(Inner {
             state: RwLock::new(state),
             wal: Mutex::new(WalFile {
@@ -2062,10 +2125,14 @@ impl FastWalStorage {
                 inflight: 0,
                 closed: false,
                 next_id: 1,
+                waiting_empty: false,
+                waiting_batch: false,
             }),
             applier_cv: std::sync::Condvar::new(),
             result_cv: std::sync::Condvar::new(),
             applier: Mutex::new(None),
+            ack_tx,
+            ack_thread: Mutex::new(None),
             next_row: AtomicU64::new(max_row + 1),
             auto_allocs: RwLock::new(HashMap::new()),
             wal_batches: AtomicU64::new(0),
@@ -2082,6 +2149,24 @@ impl FastWalStorage {
             .name("yasql-fast-wal".to_string())
             .spawn(move || applier_loop(&applier_inner))?;
         *inner.applier.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+        let ack_handle = std::thread::Builder::new()
+            .name("yasql-fast-ack".to_string())
+            .spawn(move || {
+                while let Ok(msg) = ack_rx.recv() {
+                    match msg {
+                        AckMsg::Callbacks(callbacks) => {
+                            for (cb, res) in callbacks {
+                                cb(res);
+                            }
+                        }
+                        AckMsg::Flush(tx) => {
+                            let _ = tx.send(());
+                        }
+                        AckMsg::Shutdown => break,
+                    }
+                }
+            })?;
+        *inner.ack_thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(ack_handle);
         Ok(FastWalStorage { inner })
     }
 
@@ -2338,6 +2423,16 @@ impl Drop for FastWalStorage {
         if let Some(handle) = self
             .inner
             .applier
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = handle.join();
+        }
+        let _ = self.inner.ack_tx.send(AckMsg::Shutdown);
+        if let Some(handle) = self
+            .inner
+            .ack_thread
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take()

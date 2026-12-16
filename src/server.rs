@@ -799,6 +799,49 @@ enum FastUpdateResult {
     Deferred,
 }
 
+fn write_ok_raw_packet(
+    stream: &std::net::TcpStream,
+    seq: u8,
+    affected: u64,
+    last_insert_id: u64,
+    status: u16,
+) -> io::Result<()> {
+    let mut buf = [0u8; 256];
+    let mut pos = 4usize;
+    buf[pos] = 0x00;
+    pos += 1;
+    for v in [affected, last_insert_id] {
+        if v < 251 {
+            buf[pos] = v as u8;
+            pos += 1;
+        } else if v < 1 << 16 {
+            buf[pos] = 0xfc;
+            buf[pos + 1..pos + 3].copy_from_slice(&(v as u16).to_le_bytes());
+            pos += 3;
+        } else if v < 1 << 24 {
+            buf[pos] = 0xfd;
+            buf[pos + 1..pos + 4].copy_from_slice(&(v as u32).to_le_bytes()[..3]);
+            pos += 4;
+        } else {
+            buf[pos] = 0xfe;
+            buf[pos + 1..pos + 9].copy_from_slice(&v.to_le_bytes());
+            pos += 9;
+        }
+    }
+    buf[pos..pos + 2].copy_from_slice(&status.to_le_bytes());
+    pos += 2;
+    buf[pos..pos + 2].copy_from_slice(&0u16.to_le_bytes());
+    pos += 2;
+    let len = pos - 4;
+    buf[0] = (len & 0xff) as u8;
+    buf[1] = ((len >> 8) & 0xff) as u8;
+    buf[2] = ((len >> 16) & 0xff) as u8;
+    buf[3] = seq;
+    let mut s = stream;
+    s.write_all(&buf[..pos])?;
+    s.flush()
+}
+
 fn write_raw_packet(
     stream: &std::net::TcpStream,
     seq: u8,
@@ -1032,8 +1075,7 @@ fn fast_root_insert(
         let stream2 = stream.clone();
         let callback = Box::new(move |res: SqlResult<(u64, u64)>| match res {
             Ok((affected, last)) => {
-                let payload = ok_packet(affected, last, status, 0, "");
-                let _ = write_raw_packet(&stream2, 1, &payload);
+                let _ = write_ok_raw_packet(&stream2, 1, affected, last, status);
             }
             Err(e) => {
                 log_query_error(&cfg2, &e, &db2, &sql2);
@@ -1152,8 +1194,7 @@ fn fast_root_update(
         let stream2 = stream.clone();
         let callback = Box::new(move |res: SqlResult<u64>| match res {
             Ok(affected) => {
-                let payload = ok_packet(affected, 0, status, 0, "");
-                let _ = write_raw_packet(&stream2, 1, &payload);
+                let _ = write_ok_raw_packet(&stream2, 1, affected, 0, status);
             }
             Err(e) => {
                 log_query_error(&cfg2, &e, &db2, &sql2);

@@ -1548,7 +1548,9 @@ impl FastState {
         let mut pk_aligned = t.pk_row_aligned;
         let mut index_opt = indexes.get_mut(k);
         for (id, values) in rows {
-            let old = if t.rows.contains_key(&id) {
+            let old = if id >= t.next_row_id {
+                None
+            } else if t.rows.contains_key(&id) {
                 t.visible_at(id, snap).cloned()
             } else {
                 None
