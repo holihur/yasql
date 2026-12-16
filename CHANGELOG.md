@@ -24,8 +24,24 @@
   115、result-mismatch 620、unexpected-error 161、expected-error-not-raised 128、
   setup-error 191、unsupported-warning-assertions 300、upstream plan/go-expr/write-info
   专用断言等）；enabled 用例 3445 条门禁全部通过（0 失败、0 unexpected error）。
-- 同步中文文档（README/docs/testing.md/本 CHANGELOG 与 `tests/go_mysql_server/README.md`）；
-  测试总数 172→179（lib 128、main 6、concurrency 5、fuzz 17、wire 23）；CI `test` job 接入 go-mysql-server gate，
+- 多轮审计修复累计扩展：修复跨库多段限定列（`mydb.othertable.s2`/`foo.othertable.s2`）
+  与同名跨库表 JOIN 解析、派生表内重复表别名延迟到外层歧义检查、CAST AS BINARY/
+  DATETIME、DATE/DATETIME CAST UNSIGNED、GREATEST/LEAST 混合数值与文本比较、TIME
+  DATE_ADD/SUB、EXTRACT(WEEK FROM 0)、JSON_TYPE 标量字符串、多行 SET 点号系统变量、
+  自增/BIT/BLOB 列说明符错误优先级，以及前序轮次的系统变量多赋值、窗口函数校验、
+  ENUM/SET/YEAR 转换、BINARY 固定长度填充、ANY_VALUE 非聚合语义等范围内缺陷。
+- 历史通过用例回归门禁：`tests/go_mysql_server/history_pass.tsv` 由全部已提交
+  manifest 快照与当前 baseline 的并集生成（3445 条，覆盖 6627ee6 的 2096 条与
+  67eedf9 的 3388 条）；`runner.py --mode gate` 强制历史 ID 不得进入 manifest、
+  不得被静态 skip 且必须执行通过，否则报 `history-regression` 非 0 退出。
+- 最终门禁结果：6201 条候选中启用 **3445 条全部通过（0 失败/0 unexpected error）**，
+  manifest **2756 条**逐条分类 skip/xfail；`cargo test` 179 项全绿，上游来源
+  commit `d483d117d2d7e7624c86f3d21afd2b1657d21221` 记录于 README/docs/testing/
+  docs/architecture/CHANGELOG 并保持一致；既有全部门禁与 Docker 卷持久化验证在 CI
+  `test`+`docker` 两个 job 全绿。
+- 同步中文文档（README/docs/testing.md/docs/architecture.md/本 CHANGELOG 与
+  `tests/go_mysql_server/README.md`）；测试总数 172→179（lib 128、main 6、
+  concurrency 5、fuzz 17、wire 23）；CI `test` job 接入 go-mysql-server gate，
   保持既有全部门禁与 Docker 卷持久化验证。
 
 ### 架构整理：拆分 SQL 执行器上帝文件

@@ -189,11 +189,46 @@ WAL 记录类型：`CreateTable`、`DropTable`、`Truncate`、`Insert`（显式 
 
 ## 依赖与许可
 
-`Cargo.toml` 声明的第三方 crate 只有两个：
+`Cargo.toml` 声明的第三方 crate 仅白名单三项：
 
-- `rustls` + `rustls-pemfile`（TLS 1.2/1.3，`ring` 后端；未启用 TLS 时不触发）。
+- `rustls` + `rustls-pemfile`（TLS 1.2/1.3，`ring` 后端；未启用 TLS 时不触发）；
+- `serde_json`（JSON 函数与 JSON 文档解析，不引入额外工具链）。
 
 `build.rs` 在编译期用系统 `cc` 编译 `src/signal_helper.c`（仅 POSIX signal 注册 +
 标志文件写入），不引入任何 crate，也不包含 Rust `unsafe`。
 
 许可证：MIT（见 `LICENSE`）。
+
+
+## go-mysql-server 测试集移植与覆盖概况
+
+- **上游来源与 provenance**：vendor 自 `dolthub/go-mysql-server` 固定 commit
+  `d483d117d2d7e7624c86f3d21afd2b1657d21221`（Apache-2.0，许可原文
+  `tests/go_mysql_server/upstream/LICENSE`）；按原样保留 93 个
+  `upstream/enginetest/queries/*.go` 查询源文件与 48 个 `upstream/enginetest/setup/data/*`
+  标准表 fixture 数据文件，未改动上游文件。
+- **测试框架与比较规则**：`tests/go_mysql_server/extract.py` 将上游 Go 声明转换为
+  `inventory.json`（6201 条候选）和 `cases.json`；`fixtures.py`/`profiles.json`
+  加载声明级 setup fixture；`runner.py` 使用真实 `mysql-connector-python` 连接
+  release 内存实例，严格比较列名/列序、类型化行值（整数/浮点/十进制/字符串/字节/
+  NULL/日期时间）、错误码、影响行数/InsertID，仅对文档化非确定性值归一化。
+- **当前覆盖统计**：`cargo test` 共 179 项（lib 128、main 6、concurrency 5、
+  fuzz 17、wire 23）；go-mysql-server 6201 条候选中启用 **3445 条全部通过、0 失败、
+  0 unexpected error**，其余 **2756 条**逐条记录在 `tests/go_mysql_server/manifest.tsv`
+  （`id<TAB>category<TAB>reason`）；主要边界类别为 result-mismatch 620、
+  out-of-scope-feature 610、unsupported-warning-assertions 300、setup-error 191、
+  go-unsupported-expr 179、unexpected-error 161、expected-error-not-raised 128、
+  unsupported-syntax 115、result-or-error-mismatch 101、upstream-skip 85、
+  upstream-write-info-assertion 75、upstream-plan-assertion 58、
+  missing-table-or-fixture 28、unmapped-expected-error 22 及按函数名分类的
+  unsupported-function:* 等。
+- **历史回归门禁**：`tests/go_mysql_server/history_pass.tsv` 保存全部已提交 manifest
+  快照与当前基线的累计历史通过 ID（3445 条）；`runner.py --mode gate` 强制历史 ID
+  不得进入 manifest、不得被静态 skip 且必须实际通过，否则以 `history-regression`
+  失败退出；`tests/go_mysql_server_test.sh 3391` 已接入 CI `test` job。
+- **产品边界**：明确不支持/超出当前产品范围的复制/binlog、分布式、完整
+  charset-collation 矩阵、GIS/空间、全文、向量、事件、Load Data、生成列、表函数、
+  时态表等按类别 skip；Go harness 专有断言（plan/write-info/iter 等）单独分类，不做
+  静默丢弃或放宽比较。Phase 1/2/3 范围内缺陷已在 yasql 引擎/执行器/类型/DDL/DML/
+  优化器/索引/外键/程序对象代码中修复，并在 `src/sql/engine/tests.rs` 与
+  `tests/wire_it.rs` 固化回归；所有既有本地门禁与 Docker 卷持久化验证保持全绿。

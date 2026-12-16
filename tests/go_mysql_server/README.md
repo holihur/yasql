@@ -7,7 +7,7 @@ yasql，使用真实 MySQL 协议客户端（`mysql-connector-python`）验证�
 ## 上游来源与许可
 
 - 仓库：<https://github.com/dolthub/go-mysql-server>
-- 固定 commit：`d483d117d2d7e7624c86f3d21afd2b1617d21221`（2026-12-15）
+- 固定 commit：`d483d117d2d7e7624c86f3d21afd2b1657d21221`（2026-12-15）
 - 许可：**Apache License 2.0**（原文见 `upstream/LICENSE`）
 - 按原样 vendor 的文件：
   - `upstream/enginetest/queries/*.go`：93 个上游查询测试源文件（未修改）
