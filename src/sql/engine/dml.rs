@@ -230,6 +230,11 @@ pub(crate) fn exec_insert_on_dup(
         }
         None => (0..schema.columns.len()).collect(),
     };
+    for (col_name, _) in updates {
+        if find_column(&cols, col_name).is_none() {
+            return Err(unknown_column(col_name));
+        }
+    }
     let mut affected = 0u64;
     let mut last_insert_id = 0u64;
     for row_exprs in rows {
@@ -499,13 +504,21 @@ pub(crate) fn exec_update_join(
                 }
             }
         } else {
+            let mut matches: Vec<(String, String, usize)> = Vec::new();
             for (short, full) in &qualifiers {
                 let schema = require_schema(&*access, full, session)?;
                 if let Some(idx) = find_column(&schema.columns, &cname) {
-                    resolved = Some((short.clone(), full.clone(), idx));
-                    break;
+                    matches.push((short.clone(), full.clone(), idx));
                 }
             }
+            if matches.len() > 1 {
+                return Err(MysqlError::new(
+                    1052,
+                    "23000",
+                    format!("Column '{}' in field list is ambiguous", cname),
+                ));
+            }
+            resolved = matches.into_iter().next();
         }
         let Some((q, full, idx)) = resolved else {
             return Err(unknown_column(col_name));

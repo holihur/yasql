@@ -674,6 +674,17 @@ pub(crate) fn validate_trigger_refs_stmt(stmt: &Stmt, schema: &TableSchema, timi
             Ok(())
         }
         Stmt::Return(e) => validate_trigger_refs_expr(e, schema, timing, event),
+        Stmt::CreateTable { .. }
+        | Stmt::CreateTableAs { .. }
+        | Stmt::CreateTableLike { .. }
+        | Stmt::DropTable { .. }
+        | Stmt::AlterTable { .. }
+        | Stmt::CreateIndex { .. }
+        | Stmt::DropIndex { .. } => Err(MysqlError::new(
+            1064,
+            "42000",
+            "DDL statements are not allowed in stored triggers",
+        )),
         _ => Ok(()),
     }
 }

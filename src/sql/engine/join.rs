@@ -252,7 +252,14 @@ pub(crate) fn load_joined_sources(
     let base_qualifier = sel
         .table_alias
         .clone()
-        .unwrap_or_else(|| base.clone());
+        .unwrap_or_else(|| {
+            let (db, t) = split_table(&base);
+            if db.map(|d| !d.is_empty() && d.eq_ignore_ascii_case(&session.db)).unwrap_or(false) {
+                t.to_string()
+            } else {
+                base.clone()
+            }
+        });
     let info_base: Option<(Vec<Column>, Vec<StoredRow>)> = {
         let (db, t) = split_table(&base);
         if is_information_schema(db) {
@@ -388,7 +395,14 @@ pub(crate) fn load_joined_sources(
         let qualifier = join
             .alias
             .clone()
-            .unwrap_or_else(|| join.table.clone());
+            .unwrap_or_else(|| {
+                let (db, t) = split_table(&join.table);
+                if db.map(|d| !d.is_empty() && d.eq_ignore_ascii_case(&session.db)).unwrap_or(false) {
+                    t.to_string()
+                } else {
+                    join.table.clone()
+                }
+            });
         let mut rvt_opt = lookup_virtual(virtuals, &join.table).cloned();
         if rvt_opt.is_none() {
             rvt_opt = materialize_view(access, session, &join.table, virtuals)?;

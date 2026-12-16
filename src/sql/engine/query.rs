@@ -720,6 +720,18 @@ pub(crate) fn sort_output_rows(
 ) -> SqlResult<()> {
     let mut specs: Vec<(usize, bool)> = Vec::with_capacity(order.len());
     for (name, asc) in order {
+        if let Some(expr_sql) = name.strip_prefix("__expr:") {
+            let e = crate::sql::parser::parse_expr_sql(expr_sql)?;
+            let mut aggs = Vec::new();
+            collect_aggs(&e, &mut aggs);
+            if !aggs.is_empty() || expr_contains_window(&e) {
+                return Err(MysqlError::new(
+                    1221,
+                    "HY000",
+                    "Incorrect usage of UNION and ORDER BY",
+                ));
+            }
+        }
         let idx = if let Ok(n) = name.parse::<usize>() {
             if n >= 1 && n <= cols.len() {
                 n - 1

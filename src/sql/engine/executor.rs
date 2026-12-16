@@ -412,6 +412,22 @@ pub(crate) fn resolve_statement(
     })
 }
 
+fn select_has_unqualified_column(sel: &SelectStmt) -> bool {
+    sel.items.iter().any(|it| match it {
+        SelectItem::Col(n) => !n.contains('.'),
+        SelectItem::Expr(Expr::Col(n), _) => !n.contains('.'),
+        _ => false,
+    })
+}
+
+fn duplicate_table_error(sel: &SelectStmt, q: &str) -> MysqlError {
+    if select_has_unqualified_column(sel) {
+        MysqlError::new(1052, "23000", "Column in field list is ambiguous".to_string())
+    } else {
+        MysqlError::new(1066, "42000", format!("Not unique table/alias: '{}'", q))
+    }
+}
+
 pub(crate) fn resolve_select(
     access: &mut dyn TableAccess,
     session: &mut Session,
@@ -427,11 +443,7 @@ pub(crate) fn resolve_select(
             .unwrap_or_else(|| qualify_table_name(session, t))
             .to_ascii_lowercase();
         if !seen_tables.insert(q.clone()) {
-            return Err(MysqlError::new(
-                1066,
-                "42000",
-                format!("Not unique table/alias: '{}'", q),
-            ));
+            return Err(duplicate_table_error(sel, &q));
         }
     } else if let Some(a) = &sel.table_alias {
         seen_tables.insert(a.to_ascii_lowercase());
@@ -443,11 +455,7 @@ pub(crate) fn resolve_select(
             .unwrap_or_else(|| qualify_table_name(session, &j.table))
             .to_ascii_lowercase();
         if !seen_tables.insert(q.clone()) {
-            return Err(MysqlError::new(
-                1066,
-                "42000",
-                format!("Not unique table/alias: '{}'", q),
-            ));
+            return Err(duplicate_table_error(sel, &q));
         }
     }
     let mut virtuals = outer.clone();
@@ -1028,6 +1036,7 @@ fn is_known_system_var(key: &str) -> bool {
             | "note_verbosity" | "old_character_set_client" | "old_character_set_results"
             | "old_collation_connection" | "old_sql_mode" | "old_sql_notes"
             | "old_time_zone" | "old_unique_checks" | "old_foreign_key_checks"
+            | "lock_warnings"
     )
 }
 

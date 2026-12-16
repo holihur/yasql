@@ -166,8 +166,19 @@ pub(crate) fn prepare_foreign_keys(
             .collect();
         let key_match = ref_indices.len() == ref_columns.len()
             && parent_schema.lookup_indexes().iter().any(|(_, cols, _)| {
-                cols.len() >= ref_indices.len()
-                    && cols.iter().take(ref_indices.len()).eq(ref_indices.iter())
+                if cols.len() < ref_indices.len()
+                    || !cols.iter().take(ref_indices.len()).eq(ref_indices.iter())
+                {
+                    return false;
+                }
+                if let Some(idx) = parent_schema.indexes.iter().find(|ix| &ix.columns == cols) {
+                    idx.prefixes
+                        .iter()
+                        .take(ref_indices.len())
+                        .all(|p| p.is_none())
+                } else {
+                    true
+                }
             });
         if !key_match {
             return Err(MysqlError::new(
@@ -554,9 +565,7 @@ pub(crate) fn exec_create_table(
     }
 
     for c in columns {
-        if matches!(c.ty, DataType::Blob | DataType::Text)
-            && (c.primary_key || c.unique)
-        {
+        if col_is_blob_text(c) && (c.primary_key || c.unique) {
             return Err(MysqlError::new(
                 1170,
                 "42000",
@@ -919,13 +928,34 @@ fn type_declared_len(type_name: &str) -> Option<u32> {
     None
 }
 
+fn col_is_blob_text(col: &Column) -> bool {
+    let tn = col.type_name.to_ascii_lowercase();
+    if tn.is_empty() {
+        matches!(col.ty, DataType::Blob | DataType::Text)
+    } else {
+        tn.contains("blob")
+            || tn.contains("text")
+            || tn.starts_with("json")
+            || tn.starts_with("geometry")
+    }
+}
+
 fn validate_col_prefix(col: &Column, prefix: Option<u32>, primary: bool) -> SqlResult<()> {
-    let is_blob_text = matches!(col.ty, DataType::Blob | DataType::Text)
-        || col.type_name.to_ascii_lowercase().contains("blob")
-        || col.type_name.to_ascii_lowercase().contains("text");
+    let tn = col.type_name.to_ascii_lowercase();
+    let tn_blob_text = tn.contains("blob")
+        || tn.contains("text")
+        || tn.starts_with("json")
+        || tn.starts_with("geometry");
+    let is_blob_text = if tn.is_empty() {
+        matches!(col.ty, DataType::Blob | DataType::Text)
+    } else {
+        tn_blob_text
+    };
     let is_string = matches!(col.ty, DataType::VarChar(_) | DataType::Blob | DataType::Text)
-        || col.type_name.to_ascii_lowercase().contains("char")
-        || col.type_name.to_ascii_lowercase().contains("binary");
+        || tn.contains("char")
+        || tn.contains("binary")
+        || tn.starts_with("enum")
+        || tn.starts_with("set");
     match prefix {
         None => {
             if is_blob_text {
@@ -1209,7 +1239,7 @@ pub(crate) fn exec_alter_table(
                 if nc.auto_increment {
                     nc.nullable = false;
                 }
-                if matches!(nc.ty, DataType::Blob | DataType::Text) {
+                if col_is_blob_text(&nc) {
                     let in_key = old.primary_key
                         || old.unique
                         || schema.uniques.iter().any(|g| g.contains(&pos))

@@ -2076,3 +2076,46 @@ fn gms_round14_system_variables_and_window_errors_over_the_wire() {
     let r = c.query("SELECT @@MAX_STATEMENT_TIME");
     assert_eq!(r.rows(), &vec![vec![Some("1.23456".into())]]);
 }
+
+#[test]
+fn gms_round15_auditor_regressions_over_the_wire() {
+    let addr = boot();
+    let mut c = Client::connect(addr, "root", "");
+    c.query("SET @@lock_warnings = 0");
+    let r = c.query("SELECT IF(CAST(1 AS BINARY), 'true', 'false'), HEX(CAST(X'9876543210' AS BINARY))");
+    assert_eq!(r.rows()[0][0].as_deref(), Some("true"));
+    assert_eq!(r.rows()[0][1].as_deref(), Some("9876543210"));
+    let r = c.query("SELECT CAST('2020-01-01 12:34:56.1 abc' AS DATETIME), DATE('1-2-3')");
+    assert_eq!(r.rows()[0][0].as_deref(), Some("2020-01-01 12:34:56"));
+    assert_eq!(r.rows()[0][1].as_deref(), Some("0001-02-03"));
+    c.query("CREATE TABLE wen (y YEAR, e ENUM('x','y'), s SET('x','y'))");
+    c.query("INSERT INTO wen VALUES (TRUE,TRUE,TRUE),(FALSE,TRUE,FALSE)");
+    let r = c.query("SELECT CAST(y AS CHAR), CAST(e AS CHAR), CAST(s AS CHAR) FROM wen ORDER BY y");
+    assert_eq!(
+        r.rows(),
+        &vec![
+            vec![Some("0".into()), Some("x".into()), Some("".into())],
+            vec![Some("2001".into()), Some("x".into()), Some("x".into())],
+        ]
+    );
+    c.query("CREATE TABLE wa (a INT)");
+    c.query("INSERT INTO wa VALUES (1),(2),(3)");
+    let r = c.query("SELECT ANY_VALUE(a) FROM wa");
+    assert_eq!(r.rows().len(), 3);
+    let r = c.query("SELECT ANY_VALUE(a), COUNT(*) FROM wa");
+    assert_eq!(r.rows(), &vec![vec![Some("1".into()), Some("3".into())]]);
+    let r = c.query("SELECT MOD(5,2)");
+    assert_eq!(r.rows(), &vec![vec![Some("1".into())]]);
+    let (code, _) = c.query("SELECT i FROM wa JOIN wa").err();
+    assert_eq!(code, 1052);
+    let (code, _) = c.query("SELECT * FROM wa JOIN wa").err();
+    assert_eq!(code, 1066);
+    c.query("CREATE TABLE wt (id INT PRIMARY KEY, v INT)");
+    c.query("INSERT INTO wt VALUES (1,10),(2,20)");
+    let (code, _) = c.query(
+        "SELECT id,v FROM wt WHERE id=1 UNION ALL SELECT id,v FROM wt WHERE id=2 ORDER BY ROW_NUMBER() OVER (ORDER BY id)",
+    ).err();
+    assert_eq!(code, 1221);
+    let (code, _) = c.query("CREATE TABLE tp (v VARCHAR(100)); CREATE TABLE tc (v VARCHAR(100), FOREIGN KEY (v) REFERENCES tp(v))").err();
+    assert!(code == 1064 || code == 1822);
+}

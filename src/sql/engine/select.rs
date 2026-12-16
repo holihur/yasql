@@ -62,6 +62,7 @@ impl GroupCheck<'_> {
                 }
             }
             Expr::Func(name, _) if is_aggregate_name(name) => Ok(()),
+            Expr::Func(name, _) if name.eq_ignore_ascii_case("ANY_VALUE") => Ok(()),
             Expr::Window { .. } | Expr::Subquery(_) => Ok(()),
             Expr::Func(_, args) => {
                 for a in args {
@@ -203,6 +204,11 @@ pub(crate) fn exec_select_single(
 ) -> SqlResult<Outcome> {
     // Reject duplicate table/alias names in the same multi-table scope.
     if !sel.joins.is_empty() {
+        let has_unqualified_col = sel.items.iter().any(|it| match it {
+            SelectItem::Col(n) => !n.contains('.'),
+            SelectItem::Expr(Expr::Col(n), _) => !n.contains('.'),
+            _ => false,
+        });
         let mut aliases: HashSet<String> = HashSet::new();
         let mut full_names: HashSet<String> = HashSet::new();
         let mut unaliased_logical: HashSet<String> = HashSet::new();
@@ -215,7 +221,23 @@ pub(crate) fn exec_select_single(
                 .unwrap_or_default();
             if let Some(a) = alias {
                 let al = a.to_ascii_lowercase();
-                if aliases.contains(&al) || unaliased_logical.contains(&al) {
+                if aliases.contains(&al) {
+                    if sel.joins.iter().any(|j| j.on.is_some()) {
+                        *out = Some(MysqlError::new(
+                            1052,
+                            "23000",
+                            "Column in field list is ambiguous".to_string(),
+                        ));
+                    } else {
+                        *out = Some(MysqlError::new(
+                            1066,
+                            "42000",
+                            format!("Not unique table/alias: '{}'", al),
+                        ));
+                    }
+                    return;
+                }
+                if unaliased_logical.contains(&al) {
                     *out = Some(MysqlError::new(1066, "42000", format!("Not unique table/alias: '{}'", al)));
                     return;
                 }
@@ -224,7 +246,11 @@ pub(crate) fn exec_select_single(
                 let lg = split_table(t).1.to_ascii_lowercase();
                 let fq = qualify_table_name(session, t).to_ascii_lowercase();
                 if full_names.contains(&fq) || aliases.contains(&lg) {
-                    *out = Some(MysqlError::new(1066, "42000", format!("Not unique table/alias: '{}'", lg)));
+                    if has_unqualified_col && !aliases.contains(&lg) {
+                        *out = Some(MysqlError::new(1052, "23000", "Column in field list is ambiguous"));
+                    } else {
+                        *out = Some(MysqlError::new(1066, "42000", format!("Not unique table/alias: '{}'", lg)));
+                    }
                     return;
                 }
                 full_names.insert(fq);
@@ -681,6 +707,13 @@ pub(crate) fn exec_select_single(
         }
         Some(_) => {
             let (cols, rows) = load_joined_sources(access, session, sel, virtuals)?;
+            // JOIN ON expressions are validated eagerly so unknown columns
+            // error even when one side is empty.
+            for j in &sel.joins {
+                if let Some(on) = &j.on {
+                    validate_expr(on, &cols)?;
+                }
+            }
             let stored = rows
                 .into_iter()
                 .enumerate()

@@ -3,7 +3,7 @@ use super::*;
 pub(crate) fn is_aggregate_name(name: &str) -> bool {
     matches!(
         name.to_ascii_uppercase().as_str(),
-        "COUNT" | "SUM" | "AVG" | "MIN" | "MAX" | "ANY_VALUE"
+        "COUNT" | "SUM" | "AVG" | "MIN" | "MAX"
             | "STD" | "STDDEV" | "STDDEV_POP" | "STDDEV_SAMP" | "VARIANCE" | "VAR_POP"
             | "VAR_SAMP" | "BIT_AND" | "BIT_OR" | "BIT_XOR" | "GROUP_CONCAT"
     )

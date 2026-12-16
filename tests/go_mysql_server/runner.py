@@ -27,6 +27,7 @@ import extract
 import fixtures
 
 DEFAULT_MANIFEST = os.path.join(HERE, "manifest.tsv")
+DEFAULT_HISTORY = os.path.join(HERE, "history_pass.tsv")
 FIXTURE_WARNINGS = []
 
 # Mapping from upstream go-mysql-server error kinds to acceptable MySQL error
@@ -982,6 +983,19 @@ def run_non_script_case(port, case):
                 pass
 
 
+def load_history(path):
+    ids = set()
+    if not path or not os.path.exists(path):
+        return ids
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            ids.add(line.split("\t", 1)[0])
+    return ids
+
+
 def load_manifest(path):
     manifest = {}
     if not path or not os.path.exists(path):
@@ -1037,6 +1051,7 @@ def main():
     ap.add_argument("port", type=int)
     ap.add_argument("--mode", choices=["baseline", "gate"], default="baseline")
     ap.add_argument("--manifest", default=DEFAULT_MANIFEST)
+    ap.add_argument("--history", default=DEFAULT_HISTORY)
     ap.add_argument("--write-manifest", default=None)
     ap.add_argument("--report", default=None)
     ap.add_argument("--kind", action="append", default=[])
@@ -1062,11 +1077,16 @@ def main():
         cases, inv = extract.extract_cases()
     selected = select_cases(cases, args)
     manifest = load_manifest(args.manifest) if args.mode == "gate" else {}
+    history = load_history(args.history) if args.mode == "gate" else set()
     if args.mode == "gate":
         known_ids = {c["id"] for c in cases}
         stale = sorted(cid for cid in manifest if cid not in known_ids)
         if stale:
             print(f"FAIL: manifest contains {len(stale)} unknown ids, first={stale[:3]}", file=sys.stderr)
+            return 2
+        missing_history = sorted(cid for cid in history if cid not in known_ids)
+        if missing_history:
+            print(f"FAIL: history_pass contains {len(missing_history)} unknown ids, first={missing_history[:3]}", file=sys.stderr)
             return 2
 
     admin = connect(args.port)
@@ -1089,9 +1109,22 @@ def main():
         kind = case["kind"]
         if os.environ.get("GMS_PROGRESS") and idx % 100 == 0:
             print(f"PROGRESS {idx} {cid}", flush=True)
+        if args.mode == "gate" and cid in history and cid in manifest:
+            why = f"historical enabled case was moved into manifest: {manifest[cid][0]}: {manifest[cid][1]}"
+            stats["error"] += 1
+            by_kind[kind]["error"] += 1
+            failure_groups["history-regression"] += 1
+            nonpass.append({"id": cid, "status": "error", "kind": kind, "category": "history-regression", "reason": why})
+            continue
         reason = static_skip(case)
         if reason is not None:
             cat, why = reason
+            if args.mode == "gate" and cid in history:
+                stats["error"] += 1
+                by_kind[kind]["error"] += 1
+                failure_groups["history-regression"] += 1
+                nonpass.append({"id": cid, "status": "error", "kind": kind, "category": "history-regression", "reason": f"historical enabled case now statically skipped: {cat}: {why}"})
+                continue
             stats["skip"] += 1
             by_kind[kind]["skip"] += 1
             skip_cats[cat] += 1
@@ -1158,7 +1191,7 @@ def main():
     total = sum(stats.values())
     print(f"== go-mysql-server runner: total_cases={len(cases)} selected={len(selected)} "
           f"pass={stats['pass']} fail={stats['fail']} skip={stats['skip']} error={stats['error']} "
-          f"elapsed={elapsed:.1f}s ==")
+          f"history_pass={len(history)} elapsed={elapsed:.1f}s ==")
     for k in sorted(by_kind):
         print(f"  kind {k}: {dict(by_kind[k])}")
     if FIXTURE_WARNINGS:

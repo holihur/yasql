@@ -1544,7 +1544,18 @@ impl Parser {
                 {
                     cname = Some(self.ident()?);
                 }
-                if self.eat_word("FOREIGN") {
+                if self.eat_word("CHECK") {
+                    self.expect_sym("(")?;
+                    let mut depth = 1usize;
+                    while depth > 0 {
+                        match self.advance() {
+                            Some(Tok::Sym(ref x)) if x == "(" => depth += 1,
+                            Some(Tok::Sym(ref x)) if x == ")" => depth -= 1,
+                            Some(_) => {}
+                            None => return Err(self.syntax_near(")")),
+                        }
+                    }
+                } else if self.eat_word("FOREIGN") {
                     add_foreign_keys.push(self.parse_fk_constraint_tail(cname)?);
                 } else if self.eat_word("KEY") || self.eat_word("INDEX") {
                     let name = if !self.at_sym("(") {
@@ -1739,6 +1750,7 @@ impl Parser {
                 Some(Tok::Num(n)) => Ok(Some(match number_value(&n) {
                     Value::Int(i) => Value::Int(-i),
                     Value::Double(d) => Value::Double(-d),
+                    Value::Decimal(d, sc) => Value::Decimal(-d, sc),
                     other => other,
                 })),
                 _ => Err(self.syntax_near("a number")),
@@ -3992,17 +4004,17 @@ impl Parser {
                     }
                     if self.is_word("BINARY") || self.is_word("VARBINARY") {
                         self.advance();
-                        let n = if self.eat_sym("(") {
+                        let n: i64 = if self.eat_sym("(") {
                             let n = self.parse_u64()?;
                             self.expect_sym(")")?;
-                            n
+                            n as i64
                         } else {
-                            0
+                            -1
                         };
                         self.expect_sym(")")?;
                         return Ok(Expr::Func(
                             "__CAST_BINARY_LEN".to_string(),
-                            vec![inner, Expr::Lit(Value::Int(n as i64))],
+                            vec![inner, Expr::Lit(Value::Int(n))],
                         ));
                     }
                     if self.eat_word("UNSIGNED") {
@@ -4050,17 +4062,17 @@ impl Parser {
                     }
                     if self.is_word("BINARY") || self.is_word("VARBINARY") {
                         self.advance();
-                        let n = if self.eat_sym("(") {
+                        let n: i64 = if self.eat_sym("(") {
                             let n = self.parse_u64()?;
                             self.expect_sym(")")?;
-                            n
+                            n as i64
                         } else {
-                            0
+                            -1
                         };
                         self.expect_sym(")")?;
                         return Ok(Expr::Func(
                             "__CAST_BINARY_LEN".to_string(),
-                            vec![inner, Expr::Lit(Value::Int(n as i64))],
+                            vec![inner, Expr::Lit(Value::Int(n))],
                         ));
                     }
                     if self.eat_word("UNSIGNED") {
@@ -4436,12 +4448,21 @@ fn declared_type_len(type_name: &str) -> Option<u32> {
 }
 
 fn validate_prefix(col: &Column, prefix: Option<u32>, primary: bool) -> SqlResult<()> {
-    let is_blob_text = matches!(col.ty, DataType::Blob | DataType::Text)
-        || col.type_name.to_ascii_lowercase().contains("blob")
-        || col.type_name.to_ascii_lowercase().contains("text");
+    let tn = col.type_name.to_ascii_lowercase();
+    let tn_blob_text = tn.contains("blob")
+        || tn.contains("text")
+        || tn.starts_with("json")
+        || tn.starts_with("geometry");
+    let is_blob_text = if tn.is_empty() {
+        matches!(col.ty, DataType::Blob | DataType::Text)
+    } else {
+        tn_blob_text
+    };
     let is_string = matches!(col.ty, DataType::VarChar(_) | DataType::Blob | DataType::Text)
-        || col.type_name.to_ascii_lowercase().contains("char")
-        || col.type_name.to_ascii_lowercase().contains("binary");
+        || tn.contains("char")
+        || tn.contains("binary")
+        || tn.starts_with("enum")
+        || tn.starts_with("set");
     match prefix {
         None => {
             if is_blob_text && (primary || true) {

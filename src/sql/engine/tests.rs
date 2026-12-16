@@ -2911,3 +2911,94 @@ fn gms_round14_system_vars_numeric_and_window_validation() {
     let (_, rows) = db.rows("SELECT @@MAX_STATEMENT_TIME");
     assert_eq!(rows, vec![vec![Value::Decimal(123456, 5)]]);
 }
+
+#[test]
+fn gms_round15_auditor_regressions() {
+    let mut db = Db::new();
+    db.run("CREATE TABLE t5 (pk INT PRIMARY KEY)");
+    db.run("ALTER TABLE t5 ADD COLUMN col2 TEXT NOT NULL");
+    db.run("ALTER TABLE t5 ADD CONSTRAINT constraint_check CHECK (col2 LIKE '%myregex%')");
+    db.run("ALTER TABLE t5 DROP COLUMN col2");
+
+    db.run("CREATE TABLE t27(pk BIGINT PRIMARY KEY, v1 DOUBLE DEFAULT -1.1)");
+    let (_, rows) = db.rows("DESCRIBE t27");
+    assert_eq!(rows[1][4], Value::Decimal(-11, 1));
+
+    db.run("CREATE TABLE trg(pk INT PRIMARY KEY)");
+    assert_eq!(
+        db.err("CREATE TRIGGER foo AFTER UPDATE ON trg FOR EACH ROW BEGIN CREATE TABLE bar AS SELECT 1; END").code,
+        1064
+    );
+
+    db.run("CREATE TABLE ty (pk INT PRIMARY KEY, e ENUM('a','b','c'), INDEX ed (e DESC))");
+    db.run("CREATE TABLE pp (v VARCHAR(100), INDEX(v(1)))");
+    assert_eq!(
+        db.err("CREATE TABLE pc (v VARCHAR(100), FOREIGN KEY (v) REFERENCES pp(v))").code,
+        1822
+    );
+
+    let (_, rows) = db.rows("SELECT MOD(5,2), DATE('1-2-3')");
+    assert_eq!(rows[0][0], Value::Int(1));
+    assert_eq!(rows[0][1], s("0001-02-03"));
+
+    db.run("CREATE TABLE bp (b BINARY(3) PRIMARY KEY)");
+    db.run("INSERT INTO bp VALUES ('abc'),('def')");
+    let (_, rows) = db.rows("SELECT CAST(b AS CHAR) FROM bp WHERE b < CAST('def' AS BINARY(3))");
+    assert_eq!(rows, vec![vec![s("abc")]]);
+
+    db.run("CREATE TABLE dup (id INT PRIMARY KEY, v INT)");
+    db.run("INSERT INTO dup VALUES (1,1)");
+    assert_eq!(
+        db.err("INSERT INTO dup VALUES (1,2) ON DUPLICATE KEY UPDATE notExist = 1").code,
+        1054
+    );
+
+    db.run("CREATE DATABASE db1");
+    db.run("CREATE DATABASE db2");
+    db.run("CREATE TABLE db1.ot (s2 INT)");
+    db.run("CREATE TABLE db2.ot (txt VARCHAR(10))");
+    db.run("USE db1");
+    assert_eq!(
+        db.err("SELECT * FROM db1.ot JOIN db2.ot ON ot.txt = 'x'").code,
+        1054
+    );
+    db.run("USE yasql");
+
+    db.run("CREATE TABLE j (i INT)");
+    assert_eq!(db.err("SELECT i FROM j JOIN j").code, 1052);
+    assert_eq!(db.err("SELECT * FROM j JOIN j").code, 1066);
+    db.run("CREATE TABLE u (s INT)");
+    db.run("INSERT INTO u VALUES (1)");
+    assert_eq!(db.err("UPDATE u one, u two SET s = NULL").code, 1052);
+
+    db.run("SET @@lock_warnings = 0");
+    let (_, rows) = db.rows("SELECT ANY_VALUE(a) FROM (SELECT 1 AS a UNION ALL SELECT 2 UNION ALL SELECT 3) t");
+    assert_eq!(rows.len(), 3);
+    let (_, rows) = db.rows("SELECT ANY_VALUE(a), COUNT(*) FROM (SELECT 1 AS a UNION ALL SELECT 2 UNION ALL SELECT 3) t");
+    assert_eq!(rows, vec![vec![Value::Int(1), Value::Int(3)]]);
+
+    db.run("CREATE TABLE en (y YEAR, e ENUM('x','y'), s SET('x','y'))");
+    db.run("INSERT INTO en VALUES (TRUE,TRUE,TRUE),(FALSE,TRUE,FALSE)");
+    let (_, rows) = db.rows("SELECT CAST(y AS CHAR), CAST(e AS CHAR), CAST(s AS CHAR) FROM en ORDER BY y");
+    assert_eq!(
+        rows,
+        vec![
+            vec![s("0"), s("x"), s("")],
+            vec![s("2001"), s("x"), s("x")],
+        ]
+    );
+
+    let (_, rows) = db.rows("SELECT IF(CAST(1 AS BINARY), 'true', 'false')");
+    assert_eq!(rows, vec![vec![s("true")]]);
+    let (_, rows) = db.rows("SELECT CAST(X'9876543210' AS BINARY)");
+    assert_eq!(rows, vec![vec![Value::Bytes(vec![0x98, 0x76, 0x54, 0x32, 0x10])]]);
+    let (_, rows) = db.rows("SELECT CAST('2020-01-01 12:34:56.1 abc' AS DATETIME)");
+    assert_eq!(rows, vec![vec![s("2020-01-01 12:34:56")]]);
+
+    db.run("CREATE TABLE su (id INT PRIMARY KEY, v INT)");
+    db.run("INSERT INTO su VALUES (1,10),(2,20)");
+    let e = db.err(
+        "SELECT id,v FROM su WHERE id=1 UNION ALL SELECT id,v FROM su WHERE id=2 ORDER BY ROW_NUMBER() OVER (ORDER BY id)",
+    );
+    assert_eq!(e.code, 1221);
+}

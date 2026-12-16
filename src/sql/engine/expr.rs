@@ -150,13 +150,26 @@ pub fn find_column(cols: &[Column], name: &str) -> Option<usize> {
                     && c.name.eq_ignore_ascii_case(column)
             });
         }
+        // Prefer an exact source qualifier in this scope. If such a source
+        // exists but lacks the column, do not fall through to a differently
+        // qualified table in another database that shares the short name.
+        if let Some(pos) = cols.iter().position(|c| {
+            c.qualifier.eq_ignore_ascii_case(qualifier) && c.name.eq_ignore_ascii_case(column)
+        }) {
+            return Some(pos);
+        }
+        if cols
+            .iter()
+            .any(|c| c.qualifier.eq_ignore_ascii_case(qualifier))
+        {
+            return None;
+        }
         return cols.iter().position(|c| {
-            (c.qualifier.eq_ignore_ascii_case(qualifier)
-                || c.qualifier
-                    .rsplit('.')
-                    .next()
-                    .map(|t| t.eq_ignore_ascii_case(qualifier))
-                    .unwrap_or(false))
+            c.qualifier
+                .rsplit('.')
+                .next()
+                .map(|t| t.eq_ignore_ascii_case(qualifier))
+                .unwrap_or(false)
                 && c.name.eq_ignore_ascii_case(column)
         });
     }
@@ -1027,6 +1040,7 @@ pub(crate) fn eval_func(
                 "innodb_adaptive_hash_index" => Some(Value::Int(0)),
                 "allow_ddl_in_prepared_statements" => Some(Value::Int(0)),
                 "note_verbosity" => Some(Value::Int(1)),
+                "lock_warnings" => Some(Value::Int(1)),
                 _ => None,
             };
             match default {
@@ -2528,7 +2542,7 @@ fn eval_extra_scalar_fn(
         }
         "__CAST_BINARY_LEN" => {
             let v = av!(0)?;
-            let n = av!(1)?.as_i64().unwrap_or(0).max(0) as usize;
+            let nraw = av!(1)?.as_i64().unwrap_or(-1);
             if v.is_null() {
                 return Ok(Some(Value::Null));
             }
@@ -2537,6 +2551,10 @@ fn eval_extra_scalar_fn(
                 Value::Str(s) => crate::types::encode_blob_string(&s),
                 other => other.to_text().unwrap_or_default().into_bytes(),
             };
+            if nraw < 0 {
+                return Ok(Some(Value::Bytes(bytes)));
+            }
+            let n = nraw as usize;
             if n == 0 {
                 bytes.clear();
             } else if bytes.len() > n {
@@ -3601,9 +3619,139 @@ pub(crate) fn arg_value(
 
 // -- type helpers -----------------------------------------------------------
 
+fn parse_enum_labels(tn: &str) -> Vec<String> {
+    let Some(start) = tn.find('(') else { return Vec::new(); };
+    let Some(end) = tn.rfind(')') else { return Vec::new(); };
+    if end <= start + 1 { return Vec::new(); }
+    let inner = &tn[start + 1..end];
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_quote = false;
+    let mut chars = inner.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\'' {
+            if in_quote && chars.peek() == Some(&'\'') {
+                cur.push('\'');
+                chars.next();
+            } else {
+                in_quote = !in_quote;
+            }
+        } else if ch == ',' && !in_quote {
+            out.push(cur.trim().trim_matches('\'').to_string());
+            cur.clear();
+        } else {
+            cur.push(ch);
+        }
+    }
+    if !cur.trim().is_empty() || in_quote {
+        out.push(cur.trim().trim_matches('\'').to_string());
+    }
+    out
+}
+
+fn enum_set_coerce(v: Value, col: &Column, is_set: bool) -> Option<SqlResult<Value>> {
+    let tn = col.type_name.to_ascii_lowercase();
+    if !(tn.starts_with("enum(") || tn.starts_with("set(")) {
+        return None;
+    }
+    let labels = parse_enum_labels(&col.type_name);
+    if labels.is_empty() {
+        return None;
+    }
+    if is_set {
+        let idxs: Vec<usize> = match &v {
+            Value::Int(i) => {
+                let bits = *i;
+                if bits < 0 {
+                    return Some(Err(MysqlError::new(1265, "HY000", format!("Data truncated for column '{}' at row 1", col.name))));
+                }
+                (0..labels.len()).filter(|b| (bits >> b) & 1 == 1).collect()
+            }
+            Value::Bytes(b) => {
+                let text = String::from_utf8_lossy(b).into_owned();
+                if text.is_empty() { Vec::new() } else { parse_enum_labels(&format!("({})", text)).iter().filter_map(|t| labels.iter().position(|l| l.eq_ignore_ascii_case(t))).collect() }
+            }
+            Value::Str(s) => {
+                if s.is_empty() { Vec::new() } else { parse_enum_labels(&format!("({})", s)).iter().filter_map(|t| labels.iter().position(|l| l.eq_ignore_ascii_case(t))).collect() }
+            }
+            Value::Null => return Some(Ok(Value::Null)),
+            _ => return Some(Err(MysqlError::new(1265, "HY000", format!("Data truncated for column '{}' at row 1", col.name)))),
+        };
+        if idxs.is_empty() {
+            return Some(Ok(Value::Str(String::new())));
+        }
+        return Some(Ok(Value::Str(idxs.iter().map(|i| labels[*i].clone()).collect::<Vec<_>>().join(","))));
+    }
+    let chosen = match &v {
+        Value::Int(i) => {
+            if *i == 0 {
+                return Some(Ok(Value::Str(String::new())));
+            }
+            if *i > 0 && (*i as usize) <= labels.len() {
+                Some(labels[*i as usize - 1].clone())
+            } else {
+                return Some(Err(MysqlError::new(1265, "HY000", format!("Data truncated for column '{}' at row 1", col.name))));
+            }
+        }
+        Value::Double(d) => {
+            let i = *d as i64;
+            if i == 0 {
+                return Some(Ok(Value::Str(String::new())));
+            }
+            if i > 0 && (i as usize) <= labels.len() {
+                Some(labels[i as usize - 1].clone())
+            } else {
+                return Some(Err(MysqlError::new(1265, "HY000", format!("Data truncated for column '{}' at row 1", col.name))));
+            }
+        }
+        Value::Str(s) => {
+            if s.is_empty() { Some(String::new()) } else {
+                labels.iter().find(|l| l.eq_ignore_ascii_case(s.trim())).cloned().or_else(|| {
+                    s.parse::<i64>().ok().and_then(|i| if i > 0 && (i as usize) <= labels.len() { Some(labels[i as usize - 1].clone()) } else if i == 0 { Some(String::new()) } else { None })
+                })
+            }
+        }
+        Value::Bytes(b) => {
+            let s = String::from_utf8_lossy(b);
+            if s.is_empty() { Some(String::new()) } else {
+                labels.iter().find(|l| l.eq_ignore_ascii_case(s.trim())).cloned()
+            }
+        }
+        Value::Null => return Some(Ok(Value::Null)),
+        _ => None,
+    };
+    match chosen {
+        Some(x) => Some(Ok(Value::Str(x))),
+        None => Some(Err(MysqlError::new(1265, "HY000", format!("Data truncated for column '{}' at row 1", col.name)))),
+    }
+}
+
 pub(crate) fn coerce_value(v: Value, col: &Column) -> SqlResult<Value> {
     if v.is_null() {
         return Ok(Value::Null);
+    }
+    let tn_low = col.type_name.to_ascii_lowercase();
+    let is_set = tn_low.starts_with("set(");
+    if let Some(res) = enum_set_coerce(v.clone(), col, is_set) {
+        return res;
+    }
+    if tn_low == "year" || tn_low.starts_with("year(") {
+        let n = match &v {
+            Value::Int(i) => Some(*i),
+            Value::Double(d) => Some(*d as i64),
+            Value::Decimal(d, sc) => Some(crate::types::decimal_f64(*d, *sc) as i64),
+            Value::Str(s) => s.trim().parse::<i64>().ok(),
+            Value::Bytes(b) => String::from_utf8_lossy(b).trim().parse::<i64>().ok(),
+            Value::Null => None,
+        };
+        let y = match n {
+            Some(0) => "0".to_string(),
+            Some(1..=69) => format!("{}", 2000 + n.unwrap()),
+            Some(70..=99) => format!("{}", 1900 + n.unwrap()),
+            Some(i) if (1901..=2155).contains(&i) => i.to_string(),
+            _ => "0".to_string(),
+        };
+        return Ok(Value::Str(y));
     }
     Ok(match col.ty {
         DataType::Int | DataType::BigInt => match v {
@@ -3705,11 +3853,24 @@ pub(crate) fn coerce_value(v: Value, col: &Column) -> SqlResult<Value> {
             Value::Str(truncate_chars(trimmed, n as usize))
         }
         DataType::Text => Value::Str(v.to_text().unwrap_or_default()),
-        DataType::Blob => Value::Bytes(match v {
-            Value::Bytes(b) => b,
-            Value::Str(s) => crate::types::encode_blob_string(&s),
-            other => other.to_text().unwrap_or_default().into_bytes(),
-        }),
+        DataType::Blob => {
+            let mut bytes = match v {
+                Value::Bytes(b) => b,
+                Value::Str(s) => crate::types::encode_blob_string(&s),
+                other => other.to_text().unwrap_or_default().into_bytes(),
+            };
+            if let Some(rest) = tn_low.strip_prefix("binary(") {
+                if let Some(end) = rest.find(')') {
+                    if let Ok(n) = rest[..end].trim().parse::<usize>() {
+                        bytes.truncate(n);
+                        if bytes.len() < n {
+                            bytes.resize(n, 0);
+                        }
+                    }
+                }
+            }
+            Value::Bytes(bytes)
+        }
     })
 }
 
@@ -3782,7 +3943,7 @@ pub fn infer_type(e: &Expr, cols: &[Column]) -> DataType {
                 }
                 "STD" | "STDDEV" | "STDDEV_POP" | "STDDEV_SAMP" | "VARIANCE" | "VAR_POP"
                 | "VAR_SAMP" | "PERCENT_RANK" | "CUME_DIST" => return DataType::Double,
-                "POW" | "POWER" | "SQRT" | "MOD" | "PI" | "SIN" | "COS" | "TAN" | "ASIN" | "ACOS" | "ATAN" | "COT"
+                "POW" | "POWER" | "SQRT" | "PI" | "SIN" | "COS" | "TAN" | "ASIN" | "ACOS" | "ATAN" | "COT"
                 | "DEGREES" | "RADIANS" | "EXP" | "LN" | "LOG" | "LOG2" | "LOG10" => {
                     return DataType::Double
                 }

@@ -357,7 +357,7 @@ pub fn parse_datetime_parts(s: &str) -> Option<(i64, u32, u32, u32, u32, u32)> {
     let date_part = date_part.trim_end_matches(['Z', 'z']);
     let mut dp = date_part.split(['-', '/']);
     let mut y: i64 = dp.next()?.parse().ok()?;
-    if date_part.split(['-', '/']).next().map(|v| v.len()).unwrap_or(0) <= 2 {
+    if date_part.split(['-', '/']).next().map(|v| v.len()).unwrap_or(0) == 2 {
         y = if y >= 70 { 1900 + y } else { 2000 + y };
     }
     let m: u32 = dp.next().map(|v| v.parse()).transpose().ok()?.unwrap_or(1);
@@ -421,17 +421,29 @@ fn frac_suffix(s: &str) -> String {
     if !s[..pos].contains(':') {
         return String::new();
     }
-    let digits: String = s[pos + 1..]
+    let after = &s[pos + 1..];
+    let digits: String = after
         .chars()
         .take_while(|c| c.is_ascii_digit())
         .take(6)
         .collect();
+    let rest = after[digits_len_prefix(after)..].trim();
+    if !rest.is_empty() && !rest.starts_with(['+', '-', 'Z', 'z']) {
+        return String::new();
+    }
     let trimmed = digits.trim_end_matches('0');
     if trimmed.is_empty() {
         String::new()
     } else {
         format!(".{}", trimmed)
     }
+}
+
+fn digits_len_prefix(s: &str) -> usize {
+    s.char_indices()
+        .find(|(_, c)| !c.is_ascii_digit())
+        .map(|(i, _)| i)
+        .unwrap_or(s.len())
 }
 
 pub fn normalize_datetime(s: &str) -> Option<String> {
