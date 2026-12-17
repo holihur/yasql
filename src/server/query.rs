@@ -84,7 +84,7 @@ pub(super) fn run_query(
         let is_select = b.len() >= 7
             && b[..6].eq_ignore_ascii_case(b"SELECT")
             && b[6].is_ascii_whitespace();
-        if is_select && cfg.slow_query_ms == 0 {
+        if is_select && cfg.slow_query_ms == 0 && results_are_utf8(session) {
             let fast = yasql_ir::runtime()
                 .execute_fast(trimmed, || fast_root_select_text(io, storage, session, trimmed))
                 .unwrap_or(None);
@@ -118,11 +118,13 @@ pub(super) fn run_query(
                 }
             }
             let stmt = query_cache.last().unwrap().1.clone();
-            let fast = yasql_ir::runtime()
-                .execute_fast(trimmed, || fast_root_select(io, storage, session, &stmt, trimmed))
-                .unwrap_or(None);
-            if let Some(res) = fast {
-                return res;
+            if results_are_utf8(session) {
+                let fast = yasql_ir::runtime()
+                    .execute_fast(trimmed, || fast_root_select(io, storage, session, &stmt, trimmed))
+                    .unwrap_or(None);
+                if let Some(res) = fast {
+                    return res;
+                }
             }
             engine::execute_parsed(storage, session, trimmed, stmt)
         };
@@ -142,7 +144,7 @@ pub(super) fn run_query(
             }
         }
         return match result {
-            Ok(outcome) => write_outcome(io, outcome, session_status(session)),
+            Ok(outcome) => write_outcome(io, outcome, session_status(session), session),
             Err(e) => {
                 log_query_error(cfg, &e, &session.db, trimmed);
                 write_err(io, &e)
@@ -197,7 +199,7 @@ pub(super) fn run_query(
                 if i + 1 < total {
                     status |= SERVER_MORE_RESULTS_EXISTS;
                 }
-                write_outcome(io, outcome, status)?;
+                write_outcome(io, outcome, status, session)?;
             }
             Err(e) => {
                 log_query_error(cfg, &e, &session.db, stmt);
@@ -322,6 +324,10 @@ pub(super) fn exec_prepared(
 
     match result {
         Ok(Outcome::Rows { columns, rows }) => {
+            let rows = match encode_rows_charset(session, rows) {
+                Ok(rows) => rows,
+                Err(e) => { write_err(io, &e)?; return Ok(false); }
+            };
             write_binary_resultset(io, &columns, &rows, SERVER_STATUS_AUTOCOMMIT)?
         }
         Ok(Outcome::Ok {
@@ -353,6 +359,45 @@ pub(super) fn session_status(session: &Session) -> u16 {
     }
 }
 
+fn results_charset(session: &Session) -> String {
+    session
+        .system_vars
+        .get("character_set_results")
+        .and_then(|v| v.to_text())
+        .unwrap_or_else(|| "utf8mb4".to_string())
+}
+
+fn is_utf8_charset(cs: &str) -> bool {
+    matches!(cs.to_ascii_lowercase().as_str(), "utf8" | "utf8mb3" | "utf8mb4" | "binary")
+}
+
+fn results_are_utf8(session: &Session) -> bool {
+    is_utf8_charset(&results_charset(session))
+}
+
+fn encode_rows_charset(session: &Session, rows: Vec<Vec<Value>>) -> SqlResult<Vec<Vec<Value>>> {
+    let cs = results_charset(session);
+    if is_utf8_charset(&cs) {
+        return Ok(rows);
+    }
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let mut nrow = Vec::with_capacity(row.len());
+        for v in row {
+            match v {
+                Value::Str(s) => {
+                    let bytes = yasql_core::charset::encode_string(&cs, &s)
+                        .map_err(|e| MysqlError::new(1366, "HY000", e.to_string()))?;
+                    nrow.push(Value::Bytes(bytes));
+                }
+                other => nrow.push(other),
+            }
+        }
+        out.push(nrow);
+    }
+    Ok(out)
+}
+
 pub(super) fn write_ok(io: &mut PacketIo, status: u16) -> io::Result<()> {
     io.write_ok_packet(0, 0, status, 0, "")
 }
@@ -361,7 +406,14 @@ pub(super) fn write_err(io: &mut PacketIo, e: &MysqlError) -> io::Result<()> {
     io.write_packet(&err_packet(e.code, e.state, &e.msg))
 }
 
-pub(super) fn write_outcome(io: &mut PacketIo, outcome: Outcome, status: u16) -> io::Result<()> {
+pub(super) fn write_outcome(io: &mut PacketIo, outcome: Outcome, status: u16, session: &Session) -> io::Result<()> {
+    let outcome = match outcome {
+        Outcome::Rows { columns, rows } => match encode_rows_charset(session, rows) {
+            Ok(rows) => Outcome::Rows { columns, rows },
+            Err(e) => return write_err(io, &e),
+        },
+        other => other,
+    };
     match outcome {
         Outcome::Rows { columns, rows } => {
             if columns.is_empty() {
