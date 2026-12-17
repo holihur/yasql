@@ -73,7 +73,11 @@ pub(crate) fn eval_scalar_fn(
             Value::Bytes(b) => Value::Int(b.len() as i64),
             other => {
                 let text = other.to_text().unwrap_or_default();
-                let cs = charset_for_expr_arg(args.first(), cols, session);
+                let (cs, _) = expr_charset_collation(
+                    args.first().unwrap_or(&Expr::Lit(Value::Null)),
+                    cols,
+                    session,
+                );
                 let n = yasql_core::charset::encode_string(&cs, &text)
                     .map(|b| b.len())
                     .unwrap_or(text.len());
@@ -717,7 +721,14 @@ pub(crate) fn eval_scalar_fn(
                     Value::Str(out)
                 }
                 other => {
-                    let b = other.to_text().unwrap_or_default().into_bytes();
+                    let text = other.to_text().unwrap_or_default();
+                    let (cs, _) = expr_charset_collation(
+                        args.first().unwrap_or(&Expr::Lit(Value::Null)),
+                        cols,
+                        session,
+                    );
+                    let b = yasql_core::charset::encode_string(&cs, &text)
+                        .unwrap_or_else(|_| text.into_bytes());
                     let mut out = String::with_capacity(b.len() * 2);
                     for x in b { out.push_str(&format!("{:02X}", x)); }
                     Value::Str(out)
@@ -813,43 +824,3 @@ pub(crate) fn eval_scalar_fn(
     }
 }
 
-
-fn charset_for_expr_arg(
-    expr: Option<&Expr>,
-    cols: &[Column],
-    session: &Session,
-) -> String {
-    match expr {
-        Some(Expr::Col(name)) => {
-            if let Some(i) = find_column(cols, name) {
-                if let Some(c) = cols.get(i) {
-                    if !c.charset.is_empty() {
-                        return c.charset.to_string();
-                    }
-                    if !c.collation.is_empty() {
-                        if let Some(ci) = yasql_core::charset::find_collation(&c.collation) {
-                            return ci.charset.to_string();
-                        }
-                    }
-                }
-            }
-            session
-                .system_vars
-                .get("character_set_connection")
-                .and_then(|v| v.to_text())
-                .unwrap_or_else(|| "utf8mb4".to_string())
-        }
-        Some(Expr::Func(name, args)) if name.eq_ignore_ascii_case("__CONVERT_CHARSET") => args
-            .get(1)
-            .and_then(|a| match a {
-                Expr::Lit(Value::Str(cs)) => Some(cs.clone()),
-                _ => None,
-            })
-            .unwrap_or_else(|| "utf8mb4".to_string()),
-        _ => session
-            .system_vars
-            .get("character_set_connection")
-            .and_then(|v| v.to_text())
-            .unwrap_or_else(|| "utf8mb4".to_string()),
-    }
-}

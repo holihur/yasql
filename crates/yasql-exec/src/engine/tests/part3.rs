@@ -647,6 +647,36 @@ fn charset_metadata_show_information_schema_and_set_names() {
     let ddl = rows[0][1].to_text().unwrap();
     assert!(ddl.contains("latin1") && ddl.contains("latin1_swedish_ci"), "ddl={ddl}");
     db.run("USE yasql");
+    let (_, rows) = db.rows("SHOW COLLATION LIKE 'utf8mb4_bin'");
+    assert_eq!(rows[0][6].to_text().as_deref(), Some("PAD SPACE"));
+    let (_, rows) = db.rows("SHOW COLLATION LIKE 'latin1_bin'");
+    assert_eq!(rows[0][6].to_text().as_deref(), Some("PAD SPACE"));
+    let (_, rows) = db.rows("SHOW COLLATION LIKE 'utf8mb4_0900_bin'");
+    assert_eq!(rows[0][6].to_text().as_deref(), Some("NO PAD"));
+    assert_eq!(db.rows("SELECT 'a ' = 'a' COLLATE utf8mb4_bin").1, vec![vec![Value::Int(1)]]);
+    assert_eq!(db.rows("SELECT 'a ' = 'a' COLLATE utf8mb4_0900_bin").1, vec![vec![Value::Int(0)]]);
+    db.run("CREATE TABLE u_nopad (id INT PRIMARY KEY, v VARCHAR(8) UNIQUE COLLATE utf8mb4_0900_bin)");
+    db.run("INSERT INTO u_nopad VALUES (1, 'a'), (2, 'a ')");
+    assert_eq!(db.rows("SELECT LENGTH(v) FROM u_nopad ORDER BY id").1, vec![vec![Value::Int(1)], vec![Value::Int(2)]]);
+    db.run("CREATE TABLE u_pad (id INT PRIMARY KEY, v VARCHAR(8) UNIQUE COLLATE utf8mb4_bin)");
+    db.run("INSERT INTO u_pad VALUES (1, 'a')");
+    assert_eq!(db.err("INSERT INTO u_pad VALUES (2, 'a ')").code, 1062);
+    db.run("CREATE TABLE bc (id INT PRIMARY KEY, s VARCHAR(8) CHARACTER SET binary)");
+    db.run("INSERT INTO bc VALUES (1, X'00FF')");
+    assert_eq!(db.rows("SELECT HEX(s) FROM bc WHERE id=1").1, vec![vec![s("00FF")]]);
+    assert_eq!(db.rows("SELECT CHARSET(_gbk'abc'), COLLATION(_gbk'abc'), CHARSET(CONVERT('中文' USING gbk)), CHARSET(CAST('abc' AS CHAR CHARACTER SET latin1)), COLLATION(CAST('abc' AS CHAR CHARACTER SET latin1))").1, vec![vec![s("gbk"), s("gbk_chinese_ci"), s("gbk"), s("latin1"), s("latin1_swedish_ci")]]);
+    db.run("CREATE TABLE gbk_t (id INT PRIMARY KEY, s VARCHAR(8) CHARACTER SET gbk)");
+    db.run("INSERT INTO gbk_t VALUES (1, '中文')");
+    assert_eq!(db.err("INSERT INTO gbk_t VALUES (2, '😀')").code, 1366);
+    assert_eq!(db.rows("SELECT HEX(s), LENGTH(s), CHARSET(s), COLLATION(s) FROM gbk_t").1, vec![vec![s("D6D0CEC4"), Value::Int(4), s("gbk"), s("gbk_chinese_ci")]]);
+    db.run("CREATE TABLE pfx (id INT PRIMARY KEY, v VARCHAR(16))");
+    db.run("CREATE UNIQUE INDEX uk_pfx ON pfx (v(2))");
+    db.run("INSERT INTO pfx VALUES (1, 'ab1')");
+    assert_eq!(db.err("INSERT INTO pfx VALUES (2, 'ab2')").code, 1062);
+    db.run("INSERT INTO pfx VALUES (3, 'cd1')");
+    assert_eq!(db.rows("SELECT id FROM pfx WHERE v='ab1'").1, vec![vec![Value::Int(1)]]);
+    assert_eq!(db.rows("SELECT COUNT(*) FROM pfx WHERE v LIKE 'ab%'").1, vec![vec![Value::Int(1)]]);
+    db.run("CREATE INDEX k_pfx ON pfx (v(3))");
 }
 
 

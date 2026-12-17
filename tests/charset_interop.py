@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Real MySQL client (mysql-connector-python) charset regression for yasql."""
 import os
+import socket
+import struct
 import sys
 import mysql.connector
 
@@ -83,6 +85,96 @@ def run_full():
     cur.close()
     c.close()
     print("ok real-client metadata/errors")
+    run_raw_protocol_checks()
+
+
+
+def _lenenc(buf, pos):
+    x = buf[pos]
+    if x < 0xfb:
+        return x, pos + 1
+    if x == 0xfc:
+        return struct.unpack_from("<H", buf, pos + 1)[0], pos + 3
+    raise AssertionError("unexpected lenenc")
+
+
+class RawClient:
+    """Minimal MySQL v4.1 wire client used to assert field charset ids/bytes."""
+
+    def __init__(self, charset_id):
+        self.sock = socket.create_connection(("127.0.0.1", PORT))
+        self._read()
+        caps = 0x0008a207
+        p = struct.pack("<IIB", caps, 16777216, charset_id) + b"\0" * 23
+        p += b"root\0" + b"\0" + b"mysql_native_password\0"
+        self.sock.sendall(struct.pack("<I", len(p))[:3] + b"\x01" + p)
+        r = self._read()
+        assert r[0] == 0, r
+
+    def _read(self):
+        h = b""
+        while len(h) < 4:
+            h += self.sock.recv(4 - len(h))
+        n = h[0] | (h[1] << 8) | (h[2] << 16)
+        d = b""
+        while len(d) < n:
+            d += self.sock.recv(n - len(d))
+        self.seq = h[3]
+        return d
+
+    def query(self, sql, encoding):
+        payload = b"\x03" + sql.encode(encoding)
+        self.sock.sendall(len(payload).to_bytes(3, "little") + bytes([(self.seq + 1) & 255]) + payload)
+        first = self._read()
+        if first[0] in (0, 0xFF):
+            return first
+        ncols, _ = _lenenc(first, 0)
+        fields = []
+        for _ in range(ncols):
+            cd = self._read()
+            pos = 0
+            for _ in range(6):
+                l, pos = _lenenc(cd, pos)
+                pos += l
+            assert cd[pos] == 0x0C
+            pos += 1
+            fields.append(struct.unpack_from("<H", cd, pos)[0])
+        self._read()  # column EOF
+        rows = []
+        while True:
+            rp = self._read()
+            if rp[0] == 0xFE and len(rp) < 9:
+                break
+            vals = []
+            pos = 0
+            while pos < len(rp):
+                if rp[pos] == 0xFB:
+                    vals.append(None)
+                    pos += 1
+                else:
+                    l, pos = _lenenc(rp, pos)
+                    vals.append(rp[pos:pos + l])
+                    pos += l
+            rows.append(vals)
+        return fields, rows
+
+
+def run_raw_protocol_checks():
+    gbk = RawClient(28)
+    fields, rows = gbk.query("SELECT '中文'", "gbk")
+    assert fields == [28], fields
+    assert rows == [[b"\xd6\xd0\xce\xc4"]], rows
+    utf = RawClient(255)
+    fields, rows = utf.query("SELECT '中文😀'", "utf8")
+    assert fields == [255], fields
+    assert rows == [[b"\xe4\xb8\xad\xe6\x96\x87\xf0\x9f\x98\x80"]], rows
+    fields, rows = utf.query("SELECT s FROM charset_rt WHERE id=2", "utf8")
+    assert fields == [255], fields
+    assert rows == [[b"\xe4\xb8\xad\xe6\x96\x87"]], rows
+    fields, rows = gbk.query("SELECT s FROM charset_rt WHERE id=2", "gbk")
+    assert fields == [28], fields
+    assert rows == [[b"\xd6\xd0\xce\xc4"]], rows
+    print("ok raw-protocol field charset ids/bytes")
 
 
 def run_verify():

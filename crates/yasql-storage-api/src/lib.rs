@@ -165,7 +165,7 @@ impl TableSchema {
             || self
                 .indexes
                 .iter()
-                .any(|ix| ix.unique && ix.columns.len() == 1 && ix.columns[0] == idx)
+                .any(|ix| ix.unique && ix.columns.len() == 1 && ix.columns[0] == idx && ix.prefixes.iter().all(|p| p.is_none()))
     }
 
     /// True when `idx` participates in a multi-column unique constraint.
@@ -174,7 +174,7 @@ impl TableSchema {
             || self
                 .indexes
                 .iter()
-                .any(|ix| ix.unique && ix.columns.len() > 1 && ix.columns.contains(&idx))
+                .any(|ix| ix.unique && ix.columns.len() > 1 && ix.columns.contains(&idx) && ix.prefixes.iter().all(|p| p.is_none()))
     }
 
     pub fn find_column(&self, name: &str) -> Option<usize> {
@@ -391,19 +391,61 @@ pub fn key_part_collated(v: &Value, collation: &str) -> KeyPart {
     }
 }
 
-pub fn unique_key_for_schema(
+pub fn explicit_prefixes_for_cols(
+    schema: &TableSchema,
+    cols: &[usize],
+    unique_only: bool,
+) -> Vec<Option<u32>> {
+    if let Some(idx) = schema.indexes.iter().find(|ix| {
+        ix.columns == cols
+            && (!unique_only || ix.unique)
+            && ix.prefixes.iter().any(|p| p.is_some())
+    }) {
+        let mut p = idx.prefixes.clone();
+        p.resize(cols.len(), None);
+        return p;
+    }
+    vec![None; cols.len()]
+}
+
+pub fn truncate_prefix_value(v: &Value, prefix: Option<u32>) -> Value {
+    let Some(n) = prefix else { return v.clone() };
+    match v {
+        Value::Str(s) => Value::Str(s.chars().take(n as usize).collect()),
+        Value::Bytes(b) => Value::Bytes(b.iter().copied().take(n as usize).collect()),
+        other => other.clone(),
+    }
+}
+
+pub fn key_part_for_schema_col_prefix(
+    schema: &TableSchema,
+    col: usize,
+    v: &Value,
+    prefix: Option<u32>,
+) -> KeyPart {
+    let coll = schema
+        .columns
+        .get(col)
+        .map(|c| c.collation.as_ref())
+        .unwrap_or("");
+    let tv = truncate_prefix_value(v, prefix);
+    key_part_collated(&tv, coll)
+}
+
+pub fn unique_key_for_schema_prefixed(
     schema: &TableSchema,
     row: &[Value],
     cols: &[usize],
+    prefixes: &[Option<u32>],
 ) -> Option<Vec<KeyPart>> {
     let mut key = Vec::with_capacity(cols.len());
-    for &c in cols {
-        let coll = schema
-            .columns
-            .get(c)
-            .map(|col| col.collation.as_ref())
-            .unwrap_or("");
-        let part = key_part_collated(row.get(c).unwrap_or(&Value::Null), coll);
+    for (i, &c) in cols.iter().enumerate() {
+        let part = key_part_for_schema_col_prefix(
+            schema,
+            c,
+            row.get(c).unwrap_or(&Value::Null),
+            prefixes.get(i).copied().flatten(),
+        );
         if part == KeyPart::Null {
             return None;
         }
@@ -412,19 +454,30 @@ pub fn unique_key_for_schema(
     Some(key)
 }
 
+pub fn unique_key_for_schema(
+    schema: &TableSchema,
+    row: &[Value],
+    cols: &[usize],
+) -> Option<Vec<KeyPart>> {
+    let prefixes = explicit_prefixes_for_cols(schema, cols, true);
+    unique_key_for_schema_prefixed(schema, row, cols, &prefixes)
+}
+
 pub fn index_key_for_schema(
     schema: &TableSchema,
     row: &[Value],
     cols: &[usize],
 ) -> Vec<KeyPart> {
+    let prefixes = explicit_prefixes_for_cols(schema, cols, false);
     cols.iter()
-        .map(|&c| {
-            let coll = schema
-                .columns
-                .get(c)
-                .map(|col| col.collation.as_ref())
-                .unwrap_or("");
-            key_part_collated(row.get(c).unwrap_or(&Value::Null), coll)
+        .enumerate()
+        .map(|(i, &c)| {
+            key_part_for_schema_col_prefix(
+                schema,
+                c,
+                row.get(c).unwrap_or(&Value::Null),
+                prefixes.get(i).copied().flatten(),
+            )
         })
         .collect()
 }

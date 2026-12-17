@@ -592,6 +592,10 @@ use super::*;
             .unwrap() else { panic!("expected rows") };
             assert_eq!(rows, vec![vec![Value::Int(3)]]);
             execute_sql(storage.as_ref(), &mut session, "CREATE DATABASE cs_db DEFAULT CHARACTER SET latin1 COLLATE latin1_swedish_ci").unwrap();
+            execute_sql(storage.as_ref(), &mut session, "CREATE TABLE cs_g (id INT PRIMARY KEY, s VARCHAR(16) CHARACTER SET gbk)").unwrap();
+            execute_sql(storage.as_ref(), &mut session, "INSERT INTO cs_g VALUES (1, '中文')").unwrap();
+            execute_sql(storage.as_ref(), &mut session, "CREATE TABLE cs_b (id INT PRIMARY KEY, s VARCHAR(8) CHARACTER SET binary)").unwrap();
+            execute_sql(storage.as_ref(), &mut session, "INSERT INTO cs_b VALUES (1, X'00FF')").unwrap();
             // Simulate a crash before checkpoint: drop without running Drop so
             // recovery must replay the persisted WAL frames.
             std::mem::forget(storage);
@@ -620,10 +624,21 @@ use super::*;
             )
             .unwrap() else { panic!("expected rows") };
             assert_eq!(rows, vec![vec![s("latin1"), s("latin1_swedish_ci")]]);
+            let Outcome::Rows { rows, .. } = execute_sql(storage.as_ref(), &mut session, "SELECT HEX(s), LENGTH(s), CHARSET(s) FROM cs_g").unwrap() else { panic!("expected rows") };
+            assert_eq!(rows, vec![vec![s("D6D0CEC4"), Value::Int(4), s("gbk")]]);
+            let Outcome::Rows { rows, .. } = execute_sql(storage.as_ref(), &mut session, "SELECT HEX(s) FROM cs_b").unwrap() else { panic!("expected rows") };
+            assert_eq!(rows, vec![vec![s("00FF")]]);
             execute_sql(storage.as_ref(), &mut session, "CREATE TABLE c_u (id INT PRIMARY KEY, u VARCHAR(8) UNIQUE COLLATE utf8mb4_general_ci)").unwrap();
             execute_sql(storage.as_ref(), &mut session, "INSERT INTO c_u VALUES (1, 'a')").unwrap();
             assert_eq!(execute_sql(storage.as_ref(), &mut session, "INSERT INTO c_u VALUES (2, 'A')").unwrap_err().code, 1062);
             let Outcome::Rows { rows, .. } = execute_sql(storage.as_ref(), &mut session, "SELECT id FROM c_u WHERE u = 'A'").unwrap() else { panic!("expected rows") };
+            assert_eq!(rows, vec![vec![Value::Int(1)]]);
+            execute_sql(storage.as_ref(), &mut session, "CREATE TABLE c_p (id INT PRIMARY KEY, v VARCHAR(8))").unwrap();
+            execute_sql(storage.as_ref(), &mut session, "CREATE UNIQUE INDEX uk_cp ON c_p (v(2))").unwrap();
+            execute_sql(storage.as_ref(), &mut session, "INSERT INTO c_p VALUES (1, 'ab1')").unwrap();
+            assert_eq!(execute_sql(storage.as_ref(), &mut session, "INSERT INTO c_p VALUES (2, 'ab2')").unwrap_err().code, 1062);
+            execute_sql(storage.as_ref(), &mut session, "INSERT INTO c_p VALUES (3, 'cd1')").unwrap();
+            let Outcome::Rows { rows, .. } = execute_sql(storage.as_ref(), &mut session, "SELECT id FROM c_p WHERE v='ab1'").unwrap() else { panic!("expected rows") };
             assert_eq!(rows, vec![vec![Value::Int(1)]]);
         }
         let _ = std::fs::remove_dir_all(&dir);

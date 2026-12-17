@@ -278,8 +278,9 @@ pub(crate) fn execute_with(
             name,
             table,
             columns,
+            prefixes,
             unique,
-        } => exec_create_index(access, session, name, table, columns, *unique),
+        } => exec_create_index(access, session, name, table, columns, prefixes, *unique),
         Stmt::DropIndex { name, table } => exec_drop_index(access, session, name, table),
         Stmt::CreateDatabase {
             name,

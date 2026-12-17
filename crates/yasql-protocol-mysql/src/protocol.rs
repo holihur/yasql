@@ -352,6 +352,18 @@ impl PacketIo {
     }
 
     pub fn write_column_def(&mut self, col: &Column, table: &str) -> io::Result<()> {
+        self.write_column_def_with_charset(col, table, None)
+    }
+
+    /// Write a column definition; `default_charset` is the collation id of
+    /// `character_set_results` for string columns (None preserves the legacy
+    /// explicit-column/utf8mb3 behavior used by direct protocol helpers).
+    pub fn write_column_def_with_charset(
+        &mut self,
+        col: &Column,
+        table: &str,
+        default_charset: Option<u16>,
+    ) -> io::Result<()> {
         let start = self.begin_packet();
         {
             let p = &mut self.wbuf;
@@ -362,13 +374,7 @@ impl PacketIo {
             push_lenenc_bytes(p, col.name.as_bytes());
             push_lenenc_bytes(p, col.name.as_bytes());
             p.push(0x0c);
-            let charset: u16 = if !col.collation.is_empty() {
-                find_collation(&col.collation).map(|c| c.id).unwrap_or(if matches!(col.ty, DataType::Blob) { CHARSET_BINARY as u16 } else { CHARSET_UTF8 as u16 })
-            } else if matches!(col.ty, DataType::Blob) {
-                CHARSET_BINARY as u16
-            } else {
-                CHARSET_UTF8 as u16
-            };
+            let charset = field_charset_id(col, default_charset);
             p.extend_from_slice(&charset.to_le_bytes());
             p.extend_from_slice(&col.ty.column_length().to_le_bytes());
             p.push(col.ty.mysql_type());
@@ -710,7 +716,31 @@ pub fn eof_packet(warnings: u16, status: u16) -> Vec<u8> {
     p
 }
 
+fn field_charset_id(col: &Column, default_charset: Option<u16>) -> u16 {
+    let is_string = matches!(col.ty, DataType::VarChar(_) | DataType::Text);
+    let explicit_binary = is_string && col.charset.eq_ignore_ascii_case("binary");
+    if matches!(col.ty, DataType::Blob) || explicit_binary {
+        return CHARSET_BINARY as u16;
+    }
+    if let Some(id) = default_charset {
+        return if is_string { id } else { CHARSET_BINARY as u16 };
+    }
+    if !col.collation.is_empty() {
+        find_collation(&col.collation).map(|c| c.id).unwrap_or(CHARSET_UTF8 as u16)
+    } else {
+        CHARSET_UTF8 as u16
+    }
+}
+
 pub fn column_def_packet(col: &Column, table: &str) -> Vec<u8> {
+    column_def_packet_with_charset(col, table, None)
+}
+
+pub fn column_def_packet_with_charset(
+    col: &Column,
+    table: &str,
+    default_charset: Option<u16>,
+) -> Vec<u8> {
     let mut p = Vec::with_capacity(64);
     push_lenenc_bytes(&mut p, b"def"); // catalog
     push_lenenc_bytes(&mut p, b""); // schema
@@ -719,13 +749,7 @@ pub fn column_def_packet(col: &Column, table: &str) -> Vec<u8> {
     push_lenenc_bytes(&mut p, col.name.as_bytes()); // name
     push_lenenc_bytes(&mut p, col.name.as_bytes()); // org name
     p.push(0x0c); // length of fixed fields
-    let charset: u16 = if !col.collation.is_empty() {
-        find_collation(&col.collation).map(|c| c.id).unwrap_or(if matches!(col.ty, DataType::Blob) { CHARSET_BINARY as u16 } else { CHARSET_UTF8 as u16 })
-    } else if matches!(col.ty, DataType::Blob) {
-        CHARSET_BINARY as u16
-    } else {
-        CHARSET_UTF8 as u16
-    };
+    let charset = field_charset_id(col, default_charset);
     p.extend_from_slice(&charset.to_le_bytes());
     p.extend_from_slice(&col.ty.column_length().to_le_bytes());
     p.push(col.ty.mysql_type());

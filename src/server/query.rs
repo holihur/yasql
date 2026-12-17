@@ -329,11 +329,11 @@ pub(super) fn exec_prepared(
 
     match result {
         Ok(Outcome::Rows { columns, rows }) => {
-            let rows = match encode_rows_charset(session, rows) {
+            let rows = match encode_rows_charset(session, &columns, rows) {
                 Ok(rows) => rows,
                 Err(e) => { write_err(io, &e)?; return Ok(false); }
             };
-            write_binary_resultset(io, &columns, &rows, SERVER_STATUS_AUTOCOMMIT)?
+            write_binary_resultset(io, &columns, &rows, SERVER_STATUS_AUTOCOMMIT, result_charset_id(session))?
         }
         Ok(Outcome::Ok {
             affected,
@@ -380,20 +380,53 @@ fn results_are_utf8(session: &Session) -> bool {
     is_utf8_charset(&results_charset(session))
 }
 
-fn encode_rows_charset(session: &Session, rows: Vec<Vec<Value>>) -> SqlResult<Vec<Vec<Value>>> {
+pub(super) fn result_charset_id(session: &Session) -> u16 {
     let cs = results_charset(session);
-    if is_utf8_charset(&cs) {
-        return Ok(rows);
+    if cs.eq_ignore_ascii_case("binary") {
+        return 63;
     }
+    let conn_coll = session
+        .system_vars
+        .get("collation_connection")
+        .and_then(|v| v.to_text());
+    if let Some(coll) = conn_coll {
+        if let Some(ci) = yasql_core::charset::find_collation(&coll) {
+            if ci.charset.eq_ignore_ascii_case(&cs) {
+                return ci.id;
+            }
+        }
+    }
+    yasql_core::charset::find_charset(&cs)
+        .and_then(|c| yasql_core::charset::find_collation(c.default_collation))
+        .map(|c| c.id)
+        .unwrap_or(33)
+}
+
+fn encode_rows_charset(
+    session: &Session,
+    columns: &[Column],
+    rows: Vec<Vec<Value>>,
+) -> SqlResult<Vec<Vec<Value>>> {
+    let cs = results_charset(session);
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
         let mut nrow = Vec::with_capacity(row.len());
-        for v in row {
+        for (i, v) in row.into_iter().enumerate() {
+            let target_binary = columns.get(i).map(|c| {
+                matches!(c.ty, DataType::Blob)
+                    || (matches!(c.ty, DataType::VarChar(_) | DataType::Text)
+                        && c.charset.eq_ignore_ascii_case("binary"))
+            }).unwrap_or(false);
             match v {
                 Value::Str(s) => {
-                    let bytes = yasql_core::charset::encode_string(&cs, &s)
-                        .map_err(|e| MysqlError::new(1366, "HY000", e.to_string()))?;
-                    nrow.push(Value::Bytes(bytes));
+                    let target = if target_binary { "binary" } else { cs.as_str() };
+                    if is_utf8_charset(target) && !target.eq_ignore_ascii_case("binary") {
+                        nrow.push(Value::Str(s));
+                    } else {
+                        let bytes = yasql_core::charset::encode_string(target, &s)
+                            .map_err(|e| MysqlError::new(1366, "HY000", e.to_string()))?;
+                        nrow.push(Value::Bytes(bytes));
+                    }
                 }
                 other => nrow.push(other),
             }
@@ -413,7 +446,7 @@ pub(super) fn write_err(io: &mut PacketIo, e: &MysqlError) -> io::Result<()> {
 
 pub(super) fn write_outcome(io: &mut PacketIo, outcome: Outcome, status: u16, session: &Session) -> io::Result<()> {
     let outcome = match outcome {
-        Outcome::Rows { columns, rows } => match encode_rows_charset(session, rows) {
+        Outcome::Rows { columns, rows } => match encode_rows_charset(session, &columns, rows) {
             Ok(rows) => Outcome::Rows { columns, rows },
             Err(e) => return write_err(io, &e),
         },
@@ -425,8 +458,9 @@ pub(super) fn write_outcome(io: &mut PacketIo, outcome: Outcome, status: u16, se
                 return io.write_ok_packet(0, 0, status, 0, "");
             }
             io.write_column_count(columns.len() as u64)?;
+            let cs_id = result_charset_id(session);
             for c in &columns {
-                io.write_column_def(c, "")?;
+                io.write_column_def_with_charset(c, "", Some(cs_id))?;
             }
             io.write_eof_packet(0, status)?;
             for row in &rows {
@@ -447,12 +481,13 @@ pub(super) fn write_binary_resultset(
     columns: &[Column],
     rows: &[Vec<Value>],
     status: u16,
+    charset_id: u16,
 ) -> io::Result<()> {
     let mut count = Vec::new();
     push_lenenc_int(&mut count, columns.len() as u64);
     io.write_packet(&count)?;
     for c in columns {
-        io.write_packet(&column_def_packet(c, ""))?;
+        io.write_packet(&column_def_packet_with_charset(c, "", Some(charset_id)))?;
     }
     io.write_packet(&eof_packet(0, status))?;
     for row in rows {
@@ -466,6 +501,7 @@ pub(super) fn write_prepare_ok(
     id: u32,
     param_count: usize,
     columns: &[Column],
+    charset_id: u16,
 ) -> io::Result<()> {
     let mut p = Vec::with_capacity(12);
     p.push(0x00);
@@ -484,7 +520,7 @@ pub(super) fn write_prepare_ok(
     }
     if !columns.is_empty() {
         for c in columns {
-            io.write_packet(&column_def_packet(c, ""))?;
+            io.write_packet(&column_def_packet_with_charset(c, "", Some(charset_id)))?;
         }
         io.write_packet(&eof_packet(0, SERVER_STATUS_AUTOCOMMIT))?;
     }

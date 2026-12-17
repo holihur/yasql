@@ -246,6 +246,7 @@ pub enum Stmt {
         name: String,
         table: String,
         columns: Vec<String>,
+        prefixes: Vec<Option<u32>>,
         unique: bool,
     },
     DropIndex {

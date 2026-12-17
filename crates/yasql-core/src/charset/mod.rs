@@ -553,6 +553,71 @@ mod tests {
     }
 
     #[test]
+    fn all_supported_charsets_matrix_roundtrip_and_invalid_input() {
+        let algorithms = [
+            ("utf8mb4", "Hello 世界 😀"),
+            ("utf8mb3", "Hello 世界"),
+            ("binary", "\u{0}\u{ff}"),
+            ("ucs2", "Hello 世界"),
+            ("utf16", "Hello 😀"),
+            ("utf16le", "Hello 😀"),
+            ("utf32", "Hello 😀"),
+        ];
+        for (cs, text) in algorithms {
+            let bytes = encode_string(cs, text).unwrap();
+            assert_eq!(decode_bytes(cs, &bytes).unwrap(), text, "{}", cs);
+        }
+        for cs in CHARSETS.iter().filter(|c| c.supported) {
+            if matches!(
+                cs.name,
+                "utf8mb4" | "utf8mb3" | "binary" | "ucs2" | "utf16" | "utf16le" | "utf32"
+            ) {
+                continue;
+            }
+            let table = Table::parse(cs.name).unwrap();
+            assert!(table.dec_n > 0, "{} has empty mapping", cs.name);
+            let mut tested = false;
+            for idx in 0..table.dec_n.min(16) {
+                let (bytes, len, cp) = table.decode_entry(idx).unwrap();
+                if let Some(ch) = char::from_u32(cp) {
+                    let raw = &bytes[..len];
+                    let decoded = decode_bytes(cs.name, raw).unwrap();
+                    assert_eq!(decoded, ch.to_string(), "{} decode", cs.name);
+                    let encoded = encode_string(cs.name, &decoded).unwrap();
+                    assert_eq!(decode_bytes(cs.name, &encoded).unwrap(), decoded, "{} reencode", cs.name);
+                    tested = true;
+                    break;
+                }
+            }
+            assert!(tested, "{} had no decodable entry", cs.name);
+            let invalid = match cs.name {
+                "ascii" => Some(vec![0x80u8]),
+                "gbk" | "gb2312" | "gb18030" | "big5" | "sjis" | "ujis" | "eucjpms"
+                | "euckr" => Some(vec![0xFF]),
+                "cp932" => Some(vec![0x81]),
+                _ => None,
+            };
+            if let Some(bytes) = invalid {
+                assert!(
+                    matches!(decode_bytes(cs.name, &bytes), Err(CharsetError::InvalidBytes { .. })),
+                    "{} should reject {:02x?}",
+                    cs.name,
+                    bytes
+                );
+            }
+        }
+        assert!(matches!(decode_bytes("utf8mb4", &[0xFF]), Err(CharsetError::InvalidBytes { .. })));
+        assert!(matches!(decode_bytes("ascii", &[0x80]), Err(CharsetError::InvalidBytes { .. })));
+        assert!(matches!(decode_bytes("ucs2", &[0x00]), Err(CharsetError::InvalidBytes { .. })));
+        assert!(matches!(decode_bytes("utf32", &[0, 0, 1]), Err(CharsetError::InvalidBytes { .. })));
+        let all: Vec<u8> = (0..=255u8).collect();
+        assert_eq!(
+            encode_string("binary", &decode_bytes("binary", &all).unwrap()).unwrap(),
+            all
+        );
+    }
+
+    #[test]
     fn collation_core_rules() {
         assert_eq!(compare_collation("abc", "abc", "utf8mb4_0900_bin").unwrap(), Ordering::Equal);
         assert_ne!(compare_collation("a", "A", "utf8mb4_0900_bin").unwrap(), Ordering::Equal);

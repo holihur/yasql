@@ -19,9 +19,10 @@ start(){
   echo "server did not start"; cat /tmp/yasql-charset-test.log; return 1
 }
 stop(){ kill "$SRV" 2>/dev/null || true; wait "$SRV" 2>/dev/null || true; SRV=""; }
+stop_hard(){ kill -9 "$SRV" 2>/dev/null || true; wait "$SRV" 2>/dev/null || true; SRV=""; }
 start
 YASQL_CHARSET_PORT="$PORT" python3 tests/charset_interop.py full
-stop
+stop_hard
 start
 YASQL_CHARSET_PORT="$PORT" python3 tests/charset_interop.py verify
 stop

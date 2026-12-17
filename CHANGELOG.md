@@ -1,5 +1,13 @@
 # Changelog
 
+## 审计返工：字符集/协议/排序/前缀索引修复
+
+- MySQL 协议列 charset id 按结果字符集/二进制列动态设置（gbk=28、utf8mb4=255、binary/BLOB=63），不再硬编码 33；原始协议回归脚本覆盖字段 id 与字节。
+- legacy `_bin`/general collation 按 PAD SPACE，`_0900_*`/binary 按 NO PAD（TSV 显式 PAD_ATTRIBUTE 列）；移除 VARCHAR 无条件尾空格裁剪（保留 CHAR 语义），NO PAD 唯一键区分 `'a'`/`'a '`；`CHAR_LENGTH`/`LENGTH`/`HEX` 按表达式/列字符集处理。
+- `CONVERT`/`CAST CHARACTER SET`/`_charset` 保留目标字符集/ collation 元数据（`CHARSET()`/`COLLATION()` 真实返回），列写入校验字符集可表示性（gbk 拒绝 emoji 1366），`binary` 字符集列对 `X'00FF'`/`0xFF` 无损往返。
+- 实现 `CREATE UNIQUE INDEX ... (v(n))` 与表内前缀索引的截断键生成/唯一前缀校验（Memory/FastWal），查询规划器对前缀索引保守扫描；补全 38 字符集矩阵 roundtrip/非法输入、WAL/FastWal 非 UTF-8 重启、真实客户端 kill -9 持久化回归；`cargo test --workspace` 共 212 项。
+
+
 ## 字符集与主流 collation（主要实现 A）
 
 - 新增 38 个字符集编解码（静态表由仓库脚本离线生成，未支持 `dec8`/`keybcs2`/`swe7` 明确报错）、41 项字符集目录与 286 项目录 collation（79 个标记支持）；`SHOW CHARACTER SET`/`SHOW COLLATION`/`information_schema`/系统变量/`SET NAMES`/DDL `CHARSET`/`COLLATE`/`SHOW CREATE`/错误码 1115/1253/1273/1267。

@@ -725,11 +725,13 @@ pub(crate) fn coerce_value(v: Value, col: &Column) -> SqlResult<Value> {
             Value::Str(normalized)
         }
         DataType::VarChar(n) => {
-            let s = v.to_text().unwrap_or_default();
-            let trimmed = s.trim_end_matches(' ');
-            Value::Str(truncate_chars(trimmed, n as usize))
+            let mut s = coerce_string_value(v, col)?;
+            if col.type_name.to_ascii_lowercase().starts_with("char") {
+                s = s.trim_end_matches(' ').to_string();
+            }
+            Value::Str(truncate_chars(&s, n as usize))
         }
-        DataType::Text => Value::Str(v.to_text().unwrap_or_default()),
+        DataType::Text => Value::Str(coerce_string_value(v, col)?),
         DataType::Blob => {
             let mut bytes = match v {
                 Value::Bytes(b) => b,
@@ -757,4 +759,57 @@ pub(crate) fn truncate_chars(s: &str, n: usize) -> String {
     } else {
         s.chars().take(n).collect()
     }
+}
+
+
+pub(crate) fn effective_column_charset(col: &Column) -> String {
+    if !col.charset.is_empty() {
+        return col.charset.to_string();
+    }
+    if !col.collation.is_empty() {
+        if let Some(ci) = yasql_core::charset::find_collation(&col.collation) {
+            return ci.charset.to_string();
+        }
+    }
+    if matches!(col.ty, DataType::Blob) {
+        "binary".to_string()
+    } else {
+        "utf8mb4".to_string()
+    }
+}
+
+pub(crate) fn effective_column_collation(col: &Column) -> String {
+    if !col.collation.is_empty() {
+        return col.collation.to_string();
+    }
+    if col.charset.is_empty() {
+        return "utf8mb4_0900_bin".to_string();
+    }
+    let cs = effective_column_charset(col);
+    yasql_core::charset::find_charset(&cs)
+        .map(|c| c.default_collation.to_string())
+        .unwrap_or_else(|| "utf8mb4_0900_bin".to_string())
+}
+
+fn coerce_string_value(v: Value, col: &Column) -> SqlResult<String> {
+    let cs = effective_column_charset(col);
+    let logical = match v {
+        Value::Null => return Ok(String::new()),
+        Value::Bytes(b) => yasql_core::charset::decode_bytes(&cs, &b)
+            .map_err(|e| MysqlError::new(1366, "HY000", format!("Incorrect string value for column '{}': {}", col.name, e)))?,
+        Value::Str(s) => {
+            if cs.eq_ignore_ascii_case("binary") {
+                // Text literal sent by a utf8mb4 connection: preserve its
+                // exact UTF-8 bytes in the binary-charset value space.
+                yasql_core::charset::decode_bytes("binary", s.as_bytes())
+                    .map_err(|e| MysqlError::new(1366, "HY000", e.to_string()))?
+            } else {
+                s
+            }
+        }
+        other => other.to_text().unwrap_or_default(),
+    };
+    yasql_core::charset::encode_string(&cs, &logical)
+        .map_err(|e| MysqlError::new(1366, "HY000", format!("Incorrect string value for column '{}': {}", col.name, e)))?;
+    Ok(logical)
 }

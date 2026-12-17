@@ -452,8 +452,7 @@ pub(crate) fn cast_value(v: Value, ty: &DataType) -> Value {
         }
         DataType::VarChar(n) => {
             let s = v.to_text().unwrap_or_default();
-            let trimmed = s.trim_end_matches(' ');
-            let out: String = trimmed.chars().take(*n as usize).collect();
+            let out: String = s.chars().take(*n as usize).collect();
             Value::Str(out)
         }
         DataType::Text => Value::Str(v.to_text().unwrap_or_default()),
@@ -586,6 +585,84 @@ fn resolve_collation(l: &Expr, r: &Expr, cols: &[Column]) -> SqlResult<Option<St
         }
         (Some((a, _)), None) | (None, Some((a, _))) => Ok(Some(a)),
         (None, None) => Ok(None),
+    }
+}
+
+pub(crate) fn expr_charset_collation(
+    e: &Expr,
+    cols: &[Column],
+    session: &Session,
+) -> (String, String) {
+    let conn_cs = session
+        .system_vars
+        .get("character_set_connection")
+        .and_then(|v| v.to_text())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "utf8mb4".to_string());
+    let conn_coll = session
+        .system_vars
+        .get("collation_connection")
+        .and_then(|v| v.to_text())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            yasql_core::charset::find_charset(&conn_cs)
+                .map(|c| c.default_collation.to_string())
+                .unwrap_or_else(|| "utf8mb4_0900_bin".to_string())
+        });
+    let connection = || (conn_cs.clone(), conn_coll.clone());
+    match e {
+        Expr::Col(name) => {
+            if let Some(i) = find_column(cols, name) {
+                if let Some(c) = cols.get(i) {
+                    if matches!(
+                        c.ty,
+                        DataType::Int
+                            | DataType::BigInt
+                            | DataType::Double
+                            | DataType::Decimal { .. }
+                            | DataType::Date
+                            | DataType::DateTime
+                            | DataType::Time
+                    ) {
+                        return ("binary".to_string(), "binary".to_string());
+                    }
+                    return (
+                        crate::engine::expr::effective_column_charset(c),
+                        crate::engine::expr::effective_column_collation(c),
+                    );
+                }
+            }
+            connection()
+        }
+        Expr::Lit(Value::Str(_)) => connection(),
+        Expr::Lit(Value::Bytes(_)) | Expr::Lit(Value::Int(_)) | Expr::Lit(Value::Double(_))
+        | Expr::Lit(Value::Decimal(..)) | Expr::Lit(Value::Null) => {
+            ("binary".to_string(), "binary".to_string())
+        }
+        Expr::Func(name, args) if name.eq_ignore_ascii_case("__CONVERT_CHARSET") => {
+            if let Some(Expr::Lit(Value::Str(cs))) = args.get(1) {
+                if let Some(info) = yasql_core::charset::find_charset(cs) {
+                    return (
+                        info.name.to_string(),
+                        info.default_collation.to_string(),
+                    );
+                }
+            }
+            connection()
+        }
+        Expr::Func(name, args) if name.eq_ignore_ascii_case("__COLLATE") => {
+            if let Some(Expr::Lit(Value::Str(coll))) = args.get(1) {
+                if let Some(ci) = yasql_core::charset::find_collation(coll) {
+                    return (ci.charset.to_string(), ci.name.to_string());
+                }
+            }
+            connection()
+        }
+        Expr::Func(name, _) if name.eq_ignore_ascii_case("__BINARY") => {
+            ("binary".to_string(), "binary".to_string())
+        }
+        Expr::Cast(inner, _) => expr_charset_collation(inner, cols, session),
+        _ => connection(),
     }
 }
 
@@ -829,10 +906,21 @@ pub(crate) fn eval_func(
             .filter(|c| c.supported)
             .ok_or_else(|| MysqlError::new(1115, "42000", format!("Unknown character set: '{}'", cs)))?;
         return match v {
-            Value::Str(s) => match yasql_core::charset::encode_string(info.name, &s) {
-                Ok(_) => Ok(Value::Str(s)),
-                Err(e) => Err(MysqlError::new(1366, "HY000", e.to_string())),
-            },
+            Value::Str(s) => {
+                if info.name == "binary" {
+                    let src_cs = expr_charset_collation(args.first().unwrap_or(&Expr::Lit(Value::Null)), cols, session).0;
+                    let bytes = yasql_core::charset::encode_string(&src_cs, &s)
+                        .or_else(|_| yasql_core::charset::encode_string("utf8mb4", &s))
+                        .map_err(|e| MysqlError::new(1366, "HY000", e.to_string()))?;
+                    return yasql_core::charset::decode_bytes("binary", &bytes)
+                        .map(Value::Str)
+                        .map_err(|e| MysqlError::new(1366, "HY000", e.to_string()));
+                }
+                match yasql_core::charset::encode_string(info.name, &s) {
+                    Ok(_) => Ok(Value::Str(s)),
+                    Err(e) => Err(MysqlError::new(1366, "HY000", e.to_string())),
+                }
+            }
             Value::Bytes(b) => yasql_core::charset::decode_bytes(info.name, &b)
                 .map(Value::Str)
                 .map_err(|e| MysqlError::new(1366, "HY000", e.to_string())),

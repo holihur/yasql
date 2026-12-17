@@ -138,6 +138,9 @@ pub(crate) fn plan_for(schema: &TableSchema, filter: &Option<Expr>, rows_est: u6
         })
         .collect();
     for idx in &schema.indexes {
+        if idx.prefixes.iter().any(|p| p.is_some()) {
+            continue;
+        }
         candidates.push((idx.name.clone(), idx.columns.clone(), idx.unique, true));
     }
     let total = rows_est.max(1) as f64;
@@ -296,6 +299,9 @@ pub(crate) fn order_index_for(schema: &TableSchema, order: &[(String, bool)]) ->
     }
     let mut candidates: Vec<(String, Vec<usize>)> = schema.constraint_groups();
     for idx in &schema.indexes {
+        if idx.prefixes.iter().any(|p| p.is_some()) {
+            continue;
+        }
         candidates.push((idx.name.clone(), idx.columns.clone()));
     }
     // Prefer the shortest index whose leading prefix matches ORDER BY.

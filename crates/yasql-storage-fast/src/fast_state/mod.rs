@@ -218,6 +218,14 @@ impl Ord for KeyKey {
     }
 }
 
+fn key_from_parts(parts: Vec<KeyPart>) -> KeyKey {
+    if parts.len() == 1 {
+        KeyKey::One(parts.into_iter().next().unwrap_or(KeyPart::Null))
+    } else {
+        KeyKey::Many(parts)
+    }
+}
+
 fn key_key_values_schema(schema: &TableSchema, values: &[Value], cols: &[usize]) -> Option<KeyKey> {
     if cols.is_empty() {
         return Some(KeyKey::Many(Vec::new()));
@@ -241,28 +249,12 @@ fn unique_key_key_schema(schema: &TableSchema, row: &[Value], cols: &[usize]) ->
     if cols.is_empty() {
         return Some(KeyKey::Many(Vec::new()));
     }
-    if cols.len() == 1 {
-        let kp = yasql_storage_api::key_part_for_schema_col(schema, cols[0], row.get(cols[0]).unwrap_or(&Value::Null));
-        if kp == KeyPart::Null { return None; }
-        return Some(KeyKey::One(kp));
-    }
-    let mut v = Vec::with_capacity(cols.len());
-    for &c in cols {
-        let kp = yasql_storage_api::key_part_for_schema_col(schema, c, row.get(c).unwrap_or(&Value::Null));
-        if kp == KeyPart::Null { return None; }
-        v.push(kp);
-    }
-    Some(KeyKey::Many(v))
+    let parts = yasql_storage_api::unique_key_for_schema(schema, row, cols)?;
+    Some(key_from_parts(parts))
 }
 
 fn index_key_schema(schema: &TableSchema, row: &[Value], cols: &[usize]) -> KeyKey {
-    if cols.len() == 1 {
-        KeyKey::One(yasql_storage_api::key_part_for_schema_col(schema, cols[0], row.get(cols[0]).unwrap_or(&Value::Null)))
-    } else {
-        KeyKey::Many(cols.iter().map(|&c| {
-            yasql_storage_api::key_part_for_schema_col(schema, c, row.get(c).unwrap_or(&Value::Null))
-        }).collect())
-    }
+    key_from_parts(yasql_storage_api::index_key_for_schema(schema, row, cols))
 }
 
 type SecondaryRowHist = BTreeMap<PkSortKey, Vers<bool>>;

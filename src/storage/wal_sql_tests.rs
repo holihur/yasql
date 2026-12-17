@@ -330,6 +330,11 @@ fn databases_users_and_grants_survive_replay_and_checkpoint() {
             "CREATE DATABASE appdb",
             "CREATE TABLE appdb.t (id INT PRIMARY KEY, v VARCHAR(16))",
             "INSERT INTO appdb.t VALUES (1, 'hello')",
+            "CREATE DATABASE csdb DEFAULT CHARACTER SET gbk COLLATE gbk_chinese_ci",
+            "CREATE TABLE csdb.g (id INT PRIMARY KEY, s VARCHAR(16) CHARACTER SET gbk)",
+            "INSERT INTO csdb.g VALUES (1, '中文')",
+            "CREATE TABLE csdb.bin (id INT PRIMARY KEY, s VARCHAR(8) CHARACTER SET binary)",
+            "INSERT INTO csdb.bin VALUES (1, X'00FF')",
             "CREATE USER 'u1'@'localhost' IDENTIFIED BY 'secret'",
             "GRANT SELECT ON appdb.* TO 'u1'@'localhost'",
             "CREATE USER 'u2'@'%' IDENTIFIED BY 'pw2'",
@@ -393,6 +398,27 @@ fn databases_users_and_grants_survive_replay_and_checkpoint() {
             other => panic!("unexpected {:?}", other),
         };
         assert_eq!(rows, vec![vec![Value::Str("changed".into())]]);
+        let Outcome::Rows { rows, .. } = execute_sql(
+            &storage,
+            &mut root,
+            "SELECT HEX(s), LENGTH(s), CHARSET(s), COLLATION(s) FROM csdb.g",
+        )
+        .unwrap() else { panic!("expected rows") };
+        assert_eq!(rows, vec![vec![Value::Str("D6D0CEC4".into()), Value::Int(4), Value::Str("gbk".into()), Value::Str("gbk_chinese_ci".into())]]);
+        let Outcome::Rows { rows, .. } = execute_sql(
+            &storage,
+            &mut root,
+            "SELECT HEX(s) FROM csdb.bin",
+        )
+        .unwrap() else { panic!("expected rows") };
+        assert_eq!(rows, vec![vec![Value::Str("00FF".into())]]);
+        let Outcome::Rows { rows, .. } = execute_sql(
+            &storage,
+            &mut root,
+            "SELECT DEFAULT_CHARACTER_SET_NAME, DEFAULT_COLLATION_NAME FROM information_schema.schemata WHERE SCHEMA_NAME='csdb'",
+        )
+        .unwrap() else { panic!("expected rows") };
+        assert_eq!(rows, vec![vec![Value::Str("gbk".into()), Value::Str("gbk_chinese_ci".into())]]);
         let u3 = storage.get_user("u3").expect("u3 in snapshot");
         assert_eq!(u3.password, "pw3");
         let mut s3 = Session::new(8, "u3");

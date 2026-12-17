@@ -594,7 +594,7 @@ pub(super) fn build_select_header(cols: &[Column], status: u16) -> (Vec<u8>, u8)
     push_lenenc_int(&mut count, cols.len() as u64);
     push_select_header_packet(&mut buf, &mut seq, &count);
     for c in cols {
-        push_select_header_packet(&mut buf, &mut seq, &column_def_packet(c, ""));
+        push_select_header_packet(&mut buf, &mut seq, &column_def_packet_with_charset(c, "", Some(255)));
     }
     push_select_header_packet(&mut buf, &mut seq, &eof_packet(0, status));
     (buf, seq)
@@ -615,7 +615,7 @@ pub(super) fn execute_select_plan(
     {
         io.write_column_count(plan.out_cols.len() as u64)?;
         for c in &plan.out_cols {
-            io.write_column_def(c, "")?;
+            io.write_column_def_with_charset(c, "", Some(super::query::result_charset_id(session)))?;
         }
         io.write_eof_packet(0, status)?;
     }

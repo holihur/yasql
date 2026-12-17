@@ -250,15 +250,20 @@ impl Parser {
             let table = self.parse_column_name()?;
             self.expect_sym("(")?;
             let mut columns = Vec::new();
+            let mut prefixes = Vec::new();
             loop {
                 columns.push(self.parse_column_name()?);
-                // Optional index key prefix length, e.g. col(10); accepted and
-                // treated as a full-column index (prefix lengths are advisory
-                // in yasql's storage layer).
-                if self.eat_sym("(") {
-                    let _ = self.parse_u64()?;
+                let prefix = if self.eat_sym("(") {
+                    let p = self.parse_u64()? as u32;
                     self.expect_sym(")")?;
-                }
+                    if p == 0 {
+                        return Err(MysqlError::new(1071, "42000", "Specified key was too long; max key length is 0 bytes"));
+                    }
+                    Some(p)
+                } else {
+                    None
+                };
+                prefixes.push(prefix);
                 if self.eat_word("ASC") || self.eat_word("DESC") {
                     // index direction parsed but stored as ascending key
                 }
@@ -275,6 +280,7 @@ impl Parser {
                 name,
                 table,
                 columns,
+                prefixes,
                 unique,
             })
         } else {

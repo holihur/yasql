@@ -863,16 +863,28 @@ pub(crate) fn eval_extra_scalar_fn(
             if v.is_null() {
                 return Ok(Some(Value::Null));
             }
-            Ok(Some(Value::Str(if matches!(v, Value::Bytes(_)) { "binary" } else { "utf8mb4" }.to_string())))
+            let e = args.first().cloned().unwrap_or(Expr::Lit(Value::Null));
+            let (cs, _) = expr_charset_collation(&e, cols, session);
+            Ok(Some(Value::Str(cs)))
         }
         "COLLATION" => {
             let v = av!(0)?;
             if v.is_null() {
                 return Ok(Some(Value::Null));
             }
-            Ok(Some(Value::Str(if matches!(v, Value::Bytes(_)) { "binary" } else { "utf8mb4_0900_bin" }.to_string())))
+            let e = args.first().cloned().unwrap_or(Expr::Lit(Value::Null));
+            let (_, coll) = expr_charset_collation(&e, cols, session);
+            Ok(Some(Value::Str(coll)))
         }
-        "COERCIBILITY" => Ok(Some(Value::Int(4))),
+        "COERCIBILITY" => {
+            let e = args.first().cloned().unwrap_or(Expr::Lit(Value::Null));
+            let c = match &e {
+                Expr::Func(n, _) if n.eq_ignore_ascii_case("__COLLATE") => 0,
+                Expr::Col(_) => 2,
+                _ => 4,
+            };
+            Ok(Some(Value::Int(c)))
+        }
         "CONNECTION_ID" => Ok(Some(Value::Int(session.conn_id as i64))),
         "EXTRACT" => {
             let unit = match args.first() {

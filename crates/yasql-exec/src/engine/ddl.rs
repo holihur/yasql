@@ -1381,6 +1381,7 @@ pub(crate) fn exec_create_index(
     name: &str,
     table: &str,
     columns: &[String],
+    prefixes: &[Option<u32>],
     unique: bool,
 ) -> SqlResult<Outcome> {
     access.touch(table)?;
@@ -1418,12 +1419,19 @@ pub(crate) fn exec_create_index(
             "an index must have at least one column",
         ));
     }
-    let new_prefixes = vec![None; idx_cols.len()];
+    let mut new_prefixes = prefixes.to_vec();
+    new_prefixes.resize(idx_cols.len(), None);
     if unique {
         let rows = access.scan(table)?;
         let mut seen: HashSet<String> = HashSet::new();
         for row in &rows {
-            if let Some(k) = prefix_key_for(&row.values, &idx_cols, &new_prefixes) {
+            if let Some(parts) = yasql_storage_api::unique_key_for_schema_prefixed(
+                &schema,
+                &row.values,
+                &idx_cols,
+                &new_prefixes,
+            ) {
+                let k = format!("{:?}", parts);
                 if seen.contains(&k) {
                     return Err(yasql_storage_api::duplicate_error(
                         table,

@@ -184,7 +184,7 @@ pub(super) fn handle_connection(
                                 sql_key: sql,
                             },
                         );
-                        write_prepare_ok(&mut io, id, param_count, &columns)?;
+                        write_prepare_ok(&mut io, id, param_count, &columns, super::query::result_charset_id(&session))?;
                     }
                     Err(e) => {
                         crate::error_analysis::record(e.code, e.state, &e.msg, &session.db, &sql);

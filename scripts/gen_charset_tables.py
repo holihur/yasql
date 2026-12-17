@@ -52,7 +52,8 @@ def load_collations():
             continue
         parts = line.split('\t')
         cid, charset, collation, default = int(parts[0]), parts[1], parts[2], parts[3] == '1'
-        rows.append((cid, charset, collation, default))
+        pad = (parts[4] == '1') if len(parts) > 4 else (not ('_0900_' in collation.lower() or collation.lower() == 'binary'))
+        rows.append((cid, charset, collation, default, pad))
     return rows
 
 def charset_maxlen(name):
@@ -79,11 +80,11 @@ COLLATION_ALIASES = {
 def gen_catalog():
     cols = load_collations()
     by_charset = {}
-    for cid, cs, coll, default in cols:
-        by_charset.setdefault(cs, []).append((cid, coll, default))
+    for cid, cs, coll, default, _pad in cols:
+        by_charset.setdefault(cs, []).append((cid, coll, default, _pad))
     supported = set(SUPPORTED_COLLATIONS_EXTRA)
     for cs in SUPPORTED_CHARSETS:
-        for cid, coll, default in by_charset.get(cs, []):
+        for cid, coll, default, _p in by_charset.get(cs, []):
             if default:
                 supported.add(coll)
             elif coll.endswith('_bin'):
@@ -92,7 +93,7 @@ def gen_catalog():
     charsets = []
     for cs in ALL_CHARSETS:
         entries = by_charset.get(cs, [])
-        default = next((coll for _, coll, d in entries if d), entries[0][1] if entries else f'{cs}_general_ci')
+        default = next((coll for _, coll, d, _p in entries if d), entries[0][1] if entries else f'{cs}_general_ci')
         charsets.append((cs, default, 'true' if cs in SUPPORTED_CHARSETS else 'false', charset_maxlen(cs), 'true' if cs=='uf8' else 'false'))
     # aliases field: utf8mb3 -> utf8; binary -> none
     out = []
@@ -102,20 +103,20 @@ def gen_catalog():
     out.append('pub const CHARSETS: &[CharsetInfo] = &[')
     for cs in ALL_CHARSETS:
         entries = by_charset.get(cs, [])
-        default = next((coll for _, coll, d in entries if d), entries[0][1] if entries else f'{cs}_general_ci')
+        default = next((coll for _, coll, d, _p in entries if d), entries[0][1] if entries else f'{cs}_general_ci')
         sup = 'true' if cs in SUPPORTED_CHARSETS else 'false'
         alias = 'Some("utf8")' if cs == 'utf8mb3' else 'None'
         out.append(f'    CharsetInfo {{ name: "{cs}", default_collation: "{default}", supported: {sup}, maxlen: {charset_maxlen(cs)}, alias: {alias} }},')
     out.append('];')
     out.append('pub const COLLATIONS: &[CollationInfo] = &[')
     seen = set()
-    for cid, cs, coll, default in cols:
+    for cid, cs, coll, default, pad_flag in cols:
         if coll in seen:
             continue
         seen.add(coll)
         sup = cs in SUPPORTED_CHARSETS and coll in supported
         name_l = coll.lower()
-        pad = not ('_0900_' in name_l or name_l.endswith('_bin') or name_l == 'binary')
+        pad = pad_flag
         ci = name_l.endswith('_ci') or '_ci_' in name_l
         ai = ci and (name_l.endswith('_ai_ci') or '_ai_' in name_l or name_l.endswith('_unicode_ci') or name_l.endswith('_general_ci'))
         out.append(f'    CollationInfo {{ id: {cid}, name: "{coll}", charset: "{cs}", default: {"true" if default else "false"}, supported: {"true" if sup else "false"}, pad_space: {"true" if pad else "false"}, case_insensitive: {"true" if ci else "false"}, accent_insensitive: {"true" if ai else "false"} }},')
