@@ -19,7 +19,24 @@ pub(crate) enum FastPred<'a> {
     Slow,
 }
 
+
+fn expr_has_collated_column(e: &Expr, cols: &[Column]) -> bool {
+    match e {
+        Expr::Col(name) => resolve_column(cols, name)
+            .ok()
+            .and_then(|i| cols.get(i))
+            .map(|c| !c.collation.is_empty())
+            .unwrap_or(false),
+        Expr::Bin(l, _, r) => expr_has_collated_column(l, cols) || expr_has_collated_column(r, cols),
+        Expr::Not(x) | Expr::IsNull(x, _) | Expr::Neg(x) => expr_has_collated_column(x, cols),
+        _ => false,
+    }
+}
+
 pub(crate) fn fast_pred_supported(e: &Expr, cols: &[Column]) -> bool {
+    if expr_has_collated_column(e, cols) {
+        return false;
+    }
     match e {
         Expr::Col(name) => resolve_column(cols, name).is_ok(),
         Expr::Lit(_) => true,

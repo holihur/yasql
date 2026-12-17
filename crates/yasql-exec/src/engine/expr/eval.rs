@@ -111,7 +111,11 @@ pub fn eval_expr(access: &mut dyn TableAccess, e: &Expr, cols: &[Column], row: &
             }
             let text = lv.to_text().unwrap_or_default();
             let pattern = pv.to_text().unwrap_or_default();
-            let m = like_match(&text, &pattern);
+            let m = if let Some(coll) = collation_for_expr(l, cols) {
+                yasql_core::charset::like_match_collation(&text, &pattern, Some('\\'), &coll).map_err(map_charset_err)?
+            } else {
+                like_match(&text, &pattern)
+            };
             let result = if *negated { !m } else { m };
             Ok(Value::Int(result as i64))
         }
@@ -536,6 +540,26 @@ pub(crate) fn eval_row_operand(
     }
 }
 
+fn collation_for_expr(e: &Expr, cols: &[Column]) -> Option<String> {
+    match e {
+        Expr::Col(name) => find_column(cols, name)
+            .and_then(|i| cols.get(i))
+            .map(|c| c.collation.to_string())
+            .filter(|c| !c.is_empty()),
+        Expr::Cast(inner, _) => collation_for_expr(inner, cols),
+        _ => None,
+    }
+}
+
+fn map_charset_err(e: yasql_core::charset::CharsetError) -> MysqlError {
+    let code = match e {
+        yasql_core::charset::CharsetError::UnknownCharset(_) | yasql_core::charset::CharsetError::UnsupportedCharset(_) => 1115,
+        yasql_core::charset::CharsetError::UnknownCollation(_) | yasql_core::charset::CharsetError::UnsupportedCollation(_) => 1273,
+        _ => 1105,
+    };
+    MysqlError::new(code, "HY000", e.to_string())
+}
+
 pub(crate) fn compare_op<F>(
     access: &mut dyn TableAccess,
     l: &Expr,
@@ -625,6 +649,12 @@ where
                 }
                 _ => {}
             }
+        }
+    }
+    if let (Value::Str(ls), Value::Str(rs)) = (&lv, &rv) {
+        if let Some(coll) = collation_for_expr(l, cols).or_else(|| collation_for_expr(r, cols)) {
+            let o = yasql_core::charset::compare_collation(ls, rs, &coll).map_err(map_charset_err)?;
+            return Ok(Value::Int(pred(o) as i64));
         }
     }
     match cmp_values(&lv, &rv) {

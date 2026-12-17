@@ -624,3 +624,19 @@ fn charset_metadata_show_information_schema_and_set_names() {
     assert_eq!(db.err("SET NAMES utf8mb4 COLLATE latin1_swedish_ci").code, 1253);
     assert_eq!(db.err("SET NAMES utf8mb4 COLLATE no_such_collation").code, 1273);
 }
+
+
+#[test]
+fn column_collation_compare_and_like() {
+    let mut db = Db::new();
+    db.run("CREATE TABLE coll_t (id INT PRIMARY KEY, ci VARCHAR(16) COLLATE utf8mb4_general_ci, bin VARCHAR(16) COLLATE utf8mb4_bin)");
+    db.run("INSERT INTO coll_t VALUES (1, 'a', 'a')");
+    let (_, rows) = db.rows("SELECT id FROM coll_t WHERE ci = 'A'");
+    assert_eq!(rows, vec![vec![Value::Int(1)]]);
+    let (_, rows) = db.rows("SELECT id FROM coll_t WHERE bin = 'A'");
+    assert!(rows.is_empty());
+    let (_, rows) = db.rows("SELECT id FROM coll_t WHERE ci LIKE 'A%'");
+    assert_eq!(rows, vec![vec![Value::Int(1)]]);
+    let (_, rows) = db.rows("SELECT id FROM coll_t WHERE bin LIKE 'A%'");
+    assert!(rows.is_empty());
+}
