@@ -3128,3 +3128,90 @@ fn gms_round15_auditor_regressions() {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn fast_wal_parallel_ack_concurrent_engine_invariants() {
+        use crate::storage::{open, StorageKind};
+        let dir = std::env::temp_dir().join(format!(
+            "yasql-fast-engine-conc-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let storage = open(StorageKind::FastWal, Some(dir.to_str().unwrap())).expect("open");
+        let mut setup = Session::new(1, "root");
+        execute_sql(
+            storage.as_ref(),
+            &mut setup,
+            "CREATE TABLE load (id INT PRIMARY KEY AUTO_INCREMENT, w INT, v VARCHAR(32))",
+        )
+        .unwrap();
+        execute_sql(storage.as_ref(), &mut setup, "CREATE INDEX idx_load_w ON load (w)").unwrap();
+        execute_sql(
+            storage.as_ref(),
+            &mut setup,
+            "CREATE TABLE ctr (id INT PRIMARY KEY, n INT)",
+        )
+        .unwrap();
+        execute_sql(storage.as_ref(), &mut setup, "INSERT INTO ctr VALUES (1, 0)").unwrap();
+        let mut handles = Vec::new();
+        for t in 0..4 {
+            let st = storage.clone();
+            handles.push(std::thread::spawn(move || {
+                let mut sess = Session::new(100 + t, "root");
+                for i in 0..40 {
+                    if i % 10 == 9 {
+                        execute_sql(st.as_ref(), &mut sess, "UPDATE ctr SET n = n + 1 WHERE id = 1")
+                            .unwrap();
+                    } else {
+                        execute_sql(
+                            st.as_ref(),
+                            &mut sess,
+                            &format!("INSERT INTO load (w, v) VALUES ({}, 'row-{}-{}')", t % 2, t, i),
+                        )
+                        .unwrap();
+                    }
+                }
+            }));
+        }
+        for r in 0..2 {
+            let st = storage.clone();
+            handles.push(std::thread::spawn(move || {
+                let mut sess = Session::new(200 + r, "root");
+                for i in 0..30 {
+                    if i % 5 == 0 {
+                        let out = execute_sql(
+                            st.as_ref(),
+                            &mut sess,
+                            &format!("SELECT id, v FROM load WHERE id = {}", (i % 50) + 1),
+                        )
+                        .unwrap();
+                        assert!(matches!(out, Outcome::Rows { .. }));
+                    } else {
+                        let out = execute_sql(
+                            st.as_ref(),
+                            &mut sess,
+                            &format!("SELECT v FROM load WHERE w = {} ORDER BY id DESC LIMIT 5", r % 2),
+                        )
+                        .unwrap();
+                        assert!(matches!(out, Outcome::Rows { .. }));
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let Outcome::Rows { rows, .. } =
+            execute_sql(storage.as_ref(), &mut setup, "SELECT COUNT(*) FROM load").unwrap()
+        else { panic!("expected rows") };
+        assert_eq!(rows, vec![vec![Value::Int(4 * 36)]]);
+        let Outcome::Rows { rows, .. } =
+            execute_sql(storage.as_ref(), &mut setup, "SELECT n FROM ctr WHERE id = 1").unwrap()
+        else { panic!("expected rows") };
+        assert_eq!(rows, vec![vec![Value::Int(4 * 4)]]);
+        drop(storage);
+        let _ = std::fs::remove_dir_all(&dir);
+    }

@@ -2366,3 +2366,80 @@ fn fast_wal_cross_database_use_cache_isolation_wire() {
     assert_eq!(r.rows(), &vec![vec![Some("444".to_string())]]);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+
+#[test]
+fn fast_wal_parallel_ack_workers_concurrent_writers_and_readers_wire() {
+    let dir = std::env::temp_dir().join(format!(
+        "yasql-fast-wire-par-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let server = start(&Config {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        storage: yasql::storage::StorageKind::FastWal,
+        data_dir: Some(dir.to_string_lossy().into_owned()),
+        ..Config::default()
+    })
+    .expect("start fast server");
+    let addr = server.addr;
+    std::mem::forget(server);
+    let mut root = Client::connect(addr, "root", "");
+    root.query("CREATE TABLE pload (id INT PRIMARY KEY AUTO_INCREMENT, w INT, v VARCHAR(32))");
+    root.query("CREATE INDEX idx_pload_w ON pload (w)");
+    root.query("CREATE TABLE pctr (id INT PRIMARY KEY, n INT)");
+    root.query("INSERT INTO pctr VALUES (1, 0)");
+    let mut handles = Vec::new();
+    for t in 0..4u32 {
+        handles.push(thread::spawn(move || {
+            let mut c = Client::connect(addr, "root", "");
+            for i in 0..25u32 {
+                if i % 10 == 9 {
+                    c.query("UPDATE pctr SET n = n + 1 WHERE id = 1").ok();
+                } else {
+                    c.query(&format!(
+                        "INSERT INTO pload (w, v) VALUES ({}, 'row-{}-{}')",
+                        t % 2,
+                        t,
+                        i
+                    ))
+                    .ok();
+                }
+            }
+        }));
+    }
+    for r in 0..2u32 {
+        handles.push(thread::spawn(move || {
+            let mut c = Client::connect(addr, "root", "");
+            for i in 0..20u32 {
+                if i % 5 == 0 {
+                    let _ = c
+                        .query(&format!(
+                            "SELECT id, v FROM pload WHERE id = {}",
+                            (i % 50) + 1
+                        ))
+                        .rows();
+                } else {
+                    let _ = c
+                        .query(&format!(
+                            "SELECT v FROM pload WHERE w = {} ORDER BY id DESC LIMIT 5",
+                            r % 2
+                        ))
+                        .rows();
+                }
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    let r = root.query("SELECT COUNT(*) FROM pload");
+    assert_eq!(r.rows(), &vec![vec![Some((4 * 23).to_string())]]);
+    let r = root.query("SELECT n FROM pctr WHERE id = 1");
+    assert_eq!(r.rows(), &vec![vec![Some((4 * 2).to_string())]]);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -54,7 +54,7 @@
   权限/关闭门禁；修复快速 INSERT/SELECT 线程本地计划缓存未纳入当前数据库的问题
   （`USE a/b` 或 `COM_INIT_DB` 切换同名表后可能跨库错读/错写），并补充 `wire_it`
   与真实 mysql-connector 跨库缓存隔离回归（`tests/fast_wal_cross_db_test.sh`）。
-  `cargo test` 190 项。
+  `cargo test` 194 项。
 - 新增每周定时 GitHub Actions 性能工作流 `.github/workflows/perf-weekly.yml`
   （cron 每周一，非每次提交触发）。
 - 第二轮 20% 增量优化（基线 `0b73ada`，基线中位 11131.7 QPS）：保留 WAL 物理零预分配 +
@@ -64,10 +64,13 @@
   跨批屏障、WAL 先 `fdatasync` 再 apply/ACK）并启用 CPU 亲和/实时调度（Linux ≥2 CPU
   默认 applier CPU0、ACK worker CPU1；`tests/load.sh` 在 `chrt -r 1` 可用时对
   server/loadgen 使用 `SCHED_RR`，无权限自动回退）；最终连续 3 次官方门禁
-  **13813.8 / 13912.8 / 13868.6 QPS**，中位 **13868.6（+24.6% vs 基线）**，
-  p99 1902 / 1803 / 1886us、0 错误、`verify updates=800 counter=800 ok`，通过 20% 门禁；
-  `cargo test` 190、clippy、policy 及 wal/wal-fast 恢复、kill9、隔离锁、外键、多库、关闭、
-  跨库门禁全过。
+  **13717.9 / 13778.6 / 13562.0 QPS**，中位 **13717.9（+23.2% vs 基线）**，
+  p99 1934 / 1886 / 1861us、0 错误、`verify updates=800 counter=800 ok`，通过 20% 门禁；
+  `cargo test` 194、clippy、policy 及 wal/wal-fast 恢复、kill9、隔离锁、外键、多库、关闭、
+  跨库门禁全过。补齐并行 ACK 批次屏障/单连接 FIFO 与零拷贝 visitor 引擎单测、并发 wire
+  回归、真实 mysql-connector 并行 ACK/亲和/回退回归脚本，并将基线与最终 3 次原始门禁
+  输出归档到 `docs/perf/`（`baseline_rt_ref_run*.log` 记录同调度基线参考）；`tests/load.sh`
+  经 `scripts/sched_exec.sh` 在权限允许时使用 `chrt -r 1`，无权限自动回退。
 
 ### 内置 JSON 日志滚动（时间 + 大小）
 - 新增 `--log-file PATH`（config 键 `log_file`）及选项 `--log-max-size`（支持

@@ -69,7 +69,7 @@ a reproducible targeted command and pass/fail report in its PR summary.
 ## Definition of done
 
 - Targeted cases are green; new unit + wire/real-client regressions exist.
-- `cargo test` (190 tests at time of writing), clippy, `repo_policy_check.sh` pass.
+- `cargo test` (194 tests at time of writing), clippy, `repo_policy_check.sh` pass.
 - No historical pass ID regressed; manifest entries each have a concrete category/reason.
 - `COMPATIBILITY.md` regenerated; docs/release/security/provenance consistent.
 - Commit/push with concise summary, then confirm GitHub Actions `test` + `docker`.

@@ -1,0 +1,9 @@
+== build ==
+    Finished `release` profile [optimized] target(s) in 0.04s
+    Finished `release` profile [optimized] target(s) in 0.05s
+loadgen writers=8 readers=16 ops=1000 statements=24000 errors=0
+summary qps=11272.9 p50_us=935 p95_us=3417 p99_us=6960 max_us=14680
+verify updates=800 counter=800 ok
+  ok   qps 11272.9 >= 10000
+  ok   p99 6960us <= 60000us
+PASS: load gate

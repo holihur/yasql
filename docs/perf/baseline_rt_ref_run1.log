@@ -1,0 +1,7 @@
+== baseline-ref (0b73ada) with SCHED_RR against current tests/load.sh conditions ==
+loadgen writers=8 readers=16 ops=1000 statements=24000 errors=0
+summary qps=11601.7 p50_us=507 p95_us=2502 p99_us=3994 max_us=393287
+verify updates=800 counter=800 ok
+  ok   qps 11601.7 >= 10000
+  ok   p99 3994us <= 60000us
+PASS: baseline reference

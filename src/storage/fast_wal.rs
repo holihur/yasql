@@ -4103,4 +4103,86 @@ mod tests {
         drop(reopened);
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn fast_wal_parallel_ack_queue_preserves_batch_barrier_and_fifo() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+        let q = Arc::new(AckQueue::new());
+        let mut workers = Vec::new();
+        for _ in 0..3 {
+            let qw = q.clone();
+            workers.push(std::thread::spawn(move || {
+                while let Some((cb, res)) = qw.pop_task() {
+                    cb(res);
+                    qw.complete_task();
+                }
+            }));
+        }
+        type TestEvent = (u32, u32, &'static str);
+        let events: Arc<Mutex<Vec<TestEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let make_cb = |batch: u32, conn: u32| -> (AckFn, SqlResult<OkVal>) {
+            let events = events.clone();
+            let active = active.clone();
+            let max_active = max_active.clone();
+            let cb: AckFn = Box::new(move |_res| {
+                let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                max_active.fetch_max(now, Ordering::SeqCst);
+                events.lock().unwrap().push((batch, conn, "start"));
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                events.lock().unwrap().push((batch, conn, "end"));
+                active.fetch_sub(1, Ordering::SeqCst);
+            });
+            (cb, Ok(OkVal::Unit))
+        };
+        let mut batch1 = Vec::new();
+        let mut batch2 = Vec::new();
+        for conn in 0..6 {
+            batch1.push(make_cb(1, conn));
+        }
+        for conn in 0..6 {
+            batch2.push(make_cb(2, conn));
+        }
+        q.push_callbacks(batch1);
+        q.push_callbacks(batch2);
+        q.flush();
+        q.close();
+        for h in workers {
+            h.join().unwrap();
+        }
+        let evs = events.lock().unwrap().clone();
+        assert!(max_active.load(Ordering::SeqCst) >= 2, "callbacks must run in parallel");
+        let max_b1_end = evs
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.0 == 1 && e.2 == "end")
+            .map(|(i, _)| i)
+            .max()
+            .unwrap();
+        let min_b2_start = evs
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.0 == 2 && e.2 == "start")
+            .map(|(i, _)| i)
+            .min()
+            .unwrap();
+        assert!(
+            max_b1_end < min_b2_start,
+            "batch barrier must finish batch1 callbacks before batch2 starts"
+        );
+        for conn in 0..6 {
+            let order: Vec<(u32, &'static str)> = evs
+                .iter()
+                .filter(|e| e.1 == conn)
+                .map(|e| (e.0, e.2))
+                .collect();
+            assert_eq!(
+                order,
+                vec![(1, "start"), (1, "end"), (2, "start"), (2, "end")],
+                "per-connection FIFO order across batches"
+            );
+        }
+    }
 }

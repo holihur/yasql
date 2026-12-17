@@ -3076,4 +3076,61 @@ mod tests {
         assert_eq!(s.triggers_for_table("t").len(), 1);
         assert_eq!(s.list_routines().len(), 1);
     }
+
+    #[test]
+    fn fast_state_visit_helpers_preserve_topk_unique_and_propagate_errors() {
+        let mut s = FastState::new();
+        s.create_table(schema()).unwrap();
+        let rows = (1..=6)
+            .map(|i| (i as RowId, vec![int(i), int(i % 2), Value::Str(format!("r{}", i))]))
+            .collect();
+        s.insert_with_ids_unchecked("t", rows).unwrap();
+        let ts = s.current_ts();
+        let mut topk = Vec::new();
+        let res = s.visit_index_eq_topk_by_col_at(
+            "t",
+            &[1],
+            &[int(0)],
+            ts,
+            0,
+            true,
+            2,
+            &mut |vals| {
+                topk.push(vals[0].clone());
+                Ok(())
+            },
+        );
+        assert!(matches!(res, Some(Ok(()))));
+        assert_eq!(topk, vec![int(6), int(4)]);
+
+        let mut unique = None;
+        let res = s.visit_unique_row_at("t", &[0], &[int(2)], ts, &mut |vals| {
+            unique = Some(vals[2].clone());
+            Ok(())
+        });
+        assert!(matches!(res, Some(Ok(()))));
+        assert_eq!(unique, Some(Value::Str("r2".into())));
+
+        s.update("t", &[(2, vec![(1, int(1)), (2, Value::Str("changed".into()))])])
+            .unwrap();
+        let mut changed = None;
+        let res = s.visit_unique_row_at("t", &[0], &[int(2)], s.current_ts(), &mut |vals| {
+            changed = Some(vals[2].clone());
+            Ok(())
+        });
+        assert!(matches!(res, Some(Ok(()))));
+        assert_eq!(changed, Some(Value::Str("changed".into())));
+
+        let res = s.visit_index_eq_topk_by_col_at(
+            "t",
+            &[1],
+            &[int(0)],
+            s.current_ts(),
+            0,
+            true,
+            2,
+            &mut |_| Err(std::io::Error::other("boom")),
+        );
+        assert!(matches!(res, Some(Err(_))), "visitor I/O error must propagate");
+    }
 }

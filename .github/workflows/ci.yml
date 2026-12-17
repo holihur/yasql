@@ -90,6 +90,7 @@ jobs:
           STORAGE=wal-fast tests/shutdown_test.sh 3400
           STORAGE=wal-fast tests/fast_wal_cross_db_test.sh 3401
           STORAGE=wal tests/fast_wal_cross_db_test.sh 3402
+          tests/fast_wal_parallel_ack_test.sh 3403
 
       - name: mysql-test format subset
         run: tests/mtr_subset.sh 3340

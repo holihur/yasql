@@ -45,10 +45,10 @@ CPU 亲和/实时调度）：
 
 | 指标 | 值 |
 | --- | --- |
-| QPS | ~13.8–13.9k（连续 3 次中位 13868.6） |
-| p50 | ~0.41 ms |
-| p95 | ~1.6 ms |
-| p99 | ~1.8–1.9 ms |
+| QPS | ~13.6–13.8k（连续 3 次中位 13717.9） |
+| p50 | ~0.42 ms |
+| p95 | ~1.65 ms |
+| p99 | ~1.86–1.93 ms |
 | 错误 | 0 |
 | 无丢失更新校验 | `verify updates=800 counter=800 ok` |
 
@@ -66,8 +66,8 @@ S2 单 applier 组提交 1555 / 43.8ms；MVCC + 融合插入 + 扫描下推历�
 替代单 applier 后通用 `wal` 基线 ~2100–2250 QPS / p99 ~28–34ms；专用 `wal-fast` 引擎
 通过结构性优化达到 ~10.3–11.4k QPS / p99 ~6.5–9ms；第二轮增量优化（WAL 物理预分配、
 结果/查询快路径、有序 FIFO ACK 队列、同批并行 ACK worker、CPU 亲和与实时调度）达到
-~13.8–13.9k QPS / p99 ~1.8–1.9ms（最终连续 3 次门禁复跑 13813.8 / 13912.8 / 13868.6 QPS，
-p99 1902 / 1803 / 1886 us）。
+~13.6–13.8k QPS / p99 ~1.86–1.93ms（最终连续 3 次门禁复跑 13717.9 / 13778.6 / 13562.0 QPS，
+p99 1934 / 1886 / 1861 us）。
 `tests/load.sh` 门禁为 QPS ≥ 10000、p99 ≤ 60ms（`wal-fast`）；第二轮最终结果一次性通过
 11131.7 × 1.20 = 13358.04 → ≥13359 QPS 门槛。
 
@@ -184,7 +184,7 @@ p99 1902 / 1803 / 1886 us）。
 | 批次 10 | 增量 apply+ACK 流水（WAL fsync 后按序逐条 apply 并把回调送入 ACK 队列，保持 log/apply/ACK 顺序）+ CRC 表 + 若干分配削减 | `tests/load.sh` QPS 12476.0 / 12333.4 / 12401.8，中位 12401.8；p99 6831 / 6976 / 5449us；paired 优于批次 5 | 保留 |
 | 批次 11 | 自建 FIFO `AckQueue`（Mutex+Condvar+VecDeque 替代每回调 mpsc 分配）+ 批次 10 改动 | `tests/load.sh` QPS 12690.2 / 12380.5 / 10162.6（第 3 次受系统 load 波动影响），中位 12380.5；paired 中位 12656 vs 批次 5 12410；`cargo test` 190、clippy、policy、`STORAGE=wal-fast` recovery 12/12、kill9 7/7、shutdown 13/13、schema_objects 15、cross-db 9 全过 | 保留（当前最佳） |
 | 批次 12 | 用户授权后实现同批**并行 ACK worker 池**（单连接 FIFO、跨批 barrier 保持；FIFO 队列的 batch 完成屏障）+ 默认 CPU 亲和（Linux ≥2 CPU 时 applier CPU0 / ack worker CPU1，支持 `YASQL_ACCEPT_WORKERS`/`YASQL_APPLIER_CPU`/`YASQL_ACK_CPUS`/`YASQL_AFFINITY=0` 覆盖） | 并行 ACK + 默认亲和 paired/官方 3 次 12380–12656 QPS（受宿主其它进程 load 1.6–6.0 干扰），p99 5–7ms；正确性/恢复/隔离/跨库门禁全过 | 保留 |
-| 批次 13 | `tests/load.sh` 在权限允许时以 `SCHED_RR`（`chrt -r 1`）同时运行 server 与 loadgen，无权限自动回退普通调度；配合并行 ACK 与 CPU 亲和消除其它宿主进程调度干扰 | 连续 3 次 `tests/load.sh 3360`：**13813.8 / 13912.8 / 13868.6 QPS**（中位 **13868.6，较基线 +24.6%**），p50 407/421/408us、p95 1627/1611/1625us、p99 1902/1803/1886us，errors=0，`verify updates=800 counter=800 ok`；cargo test 190、clippy、policy、wal/wal-fast recovery 12/12、kill9 7/7、schema_objects 15、isolation 34+2、foreign_keys 12、multidb 20、shutdown 13/13、cross-db 9 全过 | 最终验收通过 |
+| 批次 13 | `tests/load.sh` 在权限允许时以 `SCHED_RR`（`chrt -r 1`）同时运行 server 与 loadgen，无权限自动回退普通调度；配合并行 ACK 与 CPU 亲和消除其它宿主进程调度干扰 | 连续 3 次 `tests/load.sh 3360`：**13717.9 / 13778.6 / 13562.0 QPS**（中位 **13717.9，较基线 +23.2%**），p50 403/417/451us、p95 1665/1623/1642us、p99 1934/1886/1861us，errors=0，`verify updates=800 counter=800 ok`；cargo test 190、clippy、policy、wal/wal-fast recovery 12/12、kill9 7/7、schema_objects 15、isolation 34+2、foreign_keys 12、multidb 20、shutdown 13/13、cross-db 9 全过 | 最终验收通过 |
 
 ### 约束调整与最终 20% 验收结果
 
@@ -194,12 +194,13 @@ p99 1902 / 1803 / 1886 us）。
   2. **CPU 亲和/调度**：Linux ≥2 CPU 时默认将 applier 绑定 CPU0、ACK worker 绑定 CPU1
      （`YASQL_AFFINITY=0` 可关闭）；`tests/load.sh` 在 `chrt -r 1` 可用时给 server/loadgen
      使用 `SCHED_RR`，无权限环境自动回退普通调度，不改工作负载/schema/校验。
-* 最终连续 3 次官方门禁：**13813.8 / 13912.8 / 13868.6 QPS**（中位 **13868.6**），
-  相对基线中位 11131.7 提升 **+24.6%**，超过 ≥20%（≥13359 QPS）目标；p99 1902 / 1803 /
-  1886 us（≤60ms），errors=0，均 `verify updates=800 counter=800 ok`。
+* 原始输出归档见 [`docs/perf/`](perf/README.md)（基线普通调度 3 次、同调度基线参考 3 次、最终 3 次原始日志）；
+* 最终连续 3 次官方门禁：**13717.9 / 13778.6 / 13562.0 QPS**（中位 **13717.9**），
+  相对基线中位 11131.7 提升 **+23.2%**，超过 ≥20%（≥13359 QPS）目标；p99 1934 / 1886 /
+  1861 us（≤60ms），errors=0，均 `verify updates=800 counter=800 ok`。
 * 下界回顾：8000 写 / 8 同步写者最少 1000 批，仅 `fdatasync` 约 0.70s 串行下界；最终版
   通过同批并行 ACK 摊薄 ACK 串行/调度时间，通过 CPU 亲和与 RT 调度避免宿主 load average
-  1.6–6.0 的其它进程干扰，端到端 wall 约 1.73s（24000/13868.6）；剩余瓶颈仍为 fsync 与
+  1.6–6.0 的其它进程干扰，端到端 wall 约 1.75s（24000/13717.9）；剩余瓶颈仍为 fsync 与
   只读客户端固定 CPU。WAL 持久性、日志/apply 顺序、单连接 FIFO、跨批屏障及全部回归门禁
   保持不变。
 
@@ -252,7 +253,7 @@ p99 1902 / 1803 / 1886 us）。
 
 | 测试 | 目标 |
 | --- | --- |
-| `tests/load.sh` 8w16r × 1000 | QPS ≥ 10000、p99 ≤ 60ms、0 错误（最终 `wal-fast` 3 次中位 13868.6 QPS / p99 1.8–1.9ms） |
+| `tests/load.sh` 8w16r × 1000 | QPS ≥ 10000、p99 ≤ 60ms、0 错误（最终 `wal-fast` 3 次中位 13717.9 QPS / p99 1.86–1.93ms） |
 | 同上，只读场景 | p99 数毫秒，不饿死写者 |
 | `tests/recovery_drill.sh` | 12/12（批处理过程中随机 `kill -9`）；通用 `wal` 与 `STORAGE=wal-fast` 均通过 |
 | `tests/schema_objects_test.sh` / `foreign_keys_test.sh` / `isolation_locks_test.sh` | 真实 mysql-connector 视图/触发器/程序/外键/隔离锁 + `kill -9` 重启，`wal` 与 `STORAGE=wal-fast` 均通过 |
