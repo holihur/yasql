@@ -370,6 +370,10 @@ where
                 ))
             }
         };
+        let order_colls: Vec<Option<String>> = order_by
+            .iter()
+            .map(|(e, _)| crate::engine::expr::collation_for_expr(e, cols, conn_coll))
+            .collect::<SqlResult<Vec<_>>>()?;
         let mut index: HashMap<Vec<String>, usize> = HashMap::new();
         let mut partitions: Vec<Vec<usize>> = Vec::new();
         for ri in 0..nrows {
@@ -398,7 +402,11 @@ where
             if !order_by.is_empty() {
                 okv.sort_by(|(_, ka), (_, kb)| {
                     for (k, (_, asc)) in order_by.iter().enumerate() {
-                        let o = cmp_for_sort(&ka[k], &kb[k]);
+                        let o = cmp_for_sort_coll(
+                            &ka[k],
+                            &kb[k],
+                            order_colls.get(k).and_then(|c| c.as_deref()),
+                        );
                         if o != Ordering::Equal {
                             return if *asc { o } else { o.reverse() };
                         }
@@ -418,7 +426,14 @@ where
                 a.len() == b.len()
                     && a.iter()
                         .zip(b.iter())
-                        .all(|(x, y)| cmp_for_sort(x, y) == Ordering::Equal)
+                        .enumerate()
+                        .all(|(k, (x, y))| {
+                            cmp_for_sort_coll(
+                                x,
+                                y,
+                                order_colls.get(k).and_then(|c| c.as_deref()),
+                            ) == Ordering::Equal
+                        })
             };
             if len > 0 {
                 let mut i = 0usize;

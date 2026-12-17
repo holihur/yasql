@@ -779,6 +779,9 @@ pub(crate) fn effective_column_charset(col: &Column) -> String {
 }
 
 pub(crate) fn effective_column_collation(col: &Column) -> String {
+    if matches!(col.ty, DataType::Blob) {
+        return "binary".to_string();
+    }
     if !col.collation.is_empty() {
         return col.collation.to_string();
     }

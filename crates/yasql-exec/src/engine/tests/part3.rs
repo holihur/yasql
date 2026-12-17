@@ -813,4 +813,23 @@ fn column_collation_compare_and_like() {
     assert_eq!(db.rows("SELECT DISTINCT UPPER(v) FROM ci1").1.len(), 1);
     assert_eq!(db.rows("SELECT COUNT(*) FROM ci1 WHERE TRIM(v) = 'CAFE'").1, vec![vec![Value::Int(3)]]);
     assert_eq!(db.rows("SELECT UPPER(v) = 'CAFE' FROM ci1 ORDER BY v").1, vec![vec![Value::Int(1)], vec![Value::Int(1)], vec![Value::Int(1)]]);
+    db.run("CREATE TABLE ord3 (id INT PRIMARY KEY, v VARCHAR(10) COLLATE utf8mb4_0900_ai_ci)");
+    db.run("INSERT INTO ord3 VALUES (1, 'a'), (2, 'B')");
+    assert_eq!(db.rows("SELECT v FROM ord3 ORDER BY v").1, vec![vec![s("a")], vec![s("B")]]);
+    assert_eq!(db.rows("SELECT v FROM ord3 ORDER BY v COLLATE utf8mb4_0900_ai_ci").1, vec![vec![s("a")], vec![s("B")]]);
+    assert_eq!(db.rows("SELECT v FROM ord3 ORDER BY v COLLATE utf8mb4_bin").1, vec![vec![s("B")], vec![s("a")]]);
+    assert_eq!(db.rows("SELECT v FROM ord3 ORDER BY UPPER(v)").1, vec![vec![s("a")], vec![s("B")]]);
+    assert_eq!(db.rows("SELECT v FROM ord3 ORDER BY CONCAT(v, '')").1, vec![vec![s("a")], vec![s("B")]]);
+    let (_, rows) = db.rows("SELECT id, v, ROW_NUMBER() OVER (ORDER BY v) rn FROM ord3 ORDER BY id");
+    assert_eq!(rows, vec![vec![Value::Int(1), s("a"), Value::Int(1)], vec![Value::Int(2), s("B"), Value::Int(2)]]);
+    db.run("CREATE TABLE ord2 (v VARCHAR(10) COLLATE utf8mb4_0900_ai_ci)");
+    db.run("INSERT INTO ord2 VALUES ('A'), ('é'), ('f'), ('z')");
+    let expect_ord2 = vec![vec![s("A")], vec![s("é")], vec![s("f")], vec![s("z")]];
+    assert_eq!(db.rows("SELECT v FROM ord2 ORDER BY v").1, expect_ord2);
+    assert_eq!(db.rows("SELECT v FROM ord2 ORDER BY UPPER(v)").1, expect_ord2);
+    assert_eq!(db.rows("SELECT v FROM ord2 ORDER BY CONCAT(v, '')").1, expect_ord2);
+    assert_eq!(db.rows("SELECT 'é' < 'f' COLLATE utf8mb4_0900_ai_ci").1, vec![vec![Value::Int(1)]]);
+    db.run("CREATE TABLE bl (b BLOB)");
+    db.run("INSERT INTO bl VALUES (X'00')");
+    assert_eq!(db.rows("SELECT CHARSET(b), COLLATION(b) FROM bl").1, vec![vec![s("binary"), s("binary")]]);
 }

@@ -217,6 +217,69 @@ pub(crate) fn validate_only_full_group_by(
     Ok(())
 }
 
+fn column_sort_collation(cols: &[Column], idx: usize) -> Option<String> {
+    cols.get(idx).and_then(|c| {
+        if matches!(c.ty, DataType::VarChar(_) | DataType::Text) {
+            let coll = crate::engine::expr::effective_column_collation(c);
+            if coll.is_empty() { None } else { Some(coll) }
+        } else {
+            None
+        }
+    })
+}
+
+fn proj_sort_collation(
+    proj: &Proj,
+    src_cols: &[Column],
+    out_cols: &[Column],
+    conn_coll: &str,
+) -> SqlResult<Option<String>> {
+    match proj {
+        Proj::Source(si) => Ok(column_sort_collation(src_cols, *si)),
+        Proj::Value(e) => Ok(crate::engine::expr::collation_for_expr(e, src_cols, conn_coll)?
+            .or(crate::engine::expr::collation_for_expr(e, out_cols, conn_coll)?)),
+    }
+}
+
+fn order_name_collation(
+    name: &str,
+    proj: &[Proj],
+    out_cols: &[Column],
+    src_cols: &[Column],
+    conn_coll: &str,
+) -> SqlResult<Option<String>> {
+    if let Some(expr_sql) = name.strip_prefix("__expr:") {
+        let e = yasql_sql::parser::parse_expr_sql(expr_sql)?;
+        return Ok(crate::engine::expr::collation_for_expr(&e, src_cols, conn_coll)?
+            .or(crate::engine::expr::collation_for_expr(&e, out_cols, conn_coll)?));
+    }
+    if let Ok(n) = name.parse::<usize>() {
+        if n >= 1 {
+            if let Some(p) = proj.get(n - 1) {
+                return proj_sort_collation(p, src_cols, out_cols, conn_coll);
+            }
+            if let Some(c) = column_sort_collation(out_cols, n - 1) {
+                return Ok(Some(c));
+            }
+        }
+        return Ok(None);
+    }
+    if let Some(idx) = find_column(out_cols, name) {
+        if let Some(p) = proj.get(idx) {
+            if let Some(c) = proj_sort_collation(p, src_cols, out_cols, conn_coll)? {
+                return Ok(Some(c));
+            }
+        }
+        if let Some(c) = column_sort_collation(out_cols, idx) {
+            return Ok(Some(c));
+        }
+    }
+    if let Some(idx) = find_column(src_cols, name) {
+        return Ok(column_sort_collation(src_cols, idx));
+    }
+    Ok(None)
+}
+
 pub(crate) fn exec_select_single(
     access: &mut dyn TableAccess,
     session: &mut Session,
@@ -994,13 +1057,11 @@ pub(crate) fn exec_select_single(
         }
         let mut ord_srcs: Vec<OrdSrc> = Vec::with_capacity(sel.order.len());
         let mut ord_colls: Vec<Option<String>> = Vec::with_capacity(sel.order.len());
+        let conn_coll = crate::engine::expr::connection_collation(session);
         for (name, _) in &sel.order {
             if let Some(expr_sql) = name.strip_prefix("__expr:") {
                 let expr = yasql_sql::parser::parse_expr_sql(expr_sql)?;
-                let coll = match &expr {
-                    Expr::Col(n) => find_column(&src_cols, n).and_then(|i| src_cols.get(i)).map(|c| c.collation.to_string()).filter(|c| !c.is_empty()),
-                    _ => None,
-                };
+                let coll = order_name_collation(name, &proj, &out_cols, &src_cols, &conn_coll)?;
                 ord_colls.push(coll);
                 ord_srcs.push(OrdSrc::Expr(expr));
                 continue;
@@ -1028,15 +1089,8 @@ pub(crate) fn exec_select_single(
                     format!("Unknown column '{}' in 'order clause'", name),
                 ));
             };
-            let coll = match &src {
-                OrdSrc::Out(oi) => out_cols.get(*oi).map(|c| c.collation.to_string()).filter(|c| !c.is_empty()),
-                OrdSrc::Src(si) => src_cols.get(*si).map(|c| c.collation.to_string()).filter(|c| !c.is_empty()),
-                OrdSrc::Expr(e) => match e {
-                    Expr::Col(n) => find_column(&src_cols, n).and_then(|i| src_cols.get(i)).map(|c| c.collation.to_string()).filter(|c| !c.is_empty()),
-                    _ => None,
-                },
-            };
-            ord_colls.push(coll.clone());
+            let coll = order_name_collation(name, &proj, &out_cols, &src_cols, &conn_coll)?;
+            ord_colls.push(coll);
             ord_srcs.push(src);
         }
         let n = matched.len();
@@ -1272,17 +1326,12 @@ pub(crate) fn exec_select_single(
             }
             keys.push(row_keys);
         }
-        let order_colls: Vec<Option<String>> = sel.order.iter().map(|(name, _)| {
-            let expr_name = name.strip_prefix("__expr:").unwrap_or(name);
-            if let Ok(Expr::Col(n)) = yasql_sql::parser::parse_expr_sql(expr_name) {
-                return find_column(&out_cols, &n).and_then(|i| out_cols.get(i))
-                    .or_else(|| find_column(&src_cols, &n).and_then(|i| src_cols.get(i)))
-                    .map(|c| c.collation.to_string()).filter(|c| !c.is_empty());
-            }
-            find_column(&out_cols, name).and_then(|i| out_cols.get(i))
-                .or_else(|| find_column(&src_cols, name).and_then(|i| src_cols.get(i)))
-                .map(|c| c.collation.to_string()).filter(|c| !c.is_empty())
-        }).collect();
+        let conn_coll = crate::engine::expr::connection_collation(session);
+        let order_colls: Vec<Option<String>> = sel
+            .order
+            .iter()
+            .map(|(name, _)| order_name_collation(name, &proj, &out_cols, &src_cols, &conn_coll))
+            .collect::<SqlResult<Vec<_>>>()?;
         let mut idx: Vec<usize> = (0..out_rows.len()).collect();
         idx.sort_by(|a, b| {
             for (k, (_, asc)) in sel.order.iter().enumerate() {
