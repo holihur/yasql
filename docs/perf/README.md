@@ -78,11 +78,11 @@ p99 1.89–2.23ms、errors=0、`verify updates=800 counter=800 ok`。
 
 | 文件 | QPS | p50 (us) | p95 (us) | p99 (us) | 结果 |
 | --- | --- | --- | --- | --- | --- |
-| `charset_run1.log` | 14148.5 | 399 | 1522 | 1779 | PASS |
-| `charset_run2.log` | 14368.9 | 433 | 1508 | 1791 | PASS |
-| `charset_run3.log` | 14134.6 | 410 | 1546 | 2052 | PASS |
+| `charset_run1.log` | 13933.4 | 446 | 1562 | 1934 | PASS |
+| `charset_run2.log` | 14217.8 | 451 | 1522 | 1766 | PASS |
+| `charset_run3.log` | 13949.8 | 446 | 1538 | 1877 | PASS |
 
-中位 = **14148.5 QPS**（≥13359 门槛通过）；p99 1.78–2.05ms、errors=0、`verify updates=800 counter=800 ok`。
+中位 = **13949.8 QPS**（≥13359 门槛通过）；p99 1.77–1.93ms、errors=0、`verify updates=800 counter=800 ok`。
 
 同一批变更的恢复/协议原始输出：
 - `charset_recovery_wal.log`：`tests/recovery_drill.sh 3307`，12 passed / 0 failed（wal）。
