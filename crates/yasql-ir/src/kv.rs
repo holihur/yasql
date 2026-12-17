@@ -630,3 +630,16 @@ pub fn execute_kv(store: &mut dyn KvStore, cmd: &KvCommand) -> SqlResult<RespVal
 pub fn compile_kv_op(cmd: &KvCommand) -> IrOp {
     IrOp::Kv(cmd.opcode(), cmd.arity())
 }
+
+
+/// Execute a KV command only if it matches the compiled-plan opcode.
+pub fn execute_kv_with_opcode(
+    store: &mut dyn KvStore,
+    cmd: &KvCommand,
+    expected: KvOpcode,
+) -> SqlResult<RespValue> {
+    if cmd.opcode() != expected {
+        return Err(MysqlError::new(1105, "HY000", "ir: kv opcode mismatch with compiled plan"));
+    }
+    execute_kv(store, cmd)
+}

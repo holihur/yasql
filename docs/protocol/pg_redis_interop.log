@@ -1,0 +1,5 @@
+ok memory: redis resp + pg wire + concurrency + persistence
+ok wal: redis resp + pg wire + concurrency + persistence
+ok wal-fast: redis resp + pg wire + concurrency + persistence
+ok auth: pg cleartext + redis AUTH
+PASS: pg/redis protocol interoperability

@@ -115,7 +115,7 @@ cargo build --release
 | [`docs/protocol.md`](docs/protocol.md) | 协议支持矩阵、认证、TLS、预处理参数绑定、多库与 `information_schema`、错误码 |
 | [`docs/operations.md`](docs/operations.md) | CLI 选项、配置文件、日志、优雅关闭/信号、备份恢复、Docker 部署、压测基线 |
 | [`docs/concurrency.md`](docs/concurrency.md) | 并发模型、组提交/MVCC、专用 `wal-fast` 引擎 10k QPS 优化、压测历史与后续路线 |
-| [`docs/testing.md`](docs/testing.md) | 202 项测试清单、门禁脚本（含 TLS、视图/触发器/存储程序、JOIN/子查询、外键、索引/优化器、多库/权限、隔离/锁/死锁 WAL 重启、Docker 卷持久化）、自撰 mtr 套件、官方 mysql-test 子集与 go-mysql-server 移植套件、CI |
+| [`docs/testing.md`](docs/testing.md) | 203 项测试清单、门禁脚本（含 TLS、视图/触发器/存储程序、JOIN/子查询、外键、索引/优化器、多库/权限、隔离/锁/死锁 WAL 重启、Docker 卷持久化）、自撰 mtr 套件、官方 mysql-test 子集与 go-mysql-server 移植套件、CI |
 | [`COMPATIBILITY.md`](COMPATIBILITY.md) | 自动生成的兼容性矩阵、覆盖统计与明确产品边界 |
 | [`docs/security.md`](docs/security.md) / [`SECURITY.md`](SECURITY.md) | 威胁模型、默认安全行为、部署加固与漏洞私密报告流程 |
 | [`docs/release.md`](docs/release.md) | 版本策略、Linux 发布资产/校验和/SBOM、GHCR 镜像与升级回滚流程 |
@@ -161,7 +161,7 @@ cargo build --release
 ## 测试
 
 ```bash
-cargo test --workspace               # 202 项单元/集成/并发/协议/fuzz 测试（workspace 全 crate）
+cargo test --workspace               # 203 项单元/集成/并发/协议/fuzz 测试（workspace 全 crate）
 tests/recovery_drill.sh 3307         # WAL 崩溃恢复演练（3 轮，12/12）
 tests/kill9_load.sh 3370             # 并发 kill -9 持久性（7/7）
 tests/interop.sh 3306                # 真实 mysql/mariadb 客户端（23/23）
@@ -189,7 +189,7 @@ python3 tests/sqlalchemy_interop.py 3306    # SQLAlchemy
 ## 依赖与许可
 
 - 第三方 crate：`rustls`、`rustls-pemfile`（TLS 1.2/1.3，ring 后端）与 `serde_json`（JSON 函数）；
-  `Cargo.lock` 共 45 个包（含 yasql 自身、5 个内部 workspace crate 与 38 个传递依赖，如 ring/getrandom 等）。未启用 TLS 时不触发。
+  `Cargo.lock` 共 45 个包（含 yasql 自身、6 个内部 workspace crate 与 38 个传递依赖，如 ring/getrandom 等）。未启用 TLS 时不触发。
 - Rust 代码不含 `unsafe`：SIGTERM/SIGINT/SIGHUP 由 `build.rs` 用系统 `cc` 编译的
   `src/signal_helper.c` 安装 handler（只创建 `/tmp/yasql-shutdown-<pid>` 标志
   文件），`src/signals.rs` 用安全 `std::fs` 轮询。

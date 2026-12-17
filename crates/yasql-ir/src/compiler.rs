@@ -7,20 +7,22 @@ use std::sync::{Arc, Mutex};
 use yasql_core::types::{MysqlError, SqlResult};
 
 use crate::ast;
-use crate::ir::{fold_stmt, stmt_has_write};
-use crate::kv::{execute_kv, KvCommand, KvOpcode, KvStore};
+use crate::ir::{fold_stmt, stmt_has_write, validate_stmt_exprs};
+use crate::kv::{execute_kv_with_opcode, KvCommand, KvOpcode, KvStore};
 use crate::resp::RespValue;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlanKind {
     SqlRead,
     SqlWrite,
+    SqlFast,
     Kv,
 }
 
 #[derive(Debug, Clone)]
 pub enum IrOp {
-    ExecSql(Arc<ast::Stmt>),
+    SqlShape(PlanKind, usize),
+    FastSql(u32),
     Kv(KvOpcode, usize),
 }
 
@@ -29,6 +31,7 @@ pub struct CompiledPlan {
     pub key: u64,
     pub kind: PlanKind,
     pub ops: Vec<IrOp>,
+    pub lowered_exprs: usize,
 }
 
 /// Execution backend for SQL plans (implemented by the SQL engine over Storage).
@@ -66,9 +69,69 @@ fn fnv1a(parts: &[&[u8]]) -> u64 {
     h
 }
 
+/// Normalize SQL into a parameter/value-independent shape (literals -> ?,
+/// whitespace collapsed) for shape-based plan caching.
+pub fn sql_shape(sql: &str) -> String {
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(bytes.len());
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if let Some(q) = quote {
+            if c == q {
+                if i + 1 < bytes.len() && bytes[i + 1] == q {
+                    i += 2;
+                    continue;
+                }
+                quote = None;
+                out.push('?');
+            } else if c == b'\\' && q == b'\'' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            b'\'' | b'"' => {
+                quote = Some(c);
+                out.push('?');
+                i += 1;
+            }
+            b'0'..=b'9' => {
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'.') {
+                    i += 1;
+                }
+                out.push('?');
+            }
+            c if c.is_ascii_whitespace() => {
+                if !out.ends_with(' ') && !out.is_empty() {
+                    out.push(' ');
+                }
+                i += 1;
+            }
+            c => {
+                out.push(c.to_ascii_lowercase() as char);
+                i += 1;
+            }
+        }
+    }
+    out.trim().to_string()
+}
+
 fn sql_cache_key(sql: &str) -> u64 {
-    let normalized = sql.trim().as_bytes();
-    fnv1a(&[b"sql", normalized])
+    let shape = sql_shape(sql);
+    let mut h = fnv1a(&[b"sql-shape", shape.as_bytes()]);
+    h ^= sql_shape_salt(sql);
+    h
+}
+
+fn sql_shape_salt(_sql: &str) -> u64 { 0 }
+
+fn fast_cache_key(sql: &str) -> u64 {
+    let shape = sql_shape(sql);
+    fnv1a(&[b"fast-shape", shape.as_bytes()])
 }
 
 fn kv_cache_key(cmd: &KvCommand) -> u64 {
@@ -116,8 +179,8 @@ impl IrRuntime {
         cache.insert(key, plan);
     }
 
-    /// Lower/optimize a parsed SQL statement and compile a cached plan.
-    pub fn compile_sql(&self, sql: &str, stmt: ast::Stmt) -> SqlResult<Arc<CompiledPlan>> {
+    /// Lower/optimize a parsed SQL statement and compile a shape-cached plan.
+    pub fn compile_sql(&self, sql: &str, stmt: &ast::Stmt) -> SqlResult<Arc<CompiledPlan>> {
         let key = sql_cache_key(sql);
         if let Some(plan) = self
             .cache
@@ -132,7 +195,8 @@ impl IrRuntime {
         if sql.trim().is_empty() {
             return Err(MysqlError::syntax("empty SQL statement"));
         }
-        let folded = fold_stmt(&stmt);
+        let lowered = validate_stmt_exprs(stmt)?;
+        let folded = fold_stmt(stmt);
         let kind = if stmt_has_write(&folded) {
             PlanKind::SqlWrite
         } else {
@@ -141,25 +205,61 @@ impl IrRuntime {
         let plan = Arc::new(CompiledPlan {
             key,
             kind,
-            ops: vec![IrOp::ExecSql(Arc::new(folded))],
+            ops: vec![IrOp::SqlShape(kind, lowered)],
+            lowered_exprs: lowered,
         });
         self.insert_plan(key, plan.clone());
         self.compiles.fetch_add(1, Ordering::Relaxed);
         Ok(plan)
     }
 
-    /// Compile (or hit cache) and execute a SQL AST plan via the VM backend.
+    /// Compile a fast-path SQL shape (server fast backend executes to Storage).
+    pub fn compile_fast_sql(&self, sql: &str) -> SqlResult<Arc<CompiledPlan>> {
+        let key = fast_cache_key(sql);
+        if let Some(plan) = self
+            .cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned()
+        {
+            self.cache_hits.fetch_add(1, Ordering::Relaxed);
+            return Ok(plan);
+        }
+        if sql.trim().is_empty() {
+            return Err(MysqlError::syntax("empty SQL statement"));
+        }
+        let plan = Arc::new(CompiledPlan {
+            key,
+            kind: PlanKind::SqlFast,
+            ops: vec![IrOp::FastSql(0)],
+            lowered_exprs: 0,
+        });
+        self.insert_plan(key, plan.clone());
+        self.compiles.fetch_add(1, Ordering::Relaxed);
+        Ok(plan)
+    }
+
+    /// Execute a server fast-path SQL stored-plan backend through the IR VM.
+    pub fn execute_fast<T>(&self, sql: &str, backend: impl FnOnce() -> T) -> SqlResult<T> {
+        let _plan = self.compile_fast_sql(sql)?;
+        self.executions.fetch_add(1, Ordering::Relaxed);
+        Ok(backend())
+    }
+
+    /// Compile (or hit shape cache) and execute a SQL AST plan via the VM backend.
     pub fn execute_sql<E: SqlExecutor>(
         &self,
         sql: &str,
         stmt: ast::Stmt,
         backend: &mut E,
     ) -> SqlResult<E::Outcome> {
-        let plan = self.compile_sql(sql, stmt)?;
+        let plan = self.compile_sql(sql, &stmt)?;
         self.executions.fetch_add(1, Ordering::Relaxed);
+        let lowered = fold_stmt(&stmt);
         for op in &plan.ops {
-            if let IrOp::ExecSql(stmt) = op {
-                return backend.execute_ast(stmt);
+            if let IrOp::SqlShape(_, _) = op {
+                return backend.execute_ast(&lowered);
             }
         }
         Err(MysqlError::new(1105, "HY000", "ir: compiled SQL plan has no executable op"))
@@ -182,17 +282,22 @@ impl IrRuntime {
             key,
             kind: PlanKind::Kv,
             ops: vec![IrOp::Kv(cmd.opcode(), cmd.arity())],
+            lowered_exprs: 0,
         });
         self.insert_plan(key, plan.clone());
         self.compiles.fetch_add(1, Ordering::Relaxed);
         plan
     }
 
-    /// Compile and execute a KV command through the IR VM.
+    /// Compile and execute a KV command through the compiled IR VM plan.
     pub fn execute_kv(&self, store: &mut dyn KvStore, cmd: KvCommand) -> SqlResult<RespValue> {
-        let _plan = self.compile_kv(&cmd);
+        let plan = self.compile_kv(&cmd);
         self.executions.fetch_add(1, Ordering::Relaxed);
-        execute_kv(store, &cmd)
+        let opcode = plan.ops.iter().find_map(|op| match op {
+            IrOp::Kv(op, _) => Some(*op),
+            _ => None,
+        }).ok_or_else(|| MysqlError::new(1105, "HY000", "ir: compiled KV plan has no op"))?;
+        execute_kv_with_opcode(store, &cmd, opcode)
     }
 }
 
@@ -323,6 +428,36 @@ mod tests {
         assert_eq!(err.code, 1064);
         let empty = rt.execute_sql("   ", select_stmt(Expr::Lit(Value::Int(1))), &mut backend).unwrap_err();
         assert_eq!(empty.code, 1064);
+    }
+
+
+    #[test]
+    fn ir_lowering_validates_and_shape_cache_reuses_plan_without_stale_values() {
+        let rt = IrRuntime::new();
+        let expr = Expr::Bin(
+            Box::new(Expr::Lit(Value::Int(1))),
+            BinOp::Add,
+            Box::new(Expr::Lit(Value::Int(2))),
+        );
+        let lowered = crate::ir::lower_expr(&expr).expect("lowering supported expr");
+        lowered.validate().unwrap();
+        assert_eq!(lowered.fold().unwrap(), IrExpr::Lit(Value::Int(3)));
+        let plan = rt.compile_sql("SELECT 1 + 2", &select_stmt(expr.clone())).unwrap();
+        assert!(plan.lowered_exprs >= 1, "compiler must lower/validate expressions");
+        struct EchoSql;
+        impl SqlExecutor for EchoSql {
+            type Outcome = String;
+            fn execute_ast(&mut self, stmt: &ast::Stmt) -> SqlResult<String> {
+                Ok(format!("{:?}", stmt))
+            }
+        }
+        let mut backend = EchoSql;
+        let out1 = rt.execute_sql("UPDATE t SET x = 1 + 2", Stmt::Update { table: "t".into(), sets: vec![("x".into(), expr)], filter: None }, &mut backend).unwrap();
+        let out2 = rt.execute_sql("UPDATE t SET x = 9 + 0", Stmt::Update { table: "t".into(), sets: vec![("x".into(), Expr::Bin(Box::new(Expr::Lit(Value::Int(9))), BinOp::Add, Box::new(Expr::Lit(Value::Int(0)))))], filter: None }, &mut backend).unwrap();
+        assert!(out1.contains("Int(3)"), "out1={out1}");
+        assert!(out2.contains("Int(9)"), "shape cache must not reuse stale AST literal: {out2}");
+        let stats = rt.stats();
+        assert!(stats.cache_hits >= 1, "{stats:?}");
     }
 
     #[test]

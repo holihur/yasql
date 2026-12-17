@@ -37,9 +37,12 @@ pub(super) fn run_query(
             && b[..6].eq_ignore_ascii_case(b"INSERT")
             && (b.len() == 6 || b[6].is_ascii_whitespace());
         if is_insert && cfg.slow_query_ms == 0 {
-            if let Some(res) =
-                fast_root_insert(storage, session, trimmed, cfg, ack_stream, ack_gate)
-            {
+            let fast = yasql_ir::runtime()
+                .execute_fast(trimmed, || {
+                    fast_root_insert(storage, session, trimmed, cfg, ack_stream, ack_gate)
+                })
+                .unwrap_or(None);
+            if let Some(res) = fast {
                 return match res {
                     FastInsertResult::Deferred => Ok(()),
                     FastInsertResult::Respond(Ok((affected, last_id))) => io.write_ok_packet(
@@ -60,9 +63,12 @@ pub(super) fn run_query(
             && b[..6].eq_ignore_ascii_case(b"UPDATE")
             && (b.len() == 6 || b[6].is_ascii_whitespace());
         if is_update && cfg.slow_query_ms == 0 {
-            if let Some(res) =
-                fast_root_update(storage, session, trimmed, cfg, ack_stream, ack_gate)
-            {
+            let fast = yasql_ir::runtime()
+                .execute_fast(trimmed, || {
+                    fast_root_update(storage, session, trimmed, cfg, ack_stream, ack_gate)
+                })
+                .unwrap_or(None);
+            if let Some(res) = fast {
                 return match res {
                     FastUpdateResult::Deferred => Ok(()),
                     FastUpdateResult::Respond(Ok(affected)) => {
@@ -79,7 +85,10 @@ pub(super) fn run_query(
             && b[..6].eq_ignore_ascii_case(b"SELECT")
             && b[6].is_ascii_whitespace();
         if is_select && cfg.slow_query_ms == 0 {
-            if let Some(res) = fast_root_select_text(io, storage, session, trimmed) {
+            let fast = yasql_ir::runtime()
+                .execute_fast(trimmed, || fast_root_select_text(io, storage, session, trimmed))
+                .unwrap_or(None);
+            if let Some(res) = fast {
                 return res;
             }
         }
@@ -108,11 +117,14 @@ pub(super) fn run_query(
                     }
                 }
             }
-            let stmt = &query_cache.last().unwrap().1;
-            if let Some(res) = fast_root_select(io, storage, session, stmt, trimmed) {
+            let stmt = query_cache.last().unwrap().1.clone();
+            let fast = yasql_ir::runtime()
+                .execute_fast(trimmed, || fast_root_select(io, storage, session, &stmt, trimmed))
+                .unwrap_or(None);
+            if let Some(res) = fast {
                 return res;
             }
-            engine::execute(storage, session, stmt)
+            engine::execute_parsed(storage, session, trimmed, stmt)
         };
         if let Some(t0) = started {
             let elapsed_ms = t0.elapsed().as_millis() as u64;
@@ -306,7 +318,8 @@ pub(super) fn exec_prepared(
         }
     };
 
-    let result = engine::execute(storage, session, &bound);
+    let key = format!("prepared:{:?}", bound);
+    let result = engine::execute_parsed(storage, session, &key, bound);
 
     match result {
         Ok(Outcome::Rows { columns, rows }) => {

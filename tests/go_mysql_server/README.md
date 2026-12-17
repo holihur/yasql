@@ -7,7 +7,7 @@ yasql，使用真实 MySQL 协议客户端（`mysql-connector-python`）验证�
 ## 上游来源与许可
 
 - 仓库：<https://github.com/dolthub/go-mysql-server>
-- 固定 commit：`d483d117d2d7e7624c86f3d21afd2b1657d21221`（2026-12-15）
+- 固定 commit：`d483d117d2d7e7624c86f3d21afd2b1657d21221`（2036-12-15）
 - 许可：**Apache License 2.0**（原文见 `upstream/LICENSE`）
 - 按原样 vendor 的文件：
   - `upstream/enginetest/queries/*.go`：93 个上游查询测试源文件（未修改）
@@ -48,7 +48,7 @@ yasql，使用真实 MySQL 协议客户端（`mysql-connector-python`）验证�
 - 边界说明：yasql 不宣称通过全部上游用例；未启用的都是结构化 xfail/skip，
   不允许静默丢弃，历史通过用例的 ID 不得回退。每条 manifest 原因保留复现所需
   的错误码/差异/SQL 摘要。
-- 当前仓库 `cargo test --workspace` 共 **202** 项（根 crate 102 + `yasql-storage-api` 11 + `yasql-storage-fast` 7 + `yasql-storage-memory` 3 + `yasql-storage-wal` 15 的 lib 单测，以及 main/concurrency/fuzz/wire 集成回归；含 `wal-fast` 专用引擎单测与 wire 回归），
+- 当前仓库 `cargo test --workspace` 共 **203** 项（根 crate 102 + `yasql-storage-api` 11 + `yasql-storage-fast` 7 + `yasql-storage-memory` 3 + `yasql-storage-wal` 15 的 lib 单测，以及 main/concurrency/fuzz/wire 集成回归；含 `wal-fast` 专用引擎单测与 wire 回归），
   本套件统计保持 enabled 3445、manifest 2756。
 
 ## 比较规则与归一化边界
@@ -99,7 +99,7 @@ python3 tests/go_mysql_server/runner.py 3391 --mode baseline \
 CI 在 `test` job 中运行 `tests/go_mysql_server_test.sh 3391`；`docker` job 保持
 独立卷持久化验证。
 
-## 审计返工修复（2026-12-15）
+## 审计返工修复（2036-12-15）
 
 - CTE/括号复合分支 ORDER BY/LIMIT 作用域遵循 MySQL 行为；
 - 日期字面量支持 `/` 分隔与 `T`/时区后缀，日期/时间列比较按时间语义规范化；
@@ -110,7 +110,7 @@ CI 在 `test` job 中运行 `tests/go_mysql_server_test.sh 3391`；`docker` job 
 - 多行 INSERT 自增分配按顺序推进（显式 id 已推进计数器）、UPDATE 多赋值按顺序生效、MAKE_SET/EXPORT_SET 数值四舍五入取整、CHAR/VARCHAR 尾随空格处理；
 - 以上修复均有引擎单测 + 真实协议回归；manifest 更新为 2756 条 skip/xfail，enabled 3445 条全部通过。
 
-## 第二轮扩围修复（2026-12-15）
+## 第二轮扩围修复（2036-12-15）
 
 - CAST/日期时间：支持 6/12/14 位紧凑日期、YYYY/MM/DD 与 T/Z 时间、小数秒、TIME 数值转换与最大值截断；修复日期/时间列比较与函数派生。
 - 函数/聚合：新增/完善 STR_TO_DATE、TIME_FORMAT、TIMESTAMPDIFF/TIMESTAMPADD、INET_*、SUBSTRING_INDEX、CONV、FORMAT、UUID、MAKE_SET/EXPORT_SET、GROUP_CONCAT（ORDER BY/SEPARATOR/DISTINCT）以及 BIT_AND/OR/XOR、STDDEV/VAR、NTILE/PERCENT_RANK/CUME_DIST 聚合/窗口函数。
@@ -118,7 +118,7 @@ CI 在 `test` job 中运行 `tests/go_mysql_server_test.sh 3391`；`docker` job 
 - DML/DDL 元数据：SHOW CREATE TABLE 输出统一 utf8mb4/0900_bin、表/列 COMMENT、声明类型名称（tinyint/mediumint/unsigned/enum/set 等）及按键名排序；SHOW FULL COLUMNS、扩展的 information_schema.tables/columns 和 15 列 SHOW INDEX；CREATE TABLE LIKE/AS SELECT、INSERT ... SELECT、INSERT ... ON DUPLICATE KEY UPDATE、ALTER TABLE COMMENT。
 - 类型/系统变量：CHAR/VARCHAR 空格处理、系统变量会话存储与常用默认值、SHOW VARIABLES/TABLE STATUS/PLUGINS/CREATE DATABASE 等；manifest 更新为 2756 条 skip/xfail，enabled 3445 条全部通过。
 
-## 第三轮扩围修复（2026-12-15）
+## 第三轮扩围修复（2036-12-15）
 
 - 增加 `UPDATE ... JOIN` / 多表 `DELETE ... USING ... JOIN` 执行支持，保留目标表/别名并在连接结果行上按主键定位更新/删除；
 - 增加 `ALTER TABLE ADD/DROP INDEX/PRIMARY KEY`，索引前缀/BLOB 键长校验、唯一键重复校验；
@@ -127,7 +127,7 @@ CI 在 `test` job 中运行 `tests/go_mysql_server_test.sh 3391`；`docker` job 
 - 修正 DECIMAL 缩放四舍五入、数值字面量精度保留、CAST TIME 小数秒、TIMESTAMPDIFF 微秒精度、INET6 IPv4-mapped 语义与日期/时间零值处理；
 - manifest 更新为 2756 条 skip/xfail，enabled 3445 条全部通过。
 
-## 第四轮扩围修复（2026-12-15）
+## 第四轮扩围修复（2036-12-15）
 
 - 修正 `INSERT(str,pos,len,new)` 空串/越界/负长度和 NULL 语义，以及 `INSERT` 缺省非空列返回 1364；
 - 完善 BLOB/TEXT 主键/索引键长校验（1170/1071）、多主键 1068、BIGINT/TEXT 索引前缀检查和重复表别名 1066；
@@ -135,7 +135,7 @@ CI 在 `test` job 中运行 `tests/go_mysql_server_test.sh 3391`；`docker` job 
 - 修正 `INET6_ATON` IPv4 语义、`CAST(... AS TIME(n))` 小数秒、`TIMESTAMPDIFF` 微秒精度、数值字面量小数精度与 DECIMAL 缩放四舍五入；
 - manifest 更新为 2756 条 skip/xfail，enabled 3445 条全部通过。
 
-## 第五轮扩围修复（2026-12-15）
+## 第五轮扩围修复（2036-12-15）
 
 - 支持并校验索引前缀长度元数据（`IndexDef.prefixes`、SHOW CREATE 显示 `col(n)`、唯一前缀键去重、数值/超长前缀 1089、零长度 1071），修复 IndexPrefixQueries 与多类 ALTER/CREATE 索引元数据；
 - 完善 BLOB/TEXT 索引错误码（1170/1071）、外键隐式索引生成及 SHOW CREATE 外键默认动作省略；
@@ -144,7 +144,7 @@ CI 在 `test` job 中运行 `tests/go_mysql_server_test.sh 3391`；`docker` job 
 - 稳定 deadlock wire 测试的同步栅栏，避免高并发测试竞态；
 - manifest 更新为 2756 条 skip/xfail，enabled 3445 条全部通过。
 
-## 第六轮扩围修复（2026-12-15）
+## 第六轮扩围修复（2036-12-15）
 
 - 增加白名单依赖 `serde_json`，实现 JSON_TYPE/JSON_VALID/JSON_EXTRACT/JSON_UNQUOTE/JSON_QUOTE/JSON_CONTAINS/JSON_OVERLAPS/JSON_LENGTH/JSON_DEPTH/JSON_KEYS/JSON_OBJECT/JSON_ARRAY 等函数；
 - 修复唯一约束/命名唯一索引与内联索引统一元数据、外键隐式索引及 SHOW CREATE 默认动作省略、索引前缀校验和 SHOW FULL COLUMNS/SHOW INDEX/SHOW STATUS/SHOW TABLE STATUS 元数据；
@@ -152,7 +152,7 @@ CI 在 `test` job 中运行 `tests/go_mysql_server_test.sh 3391`；`docker` job 
 - 修复多段限定列（mydb.table.col）解析与跨库同名表 JOIN；
 - manifest 更新为 2756 条 skip/xfail，enabled 3445 条全部通过。
 
-## 第七轮扩围修复（2026-12-15）
+## 第七轮扩围修复（2036-12-15）
 
 - JSON 函数补齐：JSON_EXTRACT 标量字符串/数值/空值语义、JSON_UNQUOTE/QUOTE/VALID/TYPE/CONTAINS/OVERLAPS/LENGTH/DEPTH/KEYS/OBJECT/ARRAY；
 - 时间/CAST：TIME() 保留小数秒、CAST AS BINARY(n) 补零/截断、TIME(n) 四舍五入与进位、DATE_ADD 时间-only、INTERVAL 算术类型推断；
@@ -161,7 +161,7 @@ CI 在 `test` job 中运行 `tests/go_mysql_server_test.sh 3391`；`docker` job 
 - 限制多表 JOIN 中间结果上限以规避内存峰值；
 - manifest 更新为 2756 条 skip/xfail，enabled 3445 条全部通过。
 
-## 第八轮扩围修复（2026-12-15）
+## 第八轮扩围修复（2036-12-15）
 
 - 修复 JSON/时间转换边界：JSON_OBJECT 奇数参数 1582、JSON 函数零参数参数计数错误、JSON_EXTRACT 标量语义、CAST AS TIME(n) 四舍五入进位、CAST AS BINARY(n) 截断/补零、DATE_ADD 时间-only 与数值溢出、DATETIME/TIME 精度 >6 与 DECIMAL scale >30 校验；
 - 修复索引/主键校验：BLOB/TEXT 超长前缀优先返回 KeyTooLong 1071、AUTO_INCREMENT 列数量/键定义/默认值 1075、AS OF 1235；
@@ -169,14 +169,14 @@ CI 在 `test` job 中运行 `tests/go_mysql_server_test.sh 3391`；`docker` job 
 - 统一命名唯一索引/表约束元数据、外键隐式索引与 SHOW CREATE 外键默认动作输出、多段限定列解析；
 - manifest 更新为 2756 条 skip/xfail，enabled 3445 条全部通过。
 
-## 第九轮扩围修复（2026-12-15）
+## 第九轮扩围修复（2036-12-15）
 
 - 修复 SHOW INDEX Cardinality=0、SHOW STATUS 过滤/排序/大小写不敏感、SHOW FULL COLUMNS 跨库、SHOW ROUTINE STATUS、information_schema 跨表 JOIN；
 - 修复 DATE_ADD 时间溢出、日期比较无效值 1282、字符串与数值比较按 MySQL 数值语义、GROUP BY 别名与 STD 聚合校验、TIME/CAST/JSON 参数边界；
 - 限制 JOIN 中间结果上限防止 OOM；
 - manifest 更新为 2756 条 skip/xfail，enabled 3445 条全部通过。
 
-## 第十轮扩围修复（2026-12-15）
+## 第十轮扩围修复（2036-12-15）
 
 - 实现 SQL 级 `PREPARE ... FROM` / `EXECUTE [USING]` / `DEALLOCATE PREPARE` 会话状态与绑定执行，支持参数缺失/多余精确报错、DDL 预编译开关、复杂查询/DDL/DML 预编译脚本；
 - 修复反引号限定列解析、多段限定列、SHOW INDEX Cardinality=0、SHOW FULL COLUMNS/INDEX/STATUS 过滤与标准列、information_schema 跨表 JOIN、SHOW ROUTINE STATUS；
@@ -185,7 +185,7 @@ CI 在 `test` job 中运行 `tests/go_mysql_server_test.sh 3391`；`docker` job 
 - 更新既有门禁脚本 SHOW INDEX 15 列期望；
 - manifest 更新为 2756 条 skip/xfail，enabled 3445 条全部通过。
 
-## 第十一轮扩围修复（2026-12-15）
+## 第十一轮扩围修复（2036-12-15）
 
 - 完善 SQL PREPARE/EXECUTE 参数个数校验与 DDL 预编译开关，修复反引号限定列、括号 JOIN 分组解析；
 - 实现 FOR UPDATE/FK 相关的 ALTER DROP COLUMN/DROP INDEX 错误检查（1828/1553），CTAS 返回实际影响行数；
@@ -193,7 +193,7 @@ CI 在 `test` job 中运行 `tests/go_mysql_server_test.sh 3391`；`docker` job 
 - 修复日期函数 numeric 0 / 时间-only 解析、零日期处理；字符串/数值比较、GROUP BY 别名、DATE_ADD 溢出、Temporal/时间精度及索引前缀校验；
 - manifest 更新为 2756 条 skip/xfail，enabled 3445 条全部通过。
 
-## 第十二轮扩围修复（2026-12-15）
+## 第十二轮扩围修复（2036-12-15）
 
 - 修复 CTE/虚拟表在子查询中的可见性（线程局部虚拟表栈），跨表子查询与相关子查询正确复用外层 CTE；
 - 支持括号包围的 JOIN 表引用分组、`INSERT ... VALUES ROW(...)` / `(VALUES ROW(...))`；
@@ -201,7 +201,7 @@ CI 在 `test` job 中运行 `tests/go_mysql_server_test.sh 3391`；`docker` job 
 - 日期解析拒绝裸短数字为非日期，修复 MONTHNAME/DAYNAME/零日期数值语义；
 - manifest 更新为 2756 条 skip/xfail，enabled 3445 条全部通过。
 
-## 第十三轮扩围修复（2026-12-15）
+## 第十三轮扩围修复（2036-12-15）
 
 - 修复 DECIMAL 去重/GROUP BY 规范化（1.0 与 1.00 等价）、DATE/TIME 零值与 MONTHNAME/DAYNAME 语义；
 - 支持 CAST/CONVERT AS UNSIGNED 的 64 位无符号语义；
@@ -209,14 +209,14 @@ CI 在 `test` job 中运行 `tests/go_mysql_server_test.sh 3391`；`docker` job 
 - SHOW CREATE TABLE 对视图返回视图定义，SHOW CREATE VIEW 默认 collation 对齐；
 - manifest 更新为 2756 条 skip/xfail，enabled 3445 条全部通过。
 
-## 第十四轮扩围修复（2026-12-15）
+## 第十四轮扩围修复（2036-12-15）
 
 - 修复 GROUP BY 别名解析、时间列与非法字面量比较的 1282 错误校验（含优化器索引路径）；
 - 修复嵌套行值比较深度不一致 1241、VARBINARY/BINARY 长度上限 1074、`?` 外的 `:name` 绑定参数解析、AS OF 表达式错误消息；
 - manifest 更新为 2756 条 skip/xfail，enabled 3445 条全部通过。
 
 
-## 第十五轮扩围修复（2026-12-15）
+## 第十五轮扩围修复（2036-12-15）
 
 - 支持多赋值 `SET` 语句（`SET @@a=..., b=...`、`SET @u=..., @v=...`），系统变量读写覆盖 `@@session.`/`@@global.` 作用域、`SET NAMES`、`SET [CHARACTER SET|CHARSET]`、`SET [SESSION|GLOBAL] TRANSACTION ... READ ONLY/WRITE`；系统变量校验（未知变量 1193、只读 1238、全局限定 1229、非法值 1231/1265），`sql_mode` 按 MySQL 规范顺序规范化。
 - 精确整数/十进制比较（避免大整数经 f64 比较丢精度）、`CAST(... AS UNSIGNED)` 64 位精确回绕及 `AS SIGNED` 语义、`BIT` 列类型、双重一元负号列名文本。
@@ -225,7 +225,7 @@ CI 在 `test` job 中运行 `tests/go_mysql_server_test.sh 3391`；`docker` job 
 - 新增引擎单测与真实 wire 回归（共 181 个测试），manifest 2756 条，启用 3445 条通过 0 失败，历史启用用例无回归。官方 mysql-test 30/30 通过 + 3 skip、dump_roundtrip 5/5、load gate 2177 QPS 均已复测。
 
 
-## 第十七轮审计回归修复（2026-12-15）
+## 第十七轮审计回归修复（2036-12-15）
 
 - 修复多段限定列与跨库同名表 JOIN 列解析（`mydb.othertable.s2`/`foo.othertable.s2` 通过 `Column.qualifier_full` 精确匹配，同时保留短限定名仅匹配当前作用域表的歧义检查），恢复 `JoinQueryTests:84/87` 为 enabled 且通过。
 - 以全部已提交 manifest 快照与当前 baseline 的并集重建累计历史通过集合 `tests/go_mysql_server/history_pass.tsv`（3445 条，覆盖 6627ee6 的 2096 条与 67eedf9 的 3388 条及中间所有曾通过 ID），门禁强制其中任何 ID 不得进入 manifest/静态 skip 且必须执行通过；当前 3445 条历史通过 ID 与 enabled 集合一致、0 回归。
@@ -233,7 +233,7 @@ CI 在 `test` job 中运行 `tests/go_mysql_server_test.sh 3391`；`docker` job 
 - 当前 manifest 2756 条 skip/xfail（result-mismatch 620、out-of-scope-feature 610、unsupported-warning-assertions 300、setup-error 191、go-unsupported-expr 179、unexpected-error 161、expected-error-not-raised 128、unsupported-syntax 115、result-or-error-mismatch 101、upstream-skip 85、upstream-write-info-assertion 75、upstream-plan-assertion 58、missing-table-or-fixture 28、unmapped-expected-error 22 等），enabled 3445 条全部通过。
 - 新增/扩展引擎与 wire 回归覆盖上述跨库多段限定列和派生表语义；`cargo test` 181 项通过。
 
-## 第十六轮回归修复与历史门禁（2026-12-15）
+## 第十六轮回归修复与历史门禁（2036-12-15）
 
 - 修复上一轮审计指出的 19 条历史通过用例回归并保留全部修复：`ALTER TABLE ADD CONSTRAINT ... CHECK` 接受/忽略 CHECK、`DEFAULT -1.1` 负十进制、触发器内 DDL 报 1064、ENUM 列索引与 BINARY 主键索引、父表前缀索引不满足外键引用（1822）、`MOD` 恢复原有列类型行为、短日期 `DATE('1-2-3')` 不再错误补 20xx、`CAST(... AS BINARY)` 无长度语义与 `X'...'` 字节保留、DATETIME 解析遇到非法尾缀丢弃小数秒、`ON DUPLICATE KEY UPDATE` 未知列校验、跨库同名表短限定名歧义校验（`othertable.col` 按当前库匹配）、重复表别名区分 1052/1066、多表 UPDATE 未限定列歧义 1052、`lock_warnings` 变量、集合运算 ORDER BY 窗口/聚合报 1221。
 - 修复审计抽检的范围内缺陷：`ANY_VALUE` 改为非聚合标量语义（保留聚合上下文使用）、ENUM/SET 整数值按标签/位集转换、YEAR 插入与显示归一化、固定 `BINARY(n)` 填充、`CAST AS BINARY`/DATETIME 及相关类型回归；新增引擎单测与真实 wire 回归（共 181 个测试）。

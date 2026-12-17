@@ -789,6 +789,11 @@ pub(crate) fn execute_with(
             for (name, value) in crate::error_analysis::status_rows() {
                 rows.push(vec![Value::Str(name), Value::Str(value)]);
             }
+            let ir_stats = yasql_ir::runtime().stats();
+            rows.push(vec![Value::Str("Ir_compiled_plans".to_string()), Value::Str(ir_stats.compiles.to_string())]);
+            rows.push(vec![Value::Str("Ir_cache_hits".to_string()), Value::Str(ir_stats.cache_hits.to_string())]);
+            rows.push(vec![Value::Str("Ir_executions".to_string()), Value::Str(ir_stats.executions.to_string())]);
+            rows.push(vec![Value::Str("Ir_cached_plans".to_string()), Value::Str(yasql_ir::runtime().cache_len().to_string())]);
             let columns = vec![
                 Column::new("Variable_name", DataType::VarChar(64)),
                 Column::new("Value", DataType::VarChar(1024)),

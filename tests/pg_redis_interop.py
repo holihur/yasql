@@ -225,6 +225,85 @@ def pg_checks(pgp):
         p.close()
 
 
+
+def concurrency_checks(rp, pgp):
+    import threading
+    errors = []
+    def redis_worker(wid):
+        try:
+            r = Resp(rp)
+            for i in range(20):
+                r.cmd("INCR", "conc_ctr")
+                r.cmd("SET", f"conc:{wid}:{i}", str(i))
+                assert r.cmd("GET", f"conc:{wid}:{i}") == ("$", str(i).encode())
+            r.close()
+        except Exception as e:
+            errors.append(e)
+    ths = [threading.Thread(target=redis_worker, args=(i,)) for i in range(4)]
+    for t in ths: t.start()
+    for t in ths: t.join()
+    assert not errors, errors
+    r = Resp(rp)
+    assert r.cmd("GET", "conc_ctr") == ("$", b"80")
+    r.close()
+    p = Pg(pgp)
+    try:
+        p.query("CREATE TABLE pg_conc (id INT PRIMARY KEY)")
+        p.close()
+    except Exception:
+        p.close(); raise
+    def pg_worker(wid):
+        try:
+            c = Pg(pgp)
+            for i in range(10):
+                msgs = c.query(f"INSERT INTO pg_conc VALUES ({wid * 100 + i})")
+                assert any(t == b"C" for t, _ in msgs)
+            c.close()
+        except Exception as e:
+            errors.append(e)
+    ths = [threading.Thread(target=pg_worker, args=(i,)) for i in range(4)]
+    for t in ths: t.start()
+    for t in ths: t.join()
+    assert not errors, errors
+    p = Pg(pgp)
+    rows = pg_rows(p.query("SELECT COUNT(*) FROM pg_conc"))
+    assert rows == [["40"]], rows
+    p.close()
+
+
+def pg_extended_error_and_type_checks(pgp):
+    p = Pg(pgp)
+    try:
+        # Parse error returns ErrorResponse and ReadyForQuery.
+        p.send(b"P", b"bad\x00SELECT FROM\x00" + struct.pack("!H", 0))
+        p.send(b"S", b"")
+        tags = []
+        while True:
+            tag, _ = p.msg(); tags.append(tag)
+            if tag == b"Z": break
+        assert b"E" in tags, tags
+        # Extended string parameter and NULL parameter.
+        p.send(b"P", b"sstr\x00SELECT $1\x00" + struct.pack("!H", 0))
+        p.send(b"B", b"pstr\x00sstr\x00" + struct.pack("!H", 0) + struct.pack("!H", 1) + struct.pack("!i", 5) + b"hello")
+        p.send(b"E", b"pstr\x00" + struct.pack("!I", 0))
+        p.send(b"S", b"")
+        tags = []
+        while True:
+            tag, body = p.msg(); tags.append((tag, body))
+            if tag == b"Z": break
+        assert pg_rows(tags) == [["hello"]], tags
+        p.send(b"P", b"snull\x00SELECT $1\x00" + struct.pack("!H", 0))
+        p.send(b"B", b"pnull\x00snull\x00" + struct.pack("!H", 0) + struct.pack("!H", 1) + struct.pack("!i", -1))
+        p.send(b"E", b"pnull\x00" + struct.pack("!I", 0))
+        p.send(b"S", b"")
+        tags = []
+        while True:
+            tag, body = p.msg(); tags.append((tag, body))
+            if tag == b"Z": break
+        assert pg_rows(tags) == [[None]], tags
+    finally:
+        p.close()
+
 def main():
     if not os.path.exists(BIN):
         raise SystemExit(f"missing binary {BIN}; run cargo build first")
@@ -235,6 +314,8 @@ def main():
             proc, mp, pgp, rp = mk_server(storage, d)
             redis_checks(rp)
             pg_checks(pgp)
+            concurrency_checks(rp, pgp)
+            pg_extended_error_and_type_checks(pgp)
             # Persistence across kill -9 for WAL engines.
             if storage != "memory":
                 r = Resp(rp)
@@ -250,7 +331,7 @@ def main():
                 p = Pg(pgp)
                 assert pg_rows(p.query("SELECT id, v FROM pg_t WHERE id = 1")) == [["1", "hello"]]
                 p.close()
-            print(f"ok {storage}: redis resp + pg wire + persistence")
+            print(f"ok {storage}: redis resp + pg wire + concurrency + persistence")
         finally:
             if proc is not None:
                 proc.terminate()

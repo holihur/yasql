@@ -65,8 +65,8 @@ p99 1.89–2.23ms、errors=0、`verify updates=800 counter=800 ok`。
 
 | 文件 | QPS | p50 (us) | p95 (us) | p99 (us) | 结果 |
 | --- | --- | --- | --- | --- | --- |
-| `ir_protocol_run1.log` | 14475.5 | 405 | 1525 | 1716 | PASS |
-| `ir_protocol_run2.log` | 14285.8 | 422 | 1539 | 1834 | PASS |
-| `ir_protocol_run3.log` | 14051.7 | 436 | 1572 | 1869 | PASS |
+| `ir_protocol_run1.log` | 14189.2 | 467 | 1555 | 1926 | PASS |
+| `ir_protocol_run2.log` | 14222.0 | 412 | 1535 | 1782 | PASS |
+| `ir_protocol_run3.log` | 13998.5 | 422 | 1562 | 1951 | PASS |
 
-中位 = **14285.8 QPS**（≥13359 门槛通过）；p99 1.72–1.87ms、errors=0、`verify updates=800 counter=800 ok`。
+中位 = **14189.2 QPS**（≥13359 门槛通过）；p99 1.78–1.95ms、errors=0、`verify updates=800 counter=800 ok`。

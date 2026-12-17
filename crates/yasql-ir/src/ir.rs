@@ -1,7 +1,7 @@
 //! IR scalar expressions and AST constant folding/validation helpers.
 
 use yasql_core::types::{MysqlError, SqlResult, Value};
-use crate::ast::{BinOp, Expr, JoinClause, SelectStmt, SetBranch, Cte, Stmt};
+use crate::ast::{BinOp, Expr, JoinClause, SelectItem, SelectStmt, SetBranch, Cte, Stmt};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum IrExpr {
@@ -173,4 +173,95 @@ pub fn fold_stmt(stmt: &Stmt) -> Stmt {
 
 pub fn stmt_has_write(stmt: &Stmt) -> bool {
     !matches!(stmt, Stmt::Select(_) | Stmt::ShowTables { .. } | Stmt::ShowDatabases | Stmt::ShowVariables { .. } | Stmt::ShowStatus { .. } | Stmt::ShowWarnings | Stmt::ShowIndex { .. } | Stmt::ShowTableStatus { .. } | Stmt::ShowPlugins | Stmt::ShowRoutineStatus { .. } | Stmt::ShowCreateTable { .. } | Stmt::ShowCreateDatabase { .. } | Stmt::ShowCreateView { .. } | Stmt::Describe { .. } | Stmt::ShowGrants { .. } | Stmt::Noop { .. })
+}
+
+
+/// Lower a supported AST expression into the typed IR expression tree.
+pub fn lower_expr(e: &Expr) -> Option<IrExpr> {
+    match e {
+        Expr::Lit(v) => Some(IrExpr::Lit(v.clone())),
+        Expr::Col(c) => Some(IrExpr::Col(c.clone())),
+        Expr::Bin(l, op, r) => Some(IrExpr::Bin(*op, Box::new(lower_expr(l)?), Box::new(lower_expr(r)?))),
+        Expr::Not(x) => Some(IrExpr::Not(Box::new(lower_expr(x)?))),
+        Expr::Neg(x) => Some(IrExpr::Neg(Box::new(lower_expr(x)?))),
+        _ => None,
+    }
+}
+
+fn validate_one(e: &Expr, lowered: &mut usize) -> SqlResult<()> {
+    if let Some(ir) = lower_expr(e) {
+        ir.validate()?;
+        let _ = ir.fold()?;
+        *lowered += 1;
+    }
+    match e {
+        Expr::Bin(l, _, r) | Expr::Like(l, r, _) => {
+            validate_one(l, lowered)?;
+            validate_one(r, lowered)
+        }
+        Expr::Not(x) | Expr::Neg(x) | Expr::IsNull(x, _) | Expr::Cast(x, _) => validate_one(x, lowered),
+        Expr::In(x, list, _) => {
+            validate_one(x, lowered)?;
+            for item in list { validate_one(item, lowered)?; }
+            Ok(())
+        }
+        Expr::Between(a, b, c, _) => {
+            validate_one(a, lowered)?;
+            validate_one(b, lowered)?;
+            validate_one(c, lowered)
+        }
+        Expr::Func(_, args) | Expr::Row(args) => {
+            for item in args { validate_one(item, lowered)?; }
+            Ok(())
+        }
+        Expr::Case { operand, whens, default } => {
+            if let Some(o) = operand { validate_one(o, lowered)?; }
+            for (c, v) in whens { validate_one(c, lowered)?; validate_one(v, lowered)?; }
+            if let Some(d) = default { validate_one(d, lowered)?; }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn validate_select_exprs(sel: &SelectStmt, lowered: &mut usize) -> SqlResult<()> {
+    for item in &sel.items {
+        if let SelectItem::Expr(e, _) = item { validate_one(e, lowered)?; }
+    }
+    for join in &sel.joins {
+        if let Some(on) = &join.on { validate_one(on, lowered)?; }
+    }
+    if let Some(f) = &sel.filter { validate_one(f, lowered)?; }
+    for g in &sel.group_by { validate_one(g, lowered)?; }
+    if let Some(h) = &sel.having { validate_one(h, lowered)?; }
+    for cte in &sel.ctes { validate_select_exprs(&cte.query, lowered)?; }
+    for branch in &sel.set_ops { validate_select_exprs(&branch.stmt, lowered)?; }
+    if let Some(d) = &sel.derived { validate_select_exprs(d, lowered)?; }
+    Ok(())
+}
+
+/// Lower/validate/fold all supported expressions in a statement. Returns how
+/// many expressions were lowered into `IrExpr`.
+pub fn validate_stmt_exprs(stmt: &Stmt) -> SqlResult<usize> {
+    let mut lowered = 0usize;
+    match stmt {
+        Stmt::Select(s) => validate_select_exprs(s, &mut lowered)?,
+        Stmt::Insert { rows, .. } => {
+            for row in rows { for e in row { validate_one(e, &mut lowered)?; } }
+        }
+        Stmt::InsertOnDup { rows, updates, .. } => {
+            for row in rows { for e in row { validate_one(e, &mut lowered)?; } }
+            for (_, e) in updates { validate_one(e, &mut lowered)?; }
+        }
+        Stmt::InsertSelect { query, .. } | Stmt::CreateTableAs { query, .. } => validate_select_exprs(query, &mut lowered)?,
+        Stmt::Update { sets, filter, .. } | Stmt::UpdateJoin { sets, filter, .. } => {
+            for (_, e) in sets { validate_one(e, &mut lowered)?; }
+            if let Some(f) = filter { validate_one(f, &mut lowered)?; }
+        }
+        Stmt::Delete { filter, .. } | Stmt::DeleteJoin { filter, .. } => {
+            if let Some(f) = filter { validate_one(f, &mut lowered)?; }
+        }
+        _ => {}
+    }
+    Ok(lowered)
 }
