@@ -66,6 +66,9 @@ pub struct TableSchema {
     pub indexes: Vec<IndexDef>,
     /// Table-level COMMENT text.
     pub comment: String,
+    /// Table-level default charset/collation (empty = server default).
+    pub charset: String,
+    pub collation: String,
 }
 
 impl TableSchema {
@@ -77,6 +80,8 @@ impl TableSchema {
             foreign_keys: Vec::new(),
             indexes: Vec::new(),
             comment: String::new(),
+            charset: "utf8mb4".to_string(),
+            collation: "utf8mb4_0900_bin".to_string(),
         }
     }
 

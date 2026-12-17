@@ -222,6 +222,8 @@ pub enum Stmt {
         indexes: Vec<InlineIndexDef>,
         foreign_keys: Vec<ForeignKey>,
         comment: String,
+        charset: Option<String>,
+        collation: Option<String>,
     },
     CreateTableLike {
         name: String,

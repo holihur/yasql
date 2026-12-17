@@ -84,7 +84,7 @@ pub(crate) fn information_schema_rows(
                 Value::Null,
                 Value::Null,
                 Value::Null,
-                Value::Str("utf8mb4_0900_bin".to_string()),
+                Value::Str(if t.collation.is_empty() { "utf8mb4_0900_bin".to_string() } else { t.collation.clone() }),
                 Value::Null,
                 Value::Str(String::new()),
                 Value::Str(t.comment.clone()),

@@ -234,6 +234,8 @@ pub(crate) fn execute_with(
             indexes,
             foreign_keys,
             comment,
+            charset,
+            collation,
         } => exec_create_table(
             access,
             session,
@@ -244,6 +246,8 @@ pub(crate) fn execute_with(
             indexes,
             foreign_keys,
             comment,
+            charset.as_deref(),
+            collation.as_deref(),
         ),
         Stmt::CreateTableLike {
             name,

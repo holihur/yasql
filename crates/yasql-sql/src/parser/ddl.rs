@@ -122,8 +122,10 @@ impl Parser {
                 self.expect_sym(")")?;
                 break;
             }
-            // table options (ENGINE=..., DEFAULT CHARSET=..., COMMENT=...)
+            // table options (ENGINE=..., DEFAULT CHARSET=..., COLLATE=..., COMMENT=...)
             let mut comment = String::new();
+            let mut charset_opt: Option<String> = None;
+            let mut collation_opt: Option<String> = None;
             while !self.at_end() && !self.at_sym(";") {
                 if self.eat_word("COMMENT") {
                     let _ = self.eat_sym("=");
@@ -133,8 +135,33 @@ impl Parser {
                         continue;
                     }
                     comment = self.parse_string_literal()?;
+                } else if self.eat_word("DEFAULT") || self.is_word("CHARSET") || self.is_word("CHARACTER") || self.is_word("COLLATE") {
+                    if self.eat_word("CHARSET") || (self.eat_word("CHARACTER") && { self.expect_word("SET")?; true }) {
+                        let _ = self.eat_sym("=");
+                        let v = self.ident()?;
+                        let info = yasql_core::charset::find_charset(&v)
+                            .filter(|c| c.supported)
+                            .ok_or_else(|| MysqlError::new(1115, "42000", format!("Unknown character set: '{}'", v)))?;
+                        charset_opt = Some(info.name.to_string());
+                    } else if self.eat_word("COLLATE") {
+                        let _ = self.eat_sym("=");
+                        let v = self.ident()?;
+                        let info = yasql_core::charset::find_collation(&v)
+                            .filter(|c| c.supported)
+                            .ok_or_else(|| MysqlError::new(1273, "HY000", format!("Unknown collation: '{}'", v)))?;
+                        collation_opt = Some(info.name.to_string());
+                        if charset_opt.is_none() { charset_opt = Some(info.charset.to_string()); }
+                    } else {
+                        break;
+                    }
                 } else {
                     self.advance();
+                }
+            }
+            if let (Some(cs), Some(coll)) = (&charset_opt, &collation_opt) {
+                let ci = yasql_core::charset::find_collation(coll).unwrap();
+                if !ci.charset.eq_ignore_ascii_case(cs) {
+                    return Err(MysqlError::new(1253, "42000", format!("COLLATION '{}' is not valid for CHARACTER SET '{}'", coll, cs)));
                 }
             }
             if columns.is_empty() {
@@ -148,6 +175,8 @@ impl Parser {
                 indexes,
                 foreign_keys,
                 comment,
+                charset: charset_opt,
+                collation: collation_opt,
             })
         } else if self.eat_any_word(&["DATABASE", "SCHEMA"]) {
             let if_not_exists = if self.eat_word("IF") {

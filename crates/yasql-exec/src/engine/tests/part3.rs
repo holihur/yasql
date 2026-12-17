@@ -623,6 +623,12 @@ fn charset_metadata_show_information_schema_and_set_names() {
     assert_eq!(db.err("SET NAMES dec8").code, 1115);
     assert_eq!(db.err("SET NAMES utf8mb4 COLLATE latin1_swedish_ci").code, 1253);
     assert_eq!(db.err("SET NAMES utf8mb4 COLLATE no_such_collation").code, 1273);
+    db.run("CREATE TABLE cs_t (i INT PRIMARY KEY, v VARCHAR(16)) DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci");
+    let (_, rows) = db.rows("SHOW CREATE TABLE cs_t");
+    let ddl = rows[0][1].to_text().unwrap();
+    assert!(ddl.contains("DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci"), "ddl={ddl}");
+    let (_, rows) = db.rows("SELECT TABLE_COLLATION FROM information_schema.tables WHERE TABLE_NAME = 'cs_t'");
+    assert_eq!(rows, vec![vec![s("latin1_swedish_ci")]]);
 }
 
 

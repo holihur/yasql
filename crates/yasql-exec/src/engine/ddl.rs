@@ -540,6 +540,8 @@ pub(crate) fn exec_create_table(
     inline_indexes: &[InlineIndexDef],
     foreign_keys: &[ForeignKey],
     comment: &str,
+    charset_opt: Option<&str>,
+    collation_opt: Option<&str>,
 ) -> SqlResult<Outcome> {
     if let Some((db, _)) = name.split_once('.') {
         if !db.contains('#')
@@ -704,8 +706,33 @@ pub(crate) fn exec_create_table(
             ));
         }
     }
+    let (table_charset, table_collation) = {
+        let cs = charset_opt.and_then(yasql_core::charset::find_charset).filter(|c| c.supported)
+            .map(|c| c.name.to_string()).unwrap_or_else(|| "utf8mb4".to_string());
+        let coll = if let Some(n) = collation_opt {
+            let ci = yasql_core::charset::require_supported_collation(n)
+                .map_err(|e| MysqlError::new(1273, "HY000", e.to_string()))?;
+            if !ci.charset.eq_ignore_ascii_case(&cs) {
+                return Err(MysqlError::new(1253, "42000", format!("COLLATION '{}' is not valid for CHARACTER SET '{}'", n, cs)));
+            }
+            ci.name.to_string()
+        } else {
+            yasql_core::charset::find_charset(&cs).map(|c| c.default_collation.to_string()).unwrap_or_else(|| "utf8mb4_0900_bin".to_string())
+        };
+        (cs, coll)
+    };
+    let mut columns = columns.to_vec();
+    for c in &mut columns {
+        let is_str = matches!(c.ty, DataType::VarChar(_) | DataType::Text);
+        if is_str {
+            if c.charset.is_empty() { c.charset = table_charset.clone().into(); }
+            if c.collation.is_empty() { c.collation = table_collation.clone().into(); }
+        }
+    }
     let child_qualified = qualify_table_name(session, name);
-    let base_schema = TableSchema::new(name, columns.to_vec()).with_uniques(groups.clone());
+    let mut base_schema = TableSchema::new(name, columns.clone()).with_uniques(groups.clone());
+    base_schema.charset = table_charset.clone();
+    base_schema.collation = table_collation.clone();
     let fks = prepare_foreign_keys(
         access,
         session,
@@ -718,7 +745,7 @@ pub(crate) fn exec_create_table(
         let fk_cols_idx: Vec<usize> = fk
             .columns
             .iter()
-            .filter_map(|n| find_column(columns, n))
+            .filter_map(|n| find_column(&columns, n))
             .collect();
         if fk_cols_idx.is_empty() {
             continue;
@@ -739,13 +766,14 @@ pub(crate) fn exec_create_table(
             });
         }
     }
-    access.create_table(
-        TableSchema::new(name, columns.to_vec())
-            .with_uniques(groups)
-            .with_indexes(index_defs)
-            .with_foreign_keys(fks)
-            .with_comment(comment.to_string()),
-    )?;
+    let mut final_schema = TableSchema::new(name, columns)
+        .with_uniques(groups)
+        .with_indexes(index_defs)
+        .with_foreign_keys(fks)
+        .with_comment(comment.to_string());
+    final_schema.charset = table_charset;
+    final_schema.collation = table_collation;
+    access.create_table(final_schema)?;
     Ok(Outcome::ok_empty())
 }
 
@@ -1674,10 +1702,14 @@ pub(crate) fn render_create_table(schema: &TableSchema) -> String {
         }
         parts.push(s);
     }
+    let charset = if schema.charset.is_empty() { "utf8mb4" } else { schema.charset.as_str() };
+    let collation = if schema.collation.is_empty() { "utf8mb4_0900_bin" } else { schema.collation.as_str() };
     let mut out = format!(
-        "CREATE TABLE `{}` (\n  {}\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin",
+        "CREATE TABLE `{}` (\n  {}\n) ENGINE=InnoDB DEFAULT CHARSET={} COLLATE={}",
         schema.name,
-        parts.join(",\n  ")
+        parts.join(",\n  "),
+        charset,
+        collation
     );
     if !schema.comment.is_empty() {
         out.push_str(" COMMENT='");

@@ -665,6 +665,8 @@ impl Writer {
                 }
             }
         }
+        self.str(&s.charset);
+        self.str(&s.collation);
     }
 }
 
@@ -942,11 +944,21 @@ impl<'a> Reader<'a> {
                 prefixes,
             });
         }
-        Ok(TableSchema::new(&name, columns)
+        let (charset, collation) = if self.remaining() >= 8 {
+            let cs = self.str()?;
+            let coll = self.str()?;
+            (cs, coll)
+        } else {
+            ("utf8mb4".to_string(), "utf8mb4_0900_bin".to_string())
+        };
+        let mut schema = TableSchema::new(&name, columns)
             .with_uniques(uniques)
             .with_foreign_keys(fks)
             .with_indexes(indexes)
-            .with_comment(comment))
+            .with_comment(comment);
+        schema.charset = charset;
+        schema.collation = collation;
+        Ok(schema)
     }
 }
 
