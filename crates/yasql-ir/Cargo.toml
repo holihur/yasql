@@ -1,0 +1,9 @@
+[package]
+name = "yasql-ir"
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+description = "Protocol-independent IR, safe JIT compiler and VM for yasql"
+
+[dependencies]
+yasql-core = { path = "../yasql-core" }

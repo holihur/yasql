@@ -2,12 +2,13 @@
 
 ## 测试清单
 
-`cargo test --workspace` 共 **196** 项（拆分后按 workspace 汇总，原 196 项完整保留）：
+`cargo test --workspace` 共 **202** 项（拆分后按 workspace 汇总，原 202 项完整保留）：
 
 | 测试 | 内容 |
 | --- | --- |
-| `yasql` lib 单元测试（102） | 存储 conformance/恢复/撕裂尾部/幂等重放/自增、MVCC 快照与 GC、事务提交/冲突、SQL 解析与执行（聚合/JOIN/子查询/函数/类型/DECIMAL/DATE/TIME/BLOB/rows_scanned/日期）、RIGHT/NATURAL/USING JOIN 与相关子查询、视图/触发器/存储过程与函数/用户变量、外键约束与级联、显式索引/优化器/ONLY_FULL_GROUP_BY（覆盖索引、真实 ICP、索引序扫描、JOIN 逐表 EXPLAIN/内表索引嵌套循环、代价选择、LEFT/RIGHT JOIN WHERE 空值拒绝与反连接回归）、SHOW TABLES FROM 与集合运算公共类型/括号分支 LIMIT、数据库目录与用户/GRANT/REVOKE、四种隔离级别（RU 脏读/RC/RR/SERIALIZABLE）、行/表锁、1205 超时、等待图死锁 1213、并发 FOR UPDATE 递增无丢失更新、全局隔离级别 WAL 恢复、绑定参数、协议编解码、`wal-fast` 专用引擎快速路径、MVCC/索引/批量校验、WAL 记录编解码、视图/触发器/存储程序/用户元数据重放、checkpoint 与撕裂尾部恢复、并行 ACK 队列批次屏障/单连接 FIFO、延迟 ACK gate 阻塞语义、零拷贝 visitor 与错误传播、fast-wal 并发一致性等 |
+| `yasql` lib 单元测试（104） | 存储 conformance/恢复/撕裂尾部/幂等重放/自增、MVCC 快照与 GC、事务提交/冲突、SQL 解析与执行（聚合/JOIN/子查询/函数/类型/DECIMAL/DATE/TIME/BLOB/rows_scanned/日期）、RIGHT/NATURAL/USING JOIN 与相关子查询、视图/触发器/存储过程与函数/用户变量、外键约束与级联、显式索引/优化器/ONLY_FULL_GROUP_BY（覆盖索引、真实 ICP、索引序扫描、JOIN 逐表 EXPLAIN/内表索引嵌套循环、代价选择、LEFT/RIGHT JOIN WHERE 空值拒绝与反连接回归）、SHOW TABLES FROM 与集合运算公共类型/括号分支 LIMIT、数据库目录与用户/GRANT/REVOKE、四种隔离级别（RU 脏读/RC/RR/SERIALIZABLE）、行/表锁、1205 超时、等待图死锁 1213、并发 FOR UPDATE 递增无丢失更新、全局隔离级别 WAL 恢复、绑定参数、协议编解码、`wal-fast` 专用引擎快速路径、MVCC/索引/批量校验、WAL 记录编解码、视图/触发器/存储程序/用户元数据重放、checkpoint 与撕裂尾部恢复、并行 ACK 队列批次屏障/单连接 FIFO、延迟 ACK gate 阻塞语义、零拷贝 visitor 与错误传播、fast-wal 并发一致性等 |
 | `src/main.rs`（6） | CLI 参数、配置文件默认值与 CLI 覆盖 |
+| `crates/yasql-ir`（4） | IR 常量折叠/校验、SQL 计划编译缓存与错误传播、KV VM 命令与形状缓存、RESP2 编解码 |
 | `crates/yasql-storage-api`（11） | StorageKind 解析/`schema_helpers`、共享 MVCC `State` 9 项（快照/唯一键/事务校验/批校验等） |
 | `crates/yasql-storage-fast`（7） | `fast_state` 3 项 + `fast_wal` 4 项（记录编解码、checkpoint、重放、并行 ACK 队列屏障/FIFO） |
 | `crates/yasql-storage-memory`（3） | 易失引擎 conformance、扫描顺序、并发写一致性 |
@@ -35,6 +36,7 @@ multidb/shutdown 门禁，确保 10k 门禁采用的专用引擎同样通过真�
 | `tests/isolation_locks_test.sh 3390` | 真实 mysql-connector 多连接/多线程：四种隔离级别可观察差异（RU 脏读/RC 不可重复读/RR 快照/SERIALIZABLE 阻写）、FOR UPDATE/FOR SHARE、1205 超时、1213/40001 死锁牺牲者回滚、并发 FOR UPDATE 递增与并行不同行更新、全局隔离级别 WAL `kill -9` 重启恢复 | 34 + 2 checks |
 | `STORAGE=wal-fast tests/schema_objects_test.sh 3394` 等 | 同一组真实客户端崩溃恢复/并发/约束/权限/优雅关闭门禁在专用 `wal-fast` 引擎上运行（schema_objects 29+15、recovery 12/12、kill9 7/7、isolation 34+2、foreign_keys 32+12、multidb 53+20、shutdown 13/13） | 全过 |
 | `tests/fast_wal_cross_db_test.sh 3401` | 真实 mysql-connector：同一连接 `USE a/b` 与握手指定库切换同名表、相同 SQL 文本的读/写隔离（`wal-fast` 与 `wal` 均运行） | 9 checks |
+| `tests/pg_redis_test.sh` | 真实协议脚本：Redis RESP2 首批命令/AUTH/TTL、PG v3 Simple+Extended Query/错误与认证；memory/wal/wal-fast 及 WAL kill -9 后 KV/表数据恢复 | PASS |
 | `tests/fast_wal_parallel_ack_test.sh 3403` | 真实 mysql-connector 并发读写 + 并行 ACK worker/FIFO/增量 apply、CPU 亲和默认与 opt-out、taskset/SCHED_RR 回退路径 | 6+6 checks + fallback |
 | `tests/mtr_subset.sh 3340` | 自撰 mtr 形态套件（34 例）+ **官方 MySQL mysql-test 子集**（33 例，diff 官方 `.result`） | 34/34；官方 30/30 通过 + 3 skip（9%） |
 | `tests/go_mysql_server_test.sh 3391` | vendor 自 dolthub/go-mysql-server 固定 commit 的 `enginetest/queries` 6201 条候选（真实 mysql-connector 严格比较；结构化 manifest 逐条 skip/xfail 原因；enabled 用例 0 失败） | 3445 enabled 全过，2756 逐条分类 skip/xfail |
@@ -50,7 +52,7 @@ multidb/shutdown 门禁，确保 10k 门禁采用的专用引擎同样通过真�
 
 ```bash
 cargo bench                             # 协议编解码 / 词法语法 / 引擎 / 存储原语
-cargo test --workspace                  # 全部 workspace crate 测试（196 项）
+cargo test --workspace                  # 全部 workspace crate 测试（202 项）
 YASQL_FUZZ_ITERS=200000 cargo test --workspace --test fuzz_it   # 放大 fuzz 轮次
 cargo llvm-cov --lib --tests            # 覆盖率（需 cargo-llvm-cov）
 ```
@@ -158,7 +160,7 @@ cargo llvm-cov --lib --tests            # 覆盖率（需 cargo-llvm-cov）
 ## 原 143 项测试保留与断言迁移说明（t8 验收）
 
 新目标开始前（旧里程碑 HEAD `d856145`）的 **143 项测试用例全部保留**（测试函数名与
-覆盖点均在当前 `cargo test` 的 196 项中，未删除、未改名；新增 36 项）。仅因补齐
+覆盖点均在当前 `cargo test` 的 202 项中，未删除、未改名；新增 36 项）。仅因补齐
 此前"未支持/限制"能力而按 MySQL 语义更新了以下断言，并在对应里程碑的 CHANGELOG
 与新增回归中重复覆盖：
 

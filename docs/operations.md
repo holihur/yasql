@@ -136,6 +136,15 @@ GitHub Release 的分发资产（Linux 二进制 tarball、`SHA256SUMS`、SBOM�
 `yasql` 用户运行，`/data` 是卷，默认参数 `--storage wal --data-dir /data`。
 Docker 构建与卷持久化验证由 CI 的 `docker` job 执行（见 [`testing.md`](testing.md#ci)）。
 
+## 数据库与 Redis 协议端口
+
+默认只启用 MySQL 兼容端口（`--port`）。可选协议默认关闭（`0`）：
+
+- `--pg-port <PORT>`：PostgreSQL wire v3；支持 Startup、Cleartext 密码认证（空密码直接信任）、SSLRequest 拒绝、Simple Query 与基础 Extended Query（Parse/Bind/Describe/Execute/Sync），SQL 经 parser → `yasql-ir` 编译缓存 → VM → 存储层执行。
+- `--redis-port <PORT>`：Redis RESP2；支持 AUTH、PING/ECHO/SET/GET/DEL/EXISTS/TTL/EXPIRE/INCR/DECR/HSET/HGET/HDEL/HGETALL/SADD/SMEMBERS/SREM/LPUSH/RPUSH/LPOP/RPOP/LRANGE/TYPE/KEYS/SCAN/DBSIZE/FLUSHDB；KV 命令经 `yasql-ir` KV IR 编译/VM，持久化到存储层隐藏表并随 `memory`/`wal`/`wal-fast` 恢复。
+- 配置键：`pg_port`、`redis_port`；示例：`yasql --storage wal --data-dir /data --pg-port 5432 --redis-port 6379`。
+- 真实协议回归：`tests/pg_redis_test.sh`（三个引擎的 Redis/PG、认证、WAL kill -9 后 KV/表数据恢复）。
+
 ## 存储 workspace 结构
 
 `Cargo.toml` 定义 workspace：`crates/yasql-core`、`crates/yasql-storage-api`、

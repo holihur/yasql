@@ -305,6 +305,7 @@ dependencies = [
  "rustls-pemfile",
  "serde_json",
  "yasql-core",
+ "yasql-ir",
  "yasql-storage-api",
  "yasql-storage-fast",
  "yasql-storage-memory",
@@ -314,6 +315,13 @@ dependencies = [
 [[package]]
 name = "yasql-core"
 version = "1.0.0"
+
+[[package]]
+name = "yasql-ir"
+version = "1.0.0"
+dependencies = [
+ "yasql-core",
+]
 
 [[package]]
 name = "yasql-storage-api"

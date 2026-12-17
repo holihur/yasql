@@ -91,6 +91,19 @@ impl Outcome {
     }
 }
 
+struct EngineSqlBackend<'a> {
+    storage: &'a dyn Storage,
+    session: &'a mut Session,
+}
+
+impl<'a> yasql_ir::SqlExecutor for EngineSqlBackend<'a> {
+    type Outcome = Outcome;
+
+    fn execute_ast(&mut self, stmt: &Stmt) -> SqlResult<Outcome> {
+        execute(self.storage, self.session, stmt)
+    }
+}
+
 pub fn execute_sql(storage: &dyn Storage, session: &mut Session, sql: &str) -> SqlResult<Outcome> {
     // `EXPLAIN <statement>` produces a query plan; `EXPLAIN <table>` falls
     // through to the DESCRIBE handling in the parser.
@@ -102,7 +115,18 @@ pub fn execute_sql(storage: &dyn Storage, session: &mut Session, sql: &str) -> S
         }
     }
     let stmt = parser::parse(sql)?;
-    execute(storage, session, &stmt)
+    execute_parsed(storage, session, sql, stmt)
+}
+
+/// Execute an already parsed/bound statement through the shared IR layer.
+pub fn execute_parsed(
+    storage: &dyn Storage,
+    session: &mut Session,
+    sql: &str,
+    stmt: Stmt,
+) -> SqlResult<Outcome> {
+    let mut backend = EngineSqlBackend { storage, session };
+    yasql_ir::runtime().execute_sql(sql, stmt, &mut backend)
 }
 
 fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {

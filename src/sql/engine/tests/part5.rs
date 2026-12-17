@@ -635,3 +635,19 @@ use super::*;
         assert_eq!(vals(&mut admin, "SELECT n FROM lockctr WHERE id = 1")[0], Value::Int(32));
     }
 
+
+
+#[test]
+fn mysql_execute_sql_routes_through_ir_cache() {
+    let mut db = Db::new();
+    let before = yasql_ir::runtime().stats();
+    let (_, rows) = db.rows("SELECT 4242 + 1 AS yasql_ir_marker");
+    assert_eq!(rows, vec![vec![Value::Int(4243)]]);
+    let mid = yasql_ir::runtime().stats();
+    let (_, rows2) = db.rows("SELECT 4242 + 1 AS yasql_ir_marker");
+    assert_eq!(rows2, rows);
+    let after = yasql_ir::runtime().stats();
+    assert!(mid.executions > before.executions);
+    assert!(after.executions > mid.executions);
+    assert!(after.cache_hits > mid.cache_hits, "second identical SQL must hit IR plan cache: before={before:?} mid={mid:?} after={after:?}");
+}

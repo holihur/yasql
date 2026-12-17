@@ -56,3 +56,17 @@ p99 1.89–2.23ms、errors=0、`verify updates=800 counter=800 ok`。
 
 中位 = **14493.5 QPS**（较基线中位 11131.7 **+30.2%**，≥13359 门槛通过；相对同调度参考
 11754.1 约 **+23.3%**）；p99 1.70–1.75ms、errors=0、`verify updates=800 counter=800 ok`。
+
+
+## IR / 多协议接入后回归验证
+
+新增 `yasql-ir`、MySQL 经 IR 路由、PostgreSQL wire v3 与 Redis RESP2 后，同一
+2 vCPU 与 `tests/load.sh 3360` 条件连续 3 次：
+
+| 文件 | QPS | p50 (us) | p95 (us) | p99 (us) | 结果 |
+| --- | --- | --- | --- | --- | --- |
+| `ir_protocol_run1.log` | 14475.5 | 405 | 1525 | 1716 | PASS |
+| `ir_protocol_run2.log` | 14285.8 | 422 | 1539 | 1834 | PASS |
+| `ir_protocol_run3.log` | 14051.7 | 436 | 1572 | 1869 | PASS |
+
+中位 = **14285.8 QPS**（≥13359 门槛通过）；p99 1.72–1.87ms、errors=0、`verify updates=800 counter=800 ok`。

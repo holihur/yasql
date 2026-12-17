@@ -88,6 +88,10 @@ rollback policy.
   multi-statements, binary prepared statements with AST-level binding, rustls
   TLS 1.2/1.3.
 
+## IR and multi-protocol entry points
+
+`crates/yasql-ir` provides a protocol-independent IR, safe JIT-style plan compilation/cache (no `unsafe`, no new external dependencies) and VM. MySQL, PostgreSQL (`--pg-port`, default 0=disabled) and Redis (`--redis-port`, default 0=disabled) all execute through the IR layer while the storage layer owns data and persistence. See `docs/architecture.md` and `docs/operations.md`.
+
 ## Storage workspace layout
 
 The storage layer is split into workspace sub-crates: `crates/yasql-core` (shared types),
@@ -123,7 +127,7 @@ behavior and durability/ACK semantics. See [docs/architecture.md](docs/architect
   fixtures. The real `mysql-connector-python` runner uses strict comparison of
   column names/order, typed row values, NULL/BLOB/temporal values, error codes,
   affected rows and insert IDs.
-- Current coverage: **196** Rust tests (`cargo test --workspace`, including protocol, fuzz and
+- Current coverage: **202** Rust tests (`cargo test --workspace`, including protocol, fuzz and
   concurrency suites), and **3445 enabled / 0 failing** of **6201** upstream
   candidates with **2756** individually classified skip/xfail entries and a
   cumulative **3445-ID historical-pass regression gate**.

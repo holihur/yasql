@@ -22,6 +22,10 @@ use crate::types::{Column, DataType, MysqlError, SqlResult, Value};
 pub struct Config {
     pub host: String,
     pub port: u16,
+    /// PostgreSQL wire v3 listen port (0 disables).
+    pub pg_port: u16,
+    /// Redis RESP2 listen port (0 disables).
+    pub redis_port: u16,
     pub user: String,
     pub password: String,
     /// Which storage backend to run (`--storage`).
@@ -53,6 +57,8 @@ impl Default for Config {
         Config {
             host: "127.0.0.1".to_string(),
             port: 3306,
+            pg_port: 0,
+            redis_port: 0,
             user: "root".to_string(),
             password: String::new(),
             storage: StorageKind::Memory,
@@ -85,12 +91,34 @@ pub fn start(cfg: &Config) -> io::Result<RunningServer> {
     )?;
     let listener = TcpListener::bind((cfg.host.as_str(), cfg.port))?;
     let addr = listener.local_addr()?;
+    let pg_listener = if cfg.pg_port > 0 {
+        Some(TcpListener::bind((cfg.host.as_str(), cfg.pg_port))?)
+    } else {
+        None
+    };
+    let redis_listener = if cfg.redis_port > 0 {
+        Some(TcpListener::bind((cfg.host.as_str(), cfg.redis_port))?)
+    } else {
+        None
+    };
     let storage = storage::open(cfg.storage, cfg.data_dir.as_deref())
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
     let tls = load_tls(cfg)?;
     let shared_cfg = Arc::new(cfg.clone());
     let storage_for_thread = storage.clone();
     let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    if let Some(pg) = pg_listener {
+        let st = storage.clone();
+        let cf = shared_cfg.clone();
+        let sd = shutdown.clone();
+        thread::spawn(move || pg::accept_loop(pg, st, cf, sd));
+    }
+    if let Some(redis) = redis_listener {
+        let st = storage.clone();
+        let cf = shared_cfg.clone();
+        let sd = shutdown.clone();
+        thread::spawn(move || redis::accept_loop(redis, st, cf, sd));
+    }
     thread::spawn(move || accept_loop(listener, storage_for_thread, shared_cfg, tls, shutdown));
     Ok(RunningServer { addr, storage })
 }
@@ -105,12 +133,32 @@ pub fn serve(cfg: &Config) -> io::Result<()> {
     )?;
     let listener = TcpListener::bind((cfg.host.as_str(), cfg.port))?;
     let addr = listener.local_addr()?;
+    let pg_listener = if cfg.pg_port > 0 {
+        Some(TcpListener::bind((cfg.host.as_str(), cfg.pg_port))?)
+    } else {
+        None
+    };
+    let redis_listener = if cfg.redis_port > 0 {
+        Some(TcpListener::bind((cfg.host.as_str(), cfg.redis_port))?)
+    } else {
+        None
+    };
     println!("yasql {} listening on {}", engine::SERVER_VERSION, addr);
     println!(
         "  user: {}   password: {}",
         cfg.user,
         if cfg.password.is_empty() { "<empty>" } else { "<set>" }
     );
+    if let Some(pg) = &pg_listener {
+        if let Ok(a) = pg.local_addr() {
+            println!("  postgres protocol: {}", a);
+        }
+    }
+    if let Some(redis) = &redis_listener {
+        if let Ok(a) = redis.local_addr() {
+            println!("  redis protocol: {}", a);
+        }
+    }
     let storage = storage::open(cfg.storage, cfg.data_dir.as_deref())
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
     println!("  storage: {}", storage.kind().as_str());
@@ -125,10 +173,23 @@ pub fn serve(cfg: &Config) -> io::Result<()> {
     );
     crate::signals::install()?;
     let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let shared_cfg = Arc::new(cfg.clone());
+    if let Some(pg) = pg_listener {
+        let st = storage.clone();
+        let cf = shared_cfg.clone();
+        let sd = shutdown.clone();
+        thread::spawn(move || pg::accept_loop(pg, st, cf, sd));
+    }
+    if let Some(redis) = redis_listener {
+        let st = storage.clone();
+        let cf = shared_cfg.clone();
+        let sd = shutdown.clone();
+        thread::spawn(move || redis::accept_loop(redis, st, cf, sd));
+    }
     accept_loop(
         listener,
         storage.clone(),
-        Arc::new(cfg.clone()),
+        shared_cfg,
         tls,
         shutdown,
     );
@@ -258,6 +319,8 @@ fn accept_loop(
 mod conn;
 mod fast;
 mod query;
+mod pg;
+mod redis;
 
 use conn::{handle_connection, ActiveGuard};
 pub use query::execute_direct;

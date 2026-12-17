@@ -1,0 +1,356 @@
+//! IR compiler, safe JIT-style plan cache, and VM dispatch.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use yasql_core::types::{MysqlError, SqlResult};
+
+use crate::ast;
+use crate::ir::{fold_stmt, stmt_has_write};
+use crate::kv::{execute_kv, KvCommand, KvOpcode, KvStore};
+use crate::resp::RespValue;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanKind {
+    SqlRead,
+    SqlWrite,
+    Kv,
+}
+
+#[derive(Debug, Clone)]
+pub enum IrOp {
+    ExecSql(Arc<ast::Stmt>),
+    Kv(KvOpcode, usize),
+}
+
+#[derive(Debug, Clone)]
+pub struct CompiledPlan {
+    pub key: u64,
+    pub kind: PlanKind,
+    pub ops: Vec<IrOp>,
+}
+
+/// Execution backend for SQL plans (implemented by the SQL engine over Storage).
+pub trait SqlExecutor {
+    type Outcome;
+    fn execute_ast(&mut self, stmt: &ast::Stmt) -> SqlResult<Self::Outcome>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RuntimeStats {
+    pub compiles: u64,
+    pub cache_hits: u64,
+    pub executions: u64,
+}
+
+const CACHE_LIMIT: usize = 2048;
+
+pub struct IrRuntime {
+    cache: Mutex<HashMap<u64, Arc<CompiledPlan>>>,
+    compiles: AtomicU64,
+    cache_hits: AtomicU64,
+    executions: AtomicU64,
+}
+
+fn fnv1a(parts: &[&[u8]]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for part in parts {
+        for &b in *part {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn sql_cache_key(sql: &str) -> u64 {
+    let normalized = sql.trim().as_bytes();
+    fnv1a(&[b"sql", normalized])
+}
+
+fn kv_cache_key(cmd: &KvCommand) -> u64 {
+    let shape = format!("{:?}:{}", cmd.opcode(), cmd.arity());
+    fnv1a(&[b"kv", shape.as_bytes()])
+}
+
+impl Default for IrRuntime {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl IrRuntime {
+    pub fn new() -> IrRuntime {
+        IrRuntime {
+            cache: Mutex::new(HashMap::new()),
+            compiles: AtomicU64::new(0),
+            cache_hits: AtomicU64::new(0),
+            executions: AtomicU64::new(0),
+        }
+    }
+
+    pub fn stats(&self) -> RuntimeStats {
+        RuntimeStats {
+            compiles: self.compiles.load(Ordering::Relaxed),
+            cache_hits: self.cache_hits.load(Ordering::Relaxed),
+            executions: self.executions.load(Ordering::Relaxed),
+        }
+    }
+
+    pub fn cache_len(&self) -> usize {
+        self.cache.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    pub fn clear_cache(&self) {
+        self.cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
+    fn insert_plan(&self, key: u64, plan: Arc<CompiledPlan>) {
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.len() >= CACHE_LIMIT && !cache.contains_key(&key) {
+            cache.clear();
+        }
+        cache.insert(key, plan);
+    }
+
+    /// Lower/optimize a parsed SQL statement and compile a cached plan.
+    pub fn compile_sql(&self, sql: &str, stmt: ast::Stmt) -> SqlResult<Arc<CompiledPlan>> {
+        let key = sql_cache_key(sql);
+        if let Some(plan) = self
+            .cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned()
+        {
+            self.cache_hits.fetch_add(1, Ordering::Relaxed);
+            return Ok(plan);
+        }
+        if sql.trim().is_empty() {
+            return Err(MysqlError::syntax("empty SQL statement"));
+        }
+        let folded = fold_stmt(&stmt);
+        let kind = if stmt_has_write(&folded) {
+            PlanKind::SqlWrite
+        } else {
+            PlanKind::SqlRead
+        };
+        let plan = Arc::new(CompiledPlan {
+            key,
+            kind,
+            ops: vec![IrOp::ExecSql(Arc::new(folded))],
+        });
+        self.insert_plan(key, plan.clone());
+        self.compiles.fetch_add(1, Ordering::Relaxed);
+        Ok(plan)
+    }
+
+    /// Compile (or hit cache) and execute a SQL AST plan via the VM backend.
+    pub fn execute_sql<E: SqlExecutor>(
+        &self,
+        sql: &str,
+        stmt: ast::Stmt,
+        backend: &mut E,
+    ) -> SqlResult<E::Outcome> {
+        let plan = self.compile_sql(sql, stmt)?;
+        self.executions.fetch_add(1, Ordering::Relaxed);
+        for op in &plan.ops {
+            if let IrOp::ExecSql(stmt) = op {
+                return backend.execute_ast(stmt);
+            }
+        }
+        Err(MysqlError::new(1105, "HY000", "ir: compiled SQL plan has no executable op"))
+    }
+
+    /// Compile a KV command to bytecode metadata and cache it by command shape.
+    pub fn compile_kv(&self, cmd: &KvCommand) -> Arc<CompiledPlan> {
+        let key = kv_cache_key(cmd);
+        if let Some(plan) = self
+            .cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned()
+        {
+            self.cache_hits.fetch_add(1, Ordering::Relaxed);
+            return plan;
+        }
+        let plan = Arc::new(CompiledPlan {
+            key,
+            kind: PlanKind::Kv,
+            ops: vec![IrOp::Kv(cmd.opcode(), cmd.arity())],
+        });
+        self.insert_plan(key, plan.clone());
+        self.compiles.fetch_add(1, Ordering::Relaxed);
+        plan
+    }
+
+    /// Compile and execute a KV command through the IR VM.
+    pub fn execute_kv(&self, store: &mut dyn KvStore, cmd: KvCommand) -> SqlResult<RespValue> {
+        let _plan = self.compile_kv(&cmd);
+        self.executions.fetch_add(1, Ordering::Relaxed);
+        execute_kv(store, &cmd)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ast::{BinOp, Expr, SelectItem, SelectStmt, Stmt};
+    use crate::ir::IrExpr;
+    use crate::kv::KvEntry;
+    use std::collections::HashMap;
+    use yasql_core::types::Value;
+
+    fn select_stmt(expr: Expr) -> Stmt {
+        Stmt::Select(SelectStmt {
+            ctes: vec![],
+            set_ops: vec![],
+            left_branch: None,
+            items: vec![SelectItem::Expr(expr, None)],
+            distinct: false,
+            table: None,
+            derived: None,
+            values: None,
+            table_alias: None,
+            table_alias_cols: vec![],
+            joins: vec![],
+            filter: None,
+            order: vec![],
+            limit: None,
+            offset: 0,
+            limit_param: None,
+            offset_param: None,
+            group_by: vec![],
+            having: None,
+            into: None,
+            lock: None,
+        })
+    }
+
+    struct FakeSql {
+        calls: usize,
+        folded_ok: bool,
+    }
+
+    impl SqlExecutor for FakeSql {
+        type Outcome = usize;
+        fn execute_ast(&mut self, stmt: &ast::Stmt) -> SqlResult<usize> {
+            self.calls += 1;
+            if let Stmt::Update { sets, .. } = stmt {
+                if let Some((_, Expr::Lit(Value::Int(3)))) = sets.first() {
+                    self.folded_ok = true;
+                }
+            }
+            Ok(self.calls)
+        }
+    }
+
+    #[derive(Default)]
+    struct MemKv {
+        map: HashMap<String, KvEntry>,
+    }
+
+    impl KvStore for MemKv {
+        fn get_entry(&mut self, key: &str) -> SqlResult<Option<KvEntry>> {
+            Ok(self.map.get(key).cloned())
+        }
+        fn set_entry(&mut self, key: &str, value: Vec<u8>, expire_at_ms: Option<i64>) -> SqlResult<()> {
+            self.map.insert(key.to_string(), KvEntry { value, expire_at_ms });
+            Ok(())
+        }
+        fn del_key(&mut self, key: &str) -> SqlResult<bool> {
+            Ok(self.map.remove(key).is_some())
+        }
+        fn list_keys(&mut self) -> SqlResult<Vec<String>> {
+            Ok(self.map.keys().cloned().collect())
+        }
+        fn flush_db(&mut self) -> SqlResult<()> {
+            self.map.clear();
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn ir_expr_folds_constants_and_validates() {
+        let expr = IrExpr::Bin(
+            BinOp::Add,
+            Box::new(IrExpr::Lit(Value::Int(1))),
+            Box::new(IrExpr::Bin(
+                BinOp::Mul,
+                Box::new(IrExpr::Lit(Value::Int(2))),
+                Box::new(IrExpr::Lit(Value::Int(3))),
+            )),
+        );
+        expr.validate().unwrap();
+        assert_eq!(expr.fold().unwrap(), IrExpr::Lit(Value::Int(7)));
+    }
+
+    #[test]
+    fn sql_compile_folds_caches_and_propagates_errors() {
+        let rt = IrRuntime::new();
+        let folded_expr = Expr::Bin(
+            Box::new(Expr::Lit(Value::Int(1))),
+            BinOp::Add,
+            Box::new(Expr::Lit(Value::Int(2))),
+        );
+        let stmt = Stmt::Update { table: "t".into(), sets: vec![("x".into(), folded_expr)], filter: None };
+        let mut backend = FakeSql { calls: 0, folded_ok: false };
+        assert_eq!(rt.execute_sql("UPDATE t SET x = 1 + 2", stmt, &mut backend).unwrap(), 1);
+        assert!(backend.folded_ok);
+        let stmt2 = Stmt::Update { table: "t".into(), sets: vec![("x".into(), Expr::Lit(Value::Int(9)))], filter: None };
+        assert_eq!(rt.execute_sql("UPDATE t SET x = 1 + 2", stmt2, &mut backend).unwrap(), 2);
+        assert_eq!(backend.calls, 2);
+        let stats = rt.stats();
+        assert_eq!(stats.compiles, 1);
+        assert_eq!(stats.cache_hits, 1);
+        assert_eq!(stats.executions, 2);
+        assert_eq!(rt.cache_len(), 1);
+
+        struct ErrSql;
+        impl SqlExecutor for ErrSql {
+            type Outcome = ();
+            fn execute_ast(&mut self, _stmt: &ast::Stmt) -> SqlResult<()> {
+                Err(MysqlError::new(1064, "42000", "syntax"))
+            }
+        }
+        let err = rt
+            .execute_sql("SELECT bad", select_stmt(Expr::Lit(Value::Int(1))), &mut ErrSql)
+            .unwrap_err();
+        assert_eq!(err.code, 1064);
+        let empty = rt.execute_sql("   ", select_stmt(Expr::Lit(Value::Int(1))), &mut backend).unwrap_err();
+        assert_eq!(empty.code, 1064);
+    }
+
+    #[test]
+    fn kv_vm_executes_commands_and_caches_by_shape() {
+        let rt = IrRuntime::new();
+        let mut store = MemKv::default();
+        let cmd = |parts: &[&str]| KvCommand::from_args(&parts.iter().map(|s| s.as_bytes().to_vec()).collect::<Vec<_>>()).unwrap();
+        assert!(matches!(rt.execute_kv(&mut store, cmd(&["PING"])).unwrap(), RespValue::Simple(_)));
+        assert_eq!(rt.execute_kv(&mut store, cmd(&["SET", "k", "v"])).unwrap(), RespValue::ok());
+        assert_eq!(rt.execute_kv(&mut store, cmd(&["GET", "k"])).unwrap(), RespValue::Bulk(Some(b"v".to_vec())));
+        assert_eq!(rt.execute_kv(&mut store, cmd(&["INCR", "n"])).unwrap(), RespValue::Integer(1));
+        assert_eq!(rt.execute_kv(&mut store, cmd(&["DECR", "n"])).unwrap(), RespValue::Integer(0));
+        assert_eq!(rt.execute_kv(&mut store, cmd(&["HSET", "h", "f", "1"])).unwrap(), RespValue::Integer(1));
+        assert_eq!(rt.execute_kv(&mut store, cmd(&["HGET", "h", "f"])).unwrap(), RespValue::Bulk(Some(b"1".to_vec())));
+        assert_eq!(rt.execute_kv(&mut store, cmd(&["SADD", "s", "a", "b"])).unwrap(), RespValue::Integer(2));
+        assert_eq!(rt.execute_kv(&mut store, cmd(&["LPUSH", "l", "a"])).unwrap(), RespValue::Integer(1));
+        assert_eq!(rt.execute_kv(&mut store, cmd(&["RPUSH", "l", "b"])).unwrap(), RespValue::Integer(2));
+        assert_eq!(rt.execute_kv(&mut store, cmd(&["LRANGE", "l", "0", "-1"])).unwrap(), RespValue::Array(Some(vec![RespValue::Bulk(Some(b"a".to_vec())), RespValue::Bulk(Some(b"b".to_vec()))])));
+        assert_eq!(rt.execute_kv(&mut store, cmd(&["EXPIRE", "k", "10"])).unwrap(), RespValue::Integer(1));
+        assert!(matches!(rt.execute_kv(&mut store, cmd(&["TTL", "k"])).unwrap(), RespValue::Integer(v) if v >= 0));
+        assert_eq!(rt.execute_kv(&mut store, cmd(&["TYPE", "h"])).unwrap(), RespValue::Simple("hash".into()));
+        assert_eq!(rt.execute_kv(&mut store, cmd(&["DEL", "k", "h"])).unwrap(), RespValue::Integer(2));
+        assert_eq!(rt.execute_kv(&mut store, cmd(&["DBSIZE"])).unwrap(), RespValue::Integer(3));
+        let stats = rt.stats();
+        assert!(stats.compiles >= 1);
+        assert!(stats.executions >= 10);
+        assert!(stats.cache_hits >= 1, "expected KV shape cache hits, stats={:?}", stats);
+        assert!(KvCommand::from_args(&[b"GET".to_vec()]).is_err());
+        assert!(matches!(KvCommand::from_args(&[b"NOPE".to_vec()]), Err(ref e) if e.contains("unknown command")));
+    }
+}

@@ -1,6 +1,12 @@
 # Changelog
 
 
+### IR、安全 JIT 编译层与 PostgreSQL/Redis 协议
+- 新增 workspace crate `crates/yasql-ir`：协议无关 SQL/KV IR、常量折叠与验证、按 SQL/命令形状缓存的安全 JIT 式计划编译、SQL/KV VM；SQL AST 移入该 crate 并由根 crate re-export，无新外部依赖、零 `unsafe`。
+- MySQL `execute_sql` 路径接入 IR 编译/缓存/VM（`server` 查询路径与快速路径保持兼容）；新增 `--pg-port`（PostgreSQL wire v3：Startup/认证/Simple Query/基础 Extended Query/错误与类型映射）与 `--redis-port`（Redis RESP2：AUTH 与首批字符串/哈希/集合/列表/TTL 命令，经 IR KV VM 持久化到存储层隐藏表，覆盖 memory/wal/wal-fast 并在 kill -9 后恢复）。
+- 新增 `tests/pg_redis_test.sh`/`tests/pg_redis_interop.py` 真实协议回归与 IR/MySQL 经 IR 回归；`cargo test --workspace` 共 202 项；`Cargo.lock` 共 45 个包（内部 path crate 新增 `yasql-ir`）；policy/CI/文档/`COMPATIBILITY.md` 同步。
+
+
 ### 存储层重构为 workspace 子 crate
 - 引入 Cargo workspace：`crates/yasql-core`（Value/Column/错误/MySQL type 常量）、
   `crates/yasql-storage-api`（`Storage` trait、TableSchema/IndexDef/KeyPart、共享校验/锁、
@@ -12,10 +18,10 @@
   apply/ACK、单连接 FIFO、跨批 ACK 屏障、同批跨连接并行与 CPU 亲和/RT 回退语义保持不变。
 - `tests/repo_policy_check.sh` 扩展为扫描 `crates/` 零 `unsafe`、检查 workspace 各 manifest
   的依赖白名单及引擎间无互相依赖；`scripts/generate_compat.py` 与测试统计改为汇总
-  workspace 全部 crate（196 项测试完整保留）；CI/release 工作流改用 `--workspace`。
+  workspace 全部 crate（202 项测试完整保留）；CI/release 工作流改用 `--workspace`。
   `Cargo.lock` 包数变为 44（新增 5 个内部 workspace crate）；文档同步 workspace 依赖图、
   crate 职责、feature 默认值、policy/CI 与测试分布。
-- 拆分后验证：`cargo test --workspace` 196 项全过、`cargo clippy --workspace --all-targets -- -D warnings`、
+- 拆分后验证：`cargo test --workspace` 202 项全过、`cargo clippy --workspace --all-targets -- -D warnings`、
   `tests/repo_policy_check.sh`、`wal`/`wal-fast` 恢复/ kill9/隔离锁/外键/多库/关闭/跨库/并行 ACK 门禁全过；
   连续 3 次 `tests/load.sh 3360` 为 14799.0 / 14425.3 / 14493.5 QPS（中位 **14493.5**，p99 1.70–1.75ms），
   原始日志归档 `docs/perf/workspace_refactor_run{1..3}.log`。
@@ -74,7 +80,7 @@
   权限/关闭门禁；修复快速 INSERT/SELECT 线程本地计划缓存未纳入当前数据库的问题
   （`USE a/b` 或 `COM_INIT_DB` 切换同名表后可能跨库错读/错写），并补充 `wire_it`
   与真实 mysql-connector 跨库缓存隔离回归（`tests/fast_wal_cross_db_test.sh`）。
-  `cargo test` 196 项。
+  `cargo test` 202 项。
 - 新增每周定时 GitHub Actions 性能工作流 `.github/workflows/perf-weekly.yml`
   （cron 每周一，非每次提交触发）。
 - 第二轮 20% 增量优化（基线 `0b73ada`，基线中位 11131.7 QPS）：保留 WAL 物理零预分配 +
@@ -86,7 +92,7 @@
   server/loadgen 使用 `SCHED_RR`，无权限自动回退）；最终连续 3 次官方门禁
   **13645.8 / 13791.4 / 12783.1 QPS**，中位 **13645.8（+22.6% vs 基线）**，
   p99 2068 / 1890 / 2233us、0 错误、`verify updates=800 counter=800 ok`，通过 20% 门禁；
-  `cargo test` 196、clippy、policy 及 wal/wal-fast 恢复、kill9、隔离锁、外键、多库、关闭、
+  `cargo test` 202、clippy、policy 及 wal/wal-fast 恢复、kill9、隔离锁、外键、多库、关闭、
   跨库门禁全过。补齐并行 ACK 批次屏障/单连接 FIFO 与零拷贝 visitor 引擎单测、并发 wire
   回归、真实 mysql-connector 并行 ACK/亲和/回退回归脚本，并将基线与最终 3 次原始门禁
   输出归档到 `docs/perf/`（`baseline_rt_ref_run*.log` 记录同调度基线参考）；`tests/load.sh`

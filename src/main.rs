@@ -34,6 +34,8 @@ Options:
   -p, --password <PASS>   Accepted password           [default: empty]
       --storage <KIND>    Storage backend: memory|wal|wal-fast [default: memory]
       --data-dir <PATH>   Data directory (wal backend) [default: ./data]
+      --pg-port <PORT>    PostgreSQL wire v3 port (0=disabled)   [default: 0]
+      --redis-port <PORT> Redis RESP2 port (0=disabled)         [default: 0]
       --tls-cert <PEM>    Certificate chain; enables TLS with --tls-key
       --tls-key <PEM>     Private key; enables TLS with --tls-cert
       --config <FILE>     Read defaults from a key=value config file
@@ -136,6 +138,8 @@ fn config_key_to_flag(key: &str) -> Result<&'static str, String> {
         "password" => "--password",
         "storage" => "--storage",
         "data-dir" => "--data-dir",
+        "pg-port" | "pg" => "--pg-port",
+        "redis-port" | "redis" => "--redis-port",
         "tls-cert" => "--tls-cert",
         "tls-key" => "--tls-key",
         "log-level" => "--log-level",
@@ -165,6 +169,16 @@ fn apply_flag(cfg: &mut Config, flag: &str, value: &str) -> Result<(), String> {
             })?
         }
         "--data-dir" => cfg.data_dir = Some(value.to_string()),
+        "--pg-port" => {
+            cfg.pg_port = value
+                .parse()
+                .map_err(|_| format!("invalid pg-port '{}'", value))?
+        }
+        "--redis-port" => {
+            cfg.redis_port = value
+                .parse()
+                .map_err(|_| format!("invalid redis-port '{}'", value))?
+        }
         "--tls-cert" => cfg.tls_cert = Some(value.to_string()),
         "--tls-key" => cfg.tls_key = Some(value.to_string()),
         "--log-level" => {

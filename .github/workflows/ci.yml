@@ -46,6 +46,9 @@ jobs:
           cargo test --workspace --locked --features yasql/error-analysis
           cargo clippy --workspace --all-targets --locked --features yasql/error-analysis -- -D warnings
 
+      - name: PostgreSQL + Redis protocol interoperability
+        run: YASQL_BIN=target/release/yasql tests/pg_redis_test.sh
+
       - name: Repository policy and generated compatibility checks
         run: bash tests/repo_policy_check.sh
 

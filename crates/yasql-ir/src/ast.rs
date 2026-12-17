@@ -1,6 +1,6 @@
 //! AST for the supported SQL subset.
 
-use crate::types::{Column, ForeignKey, Value};
+use yasql_core::types::{Column, ForeignKey, Value};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BinOp {
@@ -39,7 +39,7 @@ pub enum Expr {
         default: Option<Box<Expr>>,
     },
     /// `CAST(expr AS type)` / `CONVERT(expr, type)`
-    Cast(Box<Expr>, crate::types::DataType),
+    Cast(Box<Expr>, yasql_core::types::DataType),
     /// Scalar subquery: `(SELECT ...)`
     Subquery(Box<SelectStmt>),
     /// `?` placeholder in a prepared statement.
@@ -137,7 +137,7 @@ pub struct JoinClause {
 pub struct RoutineParam {
     pub mode: String,
     pub name: String,
-    pub ty: crate::types::DataType,
+    pub ty: yasql_core::types::DataType,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -490,7 +490,7 @@ pub enum Stmt {
         stmts: Vec<Stmt>,
     },
     Declare {
-        vars: Vec<(String, crate::types::DataType, Option<Expr>)>,
+        vars: Vec<(String, yasql_core::types::DataType, Option<Expr>)>,
     },
     If {
         branches: Vec<(Expr, Vec<Stmt>)>,
