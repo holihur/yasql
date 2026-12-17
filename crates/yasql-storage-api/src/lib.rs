@@ -368,6 +368,67 @@ pub fn key_part(v: &Value) -> KeyPart {
     }
 }
 
+/// Key part honoring an explicit column collation (empty/default keeps bytes).
+pub fn key_part_for_schema_col(schema: &TableSchema, col: usize, v: &Value) -> KeyPart {
+    let coll = schema
+        .columns
+        .get(col)
+        .map(|c| c.collation.as_ref())
+        .unwrap_or("");
+    key_part_collated(v, coll)
+}
+
+pub fn key_part_collated(v: &Value, collation: &str) -> KeyPart {
+    if collation.is_empty() {
+        return key_part(v);
+    }
+    match v {
+        Value::Str(s) => match yasql_core::charset::normalize_collation(s, collation) {
+            Ok(norm) => KeyPart::Str(norm),
+            Err(_) => key_part(v),
+        },
+        _ => key_part(v),
+    }
+}
+
+pub fn unique_key_for_schema(
+    schema: &TableSchema,
+    row: &[Value],
+    cols: &[usize],
+) -> Option<Vec<KeyPart>> {
+    let mut key = Vec::with_capacity(cols.len());
+    for &c in cols {
+        let coll = schema
+            .columns
+            .get(c)
+            .map(|col| col.collation.as_ref())
+            .unwrap_or("");
+        let part = key_part_collated(row.get(c).unwrap_or(&Value::Null), coll);
+        if part == KeyPart::Null {
+            return None;
+        }
+        key.push(part);
+    }
+    Some(key)
+}
+
+pub fn index_key_for_schema(
+    schema: &TableSchema,
+    row: &[Value],
+    cols: &[usize],
+) -> Vec<KeyPart> {
+    cols.iter()
+        .map(|&c| {
+            let coll = schema
+                .columns
+                .get(c)
+                .map(|col| col.collation.as_ref())
+                .unwrap_or("");
+            key_part_collated(row.get(c).unwrap_or(&Value::Null), coll)
+        })
+        .collect()
+}
+
 /// NULL key parts never conflict in a unique index (MySQL semantics).
 pub fn unique_key(row: &[Value], cols: &[usize]) -> Option<Vec<KeyPart>> {
     let mut key = Vec::with_capacity(cols.len());
@@ -406,7 +467,7 @@ pub fn validate_unique_state(
     for (label, cols) in schema.unique_groups() {
         let mut seen: HashMap<Vec<KeyPart>, RowId> = HashMap::new();
         for (id, row) in rows {
-            if let Some(k) = unique_key(row, &cols) {
+            if let Some(k) = unique_key_for_schema(schema, row, &cols) {
                 if seen.insert(k, *id).is_some() {
                     return Err(duplicate_error(&schema.name, &label, row, &cols));
                 }

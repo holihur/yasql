@@ -21,6 +21,7 @@ impl State {
         ts: Ts,
     ) -> SqlResult<()> {
         let k = key_dir(table);
+        let schema = self.schema(table).ok_or_else(|| table_not_found("yasql", table))?;
         let groups: Vec<Vec<usize>> = self
             .tables
             .get(&k)
@@ -66,8 +67,8 @@ impl State {
                     t.next_row_id = id + 1;
                 }
                 for (gi, cols) in groups.iter().enumerate() {
-                    let old_key = old.as_ref().and_then(|r| unique_key(r, cols));
-                    let new_key = unique_key(&values, cols);
+                    let old_key = old.as_ref().and_then(|r| crate::unique_key_for_schema(&schema, r, cols));
+                    let new_key = crate::unique_key_for_schema(&schema, &values, cols);
                     if old_key != new_key {
                         if let Some(ok) = old_key {
                             stale.push((gi, ok));
@@ -78,9 +79,9 @@ impl State {
                     }
                     if cols.len() == 1 {
                         let old_part = old.as_ref().map(|r| {
-                            crate::key_part(r.get(cols[0]).unwrap_or(&Value::Null))
+                            crate::key_part_for_schema_col(&schema, cols[0], r.get(cols[0]).unwrap_or(&Value::Null))
                         });
-                        let new_part = crate::key_part(values.get(cols[0]).unwrap_or(&Value::Null));
+                        let new_part = crate::key_part_for_schema_col(&schema, cols[0], values.get(cols[0]).unwrap_or(&Value::Null));
                         if old_part != Some(new_part.clone()) {
                             if let Some(op) = old_part {
                                 if op != KeyPart::Null {
@@ -94,8 +95,8 @@ impl State {
                     }
                 }
                 for (si, cols) in sec_cols.iter().enumerate() {
-                    let old_key = old.as_ref().map(|r| index_key(r, cols));
-                    let new_key = index_key(&values, cols);
+                    let old_key = old.as_ref().map(|r| index_key(&schema, r, cols));
+                    let new_key = index_key(&schema, &values, cols);
                     if old_key.as_ref() != Some(&new_key) {
                         if let Some(ok) = old_key {
                             sec_entries.push((si, false, ok, id));
@@ -201,13 +202,13 @@ impl State {
                     continue;
                 }
                 if let Some(row) = t.visible_at(id, ts) {
-                    if let Some(k) = unique_key(row, cols) {
+                    if let Some(k) = crate::unique_key_for_schema(schema, row, cols) {
                         seen.entry(k).or_insert(id);
                     }
                 }
             }
             for (id, row) in candidates {
-                if let Some(k) = unique_key(row, cols) {
+                if let Some(k) = crate::unique_key_for_schema(schema, row, cols) {
                     if seen.contains_key(&k) {
                         return Err(duplicate_error(table, label, row, cols));
                     }
@@ -285,6 +286,7 @@ impl State {
         ts: Ts,
     ) -> SqlResult<u64> {
         let k = key_dir(table);
+        let schema = self.schema(table).ok_or_else(|| table_not_found("yasql", table))?;
         let groups: Vec<Vec<usize>> = self
             .tables
             .get(&k)
@@ -330,8 +332,8 @@ impl State {
                     }
                 }
                 for (gi, cols) in groups.iter().enumerate() {
-                    let old_key = unique_key(&old, cols);
-                    let new_key = unique_key(&new_row, cols);
+                    let old_key = crate::unique_key_for_schema(&schema, &old, cols);
+                    let new_key = crate::unique_key_for_schema(&schema, &new_row, cols);
                     if old_key != new_key {
                         if let Some(ok) = old_key {
                             stale.push((gi, ok));
@@ -341,8 +343,8 @@ impl State {
                         }
                     }
                     if cols.len() == 1 {
-                        let op = crate::key_part(old.get(cols[0]).unwrap_or(&Value::Null));
-                        let np = crate::key_part(new_row.get(cols[0]).unwrap_or(&Value::Null));
+                        let op = crate::key_part_for_schema_col(&schema, cols[0], old.get(cols[0]).unwrap_or(&Value::Null));
+                        let np = crate::key_part_for_schema_col(&schema, cols[0], new_row.get(cols[0]).unwrap_or(&Value::Null));
                         if op != np {
                             if op != KeyPart::Null {
                                 stale_ranges.push((gi, op));
@@ -354,8 +356,8 @@ impl State {
                     }
                 }
                 for (si, cols) in sec_cols.iter().enumerate() {
-                    let old_key = index_key(&old, cols);
-                    let new_key = index_key(&new_row, cols);
+                    let old_key = index_key(&schema, &old, cols);
+                    let new_key = index_key(&schema, &new_row, cols);
                     if old_key != new_key {
                         sec_stale.push((si, old_key, *id));
                         sec_fresh.push((si, new_key, *id));
@@ -425,6 +427,7 @@ impl State {
 
     pub(super) fn apply_delete_at(&mut self, table: &str, ids: &[RowId], ts: Ts) -> SqlResult<u64> {
         let k = key_dir(table);
+        let schema = self.schema(table).ok_or_else(|| table_not_found("yasql", table))?;
         let groups: Vec<Vec<usize>> = self
             .tables
             .get(&k)
@@ -459,18 +462,18 @@ impl State {
                 };
                 let row = row_ref.clone();
                 for (gi, cols) in groups.iter().enumerate() {
-                    if let Some(key) = unique_key(&row, cols) {
+                    if let Some(key) = crate::unique_key_for_schema(&schema, &row, cols) {
                         removed.push((gi, key));
                     }
                     if cols.len() == 1 {
-                        let part = crate::key_part(row.get(cols[0]).unwrap_or(&Value::Null));
+                        let part = crate::key_part_for_schema_col(&schema, cols[0], row.get(cols[0]).unwrap_or(&Value::Null));
                         if part != KeyPart::Null {
                             removed_ranges.push((gi, part));
                         }
                     }
                 }
                 for (si, cols) in sec_cols.iter().enumerate() {
-                    removed_sec.push((si, index_key(&row, cols), *id));
+                    removed_sec.push((si, index_key(&schema, &row, cols), *id));
                 }
                 staged.push(*id);
             }

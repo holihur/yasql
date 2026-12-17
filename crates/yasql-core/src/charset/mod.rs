@@ -437,6 +437,11 @@ pub fn compare_collation(left: &str, right: &str, collation: &str) -> Result<Ord
     Ok(l.cmp(&r))
 }
 
+pub fn normalize_collation(text: &str, collation: &str) -> Result<String, CharsetError> {
+    let coll = require_supported_collation(collation)?;
+    Ok(normalize_with(coll, text))
+}
+
 pub fn collation_key(text: &str, collation: &str) -> Result<Vec<u8>, CharsetError> {
     let coll = require_supported_collation(collation)?;
     Ok(normalize_with(coll, text).into_bytes())

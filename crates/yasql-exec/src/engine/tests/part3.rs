@@ -652,4 +652,9 @@ fn column_collation_compare_and_like() {
     assert_eq!(db.rows("SELECT _latin1'abc'").1, vec![vec![s("abc")]]);
     assert_eq!(db.rows("SELECT CAST('abc' AS CHAR CHARACTER SET latin1)").1, vec![vec![s("abc")]]);
     assert_eq!(db.err("SELECT _dec8'abc'").code, 1115);
+    db.run("CREATE TABLE uq_t (id INT PRIMARY KEY, u VARCHAR(16) UNIQUE COLLATE utf8mb4_general_ci)");
+    db.run("INSERT INTO uq_t VALUES (1, 'a')");
+    assert_eq!(db.err("INSERT INTO uq_t VALUES (2, 'A')").code, 1062);
+    let (_, rows) = db.rows("SELECT id FROM uq_t WHERE u = 'A'");
+    assert_eq!(rows, vec![vec![Value::Int(1)]]);
 }

@@ -59,10 +59,8 @@ struct TableIndex {
     secondary: Vec<SecondaryMap>,
 }
 
-fn index_key(row: &[Value], cols: &[usize]) -> Vec<KeyPart> {
-    cols.iter()
-        .map(|c| crate::key_part(row.get(*c).unwrap_or(&Value::Null)))
-        .collect()
+fn index_key(schema: &TableSchema, row: &[Value], cols: &[usize]) -> Vec<KeyPart> {
+    crate::index_key_for_schema(schema, row, cols)
 }
 
 fn keypart_to_value(kp: &KeyPart, ty: &DataType) -> Value {
@@ -142,14 +140,14 @@ fn build_table_index(
     };
     for (id, values) in rows {
         for (gi, cols) in unique_cols.iter().enumerate() {
-            if let Some(key) = unique_key(values, cols) {
+            if let Some(key) = crate::unique_key_for_schema(schema, values, cols) {
                 ti.groups[gi]
                     .entry(key)
                     .or_default()
                     .insert(ts, Some(*id));
             }
             if cols.len() == 1 {
-                let part = crate::key_part(values.get(cols[0]).unwrap_or(&Value::Null));
+                let part = crate::key_part_for_schema_col(schema, cols[0], values.get(cols[0]).unwrap_or(&Value::Null));
                 if part != KeyPart::Null {
                     ti.ranges[gi]
                         .entry(part)
@@ -159,7 +157,7 @@ fn build_table_index(
             }
         }
         for (si, cols) in lookup_cols.iter().enumerate() {
-            let key = index_key(values, cols);
+            let key = index_key(schema, values, cols);
             ti.secondary[si]
                 .entry(key)
                 .or_default()

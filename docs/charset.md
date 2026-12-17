@@ -22,7 +22,7 @@
 - `eucjpms` 映射由离线 EUC-JP（`euc_jp`）数据生成，MS 扩展边界以已提交静态表为准。
 - `latin1` 使用 ISO-8859-1 字节映射（Python offline codec），与 MySQL latin1 对 0x80–0x9F 的历史映射可能存在差异。
 - **已接入**：`SHOW CHARACTER SET`、`SHOW COLLATION`、`information_schema.character_sets/collations/collation_character_set_applicability`、`SET NAMES` 校验/默认 collation（错误 1115/1253/1273）、列级 `COLLATE` 与表级 `DEFAULT CHARSET/COLLATE` 解析并写入 `Column`/`TableSchema`/WAL/snapshot、`SHOW CREATE TABLE`/`information_schema` 元数据、MySQL 协议列 charset ID、表达式 `=`/比较、`LIKE` 与简单结果集 `ORDER BY` 使用列 collation 已接入。
-- **仍未完成**：索引/唯一键/GROUP BY/DISTINCT/JOIN/前缀索引按 collation 执行、MySQL 协议握手/结果按连接 charset 转码、非 UTF-8 原始字节经所有存储/协议路径无损、旧 WAL/snapshot 字符集字段兼容、真实客户端字符集全矩阵测试与性能/恢复门禁复测。
+- **仍未完成**：FastWal 状态与范围/二级索引、GROUP BY/DISTINCT/JOIN/前缀索引按 collation 执行、MySQL 协议握手/结果按连接 charset 转码、非 UTF-8 原始字节经所有存储/协议路径无损、旧 WAL/snapshot 字符集字段兼容、真实客户端字符集全矩阵测试与性能/恢复门禁复测。
 
 ## 静态表来源与复现
 

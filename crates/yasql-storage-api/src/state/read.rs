@@ -79,13 +79,15 @@ impl State {
         let k = key_dir(table);
         let index = self.indexes.get(&k)?;
         let t = self.tables.get(&k)?;
+        let schema = &t.schema;
         for (gi, group) in t.unique_cols.iter().enumerate() {
             if group.as_slice() != cols {
                 continue;
             }
             let mut parts = Vec::with_capacity(cols.len());
-            for v in values {
-                let part = crate::key_part(v);
+            for (idx, v) in values.iter().enumerate() {
+                let col = cols.get(idx).copied().unwrap_or(0);
+                let part = crate::key_part_for_schema_col(schema, col, v);
                 if part == KeyPart::Null {
                     return None; // NULL keys are not indexed
                 }
@@ -118,13 +120,14 @@ impl State {
         let k = key_dir(table);
         let index = self.indexes.get(&k)?;
         let t = self.tables.get(&k)?;
+        let schema = &t.schema;
         for (gi, group) in t.unique_cols.iter().enumerate() {
             if group.as_slice() != [col] {
                 continue;
             }
             let map = index.ranges.get(gi)?;
-            let lo_key = lo.map(|(v, _)| crate::key_part(v));
-            let hi_key = hi.map(|(v, _)| crate::key_part(v));
+            let lo_key = lo.map(|(v, _)| crate::key_part_for_schema_col(schema, col, v));
+            let hi_key = hi.map(|(v, _)| crate::key_part_for_schema_col(schema, col, v));
             let lo_inc = lo.map(|(_, i)| i).unwrap_or(true);
             let hi_inc = hi.map(|(_, i)| i).unwrap_or(true);
             let start = match &lo_key {
