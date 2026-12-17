@@ -110,7 +110,7 @@ cargo build --release
 
 | 文档 | 内容 |
 | --- | --- |
-| [`docs/architecture.md`](docs/architecture.md) | 组件与代码结构、存储引擎、WAL/快照格式、持久性保证、MVCC 设计、读写路径 |
+| [`docs/architecture.md`](docs/architecture.md) | 组件与代码结构、workspace 子 crate 依赖图与 feature 默认值、存储引擎、WAL/快照格式、持久性保证、MVCC 设计、读写路径 |
 | [`docs/sql.md`](docs/sql.md) | SQL 支持矩阵、列类型、表达式/函数、系统变量、事务语义、不支持项与已知行为 |
 | [`docs/protocol.md`](docs/protocol.md) | 协议支持矩阵、认证、TLS、预处理参数绑定、多库与 `information_schema`、错误码 |
 | [`docs/operations.md`](docs/operations.md) | CLI 选项、配置文件、日志、优雅关闭/信号、备份恢复、Docker 部署、压测基线 |
@@ -124,6 +124,17 @@ cargo build --release
 | [`docs/error-analysis.md`](docs/error-analysis.md) | 编译期 `error-analysis` Cargo feature：错误采集范围、分析分类、`SHOW STATUS`/日志/库 API 与隐私边界 |
 | [`NOTICE`](NOTICE) / [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md) | 上游测试文件 Apache-2.0 归属与 Rust 第三方依赖许可说明 |
 | [`CHANGELOG.md`](CHANGELOG.md) | 版本变更记录 |
+
+## 存储层 Workspace 结构
+
+存储层已拆分为独立 workspace 子 crate：`crates/yasql-core`（公共类型）、
+`crates/yasql-storage-api`（`Storage` trait、schema/index/key/校验/锁、共享 MVCC `State`、
+通用 WAL 记录编解码与 conformance）、`crates/yasql-storage-memory`（`memory`）、
+`crates/yasql-storage-wal`（`wal`）与 `crates/yasql-storage-fast`（`wal-fast` + `fast_state`）。
+三个引擎 crate 只依赖 `yasql-core` + `yasql-storage-api`，彼此无依赖；根 `yasql` crate 通过
+默认 feature `storage-memory`、`storage-wal`、`storage-fast-wal` 组装并用 `StorageKind`
+分发，CLI `--storage memory|wal|wal-fast` 与持久性/ACK 语义保持不变。详见
+[`docs/architecture.md`](docs/architecture.md)。
 
 ## 状态与限制
 
@@ -146,7 +157,7 @@ cargo build --release
 ## 测试
 
 ```bash
-cargo test                           # 196 项单元/集成/并发/协议/fuzz 测试
+cargo test --workspace               # 196 项单元/集成/并发/协议/fuzz 测试（workspace 全 crate）
 tests/recovery_drill.sh 3307         # WAL 崩溃恢复演练（3 轮，12/12）
 tests/kill9_load.sh 3370             # 并发 kill -9 持久性（7/7）
 tests/interop.sh 3306                # 真实 mysql/mariadb 客户端（23/23）
@@ -174,7 +185,7 @@ python3 tests/sqlalchemy_interop.py 3306    # SQLAlchemy
 ## 依赖与许可
 
 - 第三方 crate：`rustls`、`rustls-pemfile`（TLS 1.2/1.3，ring 后端）与 `serde_json`（JSON 函数）；
-  `Cargo.lock` 共 39 个包（含 yasql 自身与 38 个传递依赖，如 ring/getrandom 等）。未启用 TLS 时不触发。
+  `Cargo.lock` 共 44 个包（含 yasql 自身、5 个内部 workspace crate 与 38 个传递依赖，如 ring/getrandom 等）。未启用 TLS 时不触发。
 - Rust 代码不含 `unsafe`：SIGTERM/SIGINT/SIGHUP 由 `build.rs` 用系统 `cc` 编译的
   `src/signal_helper.c` 安装 handler（只创建 `/tmp/yasql-shutdown-<pid>` 标志
   文件），`src/signals.rs` 用安全 `std::fs` 轮询。

@@ -215,11 +215,11 @@ def run_step(label: str, cmd: list[str]) -> bool:
 
 def cmd_verify(args: argparse.Namespace) -> int:
     steps: list[tuple[str, list[str]]] = [
-        ("cargo test", ["cargo", "test", "-q"]),
+        ("cargo test", ["cargo", "test", "--workspace", "-q"]),
     ]
     if not args.quick:
         steps += [
-            ("clippy", ["cargo", "clippy", "--all-targets", "--", "-D", "warnings"]),
+            ("clippy", ["cargo", "clippy", "--workspace", "--all-targets", "--", "-D", "warnings"]),
             ("repo policy", ["bash", "tests/repo_policy_check.sh"]),
         ]
     ok = True

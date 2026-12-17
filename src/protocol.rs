@@ -73,30 +73,32 @@ pub const COM_STMT_RESET: u8 = 0x1a;
 pub const COM_SET_OPTION: u8 = 0x1b;
 pub const COM_RESET_CONNECTION: u8 = 0x1f;
 
-// -- field types ------------------------------------------------------------
-pub const MYSQL_TYPE_DECIMAL: u8 = 0x00;
-pub const MYSQL_TYPE_TINY: u8 = 0x01;
-pub const MYSQL_TYPE_SHORT: u8 = 0x02;
-pub const MYSQL_TYPE_LONG: u8 = 0x03;
-pub const MYSQL_TYPE_FLOAT: u8 = 0x04;
-pub const MYSQL_TYPE_DOUBLE: u8 = 0x05;
-pub const MYSQL_TYPE_NULL: u8 = 0x06;
-pub const MYSQL_TYPE_TIMESTAMP: u8 = 0x07;
-pub const MYSQL_TYPE_LONGLONG: u8 = 0x08;
-pub const MYSQL_TYPE_INT24: u8 = 0x09;
-pub const MYSQL_TYPE_DATE: u8 = 0x0a;
-pub const MYSQL_TYPE_TIME: u8 = 0x0b;
-pub const MYSQL_TYPE_DATETIME: u8 = 0x0c;
-pub const MYSQL_TYPE_YEAR: u8 = 0x0d;
-pub const MYSQL_TYPE_NEWDATE: u8 = 0x0e;
-pub const MYSQL_TYPE_VARCHAR: u8 = 0x0f;
-pub const MYSQL_TYPE_NEWDECIMAL: u8 = 0xf6;
-pub const MYSQL_TYPE_TINY_BLOB: u8 = 0xf9;
-pub const MYSQL_TYPE_MEDIUM_BLOB: u8 = 0xfa;
-pub const MYSQL_TYPE_LONG_BLOB: u8 = 0xfb;
-pub const MYSQL_TYPE_BLOB: u8 = 0xfc;
-pub const MYSQL_TYPE_VAR_STRING: u8 = 0xfd;
-pub const MYSQL_TYPE_STRING: u8 = 0xfe;
+// -- field types (re-exported from yasql-core) -----------------------------
+pub use yasql_core::types::{
+    MYSQL_TYPE_DECIMAL,
+    MYSQL_TYPE_TINY,
+    MYSQL_TYPE_SHORT,
+    MYSQL_TYPE_LONG,
+    MYSQL_TYPE_FLOAT,
+    MYSQL_TYPE_DOUBLE,
+    MYSQL_TYPE_NULL,
+    MYSQL_TYPE_TIMESTAMP,
+    MYSQL_TYPE_LONGLONG,
+    MYSQL_TYPE_INT24,
+    MYSQL_TYPE_DATE,
+    MYSQL_TYPE_TIME,
+    MYSQL_TYPE_DATETIME,
+    MYSQL_TYPE_YEAR,
+    MYSQL_TYPE_NEWDATE,
+    MYSQL_TYPE_VARCHAR,
+    MYSQL_TYPE_NEWDECIMAL,
+    MYSQL_TYPE_TINY_BLOB,
+    MYSQL_TYPE_MEDIUM_BLOB,
+    MYSQL_TYPE_LONG_BLOB,
+    MYSQL_TYPE_BLOB,
+    MYSQL_TYPE_VAR_STRING,
+    MYSQL_TYPE_STRING,
+};
 
 // -- column flags -----------------------------------------------------------
 pub const NOT_NULL_FLAG: u16 = 0x0001;

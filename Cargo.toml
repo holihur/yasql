@@ -1,3 +1,13 @@
+[workspace]
+members = [
+    "crates/yasql-core",
+    "crates/yasql-storage-api",
+    "crates/yasql-storage-memory",
+    "crates/yasql-storage-wal",
+    "crates/yasql-storage-fast",
+]
+resolver = "2"
+
 [package]
 name = "yasql"
 version = "1.0.0"
@@ -10,10 +20,18 @@ keywords = ["mysql", "sql", "database", "wal", "server"]
 categories = ["database", "command-line-utilities"]
 
 [features]
-default = []
+default = ["storage-memory", "storage-wal", "storage-fast-wal"]
+storage-memory = ["dep:yasql-storage-memory"]
+storage-wal = ["dep:yasql-storage-wal"]
+storage-fast-wal = ["dep:yasql-storage-fast"]
 error-analysis = []
 
 [dependencies]
+yasql-core = { path = "crates/yasql-core" }
+yasql-storage-api = { path = "crates/yasql-storage-api" }
+yasql-storage-memory = { path = "crates/yasql-storage-memory", optional = true }
+yasql-storage-wal = { path = "crates/yasql-storage-wal", optional = true }
+yasql-storage-fast = { path = "crates/yasql-storage-fast", optional = true }
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rustls-pemfile = "2.2.0"
 serde_json = "1"

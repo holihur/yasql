@@ -29,24 +29,12 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64};
 use std::sync::{Arc, Mutex, RwLock};
 
 use super::fast_state::FastState as State;
-use super::{
-    table_not_found,
-    Grant,
-    InsertOutcome,
-    RoutineDef,
-    RowId,
-    Storage,
-    StorageKind,
-    StoredRow,
-    TableSchema,
-    TableCommit,
-    TriggerDef,
-    UserDef,
-    ViewDef,
+use yasql_storage_api::locks::{DbLockMode, LockManager};
+use yasql_storage_api::{
+    table_not_found, Grant, IndexDef, InsertOutcome, RoutineDef, RowId, Storage, StorageKind,
+    StoredRow, TableSchema, TableCommit, TriggerDef, UserDef, ViewDef,
 };
-use crate::storage::IndexDef;
-use crate::storage::locks::{DbLockMode, LockManager};
-use crate::types::{Column, DataType, FkAction, ForeignKey, IsolationLevel, MysqlError, SqlResult, Value};
+use yasql_core::types::{Column, DataType, FkAction, ForeignKey, IsolationLevel, MysqlError, SqlResult, Value};
 
 pub const WAL_NAME: &str = "wal.log";
 pub const SNAPSHOT_NAME: &str = "snapshot.dat";
@@ -2485,14 +2473,14 @@ impl FastWalStorage {
         let counter = self.auto_ref(table)?;
         let mut auto_ids = Vec::with_capacity(rows.len());
         for r in rows.iter_mut() {
-            if super::needs_auto_value(r.get(auto_col)) {
+            if yasql_storage_api::needs_auto_value(r.get(auto_col)) {
                 let id = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if let Some(slot) = r.get_mut(auto_col) {
                     *slot = Value::Int(id);
                 }
                 auto_ids.push(id);
             } else {
-                let val = r.get(auto_col).and_then(super::value_i64).unwrap_or(0);
+                let val = r.get(auto_col).and_then(yasql_storage_api::value_i64).unwrap_or(0);
                 if val >= 0 {
                     counter.fetch_max(
                         val.saturating_add(1),
@@ -2646,7 +2634,7 @@ impl FastWalStorage {
         if let Some(ai) = schema.auto_increment_column() {
             let counter = self.auto_ref(table)?;
             for r in &rows {
-                if let Some(n) = r.get(ai).and_then(super::value_i64) {
+                if let Some(n) = r.get(ai).and_then(yasql_storage_api::value_i64) {
                     counter.fetch_max(
                         n.saturating_add(1),
                         std::sync::atomic::Ordering::Relaxed,
@@ -3166,7 +3154,7 @@ impl Storage for FastWalStorage {
         let rows = {
             let st = self.inner.state.read().unwrap_or_else(|e| e.into_inner());
             let mut rows = st.scan(table)?;
-            if let Some(viewer) = super::dirty_view_conn() {
+            if let Some(viewer) = yasql_storage_api::dirty_view_conn() {
                 st.apply_uncommitted_overlay(table, viewer, &mut rows);
             }
             rows
@@ -3221,21 +3209,21 @@ impl Storage for FastWalStorage {
         table: &str,
         rows: Vec<Vec<Value>>,
         auto_col: usize,
-        ack: super::InsertAck,
+        ack: yasql_storage_api::InsertAck,
     ) -> SqlResult<bool> {
         let count = rows.len();
         let mut rows = rows;
         let counter = self.auto_ref(table)?;
         let mut last_auto = 0i64;
         for r in rows.iter_mut() {
-            if super::needs_auto_value(r.get(auto_col)) {
+            if yasql_storage_api::needs_auto_value(r.get(auto_col)) {
                 let id = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if let Some(slot) = r.get_mut(auto_col) {
                     *slot = Value::Int(id);
                 }
                 last_auto = id;
             } else {
-                let val = r.get(auto_col).and_then(super::value_i64).unwrap_or(0);
+                let val = r.get(auto_col).and_then(yasql_storage_api::value_i64).unwrap_or(0);
                 if val >= 0 {
                     counter.fetch_max(
                         val.saturating_add(1),
@@ -3668,7 +3656,7 @@ impl Storage for FastWalStorage {
         let rows = {
             let st = self.inner.state.read().unwrap_or_else(|e| e.into_inner());
             let mut rows = st.scan_at(table, snapshot)?;
-            if let Some(viewer) = super::dirty_view_conn() {
+            if let Some(viewer) = yasql_storage_api::dirty_view_conn() {
                 st.apply_uncommitted_overlay(table, viewer, &mut rows);
             }
             rows
@@ -3685,7 +3673,7 @@ impl Storage for FastWalStorage {
         snapshot: u64,
         pred: &mut dyn FnMut(&[Value]) -> bool,
     ) -> SqlResult<Vec<StoredRow>> {
-        if let Some(viewer) = super::dirty_view_conn() {
+        if let Some(viewer) = yasql_storage_api::dirty_view_conn() {
             let st = self.inner.state.read().unwrap_or_else(|e| e.into_inner());
             let mut rows = st.scan_at(table, snapshot)?;
             st.apply_uncommitted_overlay(table, viewer, &mut rows);
@@ -3910,8 +3898,8 @@ impl Storage for FastWalStorage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::{IndexDef, Storage, StorageKind, TableSchema};
-    use crate::types::{Column, DataType};
+    use yasql_storage_api::{IndexDef, Storage, StorageKind, TableSchema};
+    use yasql_core::types::{Column, DataType};
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(

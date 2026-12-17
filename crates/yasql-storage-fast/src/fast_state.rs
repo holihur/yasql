@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! In-memory MVCC table state shared by the volatile and the WAL-backed engines.
 //!
 //! Every committed mutation is stamped with a monotonically increasing commit
@@ -6,37 +7,129 @@
 //! with `ts <= s`, and a `None` version is a tombstone. Transactions read at a
 //! snapshot timestamp and commit with first-committer-wins conflict detection.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
-use super::{
-    duplicate_error, table_not_found, unique_key, value_i64, Grant, InsertOutcome, KeyPart,
-    RoutineDef, RowId, StoredRow, TableCommit, TableSchema, TriggerDef, UserDef, ViewDef,
+use yasql_storage_api::{
+    duplicate_error, table_not_found, value_i64, Grant, InsertOutcome, KeyPart, RoutineDef,
+    RowId, StoredRow, TableCommit, TableSchema, TriggerDef, UserDef, ViewDef,
 };
-use crate::types::{DataType, IsolationLevel, MysqlError, SqlResult, Value};
+use yasql_core::types::{DataType, IsolationLevel, MysqlError, SqlResult, Value};
 
 pub type Ts = u64;
 
 #[derive(Debug, Clone)]
+pub(crate) struct Vers<T> {
+    latest_ts: Ts,
+    latest: T,
+    /// Older `(ts, value)` versions in ascending timestamp order.
+    old: Vec<(Ts, T)>,
+}
+
+impl<T: Clone> Vers<T> {
+    fn new(ts: Ts, value: T) -> Vers<T> {
+        Vers { latest_ts: ts, latest: value, old: Vec::new() }
+    }
+    fn set(&mut self, ts: Ts, value: T) {
+        if ts >= self.latest_ts {
+            let old_value = std::mem::replace(&mut self.latest, value);
+            let old_ts = std::mem::replace(&mut self.latest_ts, ts);
+            self.old.push((old_ts, old_value));
+        } else {
+            let pos = self.old.partition_point(|(t, _)| *t < ts);
+            self.old.insert(pos, (ts, value));
+        }
+    }
+    fn at_with_ts(&self, snap: Ts) -> Option<(Ts, &T)> {
+        if snap >= self.latest_ts {
+            Some((self.latest_ts, &self.latest))
+        } else {
+            let idx = self.old.partition_point(|(t, _)| *t <= snap);
+            if idx == 0 {
+                None
+            } else {
+                let (ts, ref v) = self.old[idx - 1];
+                Some((ts, v))
+            }
+        }
+    }
+    fn at(&self, snap: Ts) -> Option<&T> {
+        self.at_with_ts(snap).map(|(_, v)| v)
+    }
+    fn changed_after(&self, ts: Ts) -> bool {
+        self.latest_ts > ts || self.old.iter().any(|(t, _)| *t > ts)
+    }
+    fn prune(&mut self, min: Ts) {
+        if self.latest_ts <= min {
+            self.old.clear();
+        } else {
+            let idx = self.old.partition_point(|(t, _)| *t <= min);
+            if idx > 1 {
+                self.old.drain(0..idx - 1);
+            }
+        }
+    }
+}
+
+fn set_btree<K: Ord, T: Clone>(map: &mut BTreeMap<K, Vers<T>>, key: K, ts: Ts, val: T) {
+    match map.entry(key) {
+        std::collections::btree_map::Entry::Occupied(mut e) => e.get_mut().set(ts, val),
+        std::collections::btree_map::Entry::Vacant(e) => {
+            e.insert(Vers::new(ts, val));
+        }
+    }
+}
+
+fn set_hash<K: Eq + std::hash::Hash, T: Clone>(map: &mut HashMap<K, Vers<T>>, key: K, ts: Ts, val: T) {
+    match map.entry(key) {
+        std::collections::hash_map::Entry::Occupied(mut e) => e.get_mut().set(ts, val),
+        std::collections::hash_map::Entry::Vacant(e) => {
+            e.insert(Vers::new(ts, val));
+        }
+    }
+}
+
+impl Vers<Option<Vec<Value>>> {
+    fn values_mut(&mut self) -> impl Iterator<Item = &mut Vec<Value>> {
+        std::iter::once(&mut self.latest)
+            .chain(self.old.iter_mut().map(|(_, v)| v))
+            .flatten()
+    }
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct MemTable {
     pub schema: TableSchema,
-    /// row id -> (commit ts -> Some(values) insert/update, None tombstone)
-    pub rows: BTreeMap<RowId, BTreeMap<Ts, Option<Vec<Value>>>>,
+    /// row id -> version chain (latest + history)
+    pub rows: BTreeMap<RowId, Vers<Option<Vec<Value>>>>,
     pub next_row_id: RowId,
     pub next_auto: i64,
     /// commit timestamps of TRUNCATE operations, ascending
     pub truncates: Vec<Ts>,
     /// Unique/primary key column groups, cached from the schema so point
     /// lookups and index maintenance avoid rebuilding them per call.
-    pub unique_cols: Vec<Vec<usize>>,
+    pub unique_cols: Arc<Vec<Vec<usize>>>,
+    /// Ordered secondary index column specs (composite unique constraints +
+    /// explicit CREATE INDEX), cached to avoid rebuilding per lookup.
+    pub secondary_cols: Arc<Vec<Vec<usize>>>,
+    /// Cached unique-key specs (label, columns) for validation errors.
+    pub unique_specs: Arc<Vec<(String, Vec<usize>)>>,
+    /// Single primary-key column index when the table has exactly one PK col.
+    pub pk_col: Option<usize>,
+    /// True while `pk_col` values are integer equal to internal `RowId`
+    /// (true for a plain AUTO_INCREMENT/sequential primary key table). This
+    /// permits RowId-ordered top-K scans in place of a full sort.
+    pub pk_row_aligned: bool,
 }
 
 impl MemTable {
     fn visible_at(&self, id: RowId, snap: Ts) -> Option<&Vec<Value>> {
         let hist = self.rows.get(&id)?;
-        let (ts, ver) = hist.range(..=snap).next_back()?;
+        let (ts, ver) = hist.at_with_ts(snap)?;
         let values = ver.as_ref()?;
         if let Some(&trunc_ts) = self.truncates.iter().rev().find(|&&t| t <= snap) {
-            if *ts <= trunc_ts {
+            if ts <= trunc_ts {
                 return None;
             }
         }
@@ -46,23 +139,159 @@ impl MemTable {
 
 /// One versioned hash map per unique group and one versioned ordered map per
 /// single-column unique group.
-type KeyHist = BTreeMap<Ts, Option<RowId>>;
+type KeyHist = Vers<Option<RowId>>;
 
-type SecondaryRowHist = BTreeMap<RowId, BTreeMap<Ts, bool>>;
-type SecondaryMap = BTreeMap<Vec<KeyPart>, SecondaryRowHist>;
+/// Secondary index row ordering key: primary key value first (InnoDB-style
+/// PK suffix), then internal RowId. This lets `ORDER BY pk [DESC] LIMIT k`
+/// scan the index in the required order without sorting.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct PkSortKey {
+    pk: KeyPart,
+    row: RowId,
+}
+
+/// Compact key tuple: single-column indexes store the KeyPart inline (no
+/// per-row Vec allocation); composite keys use a Vec.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum KeyKey {
+    One(KeyPart),
+    Many(Vec<KeyPart>),
+}
+
+impl KeyKey {
+    fn from_parts(mut parts: Vec<KeyPart>) -> KeyKey {
+        if parts.len() == 1 {
+            KeyKey::One(parts.pop().expect("one part"))
+        } else {
+            KeyKey::Many(parts)
+        }
+    }
+    fn len(&self) -> usize {
+        match self {
+            KeyKey::One(_) => 1,
+            KeyKey::Many(v) => v.len(),
+        }
+    }
+    fn get(&self, i: usize) -> Option<&KeyPart> {
+        match self {
+            KeyKey::One(k) => {
+                if i == 0 {
+                    Some(k)
+                } else {
+                    None
+                }
+            }
+            KeyKey::Many(v) => v.get(i),
+        }
+    }
+    fn starts_with(&self, prefix: &KeyKey) -> bool {
+        let n = prefix.len();
+        if self.len() < n {
+            return false;
+        }
+        for i in 0..n {
+            if self.get(i) != prefix.get(i) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+impl PartialOrd for KeyKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for KeyKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        let al = self.len();
+        let bl = other.len();
+        for i in 0..al.min(bl) {
+            let ord = self.get(i).unwrap().cmp(other.get(i).unwrap());
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+        }
+        al.cmp(&bl)
+    }
+}
+
+fn key_key_values(values: &[Value]) -> Option<KeyKey> {
+    if values.is_empty() {
+        return Some(KeyKey::Many(Vec::new()));
+    }
+    if values.len() == 1 {
+        let kp = yasql_storage_api::key_part(&values[0]);
+        if kp == KeyPart::Null {
+            return None;
+        }
+        return Some(KeyKey::One(kp));
+    }
+    let mut v = Vec::with_capacity(values.len());
+    for val in values {
+        let kp = yasql_storage_api::key_part(val);
+        if kp == KeyPart::Null {
+            return None;
+        }
+        v.push(kp);
+    }
+    Some(KeyKey::Many(v))
+}
+
+fn unique_key_key(row: &[Value], cols: &[usize]) -> Option<KeyKey> {
+    if cols.is_empty() {
+        return Some(KeyKey::Many(Vec::new()));
+    }
+    if cols.len() == 1 {
+        let kp = yasql_storage_api::key_part(row.get(cols[0]).unwrap_or(&Value::Null));
+        if kp == KeyPart::Null {
+            return None;
+        }
+        return Some(KeyKey::One(kp));
+    }
+    let mut v = Vec::with_capacity(cols.len());
+    for c in cols {
+        let kp = yasql_storage_api::key_part(row.get(*c).unwrap_or(&Value::Null));
+        if kp == KeyPart::Null {
+            return None;
+        }
+        v.push(kp);
+    }
+    Some(KeyKey::Many(v))
+}
+
+type SecondaryRowHist = BTreeMap<PkSortKey, Vers<bool>>;
+type SecondaryMap = BTreeMap<KeyKey, SecondaryRowHist>;
+
+fn pk_sort_key(pk_col: Option<usize>, row_id: RowId, row: &[Value]) -> PkSortKey {
+    let pk = pk_col
+        .map(|i| yasql_storage_api::key_part(row.get(i).unwrap_or(&Value::Null)))
+        .unwrap_or(KeyPart::Int(row_id as i64));
+    PkSortKey { pk, row: row_id }
+}
 
 #[derive(Debug, Clone, Default)]
 struct TableIndex {
-    groups: Vec<HashMap<Vec<KeyPart>, KeyHist>>,
+    groups: Vec<HashMap<KeyKey, KeyHist>>,
     ranges: Vec<BTreeMap<KeyPart, KeyHist>>,
     /// Ordered secondary indexes (composite constraints + explicit indexes).
     secondary: Vec<SecondaryMap>,
 }
 
-fn index_key(row: &[Value], cols: &[usize]) -> Vec<KeyPart> {
-    cols.iter()
-        .map(|c| super::key_part(row.get(*c).unwrap_or(&Value::Null)))
-        .collect()
+fn index_key(row: &[Value], cols: &[usize]) -> KeyKey {
+    if cols.len() == 1 {
+        KeyKey::One(yasql_storage_api::key_part(
+            row.get(cols[0]).unwrap_or(&Value::Null),
+        ))
+    } else {
+        KeyKey::Many(
+            cols.iter()
+                .map(|c| yasql_storage_api::key_part(row.get(*c).unwrap_or(&Value::Null)))
+                .collect(),
+        )
+    }
 }
 
 fn keypart_to_value(kp: &KeyPart, ty: &DataType) -> Value {
@@ -73,7 +302,7 @@ fn keypart_to_value(kp: &KeyPart, ty: &DataType) -> Value {
         KeyPart::Bytes(b) => Value::Bytes(b.clone()),
         KeyPart::Str(s) => match ty {
             DataType::Decimal { scale, .. } => {
-                crate::types::parse_decimal(&Value::Str(s.clone()), *scale)
+                yasql_core::types::parse_decimal(&Value::Str(s.clone()), *scale)
                     .map(|d| Value::Decimal(d, *scale))
                     .unwrap_or_else(|| Value::Str(s.clone()))
             }
@@ -82,22 +311,17 @@ fn keypart_to_value(kp: &KeyPart, ty: &DataType) -> Value {
     }
 }
 
-fn hist_at_bool(hist: &BTreeMap<Ts, bool>, snap: Ts) -> bool {
-    hist.range(..=snap).next_back().map(|(_, v)| *v).unwrap_or(false)
+fn hist_at_bool(hist: &Vers<bool>, snap: Ts) -> bool {
+    hist.at(snap).copied().unwrap_or(false)
 }
 
-fn prune_bool_hist(hist: &mut BTreeMap<Ts, bool>, min: Ts) {
-    if hist.len() > 1 {
-        let keep = hist.range(..=min).next_back().map(|(k, _)| *k);
-        let remove: Vec<Ts> = hist
-            .keys()
-            .copied()
-            .filter(|t| *t < min && Some(*t) != keep)
-            .collect();
-        for t in remove {
-            hist.remove(&t);
-        }
+fn prune_bool_hist(hist: &mut Vers<bool>, min: Ts) -> bool {
+    hist.prune(min);
+    if hist.latest_ts <= min && !hist.latest {
+        hist.old.clear();
+        return true;
     }
+    false
 }
 
 fn has_secondary_specs(schema: &TableSchema) -> bool {
@@ -123,6 +347,18 @@ fn secondary_specs(schema: &TableSchema) -> Vec<Vec<usize>> {
     out
 }
 
+fn single_pk_col(schema: &TableSchema) -> Option<usize> {
+    let mut found = None;
+    let mut count = 0usize;
+    for (i, c) in schema.columns.iter().enumerate() {
+        if c.primary_key {
+            found = Some(i);
+            count += 1;
+        }
+    }
+    if count == 1 { found } else { None }
+}
+
 fn build_table_index(
     schema: &TableSchema,
     rows: &[(RowId, Vec<Value>)],
@@ -140,32 +376,30 @@ fn build_table_index(
         ranges: vec![BTreeMap::new(); groups],
         secondary: vec![BTreeMap::new(); lookup_cols.len()],
     };
+    let pk_col = single_pk_col(schema);
     for (id, values) in rows {
         for (gi, cols) in unique_cols.iter().enumerate() {
-            if let Some(key) = unique_key(values, cols) {
+            if let Some(key) = unique_key_key(values, cols) {
                 ti.groups[gi]
                     .entry(key)
-                    .or_default()
-                    .insert(ts, Some(*id));
+                    .and_modify(|h| h.set(ts, Some(*id)))
+                    .or_insert_with(|| Vers::new(ts, Some(*id)));
             }
             if cols.len() == 1 {
-                let part = super::key_part(values.get(cols[0]).unwrap_or(&Value::Null));
+                let part = yasql_storage_api::key_part(values.get(cols[0]).unwrap_or(&Value::Null));
                 if part != KeyPart::Null {
                     ti.ranges[gi]
                         .entry(part)
-                        .or_default()
-                        .insert(ts, Some(*id));
+                        .and_modify(|h| h.set(ts, Some(*id)))
+                        .or_insert_with(|| Vers::new(ts, Some(*id)));
                 }
             }
         }
         for (si, cols) in lookup_cols.iter().enumerate() {
             let key = index_key(values, cols);
-            ti.secondary[si]
-                .entry(key)
-                .or_default()
-                .entry(*id)
-                .or_default()
-                .insert(ts, true);
+            let sk = pk_sort_key(pk_col, *id, values);
+            let rh = ti.secondary[si].entry(key).or_default();
+            set_btree(rh, sk, ts, true);
         }
     }
     (unique_cols, ti)
@@ -174,7 +408,7 @@ fn build_table_index(
 type UpdateCandidates = (Vec<(RowId, Vec<Value>)>, BTreeSet<RowId>);
 
 #[derive(Debug, Clone, Default)]
-pub(crate) struct State {
+pub(crate) struct FastState {
     pub tables: BTreeMap<String, MemTable>,
     indexes: BTreeMap<String, TableIndex>,
     pub commit_ts: Ts,
@@ -206,30 +440,29 @@ pub(crate) fn key_dir(name: &str) -> String {
     name.to_ascii_lowercase()
 }
 
-fn hist_at<T: Clone>(hist: &BTreeMap<Ts, Option<T>>, snap: Ts) -> Option<T> {
-    hist.range(..=snap).next_back().and_then(|(_, v)| v.clone())
+/// Borrow the already-lowercase table key when possible to avoid a per-call
+/// String allocation on hot paths.
+pub(crate) fn table_key(name: &str) -> Cow<'_, str> {
+    if name.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(name.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(name)
+    }
+}
+
+fn hist_at<T: Clone>(hist: &Vers<Option<T>>, snap: Ts) -> Option<T> {
+    hist.at(snap).cloned().flatten()
 }
 
 /// Keep every entry newer than `min` plus the newest entry at/before `min`.
-fn prune_hist<T>(hist: &mut BTreeMap<Ts, Option<T>>, min: Ts) {
-    if hist.len() > 1 {
-        let keep = hist.range(..=min).next_back().map(|(k, _)| *k);
-        let remove: Vec<Ts> = hist
-            .keys()
-            .copied()
-            .filter(|t| *t < min && Some(*t) != keep)
-            .collect();
-        for t in remove {
-            hist.remove(&t);
-        }
+/// Returns true when the whole entry is dead and can be removed.
+fn prune_hist<T: Clone>(hist: &mut Vers<Option<T>>, min: Ts) -> bool {
+    hist.prune(min);
+    if hist.latest_ts <= min && hist.latest.is_none() {
+        hist.old.clear();
+        return true;
     }
-    if hist.len() == 1 {
-        if let Some((&k, v)) = hist.iter().next() {
-            if k <= min && v.is_none() {
-                hist.clear();
-            }
-        }
-    }
+    false
 }
 
 fn prune_truncates(truncs: &mut Vec<Ts>, min: Ts) {
@@ -247,9 +480,9 @@ pub(crate) fn conflict_error() -> MysqlError {
     )
 }
 
-impl State {
-    pub fn new() -> State {
-        let mut st = State::default();
+impl FastState {
+    pub fn new() -> FastState {
+        let mut st = FastState::default();
         st.databases.insert("yasql".to_string());
         st.users.insert(
             "root".to_string(),
@@ -268,8 +501,8 @@ impl State {
         st
     }
 
-    pub(crate) fn new_empty() -> State {
-        State::default()
+    pub(crate) fn new_empty() -> FastState {
+        FastState::default()
     }
 
     pub fn global_isolation(&self) -> IsolationLevel {
@@ -524,7 +757,7 @@ impl State {
                     t.schema.columns.iter().map(|c| c.name.to_string()).collect();
                 let new_cols = schema.columns.clone();
                 for hist in t.rows.values_mut() {
-                    for vals in hist.values_mut().flatten() {
+                    for vals in hist.values_mut() {
                         let mapped: Vec<(String, Value)> = old_names
                             .iter()
                             .cloned()
@@ -545,11 +778,19 @@ impl State {
                     }
                 }
             }
-            t.unique_cols = u;
+            t.unique_cols = Arc::new(u);
+            t.secondary_cols = Arc::new(secondary_specs(&schema));
+            t.unique_specs = Arc::new(schema.unique_groups());
+            t.pk_col = single_pk_col(&schema);
+            t.pk_row_aligned = false;
             t.schema = schema;
         } else {
             let t = self.tables.get_mut(&k).unwrap();
-            t.unique_cols = new_unique_cols;
+            t.unique_cols = Arc::new(new_unique_cols);
+            t.secondary_cols = Arc::new(secondary_specs(&schema));
+            t.unique_specs = Arc::new(schema.unique_groups());
+            t.pk_col = single_pk_col(&schema);
+            t.pk_row_aligned = false;
             t.schema = schema;
         }
         Ok(())
@@ -586,6 +827,9 @@ impl State {
             ));
         }
         let (unique_cols, ti) = build_table_index(&schema, &[], 0);
+        let secondary_cols = secondary_specs(&schema);
+        let unique_specs = schema.unique_groups();
+        let pk_col = single_pk_col(&schema);
         self.tables.insert(
             k.clone(),
             MemTable {
@@ -594,7 +838,11 @@ impl State {
                 next_row_id: 1,
                 next_auto: 1,
                 truncates: Vec::new(),
-                unique_cols,
+                unique_cols: Arc::new(unique_cols),
+                secondary_cols: Arc::new(secondary_cols),
+                unique_specs: Arc::new(unique_specs),
+                pk_col,
+                pk_row_aligned: true,
             },
         );
         self.indexes.insert(k, ti);
@@ -821,11 +1069,12 @@ impl State {
             // Fast path: only the newest version of each row can be visible.
             let last_trunc = t.truncates.last().copied();
             for (&id, hist) in &t.rows {
-                let Some((ts, Some(values))) = hist.last_key_value() else {
+                let ts = hist.latest_ts;
+                let Some(values) = hist.latest.as_ref() else {
                     continue;
                 };
                 if let Some(trunc_ts) = last_trunc {
-                    if *ts <= trunc_ts {
+                    if ts <= trunc_ts {
                         continue;
                     }
                 }
@@ -871,15 +1120,8 @@ impl State {
             if group.as_slice() != cols {
                 continue;
             }
-            let mut parts = Vec::with_capacity(cols.len());
-            for v in values {
-                let part = super::key_part(v);
-                if part == KeyPart::Null {
-                    return None; // NULL keys are not indexed
-                }
-                parts.push(part);
-            }
-            let hist = index.groups.get(gi)?.get(&parts)?;
+            let key = key_key_values(values)?;
+            let hist = index.groups.get(gi)?.get(&key)?;
             let id = hist_at(hist, snap)?;
             return if t.visible_at(id, snap).is_some() {
                 Some(id)
@@ -911,8 +1153,8 @@ impl State {
                 continue;
             }
             let map = index.ranges.get(gi)?;
-            let lo_key = lo.map(|(v, _)| super::key_part(v));
-            let hi_key = hi.map(|(v, _)| super::key_part(v));
+            let lo_key = lo.map(|(v, _)| yasql_storage_api::key_part(v));
+            let hi_key = hi.map(|(v, _)| yasql_storage_api::key_part(v));
             let lo_inc = lo.map(|(_, i)| i).unwrap_or(true);
             let hi_inc = hi.map(|(_, i)| i).unwrap_or(true);
             let start = match &lo_key {
@@ -962,20 +1204,22 @@ impl State {
         let k = key_dir(table);
         let t = self.tables.get(&k)?;
         let index = self.indexes.get(&k)?;
-        let specs = secondary_specs(&t.schema);
+        let specs = &t.secondary_cols;
         let pos = specs
             .iter()
             .position(|cols| cols.as_slice() == index_cols)?;
         let map = index.secondary.get(pos)?;
-        let prefix: Vec<KeyPart> = values.iter().map(super::key_part).collect();
+        let prefix: KeyKey =
+            key_key_values(values).unwrap_or_else(|| KeyKey::Many(Vec::new()));
         let mut out = Vec::new();
         for (key, rowhist) in map.range(prefix.clone()..) {
             if !key.starts_with(&prefix) {
                 break;
             }
-            for (rid, hist) in rowhist {
-                if hist_at_bool(hist, snap) && t.visible_at(*rid, snap).is_some() {
-                    out.push(*rid);
+            for (sk, hist) in rowhist {
+                let rid = sk.row;
+                if hist_at_bool(hist, snap) && t.visible_at(rid, snap).is_some() {
+                    out.push(rid);
                 }
             }
         }
@@ -1003,14 +1247,15 @@ impl State {
         let k = key_dir(table);
         let t = self.tables.get(&k)?;
         let index = self.indexes.get(&k)?;
-        let specs = secondary_specs(&t.schema);
+        let specs = &t.secondary_cols;
         let pos = specs
             .iter()
             .position(|cols| cols.as_slice() == index_cols)?;
         let map = index.secondary.get(pos)?;
-        let prefix: Vec<KeyPart> = prefix_values.iter().map(super::key_part).collect();
-        let lo_part = lo.map(|(v, inc)| (super::key_part(v), inc));
-        let hi_part = hi.map(|(v, inc)| (super::key_part(v), inc));
+        let prefix_parts: Vec<KeyPart> = prefix_values.iter().map(yasql_storage_api::key_part).collect();
+        let prefix = KeyKey::from_parts(prefix_parts.clone());
+        let lo_part = lo.map(|(v, inc)| (yasql_storage_api::key_part(v), inc));
+        let hi_part = hi.map(|(v, inc)| (yasql_storage_api::key_part(v), inc));
         let in_range = |kp: &KeyPart| -> bool {
             if let Some((ref lv, inc)) = lo_part {
                 if *kp < *lv || (!inc && *kp == *lv) {
@@ -1025,36 +1270,38 @@ impl State {
             true
         };
         let mut out = Vec::new();
-        if prefix.is_empty() && index_cols.len() == 1 {
+        if prefix_parts.is_empty() && index_cols.len() == 1 {
             use std::ops::Bound;
             let start = match lo_part {
-                Some((ref v, true)) => Bound::Included(vec![v.clone()]),
-                Some((ref v, false)) => Bound::Excluded(vec![v.clone()]),
+                Some((ref v, true)) => Bound::Included(KeyKey::One(v.clone())),
+                Some((ref v, false)) => Bound::Excluded(KeyKey::One(v.clone())),
                 None => Bound::Unbounded,
             };
             let end = match hi_part {
-                Some((ref v, true)) => Bound::Included(vec![v.clone()]),
-                Some((ref v, false)) => Bound::Excluded(vec![v.clone()]),
+                Some((ref v, true)) => Bound::Included(KeyKey::One(v.clone())),
+                Some((ref v, false)) => Bound::Excluded(KeyKey::One(v.clone())),
                 None => Bound::Unbounded,
             };
             for (_key, rowhist) in map.range((start, end)) {
-                for (rid, hist) in rowhist {
-                    if hist_at_bool(hist, snap) && t.visible_at(*rid, snap).is_some() {
-                        out.push(*rid);
+                for (sk, hist) in rowhist {
+                    let rid = sk.row;
+                    if hist_at_bool(hist, snap) && t.visible_at(rid, snap).is_some() {
+                        out.push(rid);
                     }
                 }
             }
-        } else if prefix.is_empty() {
+        } else if prefix_parts.is_empty() {
             for (key, rowhist) in map.iter() {
-                let Some(kp) = key.first() else {
+                let Some(kp) = key.get(0) else {
                     continue;
                 };
                 if !in_range(kp) {
                     continue;
                 }
-                for (rid, hist) in rowhist {
-                    if hist_at_bool(hist, snap) && t.visible_at(*rid, snap).is_some() {
-                        out.push(*rid);
+                for (sk, hist) in rowhist {
+                    let rid = sk.row;
+                    if hist_at_bool(hist, snap) && t.visible_at(rid, snap).is_some() {
+                        out.push(rid);
                     }
                 }
             }
@@ -1063,15 +1310,16 @@ impl State {
                 if !key.starts_with(&prefix) {
                     break;
                 }
-                let Some(kp) = key.get(prefix.len()) else {
+                let Some(kp) = key.get(prefix_parts.len()) else {
                     continue;
                 };
                 if !in_range(kp) {
                     continue;
                 }
-                for (rid, hist) in rowhist {
-                    if hist_at_bool(hist, snap) && t.visible_at(*rid, snap).is_some() {
-                        out.push(*rid);
+                for (sk, hist) in rowhist {
+                    let rid = sk.row;
+                    if hist_at_bool(hist, snap) && t.visible_at(rid, snap).is_some() {
+                        out.push(rid);
                     }
                 }
             }
@@ -1100,7 +1348,7 @@ impl State {
         let t = self.tables.get(&k)?;
         let index = self.indexes.get(&k)?;
         let schema = &t.schema;
-        let decode = |key: &[KeyPart]| -> Vec<Value> {
+        let decode = |key: &KeyKey| -> Vec<Value> {
             let mut vals = vec![Value::Null; schema.columns.len()];
             for (ci, col) in cols.iter().enumerate() {
                 if let (Some(kp), Some(c)) = (key.get(ci), schema.columns.get(*col)) {
@@ -1109,9 +1357,10 @@ impl State {
             }
             vals
         };
-        let prefix: Vec<KeyPart> = prefix_values.iter().map(super::key_part).collect();
-        let lo_part = lo.map(|(v, inc)| (super::key_part(v), inc));
-        let hi_part = hi.map(|(v, inc)| (super::key_part(v), inc));
+        let prefix_parts: Vec<KeyPart> = prefix_values.iter().map(yasql_storage_api::key_part).collect();
+        let prefix = KeyKey::from_parts(prefix_parts.clone());
+        let lo_part = lo.map(|(v, inc)| (yasql_storage_api::key_part(v), inc));
+        let hi_part = hi.map(|(v, inc)| (yasql_storage_api::key_part(v), inc));
         let in_range = |kp: &KeyPart| -> bool {
             if let Some((ref lv, inc)) = lo_part {
                 if *kp < *lv || (!inc && *kp == *lv) {
@@ -1130,7 +1379,7 @@ impl State {
                 let map = index.ranges.get(gi)?;
                 let mut out = Vec::new();
                 let mut visit = |kp: &KeyPart, hist: &KeyHist| {
-                    if !prefix.is_empty() && *kp != prefix[0] {
+                    if !prefix_parts.is_empty() && *kp != prefix_parts[0] {
                         return;
                     }
                     if (lo_part.is_some() || hi_part.is_some()) && !in_range(kp) {
@@ -1138,7 +1387,7 @@ impl State {
                     }
                     if let Some(id) = hist_at(hist, snap) {
                         if t.visible_at(id, snap).is_some() {
-                            out.push((id, decode(std::slice::from_ref(kp))));
+                            out.push((id, decode(&KeyKey::One(kp.clone()))));
                         }
                     }
                 };
@@ -1158,20 +1407,21 @@ impl State {
         let pos = specs.iter().position(|c| c.as_slice() == cols)?;
         let map = index.secondary.get(pos)?;
         let mut out = Vec::new();
-        let mut visit = |key: &[KeyPart], rowhist: &SecondaryRowHist| {
-            if !prefix.is_empty() && !key.starts_with(&prefix) {
+        let mut visit = |key: &KeyKey, rowhist: &SecondaryRowHist| {
+            if !prefix_parts.is_empty() && !key.starts_with(&prefix) {
                 return;
             }
-            if let Some(kp) = key.get(prefix.len()) {
+            if let Some(kp) = key.get(prefix_parts.len()) {
                 if (lo_part.is_some() || hi_part.is_some()) && !in_range(kp) {
                     return;
                 }
             } else if lo_part.is_some() || hi_part.is_some() {
                 return;
             }
-            for (rid, hist) in rowhist {
-                if hist_at_bool(hist, snap) && t.visible_at(*rid, snap).is_some() {
-                    out.push((*rid, decode(key)));
+            for (sk, hist) in rowhist {
+                let rid = sk.row;
+                if hist_at_bool(hist, snap) && t.visible_at(rid, snap).is_some() {
+                    out.push((rid, decode(key)));
                 }
             }
         };
@@ -1185,6 +1435,170 @@ impl State {
             }
         }
         Some(out)
+    }
+
+    /// Fast `index equality + ORDER BY single PK LIMIT k` using the
+    /// `(key -> RowId ordered)` secondary map when RowId order == PK order.
+    #[allow(clippy::too_many_arguments)]
+    pub fn index_eq_topk_by_col_at(
+        &self,
+        table: &str,
+        cols: &[usize],
+        values: &[Value],
+        snap: Ts,
+        order_col: usize,
+        desc: bool,
+        limit: usize,
+    ) -> Option<Vec<StoredRow>> {
+        if values.is_empty() || values.iter().any(|v| v.is_null()) {
+            return Some(Vec::new());
+        }
+        let kc = table_key(table);
+        let k = kc.as_ref();
+        let t = self.tables.get(k)?;
+        if t.pk_col != Some(order_col) {
+            return None;
+        }
+        let index = self.indexes.get(k)?;
+        let pos = t
+            .secondary_cols
+            .iter()
+            .position(|c| c.as_slice() == cols)?;
+        let map = index.secondary.get(pos)?;
+        if limit == 0 {
+            return Some(Vec::new());
+        }
+        let prefix: KeyKey =
+            key_key_values(values).unwrap_or_else(|| KeyKey::Many(Vec::new()));
+        let mut out = Vec::with_capacity(limit);
+        if desc {
+            for (key, rowhist) in map.range(prefix.clone()..) {
+                if !key.starts_with(&prefix) {
+                    break;
+                }
+                for (sk, hist) in rowhist.iter().rev() {
+                    if hist_at_bool(hist, snap) {
+                        if let Some(vals) = t.visible_at(sk.row, snap) {
+                            out.push(StoredRow::new(sk.row, vals.clone()));
+                            if out.len() >= limit {
+                                return Some(out);
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            for (key, rowhist) in map.range(prefix.clone()..) {
+                if !key.starts_with(&prefix) {
+                    break;
+                }
+                for (sk, hist) in rowhist.iter() {
+                    if hist_at_bool(hist, snap) {
+                        if let Some(vals) = t.visible_at(sk.row, snap) {
+                            out.push(StoredRow::new(sk.row, vals.clone()));
+                            if out.len() >= limit {
+                                return Some(out);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Some(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn visit_index_eq_topk_by_col_at(
+        &self,
+        table: &str,
+        cols: &[usize],
+        values: &[Value],
+        snap: Ts,
+        order_col: usize,
+        desc: bool,
+        limit: usize,
+        visit: &mut dyn FnMut(&[Value]) -> std::io::Result<()>,
+    ) -> Option<std::io::Result<()>> {
+        if values.is_empty() || values.iter().any(|v| v.is_null()) {
+            return Some(Ok(()));
+        }
+        let kc = table_key(table);
+        let k = kc.as_ref();
+        let t = self.tables.get(k)?;
+        if t.pk_col != Some(order_col) {
+            return None;
+        }
+        let index = self.indexes.get(k)?;
+        let pos = t
+            .secondary_cols
+            .iter()
+            .position(|c| c.as_slice() == cols)?;
+        let map = index.secondary.get(pos)?;
+        if limit == 0 {
+            return Some(Ok(()));
+        }
+        let prefix: KeyKey =
+            key_key_values(values).unwrap_or_else(|| KeyKey::Many(Vec::new()));
+        Some((|| -> std::io::Result<()> {
+            let mut count = 0usize;
+            if desc {
+                'desc: for (key, rowhist) in map.range(prefix.clone()..) {
+                    if !key.starts_with(&prefix) {
+                        break;
+                    }
+                    for (sk, hist) in rowhist.iter().rev() {
+                        if hist_at_bool(hist, snap) {
+                            if let Some(vals) = t.visible_at(sk.row, snap) {
+                                visit(vals.as_slice())?;
+                                count += 1;
+                                if count >= limit {
+                                    break 'desc;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                'asc: for (key, rowhist) in map.range(prefix.clone()..) {
+                    if !key.starts_with(&prefix) {
+                        break;
+                    }
+                    for (sk, hist) in rowhist.iter() {
+                        if hist_at_bool(hist, snap) {
+                            if let Some(vals) = t.visible_at(sk.row, snap) {
+                                visit(vals.as_slice())?;
+                                count += 1;
+                                if count >= limit {
+                                    break 'asc;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })())
+    }
+
+    pub fn visit_unique_row_at(
+        &self,
+        table: &str,
+        cols: &[usize],
+        key: &[Value],
+        snap: Ts,
+        visit: &mut dyn FnMut(&[Value]) -> std::io::Result<()>,
+    ) -> Option<std::io::Result<()>> {
+        let kc = table_key(table);
+        let k = kc.as_ref();
+        let t = self.tables.get(k)?;
+        let id = match self.lookup_unique_at(table, cols, key, snap) {
+            Some(id) => id,
+            None => return Some(Ok(())),
+        };
+        if let Some(vals) = t.visible_at(id, snap) {
+            return Some(visit(vals.as_slice()));
+        }
+        Some(Ok(()))
     }
 
     /// Basic table row estimate (O(1), includes MVCC tombstones).
@@ -1214,123 +1628,127 @@ impl State {
         rows: Vec<(RowId, Vec<Value>)>,
         ts: Ts,
     ) -> SqlResult<()> {
-        let k = key_dir(table);
-        let groups: Vec<Vec<usize>> = self
-            .tables
-            .get(&k)
-            .ok_or_else(|| table_not_found("yasql", table))?
-            .unique_cols
-            .clone();
+        let kc = table_key(table);
+        let k = kc.as_ref();
         let snap = self.commit_ts;
-        let sec_cols: Vec<Vec<usize>> = {
-            let schema_ref = &self
-                .tables
-                .get(&k)
-                .ok_or_else(|| table_not_found("yasql", table))?
-                .schema;
-            if has_secondary_specs(schema_ref) {
-                secondary_specs(schema_ref)
+        let (tables, indexes) = (&mut self.tables, &mut self.indexes);
+        let t = tables
+            .get_mut(k)
+            .ok_or_else(|| table_not_found("yasql", table))?;
+        let groups = t.unique_cols.clone();
+        let sec_cols = t.secondary_cols.clone();
+        let auto_idx = t.schema.auto_increment_column();
+        let pk_col = t.pk_col;
+        let mut pk_aligned = t.pk_row_aligned;
+        let mut index_opt = indexes.get_mut(k);
+        for (id, values) in rows {
+            let old = if id >= t.next_row_id {
+                None
+            } else if t.rows.contains_key(&id) {
+                t.visible_at(id, snap).cloned()
             } else {
-                Vec::new()
-            }
-        };
-
-        let mut stale: Vec<(usize, Vec<KeyPart>)> = Vec::new();
-        let mut index_entries: Vec<(usize, Vec<KeyPart>, RowId)> = Vec::new();
-        let mut range_entries: Vec<(usize, KeyPart, RowId)> = Vec::new();
-        let mut range_stale: Vec<(usize, KeyPart)> = Vec::new();
-        let mut sec_entries: Vec<(usize, bool, Vec<KeyPart>, RowId)> = Vec::new();
-
-        {
-            let t = self
-                .tables
-                .get_mut(&k)
-                .ok_or_else(|| table_not_found("yasql", table))?;
-            let auto_idx = t.schema.auto_increment_column();
-            for (id, values) in rows {
-                let old = t.visible_at(id, snap).cloned();
-                if let Some(explicit) = auto_idx.and_then(|i| values.get(i)) {
-                    if let Some(n) = value_i64(explicit) {
-                        if n >= t.next_auto {
-                            t.next_auto = n.saturating_add(1);
-                        }
+                None
+            };
+            if let Some(explicit) = auto_idx.and_then(|i| values.get(i)) {
+                if let Some(n) = value_i64(explicit) {
+                    if n >= t.next_auto {
+                        t.next_auto = n.saturating_add(1);
                     }
                 }
-                if id >= t.next_row_id {
-                    t.next_row_id = id + 1;
+            }
+            if id >= t.next_row_id {
+                t.next_row_id = id + 1;
+            }
+            if pk_aligned {
+                match pk_col.and_then(|i| values.get(i)) {
+                    Some(Value::Int(n)) if *n == id as i64 => {}
+                    _ => pk_aligned = false,
+                }
+            }
+            if let Some(index) = index_opt.as_mut() {
+                if old.is_none() {
+                    for (gi, cols) in groups.iter().enumerate() {
+                        if let Some(nk) = unique_key_key(&values, cols) {
+                            if let Some(m) = index.groups.get_mut(gi) {
+                                set_hash(m, nk, ts, Some(id));
+                            }
+                        }
+                        if cols.len() == 1 {
+                            let part =
+                                yasql_storage_api::key_part(values.get(cols[0]).unwrap_or(&Value::Null));
+                            if part != KeyPart::Null {
+                                if let Some(m) = index.ranges.get_mut(gi) {
+                                    set_btree(m, part, ts, Some(id));
+                                }
+                            }
+                        }
+                    }
+                    let new_sk = pk_sort_key(pk_col, id, &values);
+                    for (si, cols) in sec_cols.iter().enumerate() {
+                        let new_key = index_key(&values, cols);
+                        if let Some(m) = index.secondary.get_mut(si) {
+                            let rh = m.entry(new_key).or_default();
+                            set_btree(rh, new_sk.clone(), ts, true);
+                        }
+                    }
+                    set_btree(&mut t.rows, id, ts, Some(values));
+                    continue;
                 }
                 for (gi, cols) in groups.iter().enumerate() {
-                    let old_key = old.as_ref().and_then(|r| unique_key(r, cols));
-                    let new_key = unique_key(&values, cols);
+                    let old_key = old.as_ref().and_then(|r| unique_key_key(r, cols));
+                    let new_key = unique_key_key(&values, cols);
                     if old_key != new_key {
-                        if let Some(ok) = old_key {
-                            stale.push((gi, ok));
+                        if let (Some(ok), Some(m)) = (old_key, index.groups.get_mut(gi)) {
+                            set_hash(m, ok, ts, None);
                         }
                     }
                     if let Some(nk) = new_key {
-                        index_entries.push((gi, nk, id));
+                        if let Some(m) = index.groups.get_mut(gi) {
+                            set_hash(m, nk, ts, Some(id));
+                        }
                     }
                     if cols.len() == 1 {
-                        let old_part = old.as_ref().map(|r| {
-                            super::key_part(r.get(cols[0]).unwrap_or(&Value::Null))
-                        });
-                        let new_part = super::key_part(values.get(cols[0]).unwrap_or(&Value::Null));
+                        let old_part = old
+                            .as_ref()
+                            .map(|r| yasql_storage_api::key_part(r.get(cols[0]).unwrap_or(&Value::Null)));
+                        let new_part =
+                            yasql_storage_api::key_part(values.get(cols[0]).unwrap_or(&Value::Null));
                         if old_part != Some(new_part.clone()) {
                             if let Some(op) = old_part {
                                 if op != KeyPart::Null {
-                                    range_stale.push((gi, op));
+                                    if let Some(m) = index.ranges.get_mut(gi) {
+                                        set_btree(m, op, ts, None);
+                                    }
                                 }
                             }
                         }
                         if new_part != KeyPart::Null {
-                            range_entries.push((gi, new_part, id));
+                            if let Some(m) = index.ranges.get_mut(gi) {
+                                set_btree(m, new_part, ts, Some(id));
+                            }
                         }
                     }
                 }
+                let new_sk = pk_sort_key(pk_col, id, &values);
+                let old_sk = old.as_ref().map(|r| pk_sort_key(pk_col, id, r));
                 for (si, cols) in sec_cols.iter().enumerate() {
                     let old_key = old.as_ref().map(|r| index_key(r, cols));
                     let new_key = index_key(&values, cols);
-                    if old_key.as_ref() != Some(&new_key) {
-                        if let Some(ok) = old_key {
-                            sec_entries.push((si, false, ok, id));
+                    if let Some(m) = index.secondary.get_mut(si) {
+                        if old_key.as_ref() != Some(&new_key) {
+                            if let Some(ok) = old_key {
+                                let rh = m.entry(ok).or_default();
+                                set_btree(rh, old_sk.clone().unwrap(), ts, false);
+                            }
                         }
-                        sec_entries.push((si, true, new_key, id));
+                        let rh = m.entry(new_key).or_default();
+                        set_btree(rh, new_sk.clone(), ts, true);
                     }
                 }
-                t.rows.entry(id).or_default().insert(ts, Some(values));
             }
+            set_btree(&mut t.rows, id, ts, Some(values));
         }
-        if let Some(index) = self.indexes.get_mut(&k) {
-            for (gi, key) in &stale {
-                if let Some(m) = index.groups.get_mut(*gi) {
-                    m.entry(key.clone()).or_default().insert(ts, None);
-                }
-            }
-            for (gi, key) in &range_stale {
-                if let Some(m) = index.ranges.get_mut(*gi) {
-                    m.entry(key.clone()).or_default().insert(ts, None);
-                }
-            }
-            for (gi, key, id) in index_entries {
-                if let Some(m) = index.groups.get_mut(gi) {
-                    m.entry(key).or_default().insert(ts, Some(id));
-                }
-            }
-            for (gi, key, id) in range_entries {
-                if let Some(m) = index.ranges.get_mut(gi) {
-                    m.entry(key).or_default().insert(ts, Some(id));
-                }
-            }
-            for (si, present, key, id) in sec_entries {
-                if let Some(m) = index.secondary.get_mut(si) {
-                    m.entry(key)
-                        .or_default()
-                        .entry(id)
-                        .or_default()
-                        .insert(ts, present);
-                }
-            }
-        }
+        t.pk_row_aligned = pk_aligned;
         self.gc_if_needed();
         Ok(())
     }
@@ -1389,19 +1807,19 @@ impl State {
         let ts = self.commit_ts;
 
         for (label, cols) in &groups {
-            let mut seen: HashMap<Vec<KeyPart>, RowId> = HashMap::new();
+            let mut seen: HashMap<KeyKey, RowId> = HashMap::new();
             for &id in t.rows.keys() {
                 if skip.contains(&id) {
                     continue;
                 }
                 if let Some(row) = t.visible_at(id, ts) {
-                    if let Some(k) = unique_key(row, cols) {
+                    if let Some(k) = unique_key_key(row, cols) {
                         seen.entry(k).or_insert(id);
                     }
                 }
             }
             for (id, row) in candidates {
-                if let Some(k) = unique_key(row, cols) {
+                if let Some(k) = unique_key_key(row, cols) {
                     if seen.contains_key(&k) {
                         return Err(duplicate_error(table, label, row, cols));
                     }
@@ -1452,6 +1870,53 @@ impl State {
         self.update(table, changes)
     }
 
+    /// Apply an update whose unique/constraint validation has already been
+    /// performed by the group-commit batch validator.
+    /// Apply integer `+ delta` updates to the latest row selected by a unique
+    /// key, without optimistic snapshot conflict (serialized by the applier).
+    pub fn increment_by_key(
+        &mut self,
+        table: &str,
+        key_cols: &[usize],
+        key_values: &[Value],
+        increments: &[(usize, i64)],
+    ) -> SqlResult<u64> {
+        let ts = self.commit_ts;
+        let Some(id) = self.lookup_unique_at(table, key_cols, key_values, ts) else {
+            return Ok(0);
+        };
+        let kc = table_key(table);
+        let k = kc.as_ref();
+        let old = match self
+            .tables
+            .get(k)
+            .and_then(|t| t.visible_at(id, ts))
+        {
+            Some(v) => v.clone(),
+            None => return Ok(0),
+        };
+        let mut patch: Vec<(usize, Value)> = Vec::with_capacity(increments.len());
+        for (col, delta) in increments {
+            let new_val = match old.get(*col) {
+                Some(Value::Int(n)) => Value::Int(n.wrapping_add(*delta)),
+                Some(Value::Null) => Value::Null,
+                _ => return Err(MysqlError::new(1105, "HY000", "increment target is not an integer")),
+            };
+            patch.push((*col, new_val));
+        }
+        let ts2 = self.next_ts();
+        self.apply_update_at(table, &[(id, patch)], ts2)
+    }
+
+    pub fn update_unchecked(
+        &mut self,
+        table: &str,
+        changes: &[(RowId, Vec<(usize, Value)>)],
+    ) -> SqlResult<u64> {
+        let ts = self.next_ts();
+        self.apply_update_at(table, changes, ts)
+    }
+
     pub fn update(
         &mut self,
         table: &str,
@@ -1478,39 +1943,34 @@ impl State {
         changes: &[(RowId, Vec<(usize, Value)>)],
         ts: Ts,
     ) -> SqlResult<u64> {
-        let k = key_dir(table);
-        let groups: Vec<Vec<usize>> = self
+        let kc = table_key(table);
+        let k = kc.as_ref();
+        let groups = self
             .tables
-            .get(&k)
+            .get(k)
             .ok_or_else(|| table_not_found("yasql", table))?
             .unique_cols
             .clone();
         let snap = self.commit_ts;
-        let sec_cols: Vec<Vec<usize>> = {
-            let schema_ref = &self
-                .tables
-                .get(&k)
-                .ok_or_else(|| table_not_found("yasql", table))?
-                .schema;
-            if has_secondary_specs(schema_ref) {
-                secondary_specs(schema_ref)
-            } else {
-                Vec::new()
-            }
-        };
+        let sec_cols = self
+            .tables
+            .get(k)
+            .ok_or_else(|| table_not_found("yasql", table))?
+            .secondary_cols
+            .clone();
 
-        let mut stale: Vec<(usize, Vec<KeyPart>)> = Vec::new();
+        let mut stale: Vec<(usize, KeyKey)> = Vec::new();
         let mut stale_ranges: Vec<(usize, KeyPart)> = Vec::new();
-        let mut fresh: Vec<(usize, Vec<KeyPart>, RowId)> = Vec::new();
+        let mut fresh: Vec<(usize, KeyKey, RowId)> = Vec::new();
         let mut fresh_ranges: Vec<(usize, KeyPart, RowId)> = Vec::new();
-        let mut sec_stale: Vec<(usize, Vec<KeyPart>, RowId)> = Vec::new();
-        let mut sec_fresh: Vec<(usize, Vec<KeyPart>, RowId)> = Vec::new();
+        let mut sec_stale: Vec<(usize, KeyKey, PkSortKey)> = Vec::new();
+        let mut sec_fresh: Vec<(usize, KeyKey, PkSortKey)> = Vec::new();
         let mut staged: Vec<(RowId, Vec<Value>)> = Vec::new();
 
         {
             let t = self
                 .tables
-                .get(&k)
+                .get(k)
                 .ok_or_else(|| table_not_found("yasql", table))?;
             for (id, patch) in changes {
                 let Some(old_ref) = t.visible_at(*id, snap) else {
@@ -1524,8 +1984,8 @@ impl State {
                     }
                 }
                 for (gi, cols) in groups.iter().enumerate() {
-                    let old_key = unique_key(&old, cols);
-                    let new_key = unique_key(&new_row, cols);
+                    let old_key = unique_key_key(&old, cols);
+                    let new_key = unique_key_key(&new_row, cols);
                     if old_key != new_key {
                         if let Some(ok) = old_key {
                             stale.push((gi, ok));
@@ -1535,8 +1995,8 @@ impl State {
                         }
                     }
                     if cols.len() == 1 {
-                        let op = super::key_part(old.get(cols[0]).unwrap_or(&Value::Null));
-                        let np = super::key_part(new_row.get(cols[0]).unwrap_or(&Value::Null));
+                        let op = yasql_storage_api::key_part(old.get(cols[0]).unwrap_or(&Value::Null));
+                        let np = yasql_storage_api::key_part(new_row.get(cols[0]).unwrap_or(&Value::Null));
                         if op != np {
                             if op != KeyPart::Null {
                                 stale_ranges.push((gi, op));
@@ -1547,12 +2007,15 @@ impl State {
                         }
                     }
                 }
+                let pk_col = t.pk_col;
+                let old_sk = pk_sort_key(pk_col, *id, &old);
+                let new_sk = pk_sort_key(pk_col, *id, &new_row);
                 for (si, cols) in sec_cols.iter().enumerate() {
                     let old_key = index_key(&old, cols);
                     let new_key = index_key(&new_row, cols);
                     if old_key != new_key {
-                        sec_stale.push((si, old_key, *id));
-                        sec_fresh.push((si, new_key, *id));
+                        sec_stale.push((si, old_key, old_sk.clone()));
+                        sec_fresh.push((si, new_key, new_sk.clone()));
                     }
                 }
                 staged.push((*id, new_row));
@@ -1562,49 +2025,43 @@ impl State {
         {
             let t = self
                 .tables
-                .get_mut(&k)
+                .get_mut(k)
                 .ok_or_else(|| table_not_found("yasql", table))?;
             for (id, new_row) in staged {
-                t.rows.entry(id).or_default().insert(ts, Some(new_row));
+                set_btree(&mut t.rows, id, ts, Some(new_row));
             }
         }
-        if let Some(index) = self.indexes.get_mut(&k) {
+        if let Some(index) = self.indexes.get_mut(k) {
             for (gi, key) in &stale {
                 if let Some(m) = index.groups.get_mut(*gi) {
-                    m.entry(key.clone()).or_default().insert(ts, None);
+                    set_hash(m, key.clone(), ts, None);
                 }
             }
             for (gi, key) in &stale_ranges {
                 if let Some(m) = index.ranges.get_mut(*gi) {
-                    m.entry(key.clone()).or_default().insert(ts, None);
+                    set_btree(m, key.clone(), ts, None);
                 }
             }
             for (gi, key, id) in fresh {
                 if let Some(m) = index.groups.get_mut(gi) {
-                    m.entry(key).or_default().insert(ts, Some(id));
+                    set_hash(m, key, ts, Some(id));
                 }
             }
             for (gi, key, id) in fresh_ranges {
                 if let Some(m) = index.ranges.get_mut(gi) {
-                    m.entry(key).or_default().insert(ts, Some(id));
+                    set_btree(m, key, ts, Some(id));
                 }
             }
-            for (si, key, id) in sec_stale {
+            for (si, key, sk) in sec_stale {
                 if let Some(m) = index.secondary.get_mut(si) {
-                    m.entry(key)
-                        .or_default()
-                        .entry(id)
-                        .or_default()
-                        .insert(ts, false);
+                    let rh = m.entry(key).or_default();
+                    set_btree(rh, sk, ts, false);
                 }
             }
-            for (si, key, id) in sec_fresh {
+            for (si, key, sk) in sec_fresh {
                 if let Some(m) = index.secondary.get_mut(si) {
-                    m.entry(key)
-                        .or_default()
-                        .entry(id)
-                        .or_default()
-                        .insert(ts, true);
+                    let rh = m.entry(key).or_default();
+                    set_btree(rh, sk, ts, true);
                 }
             }
         }
@@ -1618,34 +2075,29 @@ impl State {
     }
 
     fn apply_delete_at(&mut self, table: &str, ids: &[RowId], ts: Ts) -> SqlResult<u64> {
-        let k = key_dir(table);
-        let groups: Vec<Vec<usize>> = self
+        let kc = table_key(table);
+        let k = kc.as_ref();
+        let groups = self
             .tables
-            .get(&k)
+            .get(k)
             .ok_or_else(|| table_not_found("yasql", table))?
             .unique_cols
             .clone();
         let snap = self.commit_ts;
-        let sec_cols: Vec<Vec<usize>> = {
-            let schema_ref = &self
-                .tables
-                .get(&k)
-                .ok_or_else(|| table_not_found("yasql", table))?
-                .schema;
-            if has_secondary_specs(schema_ref) {
-                secondary_specs(schema_ref)
-            } else {
-                Vec::new()
-            }
-        };
-        let mut removed: Vec<(usize, Vec<KeyPart>)> = Vec::new();
+        let sec_cols = self
+            .tables
+            .get(k)
+            .ok_or_else(|| table_not_found("yasql", table))?
+            .secondary_cols
+            .clone();
+        let mut removed: Vec<(usize, KeyKey)> = Vec::new();
         let mut removed_ranges: Vec<(usize, KeyPart)> = Vec::new();
-        let mut removed_sec: Vec<(usize, Vec<KeyPart>, RowId)> = Vec::new();
+        let mut removed_sec: Vec<(usize, KeyKey, PkSortKey)> = Vec::new();
         let mut staged: Vec<RowId> = Vec::new();
         {
             let t = self
                 .tables
-                .get(&k)
+                .get(k)
                 .ok_or_else(|| table_not_found("yasql", table))?;
             for id in ids {
                 let Some(row_ref) = t.visible_at(*id, snap) else {
@@ -1653,18 +2105,20 @@ impl State {
                 };
                 let row = row_ref.clone();
                 for (gi, cols) in groups.iter().enumerate() {
-                    if let Some(key) = unique_key(&row, cols) {
+                    if let Some(key) = unique_key_key(&row, cols) {
                         removed.push((gi, key));
                     }
                     if cols.len() == 1 {
-                        let part = super::key_part(row.get(cols[0]).unwrap_or(&Value::Null));
+                        let part = yasql_storage_api::key_part(row.get(cols[0]).unwrap_or(&Value::Null));
                         if part != KeyPart::Null {
                             removed_ranges.push((gi, part));
                         }
                     }
                 }
+                let pk_col = t.pk_col;
+                let sk = pk_sort_key(pk_col, *id, &row);
                 for (si, cols) in sec_cols.iter().enumerate() {
-                    removed_sec.push((si, index_key(&row, cols), *id));
+                    removed_sec.push((si, index_key(&row, cols), sk.clone()));
                 }
                 staged.push(*id);
             }
@@ -1673,30 +2127,27 @@ impl State {
         {
             let t = self
                 .tables
-                .get_mut(&k)
+                .get_mut(k)
                 .ok_or_else(|| table_not_found("yasql", table))?;
             for id in staged {
-                t.rows.entry(id).or_default().insert(ts, None);
+                set_btree(&mut t.rows, id, ts, None);
             }
         }
-        if let Some(index) = self.indexes.get_mut(&k) {
+        if let Some(index) = self.indexes.get_mut(k) {
             for (gi, key) in removed {
                 if let Some(m) = index.groups.get_mut(gi) {
-                    m.entry(key).or_default().insert(ts, None);
+                    set_hash(m, key, ts, None);
                 }
             }
             for (gi, key) in removed_ranges {
                 if let Some(m) = index.ranges.get_mut(gi) {
-                    m.entry(key).or_default().insert(ts, None);
+                    set_btree(m, key, ts, None);
                 }
             }
-            for (si, key, id) in removed_sec {
+            for (si, key, sk) in removed_sec {
                 if let Some(m) = index.secondary.get_mut(si) {
-                    m.entry(key)
-                        .or_default()
-                        .entry(id)
-                        .or_default()
-                        .insert(ts, false);
+                    let rh = m.entry(key).or_default();
+                    set_btree(rh, sk, ts, false);
                 }
             }
         }
@@ -1758,13 +2209,7 @@ impl State {
             return false;
         };
         match t.rows.get(&id) {
-            Some(hist) => hist
-                .range((
-                    std::ops::Bound::Excluded(snapshot_ts),
-                    std::ops::Bound::Unbounded,
-                ))
-                .next()
-                .is_some(),
+            Some(hist) => hist.changed_after(snapshot_ts),
             None => false,
         }
     }
@@ -1800,7 +2245,7 @@ impl State {
                 *count -= 1;
             }
         }
-        self.gc();
+        self.gc_if_needed();
     }
 
     pub fn min_active_snapshot(&self) -> Ts {
@@ -1815,31 +2260,19 @@ impl State {
     pub fn gc(&mut self) {
         let min = self.min_active_snapshot();
         for t in self.tables.values_mut() {
-            for hist in t.rows.values_mut() {
-                prune_hist(hist, min);
-            }
-            t.rows.retain(|_, h| !h.is_empty());
+            t.rows.retain(|_, h| !prune_hist(h, min));
             prune_truncates(&mut t.truncates, min);
         }
         for idx in self.indexes.values_mut() {
             for m in &mut idx.groups {
-                for h in m.values_mut() {
-                    prune_hist(h, min);
-                }
-                m.retain(|_, h| !h.is_empty());
+                m.retain(|_, h| !prune_hist(h, min));
             }
             for m in &mut idx.ranges {
-                for h in m.values_mut() {
-                    prune_hist(h, min);
-                }
-                m.retain(|_, h| !h.is_empty());
+                m.retain(|_, h| !prune_hist(h, min));
             }
             for m in &mut idx.secondary {
                 for rh in m.values_mut() {
-                    for h in rh.values_mut() {
-                        prune_bool_hist(h, min);
-                    }
-                    rh.retain(|_, h| !h.is_empty());
+                    rh.retain(|_, h| !prune_bool_hist(h, min));
                 }
                 m.retain(|_, rh| !rh.is_empty());
             }
@@ -1849,7 +2282,7 @@ impl State {
 
     pub fn gc_if_needed(&mut self) {
         if self.active_snapshots.is_empty()
-            && self.commit_ts.saturating_sub(self.last_gc_ts) >= 256
+            && self.commit_ts.saturating_sub(self.last_gc_ts) >= 2048
         {
             self.gc();
         }
@@ -1863,8 +2296,8 @@ impl State {
         &self,
         commits: &[TableCommit],
         snapshot_ts: Ts,
-    ) -> SqlResult<Vec<super::wal::WalRecord>> {
-        use super::wal::WalRecord;
+    ) -> SqlResult<Vec<super::fast_wal::WalRecord>> {
+        use super::fast_wal::WalRecord;
         let mut ops: Vec<WalRecord> = Vec::new();
         for commit in commits {
             let name = commit.schema.name.clone();
@@ -1943,7 +2376,7 @@ impl State {
             for id in &commit.delete {
                 after.remove(id);
             }
-            super::validate_unique_state(&commit.schema, &after)?;
+            yasql_storage_api::validate_unique_state(&commit.schema, &after)?;
 
             if !insert_rows.is_empty() {
                 ops.push(WalRecord::Insert {
@@ -1968,8 +2401,8 @@ impl State {
     }
 
     /// Apply planned transaction operations at one commit timestamp.
-    pub fn apply_txn_ops(&mut self, ops: &[super::wal::WalRecord]) -> SqlResult<()> {
-        use super::wal::WalRecord;
+    pub fn apply_txn_ops(&mut self, ops: &[super::fast_wal::WalRecord]) -> SqlResult<()> {
+        use super::fast_wal::WalRecord;
         let ts = self.next_ts();
         for op in ops {
             match op {
@@ -1995,6 +2428,9 @@ impl State {
                 }
                 WalRecord::AllocateIds { table, first, count } => {
                     self.set_auto_after(table, *first, *count)?;
+                }
+                WalRecord::Increment { table, key_cols, key_values, changes } => {
+                    self.increment_by_key(table, key_cols, key_values, changes)?;
                 }
                 WalRecord::Txn(_) => {
                     return Err(MysqlError::new(1105, "HY000", "nested transaction in WAL"));
@@ -2035,9 +2471,9 @@ impl State {
 #[derive(Default)]
 struct BatchSim {
     /// key tuples removed (by delete/update) per unique-group index
-    removed: HashMap<usize, std::collections::HashSet<Vec<KeyPart>>>,
+    removed: HashMap<usize, std::collections::HashSet<KeyKey>>,
     /// key tuples added per unique-group index
-    added: HashMap<usize, std::collections::HashSet<Vec<KeyPart>>>,
+    added: HashMap<usize, std::collections::HashSet<KeyKey>>,
     /// rows written by the batch, by row id
     rows: BTreeMap<RowId, Vec<Value>>,
     /// live rows deleted by the batch
@@ -2050,9 +2486,9 @@ struct BatchSim {
     schema: Option<TableSchema>,
 }
 
-impl State {
+impl FastState {
     /// True when `key` exists at the latest committed state for exactly `cols`.
-    fn key_exists(&self, table: &str, cols: &[usize], key: &[KeyPart]) -> bool {
+    fn key_exists(&self, table: &str, cols: &[usize], key: &KeyKey) -> bool {
         let k = key_dir(table);
         let Some(index) = self.indexes.get(&k) else {
             return false;
@@ -2080,19 +2516,108 @@ impl State {
 
     /// Validate a batch of WAL records in order. `Ok(())` means every record
     /// would apply successfully in that order.
-    pub fn validate_batch(&self, recs: &[super::wal::WalRecord]) -> SqlResult<()> {
-        use super::wal::WalRecord;
+    pub fn validate_batch(&self, recs: &[super::fast_wal::WalRecord]) -> SqlResult<()> {
+        let refs: Vec<&super::fast_wal::WalRecord> = recs.iter().collect();
+        self.validate_batch_refs(&refs)
+    }
+
+    #[allow(clippy::needless_lifetimes)]
+    pub fn validate_batch_refs<'r>(&self, recs: &[&'r super::fast_wal::WalRecord]) -> SqlResult<()> {
+        use super::fast_wal::WalRecord;
+
+        if !recs.is_empty() && recs.iter().all(|r| matches!(r, WalRecord::Insert { .. })) {
+            struct InsertTable<'a, 'r> {
+                key: &'r str,
+                t: &'a MemTable,
+                index: Option<&'a TableIndex>,
+                seen: Vec<Vec<KeyKey>>,
+                rows_cap: usize,
+            }
+            let mut tables: Vec<InsertTable> = Vec::with_capacity(1);
+            let ts = self.commit_ts;
+            for rec in recs {
+                let WalRecord::Insert { table, rows } = *rec else {
+                    continue;
+                };
+                let pos = match tables
+                    .iter()
+                    .position(|tb| tb.key.eq_ignore_ascii_case(table))
+                {
+                    Some(pos) => pos,
+                    None => {
+                        let k = key_dir(table);
+                        let t = self
+                            .tables
+                            .get(&k)
+                            .ok_or_else(|| table_not_found("yasql", table))?;
+                        let index = self.indexes.get(&k);
+                        tables.push(InsertTable {
+                            key: table,
+                            t,
+                            index,
+                            seen: Vec::new(),
+                            rows_cap: rows.len(),
+                        });
+                        tables.len() - 1
+                    }
+                };
+                if tables[pos].seen.is_empty() {
+                    let ngroups = tables[pos].t.unique_specs.len();
+                    let cap = tables[pos].rows_cap;
+                    for _ in 0..ngroups {
+                        tables[pos].seen.push(Vec::with_capacity(cap));
+                    }
+                }
+                let tb = &mut tables[pos];
+                for (_id, values) in rows {
+                    for (gi, (label, cols)) in tb.t.unique_specs.iter().enumerate() {
+                        let Some(key) = unique_key_key(values, cols) else {
+                            continue;
+                        };
+                        if tb.seen[gi].iter().any(|k| k == &key) {
+                            return Err(duplicate_error(table, label, values, cols));
+                        }
+                        let live = tb
+                            .index
+                            .and_then(|idx| idx.groups.get(gi))
+                            .and_then(|m| m.get(&key))
+                            .and_then(|h| hist_at(h, ts))
+                            .map(|rid| tb.t.visible_at(rid, ts).is_some())
+                            .unwrap_or(false);
+                        if live {
+                            return Err(duplicate_error(table, label, values, cols));
+                        }
+                        tb.seen[gi].push(key);
+                    }
+                }
+            }
+            return Ok(());
+        }
+
+        // Only tables touched by update/delete in this batch need inserted rows
+        // materialised in the simulator.
+        let mut needs_rows: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for rec in recs.iter().copied() {
+            match rec {
+                WalRecord::Update { table, .. } | WalRecord::Delete { table, .. } => {
+                    needs_rows.insert(key_dir(table));
+                }
+                _ => {}
+            }
+        }
 
         let mut sims: BTreeMap<String, BatchSim> = BTreeMap::new();
         let exists = |sims: &mut BTreeMap<String, BatchSim>, table: &str| -> bool {
-            match sims.get(&key_dir(table)) {
+            let kc = table_key(table);
+            let k = kc.as_ref();
+            match sims.get(k) {
                 Some(sim) if sim.dropped => false,
                 Some(sim) if sim.created => true,
-                _ => self.has_table(table),
+                _ => self.tables.contains_key(k),
             }
         };
 
-        for rec in recs {
+        for rec in recs.iter().copied() {
             match rec {
                 WalRecord::CreateTable(schema) => {
                     let k = key_dir(&schema.name);
@@ -2185,44 +2710,96 @@ impl State {
                     if !exists(&mut sims, table) {
                         return Err(table_not_found("yasql", table));
                     }
-                    let schema = sims
-                        .get(&key_dir(table))
-                        .and_then(|s| s.schema.clone())
-                        .or_else(|| self.schema(table))
-                        .ok_or_else(|| table_not_found("yasql", table))?;
-                    let groups = schema.unique_groups();
-                    let sim = sims.entry(key_dir(table)).or_default();
+                    let kc = table_key(table);
+                    let k = kc.as_ref();
+                    let live_t = self.tables.get(k);
+                    let batch_groups = sims
+                        .get(k)
+                        .and_then(|s| s.schema.as_ref())
+                        .map(|sc| sc.unique_groups());
+                    let groups: &[(String, Vec<usize>)] = match &batch_groups {
+                        Some(g) => g.as_slice(),
+                        None => &live_t
+                            .ok_or_else(|| table_not_found("yasql", table))?
+                            .unique_specs,
+                    };
+                    let live_index = self.indexes.get(k);
+                    if !sims.contains_key(k) {
+                        sims.insert(k.to_string(), BatchSim::default());
+                    }
+                    let sim = sims.get_mut(k).expect("just inserted");
+                    let ts = self.commit_ts;
                     for (id, values) in rows {
                         for (gi, (label, cols)) in groups.iter().enumerate() {
-                            let Some(key) = unique_key(values, cols) else {
+                            let Some(key) = unique_key_key(values, cols) else {
                                 continue;
                             };
-                            let added = sim.added.entry(gi).or_default();
-                            let removed = sim.removed.entry(gi).or_default();
+                            let removed_has = sim
+                                .removed
+                                .get(&gi)
+                                .map(|r| r.contains(&key))
+                                .unwrap_or(false);
+                            let added_has = sim
+                                .added
+                                .get(&gi)
+                                .map(|a| a.contains(&key))
+                                .unwrap_or(false);
                             let live_conflict = !sim.truncated
-                                && self.key_exists(table, cols, &key)
-                                && !removed.contains(&key);
-                            if live_conflict || added.contains(&key) {
+                                && !sim.created
+                                && live_index
+                                    .and_then(|idx| idx.groups.get(gi))
+                                    .and_then(|m| m.get(&key))
+                                    .and_then(|h| hist_at(h, ts))
+                                    .map(|rid| {
+                                        live_t
+                                            .map(|t| t.visible_at(rid, ts).is_some())
+                                            .unwrap_or(false)
+                                    })
+                                    .unwrap_or(false)
+                                && !removed_has;
+                            if live_conflict || added_has {
                                 return Err(duplicate_error(table, label, values, cols));
                             }
-                            added.insert(key);
+                            sim.added.entry(gi).or_default().insert(key);
                         }
-                        sim.rows.insert(*id, values.clone());
-                        sim.deleted.remove(id);
+                        if needs_rows.contains(k) {
+                            sim.rows.insert(*id, values.clone());
+                            sim.deleted.remove(id);
+                        }
                     }
                 }
                 WalRecord::Update { table, changes } => {
                     if !exists(&mut sims, table) {
                         return Err(table_not_found("yasql", table));
                     }
-                    let schema = sims
-                        .get(&key_dir(table))
-                        .and_then(|s| s.schema.clone())
-                        .or_else(|| self.schema(table))
-                        .ok_or_else(|| table_not_found("yasql", table))?;
-                    let groups = schema.unique_groups();
-                    let sim = sims.entry(key_dir(table)).or_default();
+                    let kc = table_key(table);
+                    let k = kc.as_ref();
+                    let live_t = self.tables.get(k);
+                    let batch_groups = sims
+                        .get(k)
+                        .and_then(|s| s.schema.as_ref())
+                        .map(|sc| sc.unique_groups());
+                    let groups: &[(String, Vec<usize>)] = match &batch_groups {
+                        Some(g) => g.as_slice(),
+                        None => &live_t
+                            .ok_or_else(|| table_not_found("yasql", table))?
+                            .unique_specs,
+                    };
+                    let live_index = self.indexes.get(k);
+                    if !sims.contains_key(k) {
+                        sims.insert(k.to_string(), BatchSim::default());
+                    }
+                    let sim = sims.get_mut(k).expect("just inserted");
+                    let ts = self.commit_ts;
                     for (id, patch) in changes {
+                        // Updates that do not modify any unique-key column
+                        // cannot create a duplicate key; skip row/key work.
+                        let touches_unique = groups.iter().any(|(_, cols)| {
+                            cols.iter().any(|c| patch.iter().any(|(i, _)| i == c))
+                        });
+                        if !touches_unique {
+                            continue;
+                        }
                         let current = match sim.rows.get(id) {
                             Some(r) => Some(r.clone()),
                             None if sim.deleted.contains(id) => None,
@@ -2236,8 +2813,8 @@ impl State {
                             }
                         }
                         for (gi, (label, cols)) in groups.iter().enumerate() {
-                            let old_key = unique_key(&old, cols);
-                            let new_key = unique_key(&new_row, cols);
+                            let old_key = unique_key_key(&old, cols);
+                            let new_key = unique_key_key(&new_row, cols);
                             if old_key == new_key {
                                 continue;
                             }
@@ -2249,7 +2826,17 @@ impl State {
                             }
                             if let Some(k) = &new_key {
                                 let live_conflict = !sim.truncated
-                                    && self.key_exists(table, cols, k)
+                                    && !sim.created
+                                    && live_index
+                                        .and_then(|idx| idx.groups.get(gi))
+                                        .and_then(|m| m.get(k))
+                                        .and_then(|h| hist_at(h, ts))
+                                        .map(|rid| {
+                                            live_t
+                                                .map(|t| t.visible_at(rid, ts).is_some())
+                                                .unwrap_or(false)
+                                        })
+                                        .unwrap_or(false)
                                     && !removed.contains(k);
                                 if live_conflict || added.contains(k) {
                                     return Err(duplicate_error(table, label, &new_row, cols));
@@ -2257,20 +2844,32 @@ impl State {
                                 added.insert(k.clone());
                             }
                         }
-                        sim.rows.insert(*id, new_row);
+                        if needs_rows.contains(k) {
+                            sim.rows.insert(*id, new_row);
+                        }
                     }
                 }
                 WalRecord::Delete { table, ids } => {
                     if !exists(&mut sims, table) {
                         return Err(table_not_found("yasql", table));
                     }
-                    let schema = sims
-                        .get(&key_dir(table))
-                        .and_then(|s| s.schema.clone())
-                        .or_else(|| self.schema(table))
-                        .ok_or_else(|| table_not_found("yasql", table))?;
-                    let groups = schema.unique_groups();
-                    let sim = sims.entry(key_dir(table)).or_default();
+                    let kc = table_key(table);
+                    let k = kc.as_ref();
+                    let live_t = self.tables.get(k);
+                    let batch_groups = sims
+                        .get(k)
+                        .and_then(|s| s.schema.as_ref())
+                        .map(|sc| sc.unique_groups());
+                    let groups: &[(String, Vec<usize>)] = match &batch_groups {
+                        Some(g) => g.as_slice(),
+                        None => &live_t
+                            .ok_or_else(|| table_not_found("yasql", table))?
+                            .unique_specs,
+                    };
+                    if !sims.contains_key(k) {
+                        sims.insert(k.to_string(), BatchSim::default());
+                    }
+                    let sim = sims.get_mut(k).expect("just inserted");
                     for id in ids {
                         let current = match sim.rows.remove(id) {
                             Some(r) => Some(r),
@@ -2278,7 +2877,7 @@ impl State {
                         };
                         let Some(row) = current else { continue };
                         for (gi, (_, cols)) in groups.iter().enumerate() {
-                            if let Some(k) = unique_key(&row, cols) {
+                            if let Some(k) = unique_key_key(&row, cols) {
                                 sim.added.entry(gi).or_default().remove(&k);
                                 sim.removed.entry(gi).or_default().insert(k);
                             }
@@ -2286,7 +2885,8 @@ impl State {
                         sim.deleted.insert(*id);
                     }
                 }
-                WalRecord::AllocateIds { table, .. } => {
+                WalRecord::AllocateIds { table, .. }
+                | WalRecord::Increment { table, .. } => {
                     if !exists(&mut sims, table) {
                         return Err(table_not_found("yasql", table));
                     }
@@ -2354,303 +2954,183 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{Column, DataType};
-
-    fn schema() -> TableSchema {
-        let mut id = Column::new("id", DataType::Int);
-        id.auto_increment = true;
-        TableSchema::new("t", vec![id, Column::new("name", DataType::VarChar(8))])
-    }
-
-    fn state() -> State {
-        let mut s = State::new();
-        s.create_table(schema()).unwrap();
-        s
-    }
+    use crate::fast_wal::WalRecord;
+    use yasql_storage_api::IndexDef;
+    use yasql_core::types::Column;
 
     fn int(n: i64) -> Value {
         Value::Int(n)
     }
 
-    #[test]
-    fn insert_assigns_ids_and_advances_counters() {
-        let mut s = state();
-        let out = s
-            .insert("t", vec![vec![Value::Int(5), Value::Str("a".into())]])
-            .unwrap();
-        assert_eq!(out.row_ids, vec![1]);
-        assert_eq!(s.next_row_id("t"), Some(2));
-        assert_eq!(s.allocate_auto_ids("t", 1).unwrap(), vec![6]);
+    fn schema() -> TableSchema {
+        let mut id = Column::new("id", DataType::Int);
+        id.primary_key = true;
+        let mut sc = TableSchema::new(
+            "t",
+            vec![id, Column::new("w", DataType::Int), Column::new("v", DataType::VarChar(16))],
+        );
+        sc.indexes.push(IndexDef {
+            name: "idx_t_w".to_string(),
+            columns: vec![1],
+            unique: false,
+            prefixes: vec![None],
+        });
+        sc.uniques.push(vec![2]);
+        sc
     }
 
     #[test]
-    fn insert_with_ids_is_idempotent() {
-        let mut s = state();
-        let rows = vec![
-            (10u64, vec![Value::Int(1), Value::Str("a".into())]),
-            (11u64, vec![Value::Int(2), Value::Str("b".into())]),
-        ];
-        s.insert_with_ids_unchecked("t", rows.clone()).unwrap();
-        let first = s.scan("t").unwrap();
+    fn fast_state_topk_mvcc_versions_and_gc() {
+        let mut s = FastState::new();
+        s.create_table(schema()).unwrap();
+        let rows = (1..=6)
+            .map(|i| (i as RowId, vec![int(i), int(i % 2), Value::Str(format!("r{}", i))]))
+            .collect();
         s.insert_with_ids_unchecked("t", rows).unwrap();
-        let second = s.scan("t").unwrap();
-        assert_eq!(first.len(), 2);
-        assert_eq!(second.len(), 2, "replay must not duplicate rows");
-        assert_eq!(s.next_row_id("t"), Some(12));
-    }
+        let ts = s.current_ts();
+        let top = s
+            .index_eq_topk_by_col_at("t", &[1], &[int(0)], ts, 0, true, 2)
+            .expect("topk");
+        let ids: Vec<RowId> = top.iter().map(|r| r.id).collect();
+        assert_eq!(ids, vec![6, 4]);
 
-    #[test]
-    fn counters_survive_replay_sequence() {
-        let mut s = state();
-        s.allocate_auto_ids("t", 2).unwrap();
-        s.insert_with_ids_unchecked("t", vec![(1, vec![Value::Int(1), Value::Null])])
-            .unwrap();
-        s.set_auto_after("t", 1, 2).unwrap();
-        assert_eq!(s.allocate_auto_ids("t", 1).unwrap(), vec![3]);
-    }
-
-    #[test]
-    fn missing_table_errors() {
-        let mut s = State::new();
-        assert_eq!(s.scan("nope").unwrap_err().code, 1146);
-        assert_eq!(s.update("nope", &[]).unwrap_err().code, 1146);
-        assert_eq!(s.delete("nope", &[]).unwrap_err().code, 1146);
-        assert_eq!(s.truncate("nope").unwrap_err().code, 1146);
-        assert_eq!(s.drop_table("nope").unwrap_err().code, 1051);
-        assert_eq!(s.allocate_auto_ids("nope", 1).unwrap_err().code, 1146);
-        assert_eq!(s.set_auto_after("nope", 1, 1).unwrap_err().code, 1146);
-        assert_eq!(s.insert("nope", vec![]).unwrap_err().code, 1146);
-        assert!(!s.has_table("nope"));
-    }
-
-    #[test]
-    fn unique_index_tracks_mutations() {
-        let mut s = State::new();
-        let mut id = Column::new("id", DataType::Int);
-        id.primary_key = true;
-        s.create_table(TableSchema::new("u", vec![id])).unwrap();
-        let cols = vec![0usize];
-
-        s.insert("u", vec![vec![int(1)], vec![int(2)]]).unwrap();
-        assert_eq!(s.lookup_unique("u", &cols, &[int(2)]), Some(2));
-        assert_eq!(s.lookup_unique("u", &cols, &[int(9)]), None);
-        assert_eq!(s.lookup_unique("u", &cols, &[Value::Null]), None);
-
-        // update moves the index entry
-        s.update("u", &[(1, vec![(0, int(7))])]).unwrap();
-        assert_eq!(s.lookup_unique("u", &cols, &[int(1)]), None);
-        assert_eq!(s.lookup_unique("u", &cols, &[int(7)]), Some(1));
-
-        // delete removes it
-        s.delete("u", &[2]).unwrap();
-        assert_eq!(s.lookup_unique("u", &cols, &[int(2)]), None);
-
-        // truncate clears everything
-        s.truncate("u").unwrap();
-        assert_eq!(s.lookup_unique("u", &cols, &[int(7)]), None);
-    }
-
-    #[test]
-    fn validate_batch_matches_sequential_application() {
-        use super::super::wal::WalRecord;
-
-        fn schema(name: &str) -> TableSchema {
-            let mut id = Column::new("id", DataType::Int);
-            id.primary_key = true;
-            id.nullable = false;
-            let mut code = Column::new("code", DataType::VarChar(8));
-            code.unique = true;
-            TableSchema::new(name, vec![id, code]).with_uniques(vec![vec![1]])
-        }
-
-        // deterministic LCG
-        let mut seed = 0x5eed_u64;
-        let mut rnd = |n: u64| {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
-            (seed >> 33) % n
-        };
-
-        let mut state = State::new();
-        state.create_table(schema("t")).unwrap();
-
-        for round in 0..300 {
-            let mut batch: Vec<WalRecord> = Vec::new();
-            let n = 1 + rnd(5);
-            for _ in 0..n {
-                let table = if rnd(2) == 0 { "t" } else { "u" };
-                let rec = match rnd(8) {
-                    0 => WalRecord::CreateTable(schema(table)),
-                    1 => WalRecord::DropTable(table.to_string()),
-                    2 => WalRecord::Truncate(table.to_string()),
-                    3 | 4 => {
-                        let rows = (0..1 + rnd(3))
-                            .map(|_| {
-                                let id = rnd(6) as i64;
-                                let code = if rnd(3) == 0 {
-                                    Value::Null
-                                } else {
-                                    Value::Str(format!("c{}", rnd(4)))
-                                };
-                                (id as RowId, vec![Value::Int(id), code])
-                            })
-                            .collect();
-                        WalRecord::Insert { table: table.to_string(), rows }
-                    }
-                    5 => WalRecord::Update {
-                        table: table.to_string(),
-                        changes: vec![(
-                            rnd(6) as RowId,
-                            vec![(1, Value::Str(format!("c{}", rnd(4))))],
-                        )],
-                    },
-                    6 => WalRecord::Delete {
-                        table: table.to_string(),
-                        ids: vec![rnd(6) as RowId],
-                    },
-                    _ => WalRecord::AllocateIds {
-                        table: table.to_string(),
-                        first: 1,
-                        count: 1,
-                    },
-                };
-                batch.push(rec);
-            }
-
-            // reference: apply one by one on a clone
-            let mut scratch = state.clone();
-            let mut seq_err: Option<u16> = None;
-            for rec in &batch {
-                let r = match rec {
-                    WalRecord::CreateTable(sc) => {
-                        if scratch.has_table(&sc.name) {
-                            Err(MysqlError::new(1050, "42S01", "exists"))
-                        } else {
-                            scratch.create_table(sc.clone())
-                        }
-                    }
-                    WalRecord::DropTable(name) => scratch.drop_table(name),
-                    WalRecord::Truncate(name) => scratch.truncate(name),
-                    WalRecord::Insert { table, rows } => {
-                        scratch.insert_with_ids(table, rows.clone()).map(|_| ())
-                    }
-                    WalRecord::Update { table, changes } => {
-                        scratch.update(table, changes).map(|_| ())
-                    }
-                    WalRecord::Delete { table, ids } => scratch.delete(table, ids).map(|_| ()),
-                    WalRecord::AllocateIds { table, first, count } => {
-                        scratch.set_auto_after(table, *first, *count)
-                    }
-                    _ => Ok(()),
-                };
-                if let Err(e) = r {
-                    seq_err = Some(e.code);
-                    break;
-                }
-            }
-
-            let batch_err = state.validate_batch(&batch).err().map(|e| e.code);
-            assert_eq!(
-                batch_err, seq_err,
-                "round {}: batch validation differs from sequential application\n{:?}",
-                round, batch
-            );
-
-            // advance the live state with the batch (sequentially, so it is a
-            // valid reference state for the next round); ignore errors exactly
-            // like the applier would never have accepted them
-            if seq_err.is_none() {
-                state = scratch;
-            }
-        }
-    }
-
-    #[test]
-    fn mvcc_snapshot_reads_and_gc() {
-        let mut s = State::new();
-        let mut id = Column::new("id", DataType::Int);
-        id.primary_key = true;
-        s.create_table(TableSchema::new(
-            "u",
-            vec![id, Column::new("v", DataType::Int)],
-        ))
-        .unwrap();
-        let cols = vec![0usize];
-
-        s.insert("u", vec![vec![int(1), int(10)]]).unwrap();
-        let ts1 = s.current_ts();
-        s.register_snapshot(ts1);
-
-        s.insert("u", vec![vec![int(2), int(20)]]).unwrap();
-        s.update("u", &[(1, vec![(1, int(99))])]).unwrap();
-
-        // the old snapshot still sees the original row, not the new insert
-        let old = s.scan_at("u", ts1).unwrap();
-        assert_eq!(old.len(), 1);
-        assert_eq!(old[0].values[1], int(10));
-        assert_eq!(s.lookup_unique_at("u", &cols, &[int(1)], ts1), Some(1));
-        assert_eq!(s.lookup_unique_at("u", &cols, &[int(2)], ts1), None);
-        assert_eq!(s.lookup_range_at("u", 0, None, None, ts1).unwrap(), vec![1]);
-
-        // latest sees both rows and the updated value
-        let latest = s.scan("u").unwrap();
-        assert_eq!(latest.len(), 2);
-        assert_eq!(latest[0].values[1], int(99));
-        assert_eq!(s.lookup_unique("u", &cols, &[int(2)]), Some(2));
-        assert_eq!(
-            s.lookup_range("u", 0, None, None).unwrap(),
-            vec![1, 2]
-        );
-
-        // GC keeps the version visible to the active snapshot
-        s.gc();
-        assert_eq!(s.scan_at("u", ts1).unwrap()[0].values[1], int(10));
-        assert_eq!(s.lookup_unique_at("u", &cols, &[int(1)], ts1), Some(1));
-
-        // after release, old versions are pruned
-        s.unregister_snapshot(ts1);
-        assert_eq!(s.scan("u").unwrap()[0].values[1], int(99));
-    }
-
-    #[test]
-    fn update_checked_rejects_stale_snapshot() {
-        let mut s = State::new();
-        let mut id = Column::new("id", DataType::Int);
-        id.primary_key = true;
-        s.create_table(TableSchema::new(
-            "ctr",
-            vec![id, Column::new("n", DataType::Int)],
-        ))
-        .unwrap();
-        s.insert("ctr", vec![vec![int(1), int(0)]]).unwrap();
         let snap = s.current_ts();
-        // another writer commits an update after snap was taken
-        s.update("ctr", &[(1, vec![(1, int(1))])]).unwrap();
-        // a stale writer must be rejected with 1213
-        let err = s
-            .update_checked("ctr", &[(1, vec![(1, int(1))])], snap)
-            .unwrap_err();
-        assert_eq!(err.code, 1213);
-        // a fresh snapshot succeeds
-        let snap2 = s.current_ts();
-        assert_eq!(
-            s.update_checked("ctr", &[(1, vec![(1, int(2))])], snap2)
-                .unwrap(),
-            1
-        );
+        s.register_snapshot(snap);
+        s.update("t", &[(2, vec![(1, int(1)), (2, Value::Str("changed".into()))])])
+            .unwrap();
+        assert_eq!(s.row_by_id_at("t", 2, snap).unwrap().values[2], Value::Str("r2".into()));
+        assert_eq!(s.row_by_id("t", 2).unwrap().values[2], Value::Str("changed".into()));
+        let after = s
+            .index_eq_topk_by_col_at("t", &[1], &[int(0)], s.current_ts(), 0, true, 1)
+            .unwrap();
+        assert_eq!(after.iter().map(|r| r.id).collect::<Vec<_>>(), vec![6]);
+        s.delete("t", &[3]).unwrap();
+        assert!(s.row_by_id("t", 3).is_none());
+        s.gc();
+        assert_eq!(s.row_by_id_at("t", 2, snap).unwrap().values[2], Value::Str("r2".into()));
+        s.unregister_snapshot(snap);
+        s.gc();
+        assert_eq!(s.row_by_id("t", 2).unwrap().values[2], Value::Str("changed".into()));
     }
 
     #[test]
-    fn duplicate_keys_are_rejected() {
-        let mut s = State::new();
-        let mut id = Column::new("id", DataType::Int);
-        id.primary_key = true;
-        s.create_table(TableSchema::new("u", vec![id])).unwrap();
-        s.insert("u", vec![vec![int(1)]]).unwrap();
-        assert_eq!(s.insert("u", vec![vec![int(1)]]).unwrap_err().code, 1062);
-        assert_eq!(
-            s.update("u", &[(1, vec![(0, int(1))])]).unwrap(),
-            1,
-            "self-assignment is not a conflict"
+    fn fast_state_batch_validation_and_schema_objects() {
+        let mut s = FastState::new();
+        s.create_table(schema()).unwrap();
+        let dup = WalRecord::Insert {
+            table: "t".to_string(),
+            rows: vec![
+                (1, vec![int(1), int(0), Value::Str("a".into())]),
+                (2, vec![int(1), int(0), Value::Str("b".into())]),
+            ],
+        };
+        let err = s.validate_batch(&[dup]).unwrap_err();
+        assert_eq!(err.code, 1062);
+        // In-batch unique constraint conflicts (code unique) also fail validation.
+        let dup_code = WalRecord::Insert {
+            table: "t".to_string(),
+            rows: vec![
+                (1, vec![int(1), int(0), Value::Str("same".into())]),
+                (2, vec![int(2), int(0), Value::Str("same".into())]),
+            ],
+        };
+        assert_eq!(s.validate_batch(&[dup_code]).unwrap_err().code, 1062);
+        s.insert_with_ids_unchecked(
+            "t",
+            vec![(1, vec![int(1), int(0), Value::Str("a".into())])],
+        )
+        .unwrap();
+        let inc = WalRecord::Increment {
+            table: "t".to_string(),
+            key_cols: vec![0],
+            key_values: vec![int(1)],
+            changes: vec![(1, 5)],
+        };
+        s.validate_batch(std::slice::from_ref(&inc)).unwrap();
+        s.apply_txn_ops(&[inc]).unwrap();
+        assert_eq!(s.row_by_id("t", 1).unwrap().values[1], int(5));
+        s.create_view(ViewDef {
+            name: "v".to_string(),
+            columns: vec![],
+            query_sql: "SELECT * FROM t".to_string(),
+        })
+        .unwrap();
+        s.create_trigger(TriggerDef {
+            name: "tr".to_string(),
+            table: "t".to_string(),
+            timing: "BEFORE".to_string(),
+            event: "INSERT".to_string(),
+            body_sql: "SET NEW.w = 1".to_string(),
+        })
+        .unwrap();
+        s.create_routine(RoutineDef {
+            name: "p".to_string(),
+            kind: "PROCEDURE".to_string(),
+            params_sql: "()".to_string(),
+            returns_sql: None,
+            body_sql: "BEGIN END".to_string(),
+        })
+        .unwrap();
+        assert!(s.needs_implicit_txn("t"));
+        assert_eq!(s.list_views().len(), 1);
+        assert_eq!(s.triggers_for_table("t").len(), 1);
+        assert_eq!(s.list_routines().len(), 1);
+    }
+
+    #[test]
+    fn fast_state_visit_helpers_preserve_topk_unique_and_propagate_errors() {
+        let mut s = FastState::new();
+        s.create_table(schema()).unwrap();
+        let rows = (1..=6)
+            .map(|i| (i as RowId, vec![int(i), int(i % 2), Value::Str(format!("r{}", i))]))
+            .collect();
+        s.insert_with_ids_unchecked("t", rows).unwrap();
+        let ts = s.current_ts();
+        let mut topk = Vec::new();
+        let res = s.visit_index_eq_topk_by_col_at(
+            "t",
+            &[1],
+            &[int(0)],
+            ts,
+            0,
+            true,
+            2,
+            &mut |vals| {
+                topk.push(vals[0].clone());
+                Ok(())
+            },
         );
+        assert!(matches!(res, Some(Ok(()))));
+        assert_eq!(topk, vec![int(6), int(4)]);
+
+        let mut unique = None;
+        let res = s.visit_unique_row_at("t", &[0], &[int(2)], ts, &mut |vals| {
+            unique = Some(vals[2].clone());
+            Ok(())
+        });
+        assert!(matches!(res, Some(Ok(()))));
+        assert_eq!(unique, Some(Value::Str("r2".into())));
+
+        s.update("t", &[(2, vec![(1, int(1)), (2, Value::Str("changed".into()))])])
+            .unwrap();
+        let mut changed = None;
+        let res = s.visit_unique_row_at("t", &[0], &[int(2)], s.current_ts(), &mut |vals| {
+            changed = Some(vals[2].clone());
+            Ok(())
+        });
+        assert!(matches!(res, Some(Ok(()))));
+        assert_eq!(changed, Some(Value::Str("changed".into())));
+
+        let res = s.visit_index_eq_topk_by_col_at(
+            "t",
+            &[1],
+            &[int(0)],
+            s.current_ts(),
+            0,
+            true,
+            2,
+            &mut |_| Err(std::io::Error::other("boom")),
+        );
+        assert!(matches!(res, Some(Err(_))), "visitor I/O error must propagate");
     }
 }

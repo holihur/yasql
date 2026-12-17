@@ -15,8 +15,8 @@
 
 ```bash
 cargo build --release
-cargo test
-cargo clippy --all-targets -- -D warnings
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
 bash tests/repo_policy_check.sh
 ```
 

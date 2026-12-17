@@ -34,12 +34,12 @@ jobs:
 
       - name: Verify
         run: |
-          cargo test --locked
-          cargo clippy --all-targets --locked -- -D warnings
+          cargo test --workspace --locked
+          cargo clippy --workspace --all-targets --locked -- -D warnings
           bash tests/repo_policy_check.sh
 
       - name: Build release binary
-        run: cargo build --release --locked
+        run: cargo build --workspace --release --locked
 
       - name: Package release assets
         run: |

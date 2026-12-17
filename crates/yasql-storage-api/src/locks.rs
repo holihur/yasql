@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::types::{MysqlError, SqlResult};
+use yasql_core::types::{MysqlError, SqlResult};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DbLockMode {

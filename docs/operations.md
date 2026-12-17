@@ -136,6 +136,14 @@ GitHub Release 的分发资产（Linux 二进制 tarball、`SHA256SUMS`、SBOM�
 `yasql` 用户运行，`/data` 是卷，默认参数 `--storage wal --data-dir /data`。
 Docker 构建与卷持久化验证由 CI 的 `docker` job 执行（见 [`testing.md`](testing.md#ci)）。
 
+## 存储 workspace 结构
+
+`Cargo.toml` 定义 workspace：`crates/yasql-core`、`crates/yasql-storage-api`、
+`crates/yasql-storage-memory`、`crates/yasql-storage-wal`、`crates/yasql-storage-fast`。
+根 `yasql` crate 默认 features `storage-memory`/`storage-wal`/`storage-fast-wal` 全部开启，
+因此既有 `--storage memory|wal|wal-fast` 启动方式和所有门禁命令保持不变；
+构建/测试可使用 `cargo test --workspace` 与 `cargo clippy --workspace --all-targets -- -D warnings`。
+
 ## 性能基线与压测门禁
 
 `tests/load.sh`（默认 **QPS ≥ 10000、p99 ≤ 60ms、0 错误**）跑 8 写 16 读 × 1000 条

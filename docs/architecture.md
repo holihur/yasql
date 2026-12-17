@@ -9,17 +9,24 @@
 SQL 引擎 (sql/: lexer → parser → engine)
         │  面向 trait TableAccess（存储直连 或 事务副本）
         ▼
-存储引擎 (storage/: trait Storage)
-        ├── memory.rs   易失：RwLock<State>
-        └── wal.rs      持久：WAL + snapshot + 多写者 leader 组提交
+存储接口 (crates/yasql-storage-api: trait Storage / TableSchema / shared MVCC State)
+        ├── yasql-storage-memory 易失：RwLock<State>
+        ├── yasql-storage-wal    持久：WAL + snapshot + 多写者 leader 组提交
+        └── yasql-storage-fast   专用 wal-fast：批处理组提交 + 并行 ACK worker
               │
               ▼
-State (storage/state.rs)：MVCC 行/索引版本、唯一键校验、GC
+yasql-core (Value / Column / 错误类型) + yasql-storage-api（共享 State、WAL 记录编解码、锁、conformance）
 ```
 
 - **零核心依赖**：存储引擎、WAL、MVCC、索引、SQL 解析与执行、MySQL 协议、
   SHA-1 全部自研。第三方 crate 只有白名单里的 `rustls` + `rustls-pemfile`（TLS）与 `serde_json`（JSON 函数）；
-  `Cargo.lock` 共 39 个包（含 yasql 自身与 38 个传递依赖，如 ring/getrandom 等）。
+  `Cargo.lock` 共 44 个包（含 yasql 自身、5 个内部 workspace crate 与 38 个传递依赖，如 ring/getrandom 等）。
+- **Workspace 子 crate 边界**：`crates/yasql-core` 提供共享类型；`crates/yasql-storage-api`
+  提供 `Storage` trait、schema/index/key/校验/锁、MVCC `State` 与通用 WAL record codec；
+  `yasql-storage-memory`、`yasql-storage-wal`、`yasql-storage-fast` 三个引擎 crate 只依赖
+  `yasql-core` + `yasql-storage-api`，彼此无依赖；根 `yasql` crate 通过默认 feature
+  `storage-memory`/`storage-wal`/`storage-fast-wal` 组装并用 `StorageKind` 分发（CLI
+  `--storage memory|wal|wal-fast` 行为不变）。
 - **Rust 代码无 `unsafe`**：`SIGTERM/SIGINT/SIGHUP` 由 `build.rs` 调用系统 `cc`
   编译 `src/signal_helper.c` 并链接进二进制；C handler 只创建
   `/tmp/yasql-shutdown-<pid>` 标志文件，`src/signals.rs` 用安全 `std::fs` 轮询。
@@ -34,7 +41,6 @@ src/
   protocol.rs    MySQL 包格式：长度编码、握手、OK/ERR/EOF、列定义、行编码、二进制参数解码
   server.rs      连接处理：握手/认证、命令循环、多语句、预处理语句、结果集写出、日志
   sha1.rs        手写 SHA-1 与 mysql_native_password scramble
-  types.rs       Value / DataType / Column / 错误类型 / 比较与 LIKE 匹配
   sql/
     lexer.rs     词法分析（字符串转义、注释、反引号、占位符、语句切分）
     ast.rs       AST
@@ -46,12 +52,20 @@ src/
                    routines.rs、auth.rs、info.rs、tests.rs
     txn.rs       会话事务：快照时间戳 + 表副本 + 差异提交 + TableAccess 适配
   storage/
-    mod.rs       trait Storage（含 MVCC 快照读与 insert_auto）+ 引擎选择
-    state.rs     MVCC 状态：版本化行与索引、快照读、事务规划/冲突检测、GC
-    memory.rs    易失引擎：RwLock<State>
-    wal.rs       崩溃安全引擎：WAL 帧/CRC32/fsync、多写者 leader 选举组提交、全局 row-id/表自增分配器、重放、checkpoint、入口锁/overlay 委托
+    mod.rs       根 crate 的存储 facade：re-export 公共 API、按 feature/StorageKind 组装并 open 引擎；SQL 相关 WAL 重放回归测试
+crates/
+  yasql-core/src/types.rs       Value / DataType / Column / 错误类型 / 比较与 LIKE 匹配 / MySQL wire 常量
+  yasql-storage-api/src/
+    lib.rs       trait Storage（含 MVCC 快照读与 insert_auto）、TableSchema/IndexDef/KeyPart、共享校验与 key 编码
+    state.rs     MVCC 状态：版本化行与索引、快照读、事务规划/冲突检测、GC、批量 WAL 校验
+    record.rs    通用 WAL record 编解码、帧封装/解析（magic/len/CRC32）
     locks.rs     行/表锁管理器：意向锁/共享/排他、条件变量等待超时 1205、等待图死锁 1213
     conformance.rs  任何 Storage 实现都必须通过的契约测试
+  yasql-storage-memory/src/lib.rs  易失引擎：RwLock<State>
+  yasql-storage-wal/src/lib.rs     崩溃安全引擎：WAL 帧/CRC32/fsync、多写者 leader 选举组提交、全局 row-id/表自增分配器、重放、checkpoint、入口锁/overlay 委托
+  yasql-storage-fast/src/
+    fast_state.rs  wal-fast 专用 MVCC/有序索引/零拷贝 visitor 状态
+    fast_wal.rs    wal-fast 引擎：物理零预分配、pwrite、组提交、AckQueue 并行 worker、CPU 亲和
 examples/
   loadgen.rs     压测客户端（8 写 16 读 × N 条，统计 QPS/p50/p95/p99）
 ```
@@ -60,8 +74,9 @@ examples/
 
 | 引擎 | 持久化 | 说明 |
 | --- | --- | --- |
-| `memory` | 否 | 进程内 `RwLock<State>`，测试与临时库用；退出即丢 |
-| `wal` | 是 | 追加 WAL + batched fsync，启动时重放；checkpoint 折叠为快照 |
+| `memory` | 否 | `yasql-storage-memory`：进程内 `RwLock<State>`，测试与临时库用；退出即丢 |
+| `wal` | 是 | `yasql-storage-wal`：追加 WAL + batched fsync，启动时重放；checkpoint 折叠为快照 |
+| `wal-fast` | 是 | `yasql-storage-fast`：专用高性能 WAL 引擎（物理零预分配、组提交、并行 ACK worker），默认 feature 启用 |
 
 数据目录（`--data-dir`）：
 
@@ -212,8 +227,7 @@ WAL 记录类型：`CreateTable`、`DropTable`、`Truncate`、`Insert`（显式 
   加载声明级 setup fixture；`runner.py` 使用真实 `mysql-connector-python` 连接
   release 内存实例，严格比较列名/列序、类型化行值（整数/浮点/十进制/字符串/字节/
   NULL/日期时间）、错误码、影响行数/InsertID，仅对文档化非确定性值归一化。
-- **当前覆盖统计**：`cargo test` 共 196 项（lib 138、main 6、concurrency 7、
-  fuzz 17、wire 28）；go-mysql-server 6201 条候选中启用 **3445 条全部通过、0 失败、
+- **当前覆盖统计**：`cargo test --workspace` 共 196 项（根 `yasql` lib 102、`yasql-storage-api` 11、`yasql-storage-fast` 7、`yasql-storage-memory` 3、`yasql-storage-wal` 15、main 6、concurrency 7、fuzz 17、wire 28）；go-mysql-server 6201 条候选中启用 **3445 条全部通过、0 失败、
   0 unexpected error**，其余 **2756 条**逐条记录在 `tests/go_mysql_server/manifest.tsv`
   （`id<TAB>category<TAB>reason`）；主要边界类别为 result-mismatch 620、
   out-of-scope-feature 610、unsupported-warning-assertions 300、setup-error 191、

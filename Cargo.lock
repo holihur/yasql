@@ -304,6 +304,46 @@ dependencies = [
  "rustls",
  "rustls-pemfile",
  "serde_json",
+ "yasql-core",
+ "yasql-storage-api",
+ "yasql-storage-fast",
+ "yasql-storage-memory",
+ "yasql-storage-wal",
+]
+
+[[package]]
+name = "yasql-core"
+version = "1.0.0"
+
+[[package]]
+name = "yasql-storage-api"
+version = "1.0.0"
+dependencies = [
+ "yasql-core",
+]
+
+[[package]]
+name = "yasql-storage-fast"
+version = "1.0.0"
+dependencies = [
+ "yasql-core",
+ "yasql-storage-api",
+]
+
+[[package]]
+name = "yasql-storage-memory"
+version = "1.0.0"
+dependencies = [
+ "yasql-core",
+ "yasql-storage-api",
+]
+
+[[package]]
+name = "yasql-storage-wal"
+version = "1.0.0"
+dependencies = [
+ "yasql-core",
+ "yasql-storage-api",
 ]
 
 [[package]]

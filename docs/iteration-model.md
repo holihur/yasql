@@ -49,8 +49,8 @@ AI 的优势是快速生成候选与批量改写，但必须配合**短反馈+�
 一个批次内每次改动后运行（通常数秒到数十秒）：
 
 ```bash
-cargo test -q
-cargo clippy --all-targets -- -D warnings
+cargo test --workspace -q
+cargo clippy --workspace --all-targets -- -D warnings
 bash tests/repo_policy_check.sh
 ```
 

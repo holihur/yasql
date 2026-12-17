@@ -1,0 +1,10 @@
+[package]
+name = "yasql-storage-memory"
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+description = "Volatile in-memory storage engine for yasql"
+
+[dependencies]
+yasql-core = { path = "../yasql-core" }
+yasql-storage-api = { path = "../yasql-storage-api" }

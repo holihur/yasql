@@ -6,10 +6,13 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-use super::state::State;
-use super::locks::LockManager;
-use super::{DbLockMode, InsertOutcome, RoutineDef, RowId, Storage, StorageKind, StoredRow, TableCommit, TableSchema, TriggerDef, UserDef, ViewDef};
-use crate::types::{IsolationLevel, SqlResult, Value};
+use yasql_storage_api::locks::LockManager;
+use yasql_storage_api::state::State;
+use yasql_storage_api::{
+    DbLockMode, InsertOutcome, RoutineDef, RowId, Storage, StorageKind, StoredRow, TableCommit,
+    TableSchema, TriggerDef, UserDef, ViewDef,
+};
+use yasql_core::types::{IsolationLevel, SqlResult, Value};
 
 pub struct MemoryStorage {
     inner: RwLock<State>,
@@ -167,7 +170,7 @@ impl Storage for MemoryStorage {
         let mut rows = {
             let st = self.read();
             let mut rows = st.scan(table)?;
-            if let Some(viewer) = super::dirty_view_conn() {
+            if let Some(viewer) = yasql_storage_api::dirty_view_conn() {
                 st.apply_uncommitted_overlay(table, viewer, &mut rows);
             }
             rows
@@ -373,7 +376,7 @@ impl Storage for MemoryStorage {
         let rows = {
             let st = self.read();
             let mut rows = st.scan_at(table, snapshot)?;
-            if let Some(viewer) = super::dirty_view_conn() {
+            if let Some(viewer) = yasql_storage_api::dirty_view_conn() {
                 st.apply_uncommitted_overlay(table, viewer, &mut rows);
             }
             rows
@@ -388,7 +391,7 @@ impl Storage for MemoryStorage {
         snapshot: u64,
         pred: &mut dyn FnMut(&[Value]) -> bool,
     ) -> SqlResult<Vec<StoredRow>> {
-        if let Some(viewer) = super::dirty_view_conn() {
+        if let Some(viewer) = yasql_storage_api::dirty_view_conn() {
             let st = self.read();
             let mut rows = st.scan_at(table, snapshot)?;
             st.apply_uncommitted_overlay(table, viewer, &mut rows);
@@ -476,13 +479,13 @@ mod tests {
     #[test]
     fn conformance() {
         let storage = MemoryStorage::new();
-        crate::storage::conformance::run_conformance(&storage);
+        yasql_storage_api::conformance::run_conformance(&storage);
     }
 
     #[test]
     fn scan_is_ordered_by_row_id() {
         let s = MemoryStorage::new();
-        crate::storage::conformance::seed_simple_table(&s);
+        yasql_storage_api::conformance::seed_simple_table(&s);
         let rows = s.scan("t").unwrap();
         let ids: Vec<RowId> = rows.iter().map(|r| r.id).collect();
         let mut sorted = ids.clone();
@@ -496,7 +499,7 @@ mod tests {
         use std::thread;
 
         let s = Arc::new(MemoryStorage::new());
-        crate::storage::conformance::seed_simple_table(s.as_ref());
+        yasql_storage_api::conformance::seed_simple_table(s.as_ref());
         let mut handles = Vec::new();
         for w in 0..4 {
             let s = s.clone();

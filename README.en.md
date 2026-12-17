@@ -88,6 +88,17 @@ rollback policy.
   multi-statements, binary prepared statements with AST-level binding, rustls
   TLS 1.2/1.3.
 
+## Storage workspace layout
+
+The storage layer is split into workspace sub-crates: `crates/yasql-core` (shared types),
+`crates/yasql-storage-api` (Storage trait, schemas/index/key validation, locks, shared MVCC
+State, general WAL record codec and conformance), `crates/yasql-storage-memory` (`memory`),
+`crates/yasql-storage-wal` (`wal`) and `crates/yasql-storage-fast` (`wal-fast` + `fast_state`).
+Engine crates depend only on `yasql-core` + `yasql-storage-api` and never on each other;
+the root crate composes them with default features `storage-memory`, `storage-wal` and
+`storage-fast-wal` and dispatches by `StorageKind`, preserving `--storage memory|wal|wal-fast`
+behavior and durability/ACK semantics. See [docs/architecture.md](docs/architecture.md).
+
 ## Status & limitations
 
 - Deployment scope: single-node process. The specialized `wal-fast` engine's
@@ -112,7 +123,7 @@ rollback policy.
   fixtures. The real `mysql-connector-python` runner uses strict comparison of
   column names/order, typed row values, NULL/BLOB/temporal values, error codes,
   affected rows and insert IDs.
-- Current coverage: **196** Rust tests (`cargo test`, including protocol, fuzz and
+- Current coverage: **196** Rust tests (`cargo test --workspace`, including protocol, fuzz and
   concurrency suites), and **3445 enabled / 0 failing** of **6201** upstream
   candidates with **2756** individually classified skip/xfail entries and a
   cumulative **3445-ID historical-pass regression gate**.
@@ -125,8 +136,8 @@ rollback policy.
   and Docker volume persistence in GitHub Actions.
 
 ```bash
-cargo test
-cargo clippy --all-targets -- -D warnings
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
 bash tests/repo_policy_check.sh
 python3 scripts/generate_compat.py --check
 tests/go_mysql_server_test.sh 3391

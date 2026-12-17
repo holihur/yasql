@@ -1,9 +1,36 @@
+
 //! Shared value / column / error types used by both the SQL engine and the
 //! wire protocol layer.
 
 use std::sync::Arc;
 use std::cmp::Ordering;
 use std::fmt;
+
+// -- MySQL wire field type codes (shared with protocol/types) ----------------
+pub const MYSQL_TYPE_DECIMAL: u8 = 0x00;
+pub const MYSQL_TYPE_TINY: u8 = 0x01;
+pub const MYSQL_TYPE_SHORT: u8 = 0x02;
+pub const MYSQL_TYPE_LONG: u8 = 0x03;
+pub const MYSQL_TYPE_FLOAT: u8 = 0x04;
+pub const MYSQL_TYPE_DOUBLE: u8 = 0x05;
+pub const MYSQL_TYPE_NULL: u8 = 0x06;
+pub const MYSQL_TYPE_TIMESTAMP: u8 = 0x07;
+pub const MYSQL_TYPE_LONGLONG: u8 = 0x08;
+pub const MYSQL_TYPE_INT24: u8 = 0x09;
+pub const MYSQL_TYPE_DATE: u8 = 0x0a;
+pub const MYSQL_TYPE_TIME: u8 = 0x0b;
+pub const MYSQL_TYPE_DATETIME: u8 = 0x0c;
+pub const MYSQL_TYPE_YEAR: u8 = 0x0d;
+pub const MYSQL_TYPE_NEWDATE: u8 = 0x0e;
+pub const MYSQL_TYPE_VARCHAR: u8 = 0x0f;
+pub const MYSQL_TYPE_NEWDECIMAL: u8 = 0xf6;
+pub const MYSQL_TYPE_TINY_BLOB: u8 = 0xf9;
+pub const MYSQL_TYPE_MEDIUM_BLOB: u8 = 0xfa;
+pub const MYSQL_TYPE_LONG_BLOB: u8 = 0xfb;
+pub const MYSQL_TYPE_BLOB: u8 = 0xfc;
+pub const MYSQL_TYPE_VAR_STRING: u8 = 0xfd;
+pub const MYSQL_TYPE_STRING: u8 = 0xfe;
+
 
 /// A single SQL value. There is no decimal or date type: numbers are i64/f64
 /// and everything textual (including dates) is a string.
@@ -507,16 +534,16 @@ impl DataType {
     /// MySQL column type code.
     pub fn mysql_type(&self) -> u8 {
         match self {
-            DataType::Int => crate::protocol::MYSQL_TYPE_LONG,
-            DataType::BigInt => crate::protocol::MYSQL_TYPE_LONGLONG,
-            DataType::Double => crate::protocol::MYSQL_TYPE_DOUBLE,
-            DataType::Decimal { .. } => crate::protocol::MYSQL_TYPE_NEWDECIMAL,
-            DataType::VarChar(_) => crate::protocol::MYSQL_TYPE_VAR_STRING,
-            DataType::Text => crate::protocol::MYSQL_TYPE_BLOB,
-            DataType::Blob => crate::protocol::MYSQL_TYPE_BLOB,
-            DataType::Date => crate::protocol::MYSQL_TYPE_DATE,
-            DataType::DateTime => crate::protocol::MYSQL_TYPE_DATETIME,
-            DataType::Time => crate::protocol::MYSQL_TYPE_TIME,
+            DataType::Int => MYSQL_TYPE_LONG,
+            DataType::BigInt => MYSQL_TYPE_LONGLONG,
+            DataType::Double => MYSQL_TYPE_DOUBLE,
+            DataType::Decimal { .. } => MYSQL_TYPE_NEWDECIMAL,
+            DataType::VarChar(_) => MYSQL_TYPE_VAR_STRING,
+            DataType::Text => MYSQL_TYPE_BLOB,
+            DataType::Blob => MYSQL_TYPE_BLOB,
+            DataType::Date => MYSQL_TYPE_DATE,
+            DataType::DateTime => MYSQL_TYPE_DATETIME,
+            DataType::Time => MYSQL_TYPE_TIME,
         }
     }
 

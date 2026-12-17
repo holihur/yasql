@@ -268,3 +268,17 @@ p99 2068 / 1890 / 2233 us）。
 
 复制、分布式事务、列式执行、与 MySQL 优化器对标。这里的"可交付"指：在崩溃与
 并发下正确、资源有界、限制有文档说明——不是 MySQL 级别的吞吐。
+
+
+## 项目结构（workspace 子 crate）
+
+本轮之后存储层按 workspace 子 crate 组织：`crates/yasql-core`（公共类型）、
+`crates/yasql-storage-api`（`Storage` trait/schema/key/校验/锁、共享 MVCC `State`、通用
+WAL record codec、conformance）、`crates/yasql-storage-memory`、`crates/yasql-storage-wal`
+与 `crates/yasql-storage-fast`（`fast_wal` 与 `fast_state` 保持同 crate）。三个引擎 crate
+互不依赖，只依赖 `yasql-core` + `yasql-storage-api`；根 crate 默认启用
+`storage-memory`/`storage-wal`/`storage-fast-wal` features 并通过 `StorageKind` 分发。
+`wal-fast` 的 WAL 物理零预分配、组提交、并行 ACK 与 CPU 亲和实现保持原样，持久性与
+单连接 FIFO/跨批屏障语义未变。拆分后连续 3 次 `tests/load.sh 3360` 复测为
+14799.0 / 14425.3 / 14493.5 QPS（中位 **14493.5**，p99 1.70–1.75ms，errors=0，
+`verify ok`），原始日志归档在 `docs/perf/workspace_refactor_run{1..3}.log`。

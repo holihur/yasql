@@ -28,7 +28,7 @@
 同调度参考中位 = **11754.1 QPS**；最终实现相对该同调度参考约 **+16.1%**
 （13645.8 / 11754.1），并相对已记录普通调度基线中位提升 **+22.6%**。
 
-## 最终授权调度验收（HEAD `3a91167`）
+## 最终授权调度验收（历史归档，HEAD `c6e1e52`）
 
 `tests/load.sh 3360`（server/loadgen 使用 `chrt -r 1`；权限不足回退普通调度）连续 3 次：
 
@@ -40,3 +40,19 @@
 
 最终中位 = **13645.8 QPS**（较基线中位 11131.7 **+22.6%**，≥13359 门槛通过）；
 p99 1.89–2.23ms、errors=0、`verify updates=800 counter=800 ok`。
+
+
+## workspace 子 crate 重构回归验证（当前结构）
+
+存储层拆分到 `crates/yasql-{core,storage-api,storage-memory,storage-wal,storage-fast}` 后，
+在同一 2 vCPU 主机与既有 `tests/load.sh 3360`（含 `scripts/sched_exec.sh` 调度回退）
+条件下连续 3 次验证（完整输出归档）：
+
+| 文件 | QPS | p50 (us) | p95 (us) | p99 (us) | 结果 |
+| --- | --- | --- | --- | --- | --- |
+| `workspace_refactor_run1.log` | 14799.0 | 400 | 1450 | 1728 | PASS |
+| `workspace_refactor_run2.log` | 14425.3 | 427 | 1443 | 1749 | PASS |
+| `workspace_refactor_run3.log` | 14493.5 | 419 | 1443 | 1700 | PASS |
+
+中位 = **14493.5 QPS**（较基线中位 11131.7 **+30.2%**，≥13359 门槛通过；相对同调度参考
+11754.1 约 **+23.3%**）；p99 1.70–1.75ms、errors=0、`verify updates=800 counter=800 ok`。

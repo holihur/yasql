@@ -6,7 +6,7 @@
 //! idempotent-ish updates on missing ids, error codes and statistics.
 
 use super::{RowId, Storage, TableSchema};
-use crate::types::{Column, DataType, Value};
+use yasql_core::types::{Column, DataType, Value};
 
 pub fn simple_schema(name: &str) -> TableSchema {
     let mut id = Column::new("id", DataType::Int);

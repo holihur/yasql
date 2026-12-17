@@ -69,7 +69,8 @@ a reproducible targeted command and pass/fail report in its PR summary.
 ## Definition of done
 
 - Targeted cases are green; new unit + wire/real-client regressions exist.
-- `cargo test` (196 tests at time of writing), clippy, `repo_policy_check.sh` pass.
+- `cargo test --workspace` (196 tests at time of writing across root + 5 workspace crates), `cargo clippy --workspace --all-targets -- -D warnings`, `repo_policy_check.sh` pass.
+- Storage engine crates (`yasql-storage-memory`, `yasql-storage-wal`, `yasql-storage-fast`) may depend only on `yasql-core` + `yasql-storage-api`, never on each other; `fast_wal` and `fast_state` stay together.
 - No historical pass ID regressed; manifest entries each have a concrete category/reason.
 - `COMPATIBILITY.md` regenerated; docs/release/security/provenance consistent.
 - Commit/push with concise summary, then confirm GitHub Actions `test` + `docker`.

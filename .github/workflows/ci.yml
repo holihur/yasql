@@ -33,18 +33,18 @@ jobs:
           python3 -m pip install --break-system-packages mysql-connector-python sqlalchemy || true
 
       - name: Build
-        run: cargo build --release
+        run: cargo build --workspace --release
 
       - name: Unit + integration tests
-        run: cargo test
+        run: cargo test --workspace
 
       - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Compile-time error-analysis feature build
         run: |
-          cargo test --locked --features error-analysis
-          cargo clippy --all-targets --locked --features error-analysis -- -D warnings
+          cargo test --workspace --locked --features yasql/error-analysis
+          cargo clippy --workspace --all-targets --locked --features yasql/error-analysis -- -D warnings
 
       - name: Repository policy and generated compatibility checks
         run: bash tests/repo_policy_check.sh

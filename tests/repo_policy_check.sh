@@ -7,7 +7,7 @@ cd "$ROOT"
 
 echo "== repository policy checks =="
 
-bad=$(grep -rnE '\bunsafe\b' src tests --include='*.rs' | grep -vE '^[^:]+:[0-9]+:[[:space:]]*//' || true)
+bad=$(grep -rnE '\bunsafe\b' src tests crates --include='*.rs' | grep -vE '^[^:]+:[0-9]+:[[:space:]]*//' || true)
 if [ -n "$bad" ]; then
   echo "FAIL: Rust unsafe code is not allowed:" >&2
   echo "$bad" >&2
@@ -16,21 +16,46 @@ fi
 echo "  ok   no Rust unsafe code"
 
 python3 - <<'PY'
-import re, pathlib
-text = pathlib.Path('Cargo.toml').read_text(encoding='utf-8')
-section = None
+import pathlib, re
+root = pathlib.Path('.')
+manifests = [root / 'Cargo.toml'] + sorted((root / 'crates').glob('*/Cargo.toml'))
+allowed_external = {'rustls', 'rustls-pemfile', 'serde', 'serde_json', 'libc'}
+# Discover internal workspace package names from the manifests themselves.
+packages = {}
+internal = set()
+for m in manifests:
+    text = m.read_text(encoding='utf-8')
+    name_m = re.search(r'(?m)^name\s*=\s*"([^"]+)"', text)
+    if name_m:
+        packages[m.parent.name if m.parent != root else 'yasql'] = name_m.group(1)
+        internal.add(name_m.group(1))
 deps = []
-for raw in text.splitlines():
-    line = raw.strip()
-    if line.startswith('[') and line.endswith(']'):
-        section = line
-        continue
-    if section in ('[dependencies]', '[dev-dependencies]', '[build-dependencies]') and line and not line.startswith('#'):
-        name = line.split('=', 1)[0].strip().strip('"')
-        if name:
+for m in manifests:
+    text = m.read_text(encoding='utf-8')
+    section = None
+    pkg = packages.get(m.parent.name if m.parent != root else 'yasql', str(m))
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line.startswith('[') and line.endswith(']'):
+            section = line
+            continue
+        if section in ('[dependencies]', '[dev-dependencies]', '[build-dependencies]') and line and not line.startswith('#'):
+            name, _, value = line.partition('=')
+            name = name.strip().strip('"')
+            value = value.strip()
+            if not name:
+                continue
             deps.append(name)
-allowed = {'rustls', 'rustls-pemfile', 'serde', 'serde_json', 'libc'}
-extra = sorted(set(deps) - allowed)
+            if name in allowed_external:
+                continue
+            if name in internal and 'path' in value:
+                # Enforce engine crates only depend on core + storage-api.
+                if pkg in ('yasql-storage-memory', 'yasql-storage-wal', 'yasql-storage-fast'):
+                    if name not in ('yasql-core', 'yasql-storage-api'):
+                        raise SystemExit(f'FAIL: engine crate {pkg} depends on disallowed crate {name}')
+                continue
+            raise SystemExit(f'FAIL: dependency outside whitelist in {m}: {name} = {value}')
+extra = sorted(set(deps) - allowed_external - internal)
 if extra:
     raise SystemExit(f'FAIL: dependencies outside whitelist: {extra}')
 print(f'  ok   dependency whitelist ({", ".join(sorted(set(deps)))})')
@@ -72,7 +97,7 @@ history = [line for line in (root / 'tests/go_mysql_server/history_pass.tsv').re
 total = int(json.loads((root / 'tests/go_mysql_server/inventory.json').read_text(encoding='utf-8'))['counts']['cases'])
 enabled = total - len(manifest)
 tests = 0
-for f in glob.glob('src/**/*.rs', recursive=True) + glob.glob('tests/*.rs'):
+for f in glob.glob('src/**/*.rs', recursive=True) + glob.glob('crates/**/*.rs', recursive=True) + glob.glob('tests/*.rs'):
     tests += len(re.findall(r'(?m)^\s*#\[test\]', pathlib.Path(f).read_text(encoding='utf-8')))
 lock_pkgs = sum(1 for line in (root / 'Cargo.lock').read_text(encoding='utf-8').splitlines() if line.strip() == '[[package]]')
 for rel in ['README.md', 'README.en.md', 'docs/testing.md', 'docs/architecture.md', 'CHANGELOG.md', 'tests/go_mysql_server/README.md']:

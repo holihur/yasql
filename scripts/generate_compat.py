@@ -19,7 +19,7 @@ OUT = ROOT / "COMPATIBILITY.md"
 
 FEATURES = [
     ("Protocol & clients", "Supported", "Handshake v10, `mysql_native_password`, text/binary result sets, multi-statements, prepared statements with AST-level parameter binding, `rustls` TLS 1.2/1.3."),
-    ("Storage & durability", "Supported", "`memory` and `wal` engines; CRC32 WAL frames, `fdatasync` before ACK, group commit, crash recovery, torn-tail truncation, idempotent replay, checkpoints."),
+    ("Storage & durability", "Supported", "Workspace storage crates (`yasql-storage-memory`, `yasql-storage-wal`, `yasql-storage-fast` behind `yasql-storage-api`); CRC32 WAL frames, `fdatasync` before ACK, group commit, crash recovery, torn-tail truncation, idempotent replay, checkpoints."),
     ("Transactions & concurrency", "Supported", "`BEGIN`/`COMMIT`/`ROLLBACK`, MVCC snapshots, all four isolation levels, row/table locks, lock timeout `1205`, deadlock detection `1213`/`40001`, leader-elected group commit."),
     ("DDL / DML", "Supported", "CREATE/ALTER/DROP tables, indexes and databases; INSERT/UPDATE/DELETE, `INSERT ... SELECT`, `ON DUPLICATE KEY UPDATE`, CTAS, ALTER columns/indexes/FKs/comments."),
     ("Constraints & indexes", "Supported", "PRIMARY KEY, UNIQUE, NOT NULL, AUTO_INCREMENT, composite and prefix indexes, foreign keys with cascades, covering index, ICP, index-order scan, EXPLAIN, `rows_scanned`."),
@@ -63,7 +63,11 @@ def read_history() -> int:
 
 def count_tests() -> int:
     total = 0
-    files = glob.glob(str(ROOT / "src/**/*.rs"), recursive=True) + glob.glob(str(ROOT / "tests/*.rs"))
+    files = (
+        glob.glob(str(ROOT / "src/**/*.rs"), recursive=True)
+        + glob.glob(str(ROOT / "crates/**/*.rs"), recursive=True)
+        + glob.glob(str(ROOT / "tests/*.rs"))
+    )
     for path in files:
         text = Path(path).read_text(encoding="utf-8")
         total += len(re.findall(r"(?m)^\s*#\[test\]", text))
@@ -94,7 +98,7 @@ def render() -> str:
 ## Snapshot
 
 - Product scope: **single-node MySQL-protocol-compatible SQL server** (not a drop-in MySQL replacement).
-- Rust test suite: **{tests}** tests (`cargo test`; see [`docs/testing.md`](docs/testing.md)).
+- Rust test suite: **{tests}** tests (`cargo test --workspace`; see [`docs/testing.md`](docs/testing.md)).
 - Upstream compatibility suite: **{total_cases}** candidate cases extracted from `dolthub/go-mysql-server` commit `{upstream['commit']}` (Apache-2.0; files vendored unmodified).
 - Enabled and passing: **{enabled}** cases, **0** failures, **0** unexpected errors.
 - Structured skip/xfail manifest: **{manifest_rows}** cases, each with category and reason (`tests/go_mysql_server/manifest.tsv`).
@@ -122,8 +126,8 @@ def render() -> str:
 ## Reproducible gates
 
 ```bash
-cargo test
-cargo clippy --all-targets -- -D warnings
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
 tests/repo_policy_check.sh
 tests/go_mysql_server_test.sh 3391
 ```

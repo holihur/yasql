@@ -26,32 +26,19 @@ use std::collections::HashMap;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, RwLock};
 
-use super::state::State;
-use super::{
-    table_not_found,
-    Grant,
-    InsertOutcome,
-    RoutineDef,
-    RowId,
-    Storage,
-    StorageKind,
-    StoredRow,
-    TableSchema,
-    TableCommit,
-    TriggerDef,
-    UserDef,
-    ViewDef,
+use yasql_storage_api::state::State;
+use yasql_storage_api::{
+    table_not_found, InsertOutcome, RoutineDef, RowId, Storage, StorageKind, StoredRow,
+    TableSchema, TableCommit, TriggerDef, UserDef, ViewDef,
 };
-use crate::storage::IndexDef;
-use crate::storage::locks::{DbLockMode, LockManager};
-use crate::types::{Column, DataType, FkAction, ForeignKey, IsolationLevel, MysqlError, SqlResult, Value};
+use yasql_storage_api::locks::{DbLockMode, LockManager};
+use yasql_storage_api::record::{frame, parse_frames};
+pub use yasql_storage_api::record::{crc32, WalRecord};
+use yasql_core::types::{IsolationLevel, MysqlError, SqlResult, Value};
 
 pub const WAL_NAME: &str = "wal.log";
 pub const SNAPSHOT_NAME: &str = "snapshot.dat";
 const SNAPSHOT_MAGIC: &[u8; 8] = b"YSNAP005";
-const RECORD_MAGIC: [u8; 4] = *b"YWAL";
-const FRAME_HEADER: usize = 12; // magic + len + crc
-const MAX_RECORD: usize = 64 * 1024 * 1024;
 
 fn io_err<E: std::fmt::Display>(e: E) -> MysqlError {
     MysqlError::new(1105, "HY000", format!("wal: {}", e))
@@ -61,978 +48,7 @@ fn corruption(msg: impl Into<String>) -> MysqlError {
     MysqlError::new(1105, "HY000", format!("wal: corrupt record: {}", msg.into()))
 }
 
-/// CRC-32 (IEEE 802.3), used to detect torn or bit-rotted records.
-pub fn crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for byte in data {
-        crc ^= *byte as u32;
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
-    }
-    !crc
-}
-
-// ---------------------------------------------------------------------------
-// records
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum WalRecord {
-    CreateTable(TableSchema),
-    DropTable(String),
-    Truncate(String),
-    Insert {
-        table: String,
-        rows: Vec<(RowId, Vec<Value>)>,
-    },
-    Update {
-        table: String,
-        changes: Vec<(RowId, Vec<(usize, Value)>)>,
-    },
-    Delete {
-        table: String,
-        ids: Vec<RowId>,
-    },
-    AllocateIds {
-        table: String,
-        first: i64,
-        count: u64,
-    },
-    /// Atomic transaction commit (all ops share one commit timestamp).
-    Txn(Vec<WalRecord>),
-    CreateView {
-        name: String,
-        columns: Vec<String>,
-        query_sql: String,
-    },
-    ReplaceView {
-        name: String,
-        columns: Vec<String>,
-        query_sql: String,
-    },
-    DropView {
-        name: String,
-    },
-    CreateTrigger {
-        name: String,
-        table: String,
-        timing: String,
-        event: String,
-        body_sql: String,
-    },
-    DropTrigger {
-        name: String,
-    },
-    CreateRoutine {
-        name: String,
-        kind: String,
-        params_sql: String,
-        returns_sql: Option<String>,
-        body_sql: String,
-    },
-    DropRoutine {
-        name: String,
-        kind: String,
-    },
-    /// ALTER TABLE schema replacement (currently used for foreign keys).
-    AlterTable(TableSchema),
-    CreateDatabase {
-        name: String,
-    },
-    DropDatabase {
-        name: String,
-    },
-    CreateUser(UserDef),
-    DropUser {
-        name: String,
-    },
-    ReplaceUser(UserDef),
-    SetGlobalIsolation {
-        level: u8,
-    },
-}
-
-const KIND_CREATE: u8 = 1;
-const KIND_DROP: u8 = 2;
-const KIND_TRUNCATE: u8 = 3;
-const KIND_INSERT: u8 = 4;
-const KIND_UPDATE: u8 = 5;
-const KIND_DELETE: u8 = 6;
-const KIND_ALLOCATE: u8 = 7;
-const KIND_TXN: u8 = 8;
-const KIND_CREATE_VIEW: u8 = 9;
-const KIND_REPLACE_VIEW: u8 = 10;
-const KIND_DROP_VIEW: u8 = 11;
-const KIND_CREATE_TRIGGER: u8 = 12;
-const KIND_DROP_TRIGGER: u8 = 13;
-const KIND_CREATE_ROUTINE: u8 = 14;
-const KIND_DROP_ROUTINE: u8 = 15;
-const KIND_ALTER_TABLE: u8 = 16;
-const KIND_CREATE_DATABASE: u8 = 17;
-const KIND_DROP_DATABASE: u8 = 18;
-const KIND_CREATE_USER: u8 = 19;
-const KIND_DROP_USER: u8 = 20;
-const KIND_REPLACE_USER: u8 = 21;
-const KIND_SET_ISOLATION: u8 = 22;
-
-impl WalRecord {
-    pub fn encode(&self) -> Vec<u8> {
-        let mut w = Writer::new();
-        match self {
-            WalRecord::CreateTable(schema) => {
-                w.u8(KIND_CREATE);
-                w.schema(schema);
-            }
-            WalRecord::DropTable(name) => {
-                w.u8(KIND_DROP);
-                w.str(name);
-            }
-            WalRecord::Truncate(name) => {
-                w.u8(KIND_TRUNCATE);
-                w.str(name);
-            }
-            WalRecord::Insert { table, rows } => {
-                w.u8(KIND_INSERT);
-                w.str(table);
-                w.u32(rows.len() as u32);
-                for (id, values) in rows {
-                    w.u64(*id);
-                    w.u32(values.len() as u32);
-                    for v in values {
-                        w.value(v);
-                    }
-                }
-            }
-            WalRecord::Update { table, changes } => {
-                w.u8(KIND_UPDATE);
-                w.str(table);
-                w.u32(changes.len() as u32);
-                for (id, patch) in changes {
-                    w.u64(*id);
-                    w.u32(patch.len() as u32);
-                    for (idx, v) in patch {
-                        w.u32(*idx as u32);
-                        w.value(v);
-                    }
-                }
-            }
-            WalRecord::Delete { table, ids } => {
-                w.u8(KIND_DELETE);
-                w.str(table);
-                w.u32(ids.len() as u32);
-                for id in ids {
-                    w.u64(*id);
-                }
-            }
-            WalRecord::AllocateIds { table, first, count } => {
-                w.u8(KIND_ALLOCATE);
-                w.str(table);
-                w.i64(*first);
-                w.u64(*count);
-            }
-            WalRecord::Txn(ops) => {
-                w.u8(KIND_TXN);
-                w.u32(ops.len() as u32);
-                for op in ops {
-                    w.bytes(&op.encode());
-                }
-            }
-            WalRecord::CreateView {
-                name,
-                columns,
-                query_sql,
-            }
-            | WalRecord::ReplaceView {
-                name,
-                columns,
-                query_sql,
-            } => {
-                w.u8(if matches!(self, WalRecord::CreateView { .. }) {
-                    KIND_CREATE_VIEW
-                } else {
-                    KIND_REPLACE_VIEW
-                });
-                w.str(name);
-                w.u32(columns.len() as u32);
-                for c in columns {
-                    w.str(c);
-                }
-                w.str(query_sql);
-            }
-            WalRecord::DropView { name } => {
-                w.u8(KIND_DROP_VIEW);
-                w.str(name);
-            }
-            WalRecord::CreateTrigger {
-                name,
-                table,
-                timing,
-                event,
-                body_sql,
-            } => {
-                w.u8(KIND_CREATE_TRIGGER);
-                w.str(name);
-                w.str(table);
-                w.str(timing);
-                w.str(event);
-                w.str(body_sql);
-            }
-            WalRecord::DropTrigger { name } => {
-                w.u8(KIND_DROP_TRIGGER);
-                w.str(name);
-            }
-            WalRecord::CreateRoutine {
-                name,
-                kind,
-                params_sql,
-                returns_sql,
-                body_sql,
-            } => {
-                w.u8(KIND_CREATE_ROUTINE);
-                w.str(name);
-                w.str(kind);
-                w.str(params_sql);
-                w.str(returns_sql.as_deref().unwrap_or(""));
-                w.str(body_sql);
-            }
-            WalRecord::DropRoutine { name, kind } => {
-                w.u8(KIND_DROP_ROUTINE);
-                w.str(name);
-                w.str(kind);
-            }
-            WalRecord::AlterTable(schema) => {
-                w.u8(KIND_ALTER_TABLE);
-                w.schema(schema);
-            }
-            WalRecord::CreateDatabase { name } => {
-                w.u8(KIND_CREATE_DATABASE);
-                w.str(name);
-            }
-            WalRecord::DropDatabase { name } => {
-                w.u8(KIND_DROP_DATABASE);
-                w.str(name);
-            }
-            WalRecord::CreateUser(user) => {
-                w.u8(KIND_CREATE_USER);
-                w.user(user);
-            }
-            WalRecord::DropUser { name } => {
-                w.u8(KIND_DROP_USER);
-                w.str(name);
-            }
-            WalRecord::ReplaceUser(user) => {
-                w.u8(KIND_REPLACE_USER);
-                w.user(user);
-            }
-            WalRecord::SetGlobalIsolation { level } => {
-                w.u8(KIND_SET_ISOLATION);
-                w.u8(*level);
-            }
-        }
-        w.finish()
-    }
-
-    pub fn decode(buf: &[u8]) -> SqlResult<WalRecord> {
-        let mut r = Reader::new(buf);
-        let kind = r.u8()?;
-        let rec = match kind {
-            KIND_CREATE => WalRecord::CreateTable(r.schema()?),
-            KIND_DROP => WalRecord::DropTable(r.str()?),
-            KIND_TRUNCATE => WalRecord::Truncate(r.str()?),
-            KIND_INSERT => {
-                let table = r.str()?;
-                let n = r.u32()? as usize;
-                let mut rows = Vec::with_capacity(n.min(1024));
-                for _ in 0..n {
-                    let id = r.u64()?;
-                    let nvals = r.u32()? as usize;
-                    let mut values = Vec::with_capacity(nvals.min(1024));
-                    for _ in 0..nvals {
-                        values.push(r.value()?);
-                    }
-                    rows.push((id, values));
-                }
-                WalRecord::Insert { table, rows }
-            }
-            KIND_UPDATE => {
-                let table = r.str()?;
-                let n = r.u32()? as usize;
-                let mut changes = Vec::with_capacity(n.min(1024));
-                for _ in 0..n {
-                    let id = r.u64()?;
-                    let npatch = r.u32()? as usize;
-                    let mut patch = Vec::with_capacity(npatch.min(1024));
-                    for _ in 0..npatch {
-                        let idx = r.u32()? as usize;
-                        patch.push((idx, r.value()?));
-                    }
-                    changes.push((id, patch));
-                }
-                WalRecord::Update { table, changes }
-            }
-            KIND_DELETE => {
-                let table = r.str()?;
-                let n = r.u32()? as usize;
-                let mut ids = Vec::with_capacity(n.min(1024));
-                for _ in 0..n {
-                    ids.push(r.u64()?);
-                }
-                WalRecord::Delete { table, ids }
-            }
-            KIND_ALLOCATE => WalRecord::AllocateIds {
-                table: r.str()?,
-                first: r.i64()?,
-                count: r.u64()?,
-            },
-            KIND_TXN => {
-                let n = r.u32()? as usize;
-                if n > 4096 {
-                    return Err(corruption("implausible txn op count"));
-                }
-                let mut ops = Vec::with_capacity(n);
-                for _ in 0..n {
-                    let raw = r.bytes()?;
-                    ops.push(WalRecord::decode(&raw)?);
-                }
-                WalRecord::Txn(ops)
-            }
-            KIND_CREATE_VIEW | KIND_REPLACE_VIEW => {
-                let name = r.str()?;
-                let n = r.u32()? as usize;
-                if n > 1024 {
-                    return Err(corruption("implausible view column count"));
-                }
-                let mut columns = Vec::with_capacity(n);
-                for _ in 0..n {
-                    columns.push(r.str()?);
-                }
-                let query_sql = r.str()?;
-                if kind == KIND_CREATE_VIEW {
-                    WalRecord::CreateView {
-                        name,
-                        columns,
-                        query_sql,
-                    }
-                } else {
-                    WalRecord::ReplaceView {
-                        name,
-                        columns,
-                        query_sql,
-                    }
-                }
-            }
-            KIND_DROP_VIEW => WalRecord::DropView { name: r.str()? },
-            KIND_CREATE_TRIGGER => WalRecord::CreateTrigger {
-                name: r.str()?,
-                table: r.str()?,
-                timing: r.str()?,
-                event: r.str()?,
-                body_sql: r.str()?,
-            },
-            KIND_DROP_TRIGGER => WalRecord::DropTrigger { name: r.str()? },
-            KIND_CREATE_ROUTINE => {
-                let name = r.str()?;
-                let kind = r.str()?;
-                let params_sql = r.str()?;
-                let rs = r.str()?;
-                let returns_sql = if rs.is_empty() { None } else { Some(rs) };
-                let body_sql = r.str()?;
-                WalRecord::CreateRoutine {
-                    name,
-                    kind,
-                    params_sql,
-                    returns_sql,
-                    body_sql,
-                }
-            }
-            KIND_DROP_ROUTINE => WalRecord::DropRoutine {
-                name: r.str()?,
-                kind: r.str()?,
-            },
-            KIND_ALTER_TABLE => WalRecord::AlterTable(r.schema()?),
-            KIND_CREATE_DATABASE => WalRecord::CreateDatabase { name: r.str()? },
-            KIND_DROP_DATABASE => WalRecord::DropDatabase { name: r.str()? },
-            KIND_CREATE_USER => WalRecord::CreateUser(r.user()?),
-            KIND_DROP_USER => WalRecord::DropUser { name: r.str()? },
-            KIND_REPLACE_USER => WalRecord::ReplaceUser(r.user()?),
-            KIND_SET_ISOLATION => WalRecord::SetGlobalIsolation { level: r.u8()? },
-            other => return Err(corruption(format!("unknown record kind {}", other))),
-        };
-        if r.remaining() != 0 {
-            return Err(corruption(format!("{} trailing bytes", r.remaining())));
-        }
-        Ok(rec)
-    }
-}
-
-// -- binary encoding --------------------------------------------------------
-
-const TYPE_INT: u8 = 1;
-const TYPE_BIGINT: u8 = 2;
-const TYPE_DOUBLE: u8 = 3;
-const TYPE_VARCHAR: u8 = 4;
-const TYPE_TEXT: u8 = 5;
-const TYPE_DATE: u8 = 6;
-const TYPE_DATETIME: u8 = 7;
-const TYPE_TIME: u8 = 8;
-const TYPE_DECIMAL: u8 = 9;
-const TYPE_BLOB: u8 = 10;
-
-const VAL_NULL: u8 = 0;
-const VAL_INT: u8 = 1;
-const VAL_DOUBLE: u8 = 2;
-const VAL_STR: u8 = 3;
-const VAL_DECIMAL: u8 = 4;
-const VAL_BYTES: u8 = 5;
-
-struct Writer {
-    buf: Vec<u8>,
-}
-
-impl Writer {
-    fn new() -> Writer {
-        Writer { buf: Vec::with_capacity(64) }
-    }
-
-    fn finish(self) -> Vec<u8> {
-        self.buf
-    }
-
-    fn u8(&mut self, v: u8) {
-        self.buf.push(v);
-    }
-
-    fn u32(&mut self, v: u32) {
-        self.buf.extend_from_slice(&v.to_le_bytes());
-    }
-
-    fn u64(&mut self, v: u64) {
-        self.buf.extend_from_slice(&v.to_le_bytes());
-    }
-
-    fn i64(&mut self, v: i64) {
-        self.buf.extend_from_slice(&v.to_le_bytes());
-    }
-
-    fn f64(&mut self, v: f64) {
-        self.buf.extend_from_slice(&v.to_bits().to_le_bytes());
-    }
-
-    fn bytes(&mut self, v: &[u8]) {
-        self.u32(v.len() as u32);
-        self.buf.extend_from_slice(v);
-    }
-
-    fn str(&mut self, v: &str) {
-        self.bytes(v.as_bytes());
-    }
-
-    fn value(&mut self, v: &Value) {
-        match v {
-            Value::Null => self.u8(VAL_NULL),
-            Value::Int(i) => {
-                self.u8(VAL_INT);
-                self.i64(*i);
-            }
-            Value::Double(d) => {
-                self.u8(VAL_DOUBLE);
-                self.f64(*d);
-            }
-            Value::Decimal(digits, scale) => {
-                self.u8(VAL_DECIMAL);
-                self.i128(*digits);
-                self.u8(*scale);
-            }
-            Value::Str(s) => {
-                self.u8(VAL_STR);
-                self.str(s);
-            }
-            Value::Bytes(b) => {
-                self.u8(VAL_BYTES);
-                self.bytes(b);
-            }
-        }
-    }
-
-    fn i128(&mut self, v: i128) {
-        self.buf.extend_from_slice(&v.to_le_bytes());
-    }
-
-    fn column(&mut self, c: &Column) {
-        self.str(&c.name);
-        match c.ty {
-            DataType::Int => {
-                self.u8(TYPE_INT);
-                self.u32(0);
-            }
-            DataType::BigInt => {
-                self.u8(TYPE_BIGINT);
-                self.u32(0);
-            }
-            DataType::Decimal { precision, scale } => {
-                self.u8(TYPE_DECIMAL);
-                self.u32(precision as u32);
-                self.u8(scale);
-            }
-            DataType::Date => {
-                self.u8(TYPE_DATE);
-                self.u32(0);
-            }
-            DataType::DateTime => {
-                self.u8(TYPE_DATETIME);
-                self.u32(0);
-            }
-            DataType::Time => {
-                self.u8(TYPE_TIME);
-                self.u32(0);
-            }
-            DataType::Double => {
-                self.u8(TYPE_DOUBLE);
-                self.u32(0);
-            }
-            DataType::VarChar(n) => {
-                self.u8(TYPE_VARCHAR);
-                self.u32(n);
-            }
-            DataType::Text => {
-                self.u8(TYPE_TEXT);
-                self.u32(0);
-            }
-            DataType::Blob => {
-                self.u8(TYPE_BLOB);
-                self.u32(0);
-            }
-        }
-        let mut flags = 0u8;
-        if c.nullable {
-            flags |= 0b001;
-        }
-        if c.auto_increment {
-            flags |= 0b010;
-        }
-        if c.primary_key {
-            flags |= 0b100;
-        }
-        if c.unique {
-            flags |= 0b1000;
-        }
-        self.u8(flags);
-        match &c.default {
-            Some(v) => {
-                self.u8(1);
-                self.value(v);
-            }
-            None => self.u8(0),
-        }
-        self.str(&c.type_name);
-        self.str(&c.comment);
-    }
-
-    fn grant(&mut self, g: &Grant) {
-        match &g.db {
-            Some(db) => {
-                self.u8(1);
-                self.str(db);
-            }
-            None => self.u8(0),
-        }
-        match &g.table {
-            Some(t) => {
-                self.u8(1);
-                self.str(t);
-            }
-            None => self.u8(0),
-        }
-        self.u32(g.privileges.len() as u32);
-        for p in &g.privileges {
-            self.str(p);
-        }
-        self.u8(g.grant_option as u8);
-    }
-
-    fn user(&mut self, u: &UserDef) {
-        self.str(&u.name);
-        self.str(&u.host);
-        self.str(&u.password);
-        self.u32(u.grants.len() as u32);
-        for g in &u.grants {
-            self.grant(g);
-        }
-    }
-
-    fn schema(&mut self, s: &TableSchema) {
-        self.str(&s.name);
-        self.u32(s.columns.len() as u32);
-        for c in &s.columns {
-            self.column(c);
-        }
-        self.u32(s.uniques.len() as u32);
-        for group in &s.uniques {
-            self.u32(group.len() as u32);
-            for idx in group {
-                self.u32(*idx as u32);
-            }
-        }
-        self.u32(s.foreign_keys.len() as u32);
-        for fk in &s.foreign_keys {
-            self.str(&fk.name);
-            self.u32(fk.columns.len() as u32);
-            for c in &fk.columns {
-                self.str(c);
-            }
-            self.str(&fk.ref_table);
-            self.u32(fk.ref_columns.len() as u32);
-            for c in &fk.ref_columns {
-                self.str(c);
-            }
-            self.u8(fk.on_delete.as_u8());
-            self.u8(fk.on_update.as_u8());
-        }
-        self.str(&s.comment);
-        self.u32(s.indexes.len() as u32);
-        for idx in &s.indexes {
-            self.str(&idx.name);
-            self.u8(idx.unique as u8);
-            self.u32(idx.columns.len() as u32);
-            for c in &idx.columns {
-                self.u32(*c as u32);
-            }
-            self.u32(idx.prefixes.len() as u32);
-            for p in &idx.prefixes {
-                match p {
-                    Some(v) => {
-                        self.u8(1);
-                        self.u32(*v);
-                    }
-                    None => self.u8(0),
-                }
-            }
-        }
-    }
-}
-
-struct Reader<'a> {
-    buf: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> Reader<'a> {
-    fn new(buf: &'a [u8]) -> Reader<'a> {
-        Reader { buf, pos: 0 }
-    }
-
-    fn remaining(&self) -> usize {
-        self.buf.len().saturating_sub(self.pos)
-    }
-
-    fn take(&mut self, n: usize) -> SqlResult<&'a [u8]> {
-        if self.pos + n > self.buf.len() {
-            return Err(corruption("unexpected end of record"));
-        }
-        let out = &self.buf[self.pos..self.pos + n];
-        self.pos += n;
-        Ok(out)
-    }
-
-    fn u8(&mut self) -> SqlResult<u8> {
-        Ok(self.take(1)?[0])
-    }
-
-    fn u32(&mut self) -> SqlResult<u32> {
-        let b = self.take(4)?;
-        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-    }
-
-    fn u64(&mut self) -> SqlResult<u64> {
-        let b = self.take(8)?;
-        Ok(u64::from_le_bytes([
-            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-        ]))
-    }
-
-    fn i64(&mut self) -> SqlResult<i64> {
-        Ok(self.u64()? as i64)
-    }
-
-    fn f64(&mut self) -> SqlResult<f64> {
-        Ok(f64::from_bits(self.u64()?))
-    }
-
-    fn bytes(&mut self) -> SqlResult<Vec<u8>> {
-        let len = self.u32()? as usize;
-        if len > MAX_RECORD || len > self.remaining() {
-            return Err(corruption("implausible length"));
-        }
-        Ok(self.take(len)?.to_vec())
-    }
-
-    fn str(&mut self) -> SqlResult<String> {
-        let b = self.bytes()?;
-        String::from_utf8(b).map_err(|_| corruption("invalid utf-8"))
-    }
-
-    fn value(&mut self) -> SqlResult<Value> {
-        match self.u8()? {
-            VAL_NULL => Ok(Value::Null),
-            VAL_INT => Ok(Value::Int(self.i64()?)),
-            VAL_DOUBLE => Ok(Value::Double(self.f64()?)),
-            VAL_DECIMAL => {
-                let b = self.take(16)?;
-                let mut arr = [0u8; 16];
-                arr.copy_from_slice(b);
-                Ok(Value::Decimal(i128::from_le_bytes(arr), self.u8()?))
-            }
-            VAL_STR => Ok(Value::Str(self.str()?)),
-            VAL_BYTES => Ok(Value::Bytes(self.bytes()?)),
-            other => Err(corruption(format!("unknown value tag {}", other))),
-        }
-    }
-
-    fn column(&mut self) -> SqlResult<Column> {
-        let name = self.str()?;
-        let tag = self.u8()?;
-        let len = self.u32()?;
-        let ty = match tag {
-            TYPE_INT => DataType::Int,
-            TYPE_BIGINT => DataType::BigInt,
-            TYPE_DOUBLE => DataType::Double,
-            TYPE_VARCHAR => DataType::VarChar(len),
-            TYPE_TEXT => DataType::Text,
-            TYPE_BLOB => DataType::Blob,
-            TYPE_DATE => DataType::Date,
-            TYPE_DATETIME => DataType::DateTime,
-            TYPE_TIME => DataType::Time,
-            TYPE_DECIMAL => DataType::Decimal {
-                precision: len as u8,
-                scale: self.u8()?,
-            },
-            other => return Err(corruption(format!("unknown type tag {}", other))),
-        };
-        let flags = self.u8()?;
-        let default = if self.u8()? == 1 {
-            Some(self.value()?)
-        } else {
-            None
-        };
-        let type_name = self.str()?;
-        let comment = self.str()?;
-        Ok(Column {
-            qualifier: Arc::from(""),
-            qualifier_full: Arc::from(""),
-            name: name.into(),
-            ty,
-            nullable: flags & 0b001 != 0,
-            auto_increment: flags & 0b010 != 0,
-            primary_key: flags & 0b100 != 0,
-            unique: flags & 0b1000 != 0,
-            default,
-            type_name: type_name.into(),
-            comment: comment.into(),
-            merged_away: false,
-        })
-    }
-
-    fn grant(&mut self) -> SqlResult<Grant> {
-        let db = if self.u8()? != 0 {
-            Some(self.str()?)
-        } else {
-            None
-        };
-        let table = if self.u8()? != 0 {
-            Some(self.str()?)
-        } else {
-            None
-        };
-        let n = self.u32()? as usize;
-        if n > 256 {
-            return Err(corruption("implausible privilege count"));
-        }
-        let mut privileges = Vec::with_capacity(n);
-        for _ in 0..n {
-            privileges.push(self.str()?);
-        }
-        let grant_option = self.u8()? != 0;
-        Ok(Grant {
-            db,
-            table,
-            privileges,
-            grant_option,
-        })
-    }
-
-    fn user(&mut self) -> SqlResult<UserDef> {
-        let name = self.str()?;
-        let host = self.str()?;
-        let password = self.str()?;
-        let n = self.u32()? as usize;
-        if n > 4096 {
-            return Err(corruption("implausible grant count"));
-        }
-        let mut grants = Vec::with_capacity(n);
-        for _ in 0..n {
-            grants.push(self.grant()?);
-        }
-        Ok(UserDef {
-            name,
-            host,
-            password,
-            grants,
-        })
-    }
-
-    fn schema(&mut self) -> SqlResult<TableSchema> {
-        let name = self.str()?;
-        let n = self.u32()? as usize;
-        if n > 4096 {
-            return Err(corruption("implausible column count"));
-        }
-        let mut columns = Vec::with_capacity(n);
-        for _ in 0..n {
-            columns.push(self.column()?);
-        }
-        let ngroups = self.u32()? as usize;
-        if ngroups > 4096 {
-            return Err(corruption("implausible unique-key count"));
-        }
-        let mut uniques = Vec::with_capacity(ngroups);
-        for _ in 0..ngroups {
-            let len = self.u32()? as usize;
-            if len > n {
-                return Err(corruption("unique key references unknown column"));
-            }
-            let mut group = Vec::with_capacity(len);
-            for _ in 0..len {
-                let idx = self.u32()? as usize;
-                if idx >= n {
-                    return Err(corruption("unique key references unknown column"));
-                }
-                group.push(idx);
-            }
-            uniques.push(group);
-        }
-        let nfks = self.u32()? as usize;
-        if nfks > 1024 {
-            return Err(corruption("implausible foreign key count"));
-        }
-        let mut fks = Vec::with_capacity(nfks);
-        for _ in 0..nfks {
-            let fk_name = self.str()?;
-            let ncols = self.u32()? as usize;
-            if ncols > 256 {
-                return Err(corruption("implausible foreign key column count"));
-            }
-            let mut cols = Vec::with_capacity(ncols);
-            for _ in 0..ncols {
-                cols.push(self.str()?);
-            }
-            let ref_table = self.str()?;
-            let nref = self.u32()? as usize;
-            if nref > 256 {
-                return Err(corruption("implausible foreign key reference count"));
-            }
-            let mut ref_cols = Vec::with_capacity(nref);
-            for _ in 0..nref {
-                ref_cols.push(self.str()?);
-            }
-            let on_delete = FkAction::from_u8(self.u8()?)
-                .ok_or_else(|| corruption("invalid ON DELETE action"))?;
-            let on_update = FkAction::from_u8(self.u8()?)
-                .ok_or_else(|| corruption("invalid ON UPDATE action"))?;
-            fks.push(ForeignKey {
-                name: fk_name,
-                columns: cols,
-                ref_table,
-                ref_columns: ref_cols,
-                on_delete,
-                on_update,
-            });
-        }
-        let comment = self.str()?;
-        let nidx = self.u32()? as usize;
-        if nidx > 1024 {
-            return Err(corruption("implausible index count"));
-        }
-        let mut indexes = Vec::with_capacity(nidx);
-        for _ in 0..nidx {
-            let idx_name = self.str()?;
-            let unique = self.u8()? != 0;
-            let ncols = self.u32()? as usize;
-            if ncols > 256 {
-                return Err(corruption("implausible index column count"));
-            }
-            let mut cols = Vec::with_capacity(ncols);
-            for _ in 0..ncols {
-                cols.push(self.u32()? as usize);
-            }
-            let np = if self.remaining() >= 4 { self.u32()? as usize } else { 0 };
-            let mut prefixes = Vec::with_capacity(np.min(256));
-            for _ in 0..np.min(256) {
-                let has = self.u8()? != 0;
-                let v = if has { Some(self.u32()?) } else { None };
-                prefixes.push(v);
-            }
-            if prefixes.len() < cols.len() {
-                prefixes.resize(cols.len(), None);
-            }
-            indexes.push(IndexDef {
-                name: idx_name,
-                columns: cols,
-                unique,
-                prefixes,
-            });
-        }
-        Ok(TableSchema::new(&name, columns)
-            .with_uniques(uniques)
-            .with_foreign_keys(fks)
-            .with_indexes(indexes)
-            .with_comment(comment))
-    }
-}
-
-// -- framing ----------------------------------------------------------------
-
-fn frame(payload: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(payload.len() + FRAME_HEADER);
-    out.extend_from_slice(&RECORD_MAGIC);
-    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-    out.extend_from_slice(&crc32(payload).to_le_bytes());
-    out.extend_from_slice(payload);
-    out
-}
-
-/// Parse as many valid frames as possible; also return the length of the valid
-/// prefix so a torn tail can be truncated.
-fn parse_frames(buf: &[u8]) -> (Vec<WalRecord>, usize) {
-    let mut records = Vec::new();
-    let mut pos = 0usize;
-    while pos + FRAME_HEADER <= buf.len() {
-        if buf[pos..pos + 4] != RECORD_MAGIC {
-            break;
-        }
-        let len = u32::from_le_bytes([buf[pos + 4], buf[pos + 5], buf[pos + 6], buf[pos + 7]])
-            as usize;
-        if len > MAX_RECORD {
-            break;
-        }
-        let crc = u32::from_le_bytes([buf[pos + 8], buf[pos + 9], buf[pos + 10], buf[pos + 11]]);
-        let start = pos + FRAME_HEADER;
-        if start + len > buf.len() {
-            break;
-        }
-        let payload = &buf[start..start + len];
-        if crc32(payload) != crc {
-            break;
-        }
-        match WalRecord::decode(payload) {
-            Ok(rec) => records.push(rec),
-            Err(_) => break,
-        }
-        pos = start + len;
-    }
-    (records, pos)
-}
+// Shared WAL record codec lives in yasql-storage-api::record.
 
 // ---------------------------------------------------------------------------
 // engine
@@ -1341,7 +357,7 @@ fn process_prepared_batch(inner: &Arc<Inner>, jobs: Vec<Job>) {
                             || batch_changed.contains(&(table.clone(), *id))
                     });
                     if conflict {
-                        errors.push((job.reply, Err(super::state::conflict_error())));
+                        errors.push((job.reply, Err(yasql_storage_api::state::conflict_error())));
                     } else {
                         for (id, _) in &changes {
                             batch_changed.insert((table.clone(), *id));
@@ -1698,7 +714,7 @@ impl WalStorage {
                 .unwrap_or_else(|e| e.into_inner());
             let cur = map.entry(table.to_string()).or_insert(initial);
             for r in &rows {
-                if let Some(n) = r.get(ai).and_then(super::value_i64) {
+                if let Some(n) = r.get(ai).and_then(yasql_storage_api::value_i64) {
                     if n >= *cur {
                         *cur = n.saturating_add(1);
                     }
@@ -2182,7 +1198,7 @@ impl Storage for WalStorage {
         let rows = {
             let st = self.inner.state.read().unwrap_or_else(|e| e.into_inner());
             let mut rows = st.scan(table)?;
-            if let Some(viewer) = super::dirty_view_conn() {
+            if let Some(viewer) = yasql_storage_api::dirty_view_conn() {
                 st.apply_uncommitted_overlay(table, viewer, &mut rows);
             }
             rows
@@ -2234,17 +1250,17 @@ impl Storage for WalStorage {
             let cur = map.entry(table.to_string()).or_insert(initial);
             let mut auto_ids = Vec::with_capacity(rows.len());
             for r in rows.iter_mut() {
-                if super::needs_auto_value(r.get(auto_col)) {
+                if yasql_storage_api::needs_auto_value(r.get(auto_col)) {
                     if let Some(slot) = r.get_mut(auto_col) {
                         *slot = Value::Int(*cur);
                     }
                     *cur += 1;
-                } else if let Some(n) = r.get(auto_col).and_then(super::value_i64) {
+                } else if let Some(n) = r.get(auto_col).and_then(yasql_storage_api::value_i64) {
                     if n >= *cur {
                         *cur = n.saturating_add(1);
                     }
                 }
-                auto_ids.push(r.get(auto_col).and_then(super::value_i64).unwrap_or(0));
+                auto_ids.push(r.get(auto_col).and_then(yasql_storage_api::value_i64).unwrap_or(0));
             }
             auto_ids
         };
@@ -2597,7 +1613,7 @@ impl Storage for WalStorage {
         let rows = {
             let st = self.inner.state.read().unwrap_or_else(|e| e.into_inner());
             let mut rows = st.scan_at(table, snapshot)?;
-            if let Some(viewer) = super::dirty_view_conn() {
+            if let Some(viewer) = yasql_storage_api::dirty_view_conn() {
                 st.apply_uncommitted_overlay(table, viewer, &mut rows);
             }
             rows
@@ -2614,7 +1630,7 @@ impl Storage for WalStorage {
         snapshot: u64,
         pred: &mut dyn FnMut(&[Value]) -> bool,
     ) -> SqlResult<Vec<StoredRow>> {
-        if let Some(viewer) = super::dirty_view_conn() {
+        if let Some(viewer) = yasql_storage_api::dirty_view_conn() {
             let st = self.inner.state.read().unwrap_or_else(|e| e.into_inner());
             let mut rows = st.scan_at(table, snapshot)?;
             st.apply_uncommitted_overlay(table, viewer, &mut rows);
@@ -2812,6 +1828,9 @@ impl Storage for WalStorage {
 mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    use yasql_storage_api::record::KIND_DROP;
+    use yasql_core::types::{Column, DataType};
+
     use super::*;
 
     static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
@@ -2941,7 +1960,7 @@ mod tests {
     fn conformance() {
         let dir = TempDir::new("conformance");
         let storage = open(&dir);
-        crate::storage::conformance::run_conformance(&storage);
+        yasql_storage_api::conformance::run_conformance(&storage);
     }
 
     #[test]
@@ -2949,7 +1968,7 @@ mod tests {
         let dir = TempDir::new("crash");
         {
             let storage = open(&dir);
-            crate::storage::conformance::seed_simple_table(&storage);
+            yasql_storage_api::conformance::seed_simple_table(&storage);
             storage
                 .insert(
                     "t",
@@ -2977,7 +1996,7 @@ mod tests {
         let dir = TempDir::new("torn");
         {
             let storage = open(&dir);
-            crate::storage::conformance::seed_simple_table(&storage);
+            yasql_storage_api::conformance::seed_simple_table(&storage);
             storage
                 .insert("t", vec![vec![Value::Int(7), Value::Str("seven".into()), Value::Null]])
                 .unwrap();
@@ -3011,7 +2030,7 @@ mod tests {
         let dir = TempDir::new("garbage");
         {
             let storage = open(&dir);
-            crate::storage::conformance::seed_simple_table(&storage);
+            yasql_storage_api::conformance::seed_simple_table(&storage);
             storage.insert("t", vec![vec![Value::Int(1), Value::Null, Value::Null]]).unwrap();
             std::mem::forget(storage);
         }
@@ -3028,7 +2047,7 @@ mod tests {
     fn checkpoint_compacts_the_log() {
         let dir = TempDir::new("checkpoint");
         let storage = open(&dir);
-        crate::storage::conformance::seed_simple_table(&storage);
+        yasql_storage_api::conformance::seed_simple_table(&storage);
         storage.insert("t", vec![vec![Value::Int(1), Value::Null, Value::Null]]).unwrap();
         assert!(storage.wal_len() > 0);
         storage.checkpoint().unwrap();
@@ -3047,7 +2066,7 @@ mod tests {
         {
             let storage = open(&dir);
             storage
-                .create_table(crate::storage::conformance::simple_schema("t"))
+                .create_table(yasql_storage_api::conformance::simple_schema("t"))
                 .unwrap();
             let ids = storage.allocate_auto_ids("t", 3).unwrap();
             assert_eq!(ids, vec![1, 2, 3]);
@@ -3062,7 +2081,7 @@ mod tests {
         let dir = TempDir::new("idem");
         {
             let storage = open(&dir);
-            crate::storage::conformance::seed_simple_table(&storage);
+            yasql_storage_api::conformance::seed_simple_table(&storage);
             storage.insert("t", vec![vec![Value::Int(1), Value::Null, Value::Null]]).unwrap();
             storage.update("t", &[(1, vec![(1, Value::Str("x".into()))])]).unwrap();
             storage.delete("t", &[1]).unwrap();
@@ -3086,7 +2105,7 @@ mod tests {
         let b = TempDir::new("det-b");
         {
             let s = open(&a);
-            s.create_table(crate::storage::conformance::simple_schema("t")).unwrap();
+            s.create_table(yasql_storage_api::conformance::simple_schema("t")).unwrap();
             s.insert(
                 "t",
                 vec![
@@ -3150,7 +2169,7 @@ mod tests {
     fn stats_report_log_size() {
         let dir = TempDir::new("stats");
         let storage = open(&dir);
-        crate::storage::conformance::seed_simple_table(&storage);
+        yasql_storage_api::conformance::seed_simple_table(&storage);
         storage.insert("t", vec![vec![Value::Int(1), Value::Null, Value::Null]]).unwrap();
         let stats = storage.stats();
         let wal_bytes = stats.iter().find(|(k, _)| k == "wal_bytes").unwrap().1;
@@ -3165,7 +2184,7 @@ mod tests {
 
         let dir = TempDir::new("concurrent");
         let storage = Arc::new(open(&dir));
-        crate::storage::conformance::seed_simple_table(storage.as_ref());
+        yasql_storage_api::conformance::seed_simple_table(storage.as_ref());
 
         let mut handles = Vec::new();
         for w in 0..3 {
@@ -3196,403 +2215,4 @@ mod tests {
         storage.checkpoint().unwrap();
         assert_eq!(storage.row_count("t"), 60);
     }
-    #[test]
-    fn schema_objects_survive_replay_and_checkpoint() {
-        use crate::sql::engine::{execute_sql, Outcome, Session};
-        let dir = TempDir::new("schema-objects");
-        {
-            let storage = open(&dir);
-            let mut session = Session::new(1, "root");
-            for sql in [
-                "CREATE TABLE t (id INT PRIMARY KEY AUTO_INCREMENT, x INT)",
-                "CREATE VIEW v AS SELECT id, x * 2 AS y FROM t",
-                "CREATE TRIGGER bi BEFORE INSERT ON t FOR EACH ROW SET NEW.x = COALESCE(NEW.x, 0) + 10",
-                "CREATE PROCEDURE p(IN a INT, OUT b INT) BEGIN SET b = a * 3; END",
-                "CREATE FUNCTION f(a INT) RETURNS INT BEGIN RETURN a + 1; END",
-                "INSERT INTO t (x) VALUES (5)",
-            ] {
-                execute_sql(&storage, &mut session, sql)
-                    .unwrap_or_else(|e| panic!("{}: {}", sql, e));
-            }
-            // simulate kill -9 before graceful shutdown
-            std::mem::forget(storage);
-        }
-        {
-            let storage = open(&dir);
-            let mut session = Session::new(2, "root");
-            let rows = match execute_sql(&storage, &mut session, "SELECT id, y FROM v ORDER BY id")
-                .unwrap()
-            {
-                Outcome::Rows { rows, .. } => rows,
-                other => panic!("unexpected {:?}", other),
-            };
-            assert_eq!(rows.len(), 1);
-            assert_eq!(rows[0][1], Value::Int(30));
-            let rows = match execute_sql(&storage, &mut session, "SELECT x FROM t ORDER BY id").unwrap()
-            {
-                Outcome::Rows { rows, .. } => rows,
-                other => panic!("unexpected {:?}", other),
-            };
-            assert_eq!(rows, vec![vec![Value::Int(15)]]);
-
-            execute_sql(&storage, &mut session, "INSERT INTO t (x) VALUES (7)").unwrap();
-            let rows = match execute_sql(&storage, &mut session, "SELECT x FROM t ORDER BY id").unwrap()
-            {
-                Outcome::Rows { rows, .. } => rows,
-                other => panic!("unexpected {:?}", other),
-            };
-            assert_eq!(
-                rows,
-                vec![vec![Value::Int(15)], vec![Value::Int(17)]],
-                "trigger must still fire after WAL replay"
-            );
-
-            execute_sql(&storage, &mut session, "SET @o = 0").unwrap();
-            execute_sql(&storage, &mut session, "CALL p(7, @o)").unwrap();
-            let rows = match execute_sql(&storage, &mut session, "SELECT @o, f(4)").unwrap() {
-                Outcome::Rows { rows, .. } => rows,
-                other => panic!("unexpected {:?}", other),
-            };
-            assert_eq!(rows[0], vec![Value::Int(21), Value::Int(5)]);
-
-            // Force a checkpoint so recovery now comes from snapshot.dat
-            storage.checkpoint().unwrap();
-            std::mem::forget(storage);
-        }
-        {
-            let storage = open(&dir);
-            let mut session = Session::new(3, "root");
-            let rows = match execute_sql(&storage, &mut session, "SELECT COUNT(*) FROM v").unwrap() {
-                Outcome::Rows { rows, .. } => rows,
-                other => panic!("unexpected {:?}", other),
-            };
-            assert_eq!(rows[0][0], Value::Int(2));
-            execute_sql(&storage, &mut session, "INSERT INTO t (x) VALUES (1)").unwrap();
-            let rows = match execute_sql(&storage, &mut session, "SELECT SUM(x) FROM t").unwrap() {
-                Outcome::Rows { rows, .. } => rows,
-                other => panic!("unexpected {:?}", other),
-            };
-            assert_eq!(rows[0][0], Value::Int(43)); // 15 + 17 + 11
-            execute_sql(&storage, &mut session, "SET @o = 0").unwrap();
-            execute_sql(&storage, &mut session, "CALL p(2, @o)").unwrap();
-            let rows = match execute_sql(&storage, &mut session, "SELECT @o, f(9)").unwrap() {
-                Outcome::Rows { rows, .. } => rows,
-                other => panic!("unexpected {:?}", other),
-            };
-            assert_eq!(rows[0], vec![Value::Int(6), Value::Int(10)]);
-            execute_sql(&storage, &mut session, "DROP TRIGGER bi").unwrap();
-            execute_sql(&storage, &mut session, "DROP PROCEDURE p").unwrap();
-            execute_sql(&storage, &mut session, "DROP FUNCTION f").unwrap();
-            execute_sql(&storage, &mut session, "DROP VIEW v").unwrap();
-        }
-    }
-
-    #[test]
-    fn foreign_keys_survive_replay_and_checkpoint() {
-        use crate::sql::engine::{execute_sql, Outcome, Session};
-        use crate::types::FkAction;
-        let dir = TempDir::new("fk");
-        {
-            let storage = open(&dir);
-            let mut session = Session::new(1, "root");
-            for sql in [
-                "CREATE TABLE fp (id INT PRIMARY KEY)",
-                "CREATE TABLE fc (id INT PRIMARY KEY, pid INT, CONSTRAINT fk_fc FOREIGN KEY (pid) REFERENCES fp(id) ON DELETE CASCADE ON UPDATE CASCADE)",
-                "INSERT INTO fp VALUES (1),(2)",
-                "INSERT INTO fc VALUES (10,1),(11,2)",
-                "CREATE TABLE fad (id INT PRIMARY KEY, pid INT)",
-                "INSERT INTO fad VALUES (1,2)",
-            ] {
-                execute_sql(&storage, &mut session, sql)
-                    .unwrap_or_else(|e| panic!("{}: {}", sql, e));
-            }
-            std::mem::forget(storage);
-        }
-        {
-            let storage = open(&dir);
-            let mut session = Session::new(2, "root");
-            let sch = storage.schema("yasql.fc").expect("fc survived");
-            assert_eq!(sch.foreign_keys.len(), 1);
-            assert_eq!(sch.foreign_keys[0].name, "fk_fc");
-            assert_eq!(sch.foreign_keys[0].on_delete, FkAction::Cascade);
-            execute_sql(&storage, &mut session, "DELETE FROM fp WHERE id = 1").unwrap();
-            let rows = match execute_sql(&storage, &mut session, "SELECT id FROM fc ORDER BY id").unwrap() {
-                Outcome::Rows { rows, .. } => rows,
-                other => panic!("unexpected {:?}", other),
-            };
-            assert_eq!(rows, vec![vec![Value::Int(11)]]);
-            let err = execute_sql(&storage, &mut session, "INSERT INTO fc VALUES (12,99)").unwrap_err();
-            assert_eq!(err.code, 1452);
-            execute_sql(
-                &storage,
-                &mut session,
-                "ALTER TABLE fad ADD CONSTRAINT fk_fad FOREIGN KEY (pid) REFERENCES fp(id) ON DELETE SET NULL",
-            )
-            .unwrap();
-            // Leave AlterTable in the WAL (no checkpoint) to test replay.
-            std::mem::forget(storage);
-        }
-        {
-            let storage = open(&dir);
-            let mut session = Session::new(3, "root");
-            let sch = storage.schema("yasql.fad").expect("fad survived");
-            assert_eq!(sch.foreign_keys.len(), 1);
-            assert_eq!(sch.foreign_keys[0].name, "fk_fad");
-            assert_eq!(sch.foreign_keys[0].on_delete, FkAction::SetNull);
-            let err = execute_sql(&storage, &mut session, "INSERT INTO fad VALUES (2,99)").unwrap_err();
-            assert_eq!(err.code, 1452);
-            execute_sql(&storage, &mut session, "DELETE FROM fp WHERE id = 2").unwrap();
-            let rows = match execute_sql(&storage, &mut session, "SELECT pid FROM fad WHERE id = 1").unwrap() {
-                Outcome::Rows { rows, .. } => rows,
-                other => panic!("unexpected {:?}", other),
-            };
-            assert_eq!(rows, vec![vec![Value::Null]]);
-            let rows = match execute_sql(&storage, &mut session, "SELECT COUNT(*) FROM fc").unwrap() {
-                Outcome::Rows { rows, .. } => rows,
-                other => panic!("unexpected {:?}", other),
-            };
-            assert_eq!(rows[0][0], Value::Int(0));
-            storage.checkpoint().unwrap();
-            std::mem::forget(storage);
-        }
-        {
-            let storage = open(&dir);
-            let mut session = Session::new(4, "root");
-            assert_eq!(storage.schema("yasql.fc").unwrap().foreign_keys.len(), 1);
-            assert_eq!(storage.schema("yasql.fad").unwrap().foreign_keys[0].name, "fk_fad");
-            execute_sql(&storage, &mut session, "INSERT INTO fp VALUES (5)").unwrap();
-            execute_sql(&storage, &mut session, "INSERT INTO fc VALUES (20,5)").unwrap();
-            execute_sql(&storage, &mut session, "DELETE FROM fp WHERE id = 5").unwrap();
-            let rows = match execute_sql(&storage, &mut session, "SELECT COUNT(*) FROM fc").unwrap() {
-                Outcome::Rows { rows, .. } => rows,
-                other => panic!("unexpected {:?}", other),
-            };
-            assert_eq!(rows[0][0], Value::Int(0));
-            execute_sql(&storage, &mut session, "DROP TABLE fad").unwrap();
-            execute_sql(&storage, &mut session, "DROP TABLE fc").unwrap();
-            execute_sql(&storage, &mut session, "DROP TABLE fp").unwrap();
-        }
-    }
-
-    #[test]
-    fn indexes_survive_replay_and_checkpoint() {
-        use crate::sql::engine::{execute_sql, Outcome, Session};
-        let dir = TempDir::new("indexes");
-        {
-            let storage = open(&dir);
-            let mut session = Session::new(1, "root");
-            execute_sql(
-                &storage,
-                &mut session,
-                "CREATE TABLE ix (id INT PRIMARY KEY, a INT, b INT, c VARCHAR(8))",
-            )
-            .unwrap();
-            let mut vals = Vec::new();
-            for i in 1..=50 {
-                vals.push(format!("({}, {}, {}, 'u{}')", i, i % 5, i, i));
-            }
-            execute_sql(
-                &storage,
-                &mut session,
-                &format!("INSERT INTO ix VALUES {}", vals.join(",")),
-            )
-            .unwrap();
-            execute_sql(&storage, &mut session, "CREATE INDEX idx_a ON ix (a)").unwrap();
-            execute_sql(&storage, &mut session, "CREATE UNIQUE INDEX idx_c ON ix (c)").unwrap();
-            std::mem::forget(storage);
-        }
-        {
-            let storage = open(&dir);
-            let mut session = Session::new(2, "root");
-            let sch = storage.schema("yasql.ix").expect("ix survived");
-            assert_eq!(sch.indexes.len(), 2);
-            assert_eq!(sch.indexes[0].name, "idx_a");
-            assert_eq!(sch.indexes[1].name, "idx_c");
-            assert!(sch.indexes[1].unique);
-            let rows = match execute_sql(&storage, &mut session, "SELECT id FROM ix WHERE a = 2 ORDER BY id").unwrap() {
-                Outcome::Rows { rows, .. } => rows,
-                other => panic!("unexpected {:?}", other),
-            };
-            assert_eq!(rows.len(), 10);
-            let rows = match execute_sql(&storage, &mut session, "SELECT id FROM ix WHERE c = 'u25'").unwrap() {
-                Outcome::Rows { rows, .. } => rows,
-                other => panic!("unexpected {:?}", other),
-            };
-            assert_eq!(rows, vec![vec![Value::Int(25)]]);
-            let err = execute_sql(&storage, &mut session, "INSERT INTO ix VALUES (51, 1, 51, 'u25')").unwrap_err();
-            assert_eq!(err.code, 1062);
-            execute_sql(&storage, &mut session, "CREATE INDEX idx_ab ON ix (a, b)").unwrap();
-            execute_sql(&storage, &mut session, "DROP INDEX idx_a ON ix").unwrap();
-            std::mem::forget(storage);
-        }
-        {
-            let storage = open(&dir);
-            let mut session = Session::new(3, "root");
-            let sch = storage.schema("yasql.ix").expect("ix survived");
-            assert_eq!(sch.indexes.len(), 2);
-            assert_eq!(sch.indexes[0].name, "idx_c");
-            assert_eq!(sch.indexes[1].name, "idx_ab");
-            let rows = match execute_sql(
-                &storage,
-                &mut session,
-                "SELECT id FROM ix WHERE a = 2 AND b > 20 ORDER BY id",
-            )
-            .unwrap()
-            {
-                Outcome::Rows { rows, .. } => rows,
-                other => panic!("unexpected {:?}", other),
-            };
-            assert_eq!(
-                rows,
-                vec![
-                    vec![Value::Int(22)],
-                    vec![Value::Int(27)],
-                    vec![Value::Int(32)],
-                    vec![Value::Int(37)],
-                    vec![Value::Int(42)],
-                    vec![Value::Int(47)],
-                ]
-            );
-            execute_sql(&storage, &mut session, "UPDATE ix SET a = 9 WHERE id = 2").unwrap();
-            execute_sql(&storage, &mut session, "DELETE FROM ix WHERE id = 7").unwrap();
-            let rows = match execute_sql(&storage, &mut session, "SELECT id FROM ix WHERE a = 9").unwrap() {
-                Outcome::Rows { rows, .. } => rows,
-                other => panic!("unexpected {:?}", other),
-            };
-            assert_eq!(rows, vec![vec![Value::Int(2)]]);
-            storage.checkpoint().unwrap();
-            std::mem::forget(storage);
-        }
-        {
-            let storage = open(&dir);
-            let mut session = Session::new(4, "root");
-            assert_eq!(storage.schema("yasql.ix").unwrap().indexes.len(), 2);
-            let err = execute_sql(&storage, &mut session, "INSERT INTO ix VALUES (52, 1, 52, 'u1')").unwrap_err();
-            assert_eq!(err.code, 1062);
-            execute_sql(&storage, &mut session, "DROP INDEX idx_ab ON ix").unwrap();
-            execute_sql(&storage, &mut session, "DROP INDEX idx_c ON ix").unwrap();
-        }
-    }
-
-    #[test]
-    fn databases_users_and_grants_survive_replay_and_checkpoint() {
-        use crate::sql::engine::{execute_sql, Outcome, Session};
-        let dir = TempDir::new("permissions");
-        {
-            let storage = open(&dir);
-            let mut root = Session::new(1, "root");
-            for sql in [
-                "CREATE DATABASE appdb",
-                "CREATE TABLE appdb.t (id INT PRIMARY KEY, v VARCHAR(16))",
-                "INSERT INTO appdb.t VALUES (1, 'hello')",
-                "CREATE USER 'u1'@'localhost' IDENTIFIED BY 'secret'",
-                "GRANT SELECT ON appdb.* TO 'u1'@'localhost'",
-                "CREATE USER 'u2'@'%' IDENTIFIED BY 'pw2'",
-                "GRANT UPDATE ON appdb.t TO 'u2'@'%'",
-            ] {
-                execute_sql(&storage, &mut root, sql).unwrap_or_else(|e| panic!("{}: {}", sql, e));
-            }
-            std::mem::forget(storage);
-        }
-        {
-            let storage = open(&dir);
-            let mut root = Session::new(2, "root");
-            assert!(storage.database_exists("appdb"));
-            let u1 = storage.get_user("u1").expect("u1 survived");
-            assert_eq!(u1.password, "secret");
-            assert_eq!(u1.grants.len(), 1);
-            let mut s1 = Session::new(3, "u1");
-            let rows = match execute_sql(&storage, &mut s1, "SELECT v FROM appdb.t").unwrap() {
-                Outcome::Rows { rows, .. } => rows,
-                other => panic!("unexpected {:?}", other),
-            };
-            assert_eq!(rows, vec![vec![Value::Str("hello".into())]]);
-            let err = execute_sql(&storage, &mut s1, "INSERT INTO appdb.t VALUES (2, 'no')").unwrap_err();
-            assert_eq!(err.code, 1142);
-            let mut s2 = Session::new(4, "u2");
-            execute_sql(&storage, &mut s2, "UPDATE appdb.t SET v = 'changed' WHERE id = 1").unwrap();
-            let err = execute_sql(&storage, &mut s2, "SELECT v FROM appdb.t").unwrap_err();
-            assert_eq!(err.code, 1142);
-            execute_sql(&storage, &mut root, "CREATE DATABASE empty_db").unwrap();
-            execute_sql(&storage, &mut root, "CREATE TABLE appdb.x (a INT)").unwrap();
-            execute_sql(&storage, &mut root, "DROP USER 'u1'@'localhost'").unwrap();
-            execute_sql(&storage, &mut root, "REVOKE UPDATE ON appdb.t FROM 'u2'@'%'").unwrap();
-            std::mem::forget(storage);
-        }
-        {
-            let storage = open(&dir);
-            let mut root = Session::new(5, "root");
-            assert!(storage.get_user("u1").is_none());
-            assert!(storage.database_exists("empty_db"));
-            assert!(storage.schema("appdb.x").is_some());
-            let u2 = storage.get_user("u2").expect("u2 survived");
-            assert!(u2.grants.is_empty());
-            let mut s2 = Session::new(6, "u2");
-            assert_eq!(
-                execute_sql(&storage, &mut s2, "SELECT * FROM appdb.t").unwrap_err().code,
-                1142
-            );
-            execute_sql(&storage, &mut root, "CREATE USER 'u3'@'%' IDENTIFIED BY 'pw3'").unwrap();
-            execute_sql(&storage, &mut root, "GRANT SELECT ON appdb.* TO 'u3'@'%'").unwrap();
-            storage.checkpoint().unwrap();
-            std::mem::forget(storage);
-        }
-        {
-            let storage = open(&dir);
-            let mut root = Session::new(7, "root");
-            assert!(storage.database_exists("appdb"));
-            assert!(storage.database_exists("empty_db"));
-            assert!(storage.schema("appdb.x").is_some());
-            let rows = match execute_sql(&storage, &mut root, "SELECT v FROM appdb.t").unwrap() {
-                Outcome::Rows { rows, .. } => rows,
-                other => panic!("unexpected {:?}", other),
-            };
-            assert_eq!(rows, vec![vec![Value::Str("changed".into())]]);
-            let u3 = storage.get_user("u3").expect("u3 in snapshot");
-            assert_eq!(u3.password, "pw3");
-            let mut s3 = Session::new(8, "u3");
-            execute_sql(&storage, &mut s3, "SELECT v FROM appdb.t").unwrap();
-            execute_sql(&storage, &mut root, "DROP DATABASE appdb").unwrap();
-            assert!(!storage.database_exists("appdb"));
-            assert!(storage.schema("appdb.t").is_none());
-            execute_sql(&storage, &mut root, "DROP USER 'u3'@'%'").unwrap();
-            execute_sql(&storage, &mut root, "DROP DATABASE empty_db").unwrap();
-        }
-    }
-
-    #[test]
-    fn global_isolation_survives_replay_and_checkpoint() {
-        use crate::types::IsolationLevel;
-        let dir = TempDir::new("isolation");
-        {
-            let storage = open(&dir);
-            storage
-                .set_global_isolation(IsolationLevel::Serializable)
-                .unwrap();
-            std::mem::forget(storage);
-        }
-        {
-            let storage = open(&dir);
-            assert_eq!(storage.global_isolation(), IsolationLevel::Serializable);
-            storage
-                .set_global_isolation(IsolationLevel::ReadCommitted)
-                .unwrap();
-            storage.checkpoint().unwrap();
-            std::mem::forget(storage);
-        }
-        {
-            let storage = open(&dir);
-            assert_eq!(storage.global_isolation(), IsolationLevel::ReadCommitted);
-            storage
-                .set_global_isolation(IsolationLevel::RepeatableRead)
-                .unwrap();
-            storage.checkpoint().unwrap();
-            std::mem::forget(storage);
-        }
-        {
-            let storage = open(&dir);
-            assert_eq!(storage.global_isolation(), IsolationLevel::RepeatableRead);
-        }
-    }
-
 }

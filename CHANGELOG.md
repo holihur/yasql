@@ -1,5 +1,25 @@
 # Changelog
 
+
+### 存储层重构为 workspace 子 crate
+- 引入 Cargo workspace：`crates/yasql-core`（Value/Column/错误/MySQL type 常量）、
+  `crates/yasql-storage-api`（`Storage` trait、TableSchema/IndexDef/KeyPart、共享校验/锁、
+  通用 MVCC `State`、WAL record 编解码、conformance）、`crates/yasql-storage-memory`、
+  `crates/yasql-storage-wal`、`crates/yasql-storage-fast`（`fast_wal` + `fast_state` 同 crate）；
+  三个引擎 crate 仅依赖 `yasql-core` + `yasql-storage-api`，彼此无依赖。
+- 根 `yasql` crate 通过默认 features `storage-memory`/`storage-wal`/`storage-fast-wal`
+  组装并用 `StorageKind` 分发；`--storage memory|wal|wal-fast`、WAL 先 `fdatasync` 再
+  apply/ACK、单连接 FIFO、跨批 ACK 屏障、同批跨连接并行与 CPU 亲和/RT 回退语义保持不变。
+- `tests/repo_policy_check.sh` 扩展为扫描 `crates/` 零 `unsafe`、检查 workspace 各 manifest
+  的依赖白名单及引擎间无互相依赖；`scripts/generate_compat.py` 与测试统计改为汇总
+  workspace 全部 crate（196 项测试完整保留）；CI/release 工作流改用 `--workspace`。
+  `Cargo.lock` 包数变为 44（新增 5 个内部 workspace crate）；文档同步 workspace 依赖图、
+  crate 职责、feature 默认值、policy/CI 与测试分布。
+- 拆分后验证：`cargo test --workspace` 196 项全过、`cargo clippy --workspace --all-targets -- -D warnings`、
+  `tests/repo_policy_check.sh`、`wal`/`wal-fast` 恢复/ kill9/隔离锁/外键/多库/关闭/跨库/并行 ACK 门禁全过；
+  连续 3 次 `tests/load.sh 3360` 为 14799.0 / 14425.3 / 14493.5 QPS（中位 **14493.5**，p99 1.70–1.75ms），
+  原始日志归档 `docs/perf/workspace_refactor_run{1..3}.log`。
+
 ## 开源产品化补充（Linux 发布 / 安全 / 协作 / 英文入口）
 
 - 发布与分发：新增 `.github/workflows/release.yml`（tag `v*` 触发测试/策略检查/

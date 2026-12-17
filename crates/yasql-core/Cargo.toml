@@ -1,0 +1,8 @@
+[package]
+name = "yasql-core"
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+description = "Shared value, column and error types for yasql storage crates"
+
+[dependencies]

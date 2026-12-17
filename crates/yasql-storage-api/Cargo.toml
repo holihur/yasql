@@ -1,0 +1,9 @@
+[package]
+name = "yasql-storage-api"
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+description = "Storage trait, schemas, shared MVCC state, WAL record codec and conformance suite"
+
+[dependencies]
+yasql-core = { path = "../yasql-core" }
