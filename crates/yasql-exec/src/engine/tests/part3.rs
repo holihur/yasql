@@ -648,4 +648,8 @@ fn column_collation_compare_and_like() {
     db.run("INSERT INTO coll_t VALUES (2, 'B', 'B'), (3, 'c', 'c')");
     let (_, rows) = db.rows("SELECT ci FROM coll_t ORDER BY ci");
     assert_eq!(rows.iter().map(|r| r[0].to_text().unwrap().to_ascii_lowercase()).collect::<Vec<_>>(), vec!["a", "b", "c"]);
+    assert_eq!(db.rows("SELECT CONVERT('abc' USING latin1)").1, vec![vec![s("abc")]]);
+    assert_eq!(db.rows("SELECT _latin1'abc'").1, vec![vec![s("abc")]]);
+    assert_eq!(db.rows("SELECT CAST('abc' AS CHAR CHARACTER SET latin1)").1, vec![vec![s("abc")]]);
+    assert_eq!(db.err("SELECT _dec8'abc'").code, 1115);
 }

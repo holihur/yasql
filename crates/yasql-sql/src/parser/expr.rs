@@ -337,7 +337,14 @@ impl Parser {
                                 yasql_core::types::encode_blob_string(&s),
                             )));
                         }
-                        return Ok(Expr::Lit(Value::Str(s)));
+                        let cs = &w[1..];
+                        let info = yasql_core::charset::find_charset(cs)
+                            .filter(|c| c.supported)
+                            .ok_or_else(|| MysqlError::new(1115, "42000", format!("Unknown character set: '{}'", cs)))?;
+                        return Ok(Expr::Func(
+                            "__CONVERT_CHARSET".to_string(),
+                            vec![Expr::Lit(Value::Str(s)), Expr::Lit(Value::Str(info.name.to_string()))],
+                        ));
                     }
                     if let Some(Tok::Word(h)) = self.peek().cloned() {
                         if (h.starts_with("0x") || h.starts_with("0X")) && h.len() > 2 {
@@ -434,6 +441,18 @@ impl Parser {
                         ));
                     }
                     let ty = self.parse_cast_type()?;
+                    if self.eat_word("CHARACTER") {
+                        self.expect_word("SET")?;
+                        let cs = self.ident()?;
+                        let info = yasql_core::charset::find_charset(&cs)
+                            .filter(|c| c.supported)
+                            .ok_or_else(|| MysqlError::new(1115, "42000", format!("Unknown character set: '{}'", cs)))?;
+                        self.expect_sym(")")?;
+                        return Ok(Expr::Func(
+                            "__CONVERT_CHARSET".to_string(),
+                            vec![inner, Expr::Lit(Value::Str(info.name.to_string()))],
+                        ));
+                    }
                     self.expect_sym(")")?;
                     return Ok(Expr::Cast(Box::new(inner), ty));
                 }
@@ -441,9 +460,15 @@ impl Parser {
                     self.advance();
                     let inner = self.parse_expr()?;
                     if self.eat_word("USING") {
-                        let _charset = self.ident()?;
+                        let cs = self.ident()?;
+                        let info = yasql_core::charset::find_charset(&cs)
+                            .filter(|c| c.supported)
+                            .ok_or_else(|| MysqlError::new(1115, "42000", format!("Unknown character set: '{}'", cs)))?;
                         self.expect_sym(")")?;
-                        return Ok(Expr::Cast(Box::new(inner), DataType::VarChar(65535)));
+                        return Ok(Expr::Func(
+                            "__CONVERT_CHARSET".to_string(),
+                            vec![inner, Expr::Lit(Value::Str(info.name.to_string()))],
+                        ));
                     }
                     self.expect_sym(",")?;
                     if self.is_word("TIME") {

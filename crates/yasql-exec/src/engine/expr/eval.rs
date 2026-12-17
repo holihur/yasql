@@ -734,6 +734,26 @@ pub(crate) fn eval_func(
     row: &[Value],
     session: &mut Session,
 ) -> SqlResult<Value> {
+    if name.eq_ignore_ascii_case("__CONVERT_CHARSET") {
+        let v = eval_expr(access, args.first().ok_or_else(|| MysqlError::syntax("CONVERT requires an expression"))?, cols, row, session)?;
+        let cs = match args.get(1) {
+            Some(Expr::Lit(Value::Str(s))) => s.clone(),
+            _ => return Err(MysqlError::syntax("CONVERT requires a character set")),
+        };
+        let info = yasql_core::charset::find_charset(&cs)
+            .filter(|c| c.supported)
+            .ok_or_else(|| MysqlError::new(1115, "42000", format!("Unknown character set: '{}'", cs)))?;
+        return match v {
+            Value::Str(s) => match yasql_core::charset::encode_string(info.name, &s) {
+                Ok(_) => Ok(Value::Str(s)),
+                Err(e) => Err(MysqlError::new(1366, "HY000", e.to_string())),
+            },
+            Value::Bytes(b) => yasql_core::charset::decode_bytes(info.name, &b)
+                .map(Value::Str)
+                .map_err(|e| MysqlError::new(1366, "HY000", e.to_string())),
+            other => Ok(other),
+        };
+    }
     let lower_name = name.to_ascii_lowercase();
     if let Some(rest) = lower_name.strip_prefix("@@session.") {
         if matches!(rest, "innodb_autoinc_lock_mode" | "innodb_adaptive_hash_index") {
