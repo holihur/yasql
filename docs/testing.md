@@ -2,7 +2,7 @@
 
 ## 测试清单
 
-`cargo test --workspace` 共 **209** 项（原有 196 项完整保留并新增 7 项；当前按 workspace crate 分布）：
+`cargo test --workspace` 共 **211** 项（原有 196 项完整保留并新增 7 项；当前按 workspace crate 分布）：
 
 | 测试 | 内容 |
 | --- | --- |
@@ -54,7 +54,7 @@ multidb/shutdown 门禁，确保 10k 门禁采用的专用引擎同样通过真�
 
 ```bash
 cargo bench                             # 协议编解码 / 词法语法 / 引擎 / 存储原语
-cargo test --workspace                  # 全部 workspace crate 测试（209 项）
+cargo test --workspace                  # 全部 workspace crate 测试（211 项）
 YASQL_FUZZ_ITERS=200000 cargo test --workspace --test fuzz_it   # 放大 fuzz 轮次
 cargo llvm-cov --lib --tests            # 覆盖率（需 cargo-llvm-cov）
 ```
@@ -162,7 +162,7 @@ cargo llvm-cov --lib --tests            # 覆盖率（需 cargo-llvm-cov）
 ## 原 143 项测试保留与断言迁移说明（t8 验收）
 
 新目标开始前（旧里程碑 HEAD `d856145`）的 **143 项测试用例全部保留**（测试函数名与
-覆盖点均在当前 `cargo test` 的 209 项中，未删除、未改名；新增 36 项）。仅因补齐
+覆盖点均在当前 `cargo test` 的 211 项中，未删除、未改名；新增 36 项）。仅因补齐
 此前"未支持/限制"能力而按 MySQL 语义更新了以下断言，并在对应里程碑的 CHANGELOG
 与新增回归中重复覆盖：
 

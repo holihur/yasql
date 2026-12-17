@@ -29,6 +29,7 @@ impl FastState {
             .ok_or_else(|| table_not_found("yasql", table))?;
         let groups = t.unique_cols.clone();
         let sec_cols = t.secondary_cols.clone();
+        let schema = t.schema.clone();
         let auto_idx = t.schema.auto_increment_column();
         let pk_col = t.pk_col;
         let mut pk_aligned = t.pk_row_aligned;
@@ -60,14 +61,14 @@ impl FastState {
             if let Some(index) = index_opt.as_mut() {
                 if old.is_none() {
                     for (gi, cols) in groups.iter().enumerate() {
-                        if let Some(nk) = unique_key_key(&values, cols) {
+                        if let Some(nk) = unique_key_key_schema(&schema, &values, cols) {
                             if let Some(m) = index.groups.get_mut(gi) {
                                 set_hash(m, nk, ts, Some(id));
                             }
                         }
                         if cols.len() == 1 {
                             let part =
-                                yasql_storage_api::key_part(values.get(cols[0]).unwrap_or(&Value::Null));
+                                yasql_storage_api::key_part_for_schema_col(&schema, cols[0], values.get(cols[0]).unwrap_or(&Value::Null));
                             if part != KeyPart::Null {
                                 if let Some(m) = index.ranges.get_mut(gi) {
                                     set_btree(m, part, ts, Some(id));
@@ -77,7 +78,7 @@ impl FastState {
                     }
                     let new_sk = pk_sort_key(pk_col, id, &values);
                     for (si, cols) in sec_cols.iter().enumerate() {
-                        let new_key = index_key(&values, cols);
+                        let new_key = index_key_schema(&schema, &values, cols);
                         if let Some(m) = index.secondary.get_mut(si) {
                             let rh = m.entry(new_key).or_default();
                             set_btree(rh, new_sk.clone(), ts, true);
@@ -87,8 +88,8 @@ impl FastState {
                     continue;
                 }
                 for (gi, cols) in groups.iter().enumerate() {
-                    let old_key = old.as_ref().and_then(|r| unique_key_key(r, cols));
-                    let new_key = unique_key_key(&values, cols);
+                    let old_key = old.as_ref().and_then(|r| unique_key_key_schema(&schema, r, cols));
+                    let new_key = unique_key_key_schema(&schema, &values, cols);
                     if old_key != new_key {
                         if let (Some(ok), Some(m)) = (old_key, index.groups.get_mut(gi)) {
                             set_hash(m, ok, ts, None);
@@ -102,9 +103,9 @@ impl FastState {
                     if cols.len() == 1 {
                         let old_part = old
                             .as_ref()
-                            .map(|r| yasql_storage_api::key_part(r.get(cols[0]).unwrap_or(&Value::Null)));
+                            .map(|r| yasql_storage_api::key_part_for_schema_col(&schema, cols[0], r.get(cols[0]).unwrap_or(&Value::Null)));
                         let new_part =
-                            yasql_storage_api::key_part(values.get(cols[0]).unwrap_or(&Value::Null));
+                            yasql_storage_api::key_part_for_schema_col(&schema, cols[0], values.get(cols[0]).unwrap_or(&Value::Null));
                         if old_part != Some(new_part.clone()) {
                             if let Some(op) = old_part {
                                 if op != KeyPart::Null {
@@ -124,8 +125,8 @@ impl FastState {
                 let new_sk = pk_sort_key(pk_col, id, &values);
                 let old_sk = old.as_ref().map(|r| pk_sort_key(pk_col, id, r));
                 for (si, cols) in sec_cols.iter().enumerate() {
-                    let old_key = old.as_ref().map(|r| index_key(r, cols));
-                    let new_key = index_key(&values, cols);
+                    let old_key = old.as_ref().map(|r| index_key_schema(&schema, r, cols));
+                    let new_key = index_key_schema(&schema, &values, cols);
                     if let Some(m) = index.secondary.get_mut(si) {
                         if old_key.as_ref() != Some(&new_key) {
                             if let Some(ok) = old_key {
@@ -205,13 +206,13 @@ impl FastState {
                     continue;
                 }
                 if let Some(row) = t.visible_at(id, ts) {
-                    if let Some(k) = unique_key_key(row, cols) {
+                    if let Some(k) = unique_key_key_schema(schema, row, cols) {
                         seen.entry(k).or_insert(id);
                     }
                 }
             }
             for (id, row) in candidates {
-                if let Some(k) = unique_key_key(row, cols) {
+                if let Some(k) = unique_key_key_schema(schema, row, cols) {
                     if seen.contains_key(&k) {
                         return Err(duplicate_error(table, label, row, cols));
                     }
@@ -350,6 +351,12 @@ impl FastState {
             .ok_or_else(|| table_not_found("yasql", table))?
             .secondary_cols
             .clone();
+        let schema = self
+            .tables
+            .get(k)
+            .ok_or_else(|| table_not_found("yasql", table))?
+            .schema
+            .clone();
 
         let mut stale: Vec<(usize, KeyKey)> = Vec::new();
         let mut stale_ranges: Vec<(usize, KeyPart)> = Vec::new();
@@ -376,8 +383,8 @@ impl FastState {
                     }
                 }
                 for (gi, cols) in groups.iter().enumerate() {
-                    let old_key = unique_key_key(&old, cols);
-                    let new_key = unique_key_key(&new_row, cols);
+                    let old_key = unique_key_key_schema(&schema, &old, cols);
+                    let new_key = unique_key_key_schema(&schema, &new_row, cols);
                     if old_key != new_key {
                         if let Some(ok) = old_key {
                             stale.push((gi, ok));
@@ -387,8 +394,8 @@ impl FastState {
                         }
                     }
                     if cols.len() == 1 {
-                        let op = yasql_storage_api::key_part(old.get(cols[0]).unwrap_or(&Value::Null));
-                        let np = yasql_storage_api::key_part(new_row.get(cols[0]).unwrap_or(&Value::Null));
+                        let op = yasql_storage_api::key_part_for_schema_col(&schema, cols[0], old.get(cols[0]).unwrap_or(&Value::Null));
+                        let np = yasql_storage_api::key_part_for_schema_col(&schema, cols[0], new_row.get(cols[0]).unwrap_or(&Value::Null));
                         if op != np {
                             if op != KeyPart::Null {
                                 stale_ranges.push((gi, op));
@@ -403,8 +410,8 @@ impl FastState {
                 let old_sk = pk_sort_key(pk_col, *id, &old);
                 let new_sk = pk_sort_key(pk_col, *id, &new_row);
                 for (si, cols) in sec_cols.iter().enumerate() {
-                    let old_key = index_key(&old, cols);
-                    let new_key = index_key(&new_row, cols);
+                    let old_key = index_key_schema(&schema, &old, cols);
+                    let new_key = index_key_schema(&schema, &new_row, cols);
                     if old_key != new_key {
                         sec_stale.push((si, old_key, old_sk.clone()));
                         sec_fresh.push((si, new_key, new_sk.clone()));
@@ -482,6 +489,12 @@ impl FastState {
             .ok_or_else(|| table_not_found("yasql", table))?
             .secondary_cols
             .clone();
+        let schema = self
+            .tables
+            .get(k)
+            .ok_or_else(|| table_not_found("yasql", table))?
+            .schema
+            .clone();
         let mut removed: Vec<(usize, KeyKey)> = Vec::new();
         let mut removed_ranges: Vec<(usize, KeyPart)> = Vec::new();
         let mut removed_sec: Vec<(usize, KeyKey, PkSortKey)> = Vec::new();
@@ -497,11 +510,11 @@ impl FastState {
                 };
                 let row = row_ref.clone();
                 for (gi, cols) in groups.iter().enumerate() {
-                    if let Some(key) = unique_key_key(&row, cols) {
+                    if let Some(key) = unique_key_key_schema(&schema, &row, cols) {
                         removed.push((gi, key));
                     }
                     if cols.len() == 1 {
-                        let part = yasql_storage_api::key_part(row.get(cols[0]).unwrap_or(&Value::Null));
+                        let part = yasql_storage_api::key_part_for_schema_col(&schema, cols[0], row.get(cols[0]).unwrap_or(&Value::Null));
                         if part != KeyPart::Null {
                             removed_ranges.push((gi, part));
                         }
@@ -510,7 +523,7 @@ impl FastState {
                 let pk_col = t.pk_col;
                 let sk = pk_sort_key(pk_col, *id, &row);
                 for (si, cols) in sec_cols.iter().enumerate() {
-                    removed_sec.push((si, index_key(&row, cols), sk.clone()));
+                    removed_sec.push((si, index_key_schema(&schema, &row, cols), sk.clone()));
                 }
                 staged.push(*id);
             }

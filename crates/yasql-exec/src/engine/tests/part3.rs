@@ -657,4 +657,19 @@ fn column_collation_compare_and_like() {
     assert_eq!(db.err("INSERT INTO uq_t VALUES (2, 'A')").code, 1062);
     let (_, rows) = db.rows("SELECT id FROM uq_t WHERE u = 'A'");
     assert_eq!(rows, vec![vec![Value::Int(1)]]);
+    assert_eq!(db.err("SELECT id FROM coll_t WHERE ci = bin").code, 1267);
+    let (_, rows) = db.rows("SELECT id FROM coll_t WHERE ci = 'A' COLLATE utf8mb4_general_ci");
+    assert_eq!(rows, vec![vec![Value::Int(1)]]);
+    let (_, rows) = db.rows("SELECT id FROM coll_t WHERE ci = 'A' COLLATE utf8mb4_bin");
+    assert!(rows.is_empty());
+    assert_eq!(db.err("SELECT id FROM coll_t WHERE ci = 'A' COLLATE no_such").code, 1273);
+    db.run("INSERT INTO coll_t VALUES (4, 'A', 'A')");
+    let (_, rows) = db.rows("SELECT COUNT(*) FROM coll_t GROUP BY ci ORDER BY 1");
+    assert_eq!(rows, vec![vec![Value::Int(1)], vec![Value::Int(1)], vec![Value::Int(2)]]);
+    let (_, rows) = db.rows("SELECT COUNT(*) FROM coll_t GROUP BY bin ORDER BY 1");
+    assert_eq!(rows, vec![vec![Value::Int(1)], vec![Value::Int(1)], vec![Value::Int(1)], vec![Value::Int(1)]]);
+    let (_, rows) = db.rows("SELECT DISTINCT ci FROM coll_t");
+    assert_eq!(rows.len(), 3);
+    let (_, rows) = db.rows("SELECT DISTINCT bin FROM coll_t");
+    assert_eq!(rows.len(), 4);
 }

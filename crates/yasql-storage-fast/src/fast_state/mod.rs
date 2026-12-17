@@ -218,48 +218,51 @@ impl Ord for KeyKey {
     }
 }
 
-fn key_key_values(values: &[Value]) -> Option<KeyKey> {
-    if values.is_empty() {
+fn key_key_values_schema(schema: &TableSchema, values: &[Value], cols: &[usize]) -> Option<KeyKey> {
+    if cols.is_empty() {
         return Some(KeyKey::Many(Vec::new()));
     }
-    if values.len() == 1 {
-        let kp = yasql_storage_api::key_part(&values[0]);
-        if kp == KeyPart::Null {
-            return None;
-        }
+    if cols.len() == 1 {
+        let kp = yasql_storage_api::key_part_for_schema_col(schema, cols[0], values.first().unwrap_or(&Value::Null));
+        if kp == KeyPart::Null { return None; }
         return Some(KeyKey::One(kp));
     }
-    let mut v = Vec::with_capacity(values.len());
-    for val in values {
-        let kp = yasql_storage_api::key_part(val);
-        if kp == KeyPart::Null {
-            return None;
-        }
+    let mut v = Vec::with_capacity(cols.len());
+    for (i, &col) in cols.iter().enumerate() {
+        let val = values.get(i).unwrap_or(&Value::Null);
+        let kp = yasql_storage_api::key_part_for_schema_col(schema, col, val);
+        if kp == KeyPart::Null { return None; }
         v.push(kp);
     }
     Some(KeyKey::Many(v))
 }
 
-fn unique_key_key(row: &[Value], cols: &[usize]) -> Option<KeyKey> {
+fn unique_key_key_schema(schema: &TableSchema, row: &[Value], cols: &[usize]) -> Option<KeyKey> {
     if cols.is_empty() {
         return Some(KeyKey::Many(Vec::new()));
     }
     if cols.len() == 1 {
-        let kp = yasql_storage_api::key_part(row.get(cols[0]).unwrap_or(&Value::Null));
-        if kp == KeyPart::Null {
-            return None;
-        }
+        let kp = yasql_storage_api::key_part_for_schema_col(schema, cols[0], row.get(cols[0]).unwrap_or(&Value::Null));
+        if kp == KeyPart::Null { return None; }
         return Some(KeyKey::One(kp));
     }
     let mut v = Vec::with_capacity(cols.len());
-    for c in cols {
-        let kp = yasql_storage_api::key_part(row.get(*c).unwrap_or(&Value::Null));
-        if kp == KeyPart::Null {
-            return None;
-        }
+    for &c in cols {
+        let kp = yasql_storage_api::key_part_for_schema_col(schema, c, row.get(c).unwrap_or(&Value::Null));
+        if kp == KeyPart::Null { return None; }
         v.push(kp);
     }
     Some(KeyKey::Many(v))
+}
+
+fn index_key_schema(schema: &TableSchema, row: &[Value], cols: &[usize]) -> KeyKey {
+    if cols.len() == 1 {
+        KeyKey::One(yasql_storage_api::key_part_for_schema_col(schema, cols[0], row.get(cols[0]).unwrap_or(&Value::Null)))
+    } else {
+        KeyKey::Many(cols.iter().map(|&c| {
+            yasql_storage_api::key_part_for_schema_col(schema, c, row.get(c).unwrap_or(&Value::Null))
+        }).collect())
+    }
 }
 
 type SecondaryRowHist = BTreeMap<PkSortKey, Vers<bool>>;
@@ -278,20 +281,6 @@ struct TableIndex {
     ranges: Vec<BTreeMap<KeyPart, KeyHist>>,
     /// Ordered secondary indexes (composite constraints + explicit indexes).
     secondary: Vec<SecondaryMap>,
-}
-
-fn index_key(row: &[Value], cols: &[usize]) -> KeyKey {
-    if cols.len() == 1 {
-        KeyKey::One(yasql_storage_api::key_part(
-            row.get(cols[0]).unwrap_or(&Value::Null),
-        ))
-    } else {
-        KeyKey::Many(
-            cols.iter()
-                .map(|c| yasql_storage_api::key_part(row.get(*c).unwrap_or(&Value::Null)))
-                .collect(),
-        )
-    }
 }
 
 fn keypart_to_value(kp: &KeyPart, ty: &DataType) -> Value {
@@ -379,14 +368,14 @@ fn build_table_index(
     let pk_col = single_pk_col(schema);
     for (id, values) in rows {
         for (gi, cols) in unique_cols.iter().enumerate() {
-            if let Some(key) = unique_key_key(values, cols) {
+            if let Some(key) = unique_key_key_schema(schema, values, cols) {
                 ti.groups[gi]
                     .entry(key)
                     .and_modify(|h| h.set(ts, Some(*id)))
                     .or_insert_with(|| Vers::new(ts, Some(*id)));
             }
             if cols.len() == 1 {
-                let part = yasql_storage_api::key_part(values.get(cols[0]).unwrap_or(&Value::Null));
+                let part = yasql_storage_api::key_part_for_schema_col(schema, cols[0], values.get(cols[0]).unwrap_or(&Value::Null));
                 if part != KeyPart::Null {
                     ti.ranges[gi]
                         .entry(part)
@@ -396,7 +385,7 @@ fn build_table_index(
             }
         }
         for (si, cols) in lookup_cols.iter().enumerate() {
-            let key = index_key(values, cols);
+            let key = index_key_schema(schema, values, cols);
             let sk = pk_sort_key(pk_col, *id, values);
             let rh = ti.secondary[si].entry(key).or_default();
             set_btree(rh, sk, ts, true);

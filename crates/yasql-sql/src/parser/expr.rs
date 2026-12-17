@@ -255,7 +255,24 @@ impl Parser {
             let inner = self.parse_unary()?;
             return Ok(Expr::Func("__BINARY".to_string(), vec![inner]));
         }
-        self.parse_primary()
+        let mut expr = self.parse_primary()?;
+        while self.eat_word("COLLATE") {
+            let name = match self.advance() {
+                Some(Tok::Word(w)) => w,
+                Some(Tok::QuotedIdent(w)) => w,
+                _ => return Err(self.syntax_near("a collation name")),
+            };
+            let coll = yasql_core::charset::find_collation(&name)
+                .filter(|c| c.supported)
+                .ok_or_else(|| {
+                    MysqlError::new(1273, "HY000", format!("Unknown collation: '{}'", name))
+                })?;
+            expr = Expr::Func(
+                "__COLLATE".to_string(),
+                vec![expr, Expr::Lit(Value::Str(coll.name.to_string()))],
+            );
+        }
+        Ok(expr)
     }
 
     pub(super) fn parse_primary(&mut self) -> SqlResult<Expr> {

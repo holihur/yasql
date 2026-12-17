@@ -182,7 +182,15 @@ impl State {
             .iter()
             .position(|cols| cols.as_slice() == index_cols)?;
         let map = index.secondary.get(pos)?;
-        let prefix: Vec<KeyPart> = values.iter().map(crate::key_part).collect();
+        let schema = &t.schema;
+        let prefix: Vec<KeyPart> = values
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                let col = index_cols.get(i).copied().unwrap_or(0);
+                crate::key_part_for_schema_col(schema, col, v)
+            })
+            .collect();
         let mut out = Vec::new();
         for (key, rowhist) in map.range(prefix.clone()..) {
             if !key.starts_with(&prefix) {
@@ -223,9 +231,18 @@ impl State {
             .iter()
             .position(|cols| cols.as_slice() == index_cols)?;
         let map = index.secondary.get(pos)?;
-        let prefix: Vec<KeyPart> = prefix_values.iter().map(crate::key_part).collect();
-        let lo_part = lo.map(|(v, inc)| (crate::key_part(v), inc));
-        let hi_part = hi.map(|(v, inc)| (crate::key_part(v), inc));
+        let schema = &t.schema;
+        let prefix: Vec<KeyPart> = prefix_values
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                let col = index_cols.get(i).copied().unwrap_or(0);
+                crate::key_part_for_schema_col(schema, col, v)
+            })
+            .collect();
+        let range_col = index_cols.get(prefix_values.len()).copied().unwrap_or(0);
+        let lo_part = lo.map(|(v, inc)| (crate::key_part_for_schema_col(schema, range_col, v), inc));
+        let hi_part = hi.map(|(v, inc)| (crate::key_part_for_schema_col(schema, range_col, v), inc));
         let in_range = |kp: &KeyPart| -> bool {
             if let Some((ref lv, inc)) = lo_part {
                 if *kp < *lv || (!inc && *kp == *lv) {
@@ -324,9 +341,17 @@ impl State {
             }
             vals
         };
-        let prefix: Vec<KeyPart> = prefix_values.iter().map(crate::key_part).collect();
-        let lo_part = lo.map(|(v, inc)| (crate::key_part(v), inc));
-        let hi_part = hi.map(|(v, inc)| (crate::key_part(v), inc));
+        let prefix: Vec<KeyPart> = prefix_values
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                let col = cols.get(i).copied().unwrap_or(0);
+                crate::key_part_for_schema_col(schema, col, v)
+            })
+            .collect();
+        let range_col = cols.get(prefix_values.len()).copied().unwrap_or(0);
+        let lo_part = lo.map(|(v, inc)| (crate::key_part_for_schema_col(schema, range_col, v), inc));
+        let hi_part = hi.map(|(v, inc)| (crate::key_part_for_schema_col(schema, range_col, v), inc));
         let in_range = |kp: &KeyPart| -> bool {
             if let Some((ref lv, inc)) = lo_part {
                 if *kp < *lv || (!inc && *kp == *lv) {

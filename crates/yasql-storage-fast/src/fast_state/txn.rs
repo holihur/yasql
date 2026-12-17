@@ -281,10 +281,11 @@ impl FastState {
                         tables[pos].seen.push(Vec::with_capacity(cap));
                     }
                 }
+                let schema = tables[pos].t.schema.clone();
                 let tb = &mut tables[pos];
                 for (_id, values) in rows {
                     for (gi, (label, cols)) in tb.t.unique_specs.iter().enumerate() {
-                        let Some(key) = unique_key_key(values, cols) else {
+                        let Some(key) = unique_key_key_schema(&schema, values, cols) else {
                             continue;
                         };
                         if tb.seen[gi].iter().any(|k| k == &key) {
@@ -436,6 +437,11 @@ impl FastState {
                             .ok_or_else(|| table_not_found("yasql", table))?
                             .unique_specs,
                     };
+                    let schema = sims
+                        .get(k)
+                        .and_then(|s| s.schema.clone())
+                        .or_else(|| live_t.map(|t| t.schema.clone()))
+                        .ok_or_else(|| table_not_found("yasql", table))?;
                     let live_index = self.indexes.get(k);
                     if !sims.contains_key(k) {
                         sims.insert(k.to_string(), BatchSim::default());
@@ -444,7 +450,7 @@ impl FastState {
                     let ts = self.commit_ts;
                     for (id, values) in rows {
                         for (gi, (label, cols)) in groups.iter().enumerate() {
-                            let Some(key) = unique_key_key(values, cols) else {
+                            let Some(key) = unique_key_key_schema(&schema, values, cols) else {
                                 continue;
                             };
                             let removed_has = sim
@@ -498,6 +504,11 @@ impl FastState {
                             .ok_or_else(|| table_not_found("yasql", table))?
                             .unique_specs,
                     };
+                    let schema = sims
+                        .get(k)
+                        .and_then(|s| s.schema.clone())
+                        .or_else(|| live_t.map(|t| t.schema.clone()))
+                        .ok_or_else(|| table_not_found("yasql", table))?;
                     let live_index = self.indexes.get(k);
                     if !sims.contains_key(k) {
                         sims.insert(k.to_string(), BatchSim::default());
@@ -526,8 +537,8 @@ impl FastState {
                             }
                         }
                         for (gi, (label, cols)) in groups.iter().enumerate() {
-                            let old_key = unique_key_key(&old, cols);
-                            let new_key = unique_key_key(&new_row, cols);
+                            let old_key = unique_key_key_schema(&schema, &old, cols);
+                            let new_key = unique_key_key_schema(&schema, &new_row, cols);
                             if old_key == new_key {
                                 continue;
                             }
@@ -579,6 +590,11 @@ impl FastState {
                             .ok_or_else(|| table_not_found("yasql", table))?
                             .unique_specs,
                     };
+                    let schema = sims
+                        .get(k)
+                        .and_then(|s| s.schema.clone())
+                        .or_else(|| live_t.map(|t| t.schema.clone()))
+                        .ok_or_else(|| table_not_found("yasql", table))?;
                     if !sims.contains_key(k) {
                         sims.insert(k.to_string(), BatchSim::default());
                     }
@@ -590,7 +606,7 @@ impl FastState {
                         };
                         let Some(row) = current else { continue };
                         for (gi, (_, cols)) in groups.iter().enumerate() {
-                            if let Some(k) = unique_key_key(&row, cols) {
+                            if let Some(k) = unique_key_key_schema(&schema, &row, cols) {
                                 sim.added.entry(gi).or_default().remove(&k);
                                 sim.removed.entry(gi).or_default().insert(k);
                             }

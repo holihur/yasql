@@ -1,5 +1,12 @@
 # Changelog
 
+## 字符集与主流 collation（主要实现 A）
+
+- 新增 38 个字符集编解码（静态表由仓库脚本离线生成，未支持 `dec8`/`keybcs2`/`swe7` 明确报错）、41 项字符集目录与 286 项目录 collation（79 个标记支持）；`SHOW CHARACTER SET`/`SHOW COLLATION`/`information_schema`/系统变量/`SET NAMES`/DDL `CHARSET`/`COLLATE`/`SHOW CREATE`/错误码 1115/1253/1273/1267。
+- 列/表字符集与 collation 持久化到 WAL/snapshot（兼容旧 schema 记录），Memory State 与 FastWal/fast_state 唯一键、二级索引、范围查找、排序、LIKE、GROUP BY/DISTINCT 与表达式 `COLLATE` 使用列 collation；MySQL 协议握手 collation、客户端 SQL 解码与结果集按连接字符集编码接通。
+- `cargo test --workspace` 共 211 项（原 203 项完整保留并新增 8 项）；支持矩阵与边界见 `docs/charset.md`。
+
+
 
 ### 架构收口：执行层与协议 crate 拆分、实例级 IR Runtime
 - 新增 `crates/yasql-sql`（lexer/parser/AST）、`crates/yasql-exec`（Session/事务/执行器）、`crates/yasql-error-analysis`、`crates/yasql-protocol-mysql`、`crates/yasql-protocol-pg`、`crates/yasql-protocol-redis`；RESP2 编解码从 `yasql-ir` 移入 Redis 协议 crate，IR 保持协议无关。

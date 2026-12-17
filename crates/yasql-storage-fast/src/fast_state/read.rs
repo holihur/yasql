@@ -80,11 +80,12 @@ impl FastState {
         let k = key_dir(table);
         let index = self.indexes.get(&k)?;
         let t = self.tables.get(&k)?;
+        let schema = &t.schema;
         for (gi, group) in t.unique_cols.iter().enumerate() {
             if group.as_slice() != cols {
                 continue;
             }
-            let key = key_key_values(values)?;
+            let key = key_key_values_schema(schema, values, cols)?;
             let hist = index.groups.get(gi)?.get(&key)?;
             let id = hist_at(hist, snap)?;
             return if t.visible_at(id, snap).is_some() {
@@ -112,13 +113,14 @@ impl FastState {
         let k = key_dir(table);
         let index = self.indexes.get(&k)?;
         let t = self.tables.get(&k)?;
+        let schema = &t.schema;
         for (gi, group) in t.unique_cols.iter().enumerate() {
             if group.as_slice() != [col] {
                 continue;
             }
             let map = index.ranges.get(gi)?;
-            let lo_key = lo.map(|(v, _)| yasql_storage_api::key_part(v));
-            let hi_key = hi.map(|(v, _)| yasql_storage_api::key_part(v));
+            let lo_key = lo.map(|(v, _)| yasql_storage_api::key_part_for_schema_col(schema, col, v));
+            let hi_key = hi.map(|(v, _)| yasql_storage_api::key_part_for_schema_col(schema, col, v));
             let lo_inc = lo.map(|(_, i)| i).unwrap_or(true);
             let hi_inc = hi.map(|(_, i)| i).unwrap_or(true);
             let start = match &lo_key {
@@ -168,13 +170,14 @@ impl FastState {
         let k = key_dir(table);
         let t = self.tables.get(&k)?;
         let index = self.indexes.get(&k)?;
+        let schema = &t.schema;
         let specs = &t.secondary_cols;
         let pos = specs
             .iter()
             .position(|cols| cols.as_slice() == index_cols)?;
         let map = index.secondary.get(pos)?;
-        let prefix: KeyKey =
-            key_key_values(values).unwrap_or_else(|| KeyKey::Many(Vec::new()));
+        let prefix: KeyKey = key_key_values_schema(schema, values, index_cols)
+            .unwrap_or_else(|| KeyKey::Many(Vec::new()));
         let mut out = Vec::new();
         for (key, rowhist) in map.range(prefix.clone()..) {
             if !key.starts_with(&prefix) {
@@ -211,15 +214,24 @@ impl FastState {
         let k = key_dir(table);
         let t = self.tables.get(&k)?;
         let index = self.indexes.get(&k)?;
+        let schema = &t.schema;
         let specs = &t.secondary_cols;
         let pos = specs
             .iter()
             .position(|cols| cols.as_slice() == index_cols)?;
         let map = index.secondary.get(pos)?;
-        let prefix_parts: Vec<KeyPart> = prefix_values.iter().map(yasql_storage_api::key_part).collect();
+        let prefix_parts: Vec<KeyPart> = prefix_values
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                let col = index_cols.get(i).copied().unwrap_or(0);
+                yasql_storage_api::key_part_for_schema_col(schema, col, v)
+            })
+            .collect();
         let prefix = KeyKey::from_parts(prefix_parts.clone());
-        let lo_part = lo.map(|(v, inc)| (yasql_storage_api::key_part(v), inc));
-        let hi_part = hi.map(|(v, inc)| (yasql_storage_api::key_part(v), inc));
+        let range_col = index_cols.get(prefix_values.len()).copied().unwrap_or(0);
+        let lo_part = lo.map(|(v, inc)| (yasql_storage_api::key_part_for_schema_col(schema, range_col, v), inc));
+        let hi_part = hi.map(|(v, inc)| (yasql_storage_api::key_part_for_schema_col(schema, range_col, v), inc));
         let in_range = |kp: &KeyPart| -> bool {
             if let Some((ref lv, inc)) = lo_part {
                 if *kp < *lv || (!inc && *kp == *lv) {
@@ -321,10 +333,18 @@ impl FastState {
             }
             vals
         };
-        let prefix_parts: Vec<KeyPart> = prefix_values.iter().map(yasql_storage_api::key_part).collect();
+        let prefix_parts: Vec<KeyPart> = prefix_values
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                let col = cols.get(i).copied().unwrap_or(0);
+                yasql_storage_api::key_part_for_schema_col(schema, col, v)
+            })
+            .collect();
         let prefix = KeyKey::from_parts(prefix_parts.clone());
-        let lo_part = lo.map(|(v, inc)| (yasql_storage_api::key_part(v), inc));
-        let hi_part = hi.map(|(v, inc)| (yasql_storage_api::key_part(v), inc));
+        let range_col = cols.get(prefix_values.len()).copied().unwrap_or(0);
+        let lo_part = lo.map(|(v, inc)| (yasql_storage_api::key_part_for_schema_col(schema, range_col, v), inc));
+        let hi_part = hi.map(|(v, inc)| (yasql_storage_api::key_part_for_schema_col(schema, range_col, v), inc));
         let in_range = |kp: &KeyPart| -> bool {
             if let Some((ref lv, inc)) = lo_part {
                 if *kp < *lv || (!inc && *kp == *lv) {
@@ -432,8 +452,8 @@ impl FastState {
         if limit == 0 {
             return Some(Vec::new());
         }
-        let prefix: KeyKey =
-            key_key_values(values).unwrap_or_else(|| KeyKey::Many(Vec::new()));
+        let prefix: KeyKey = key_key_values_schema(&t.schema, values, cols)
+            .unwrap_or_else(|| KeyKey::Many(Vec::new()));
         let mut out = Vec::with_capacity(limit);
         if desc {
             for (key, rowhist) in map.range(prefix.clone()..) {
@@ -501,8 +521,8 @@ impl FastState {
         if limit == 0 {
             return Some(Ok(()));
         }
-        let prefix: KeyKey =
-            key_key_values(values).unwrap_or_else(|| KeyKey::Many(Vec::new()));
+        let prefix: KeyKey = key_key_values_schema(&t.schema, values, cols)
+            .unwrap_or_else(|| KeyKey::Many(Vec::new()));
         Some((|| -> std::io::Result<()> {
             let mut count = 0usize;
             if desc {

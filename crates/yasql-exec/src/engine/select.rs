@@ -1130,7 +1130,7 @@ pub(crate) fn exec_select_single(
             let mut key = Vec::with_capacity(group_exprs.len());
             for e in &group_exprs {
                 let v = eval_expr(access, e, &src_cols, &row.values, session)?;
-                key.push(dedup_key(&v));
+                key.push(collation_dedup_key(&v, e, &src_cols)?);
             }
             match index.get(&key) {
                 Some(gi) => groups[*gi].push(i),
@@ -1222,7 +1222,26 @@ pub(crate) fn exec_select_single(
         let mut seen = std::collections::HashSet::new();
         let mut unique = Vec::with_capacity(out_rows.len());
         for row in out_rows.drain(..) {
-            let key: Vec<String> = row.iter().map(dedup_key).collect();
+            let mut key = Vec::with_capacity(row.len());
+            for (i, v) in row.iter().enumerate() {
+                let coll = match proj.get(i) {
+                    Some(Proj::Source(ci)) => src_cols
+                        .get(*ci)
+                        .map(|c| c.collation.to_string())
+                        .filter(|c| !c.is_empty()),
+                    Some(Proj::Value(e)) => {
+                        crate::engine::expr::collation_for_expr(e, &src_cols)
+                    }
+                    None => None,
+                };
+                if let (Some(c), Value::Str(s)) = (coll, v) {
+                    let norm = yasql_core::charset::normalize_collation(s, &c)
+                        .map_err(crate::engine::expr::map_charset_err)?;
+                    key.push(format!("c\u{1f}{}\u{1f}{}", c, norm));
+                } else {
+                    key.push(dedup_key(v));
+                }
+            }
             if seen.insert(key) {
                 unique.push(row);
             }
@@ -1294,4 +1313,21 @@ pub(crate) fn exec_select_single(
         columns: out_cols,
         rows: out_rows,
     })
+}
+
+
+fn collation_dedup_key(
+    value: &Value,
+    expr: &Expr,
+    cols: &[yasql_core::types::Column],
+) -> SqlResult<String> {
+    if let (Some(coll), Value::Str(s)) = (
+        crate::engine::expr::collation_for_expr(expr, cols),
+        value,
+    ) {
+        let norm = yasql_core::charset::normalize_collation(s, &coll)
+            .map_err(crate::engine::expr::map_charset_err)?;
+        return Ok(format!("c\u{1f}{}\u{1f}{}", coll, norm));
+    }
+    Ok(crate::engine::expr::dedup_key(value))
 }

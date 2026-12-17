@@ -13,7 +13,7 @@
   - `binary` 通过 0..=255 字符映射实现字节无损往返；BLOB 继续使用 `Value::Bytes`；
   - 非法 UTF/单/多字节序列返回 `InvalidBytes`，不可表示字符返回 `Unrepresentable`。
 - 核心 API：`yasql_core::charset::{find_charset, find_collation, decode_bytes, encode_string, convert_bytes, compare_collation, collation_key, like_match_collation}`；`compare_collation` 支持大小写/重音折叠、PAD SPACE/NO PAD 与主流 collation 比较；`like_match_collation` 支持 `%`/`_`/转义并按 collation 归一化。
-- 单元测试：目录数量/ID/默认值/别名、38 字符集 ASCII roundtrip、binary 256 字节无损、多字节/Unicode/单字节代表样本、非法输入、collation 大小写/重音/PAD/LIKE 与错误路径（当前 4 项，总计 207 项测试）。
+- 单元测试：目录数量/ID/默认值/别名、38 字符集 ASCII roundtrip、binary 256 字节无损、多字节/Unicode/单字节代表样本、非法输入、collation 大小写/重音/PAD/LIKE 与错误路径；另有执行层元数据/DDL/SET NAMES/COLLATE 1267/排序/GROUP BY/DISTINCT、存储层 schema 字符集 WAL/snapshot 往返与旧记录兼容回归；当前总计 211 项测试。
 
 ## 尚未实现 / 明确边界
 
@@ -21,8 +21,12 @@
 - 未实现 MySQL 8 全部 200+ collation 的严格 UCA/语言 tailoring 权重；当前仅支持目录中标记 `supported=true` 的 79 个主流/默认/bin collation，使用自研规则（casefold + 常见 Latin 重音剥离 + PAD/NO PAD + 字节/码点比较），不等价于 MySQL 内部 UCA 权重表。未支持 collation 返回 `UnsupportedCollation`/`UnknownCollation`，不静默按 binary/UTF-8 回退。
 - `eucjpms` 映射由离线 EUC-JP（`euc_jp`）数据生成，MS 扩展边界以已提交静态表为准。
 - `latin1` 使用 ISO-8859-1 字节映射（Python offline codec），与 MySQL latin1 对 0x80–0x9F 的历史映射可能存在差异。
-- **已接入**：`SHOW CHARACTER SET`、`SHOW COLLATION`、`information_schema.character_sets/collations/collation_character_set_applicability`、`SET NAMES` 校验/默认 collation（错误 1115/1253/1273）、列级 `COLLATE` 与表级 `DEFAULT CHARSET/COLLATE` 解析并写入 `Column`/`TableSchema`/WAL/snapshot、`SHOW CREATE TABLE`/`information_schema` 元数据、MySQL 协议列 charset ID、表达式 `=`/比较、`LIKE` 与简单结果集 `ORDER BY` 使用列 collation 已接入。
-- **仍未完成**：FastWal 状态与范围/二级索引、GROUP BY/DISTINCT/JOIN/前缀索引按 collation 执行、MySQL 协议握手/结果按连接 charset 转码、非 UTF-8 原始字节经所有存储/协议路径无损、旧 WAL/snapshot 字符集字段兼容、真实客户端字符集全矩阵测试与性能/恢复门禁复测。
+- **已接入**：`SHOW CHARACTER SET`、`SHOW COLLATION`、`information_schema.character_sets/collations/collation_character_set_applicability`、`SET NAMES` 校验/默认 collation（错误 1115/1253/1273）、列级 `COLLATE` 与表级 `DEFAULT CHARSET/COLLATE` 解析并写入 `Column`/`TableSchema`/WAL/snapshot、`SHOW CREATE TABLE`/`information_schema` 元数据、MySQL 协议列 charset ID、握手 collation 映射与客户端 SQL 解码、结果集按 `character_set_results` 编码、表达式 `=`/比较/`LIKE`/`ORDER BY`、`GROUP BY`/`DISTINCT`、`COLLATE` 表达式与 1267 混合 collation、Memory State 与 FastWal/fast_state 唯一键/二级索引/范围查找按列 collation、旧 WAL/snapshot schema 记录兼容（无扩展标记时按旧格式解码并采用默认字符集）。
+- **仍未完成（边界）**：
+  - 未实现 MySQL 8 全部 200+ collation 的严格 UCA/语言 tailoring；未支持和未在目录中标记 `supported=true` 的 collation 直接报错，不静默回退。
+  - 前缀索引长度仍按既有解析规则接受并作为全列索引处理（非 MySQL 前缀截断语义）；前缀索引的独立截断/唯一性语义未实现。
+  - `JOIN` 的索引顺序/哈希连接未单独按 collation 重写，仅 `ON` 表达式走通用比较（显式不同 collation 报 1267）；复杂聚合 DISTINCT/窗口分区未全面按 collation 归一化。
+  - `ucs2`/`utf16`/`utf32` 等宽字符协议传输目前按内部 UTF-8 字符串经连接 charset 编码，未对所有客户端组合做真实客户端全矩阵；完整字符集客户端矩阵、3 次性能门禁与恢复/kill9 复测尚待最后门禁批次。
 
 ## 静态表来源与复现
 

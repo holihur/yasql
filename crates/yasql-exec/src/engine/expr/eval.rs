@@ -111,7 +111,7 @@ pub fn eval_expr(access: &mut dyn TableAccess, e: &Expr, cols: &[Column], row: &
             }
             let text = lv.to_text().unwrap_or_default();
             let pattern = pv.to_text().unwrap_or_default();
-            let m = if let Some(coll) = collation_for_expr(l, cols) {
+            let m = if let Some(coll) = resolve_collation(l, pat, cols)? {
                 yasql_core::charset::like_match_collation(&text, &pattern, Some('\\'), &coll).map_err(map_charset_err)?
             } else {
                 like_match(&text, &pattern)
@@ -540,18 +540,56 @@ pub(crate) fn eval_row_operand(
     }
 }
 
-fn collation_for_expr(e: &Expr, cols: &[Column]) -> Option<String> {
+fn collation_with_coercibility(e: &Expr, cols: &[Column]) -> Option<(String, u8)> {
     match e {
         Expr::Col(name) => find_column(cols, name)
             .and_then(|i| cols.get(i))
             .map(|c| c.collation.to_string())
-            .filter(|c| !c.is_empty()),
-        Expr::Cast(inner, _) => collation_for_expr(inner, cols),
+            .filter(|c| !c.is_empty())
+            .map(|c| (c, 2)),
+        Expr::Cast(inner, _) => collation_with_coercibility(inner, cols),
+        Expr::Func(name, args) if name.eq_ignore_ascii_case("__COLLATE") => args
+            .get(1)
+            .and_then(|a| match a {
+                Expr::Lit(Value::Str(c)) => Some((c.clone(), 0)),
+                _ => None,
+            }),
         _ => None,
     }
 }
 
-fn map_charset_err(e: yasql_core::charset::CharsetError) -> MysqlError {
+fn resolve_collation(l: &Expr, r: &Expr, cols: &[Column]) -> SqlResult<Option<String>> {
+    let lc = collation_with_coercibility(l, cols);
+    let rc = collation_with_coercibility(r, cols);
+    match (lc, rc) {
+        (Some((a, ca)), Some((b, cb))) => {
+            if ca < cb {
+                Ok(Some(a))
+            } else if cb < ca {
+                Ok(Some(b))
+            } else if a == b {
+                Ok(Some(a))
+            } else {
+                Err(MysqlError::new(
+                    1267,
+                    "HY000",
+                    format!(
+                        "Illegal mix of collations ({}, IMPLICIT) and ({}, IMPLICIT) for operation",
+                        a, b
+                    ),
+                ))
+            }
+        }
+        (Some((a, _)), None) | (None, Some((a, _))) => Ok(Some(a)),
+        (None, None) => Ok(None),
+    }
+}
+
+pub(crate) fn collation_for_expr(e: &Expr, cols: &[Column]) -> Option<String> {
+    collation_with_coercibility(e, cols).map(|(c, _)| c)
+}
+
+pub(crate) fn map_charset_err(e: yasql_core::charset::CharsetError) -> MysqlError {
     let code = match e {
         yasql_core::charset::CharsetError::UnknownCharset(_) | yasql_core::charset::CharsetError::UnsupportedCharset(_) => 1115,
         yasql_core::charset::CharsetError::UnknownCollation(_) | yasql_core::charset::CharsetError::UnsupportedCollation(_) => 1273,
@@ -652,7 +690,7 @@ where
         }
     }
     if let (Value::Str(ls), Value::Str(rs)) = (&lv, &rv) {
-        if let Some(coll) = collation_for_expr(l, cols).or_else(|| collation_for_expr(r, cols)) {
+        if let Some(coll) = resolve_collation(l, r, cols)? {
             let o = yasql_core::charset::compare_collation(ls, rs, &coll).map_err(map_charset_err)?;
             return Ok(Value::Int(pred(o) as i64));
         }
@@ -734,6 +772,23 @@ pub(crate) fn eval_func(
     row: &[Value],
     session: &mut Session,
 ) -> SqlResult<Value> {
+    if name.eq_ignore_ascii_case("__COLLATE") {
+        let v = eval_expr(
+            access,
+            args.first().ok_or_else(|| MysqlError::syntax("COLLATE requires an expression"))?,
+            cols,
+            row,
+            session,
+        )?;
+        if let Some(Expr::Lit(Value::Str(coll))) = args.get(1) {
+            yasql_core::charset::find_collation(coll)
+                .filter(|c| c.supported)
+                .ok_or_else(|| MysqlError::new(1273, "HY000", format!("Unknown collation: '{}'", coll)))?;
+        } else {
+            return Err(MysqlError::syntax("COLLATE requires a collation name"));
+        }
+        return Ok(v);
+    }
     if name.eq_ignore_ascii_case("__CONVERT_CHARSET") {
         let v = eval_expr(access, args.first().ok_or_else(|| MysqlError::syntax("CONVERT requires an expression"))?, cols, row, session)?;
         let cs = match args.get(1) {

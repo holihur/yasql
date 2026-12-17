@@ -5,6 +5,7 @@ use std::sync::Arc;
 use super::{Grant, IndexDef, RowId, TableSchema, UserDef};
 use yasql_core::types::{Column, DataType, FkAction, ForeignKey, MysqlError, SqlResult, Value};
 
+const SCHEMA_EXT_MAGIC: &[u8] = b"YCH1";
 const RECORD_MAGIC: [u8; 4] = *b"YWAL";
 const FRAME_HEADER: usize = 12; // magic + len + crc
 const MAX_RECORD: usize = 64 * 1024 * 1024;
@@ -580,8 +581,6 @@ impl Writer {
         }
         self.str(&c.type_name);
         self.str(&c.comment);
-        self.str(&c.charset);
-        self.str(&c.collation);
     }
 
     fn grant(&mut self, g: &Grant) {
@@ -663,6 +662,12 @@ impl Writer {
                     None => self.u8(0),
                 }
             }
+        }
+        self.buf.extend_from_slice(SCHEMA_EXT_MAGIC);
+        self.u32(s.columns.len() as u32);
+        for c in &s.columns {
+            self.str(&c.charset);
+            self.str(&c.collation);
         }
         self.str(&s.charset);
         self.str(&s.collation);
@@ -774,8 +779,6 @@ impl<'a> Reader<'a> {
         };
         let type_name = self.str()?;
         let comment = self.str()?;
-        let charset = self.str()?;
-        let collation = self.str()?;
         Ok(Column {
             qualifier: Arc::from(""),
             qualifier_full: Arc::from(""),
@@ -789,8 +792,8 @@ impl<'a> Reader<'a> {
             type_name: type_name.into(),
             comment: comment.into(),
             merged_away: false,
-            charset: charset.into(),
-            collation: collation.into(),
+            charset: Arc::from(""),
+            collation: Arc::from(""),
         })
     }
 
@@ -943,20 +946,27 @@ impl<'a> Reader<'a> {
                 prefixes,
             });
         }
-        let (charset, collation) = if self.remaining() >= 8 {
-            let cs = self.str()?;
-            let coll = self.str()?;
-            (cs, coll)
-        } else {
-            ("utf8mb4".to_string(), "utf8mb4_0900_bin".to_string())
-        };
         let mut schema = TableSchema::new(&name, columns)
             .with_uniques(uniques)
             .with_foreign_keys(fks)
             .with_indexes(indexes)
             .with_comment(comment);
-        schema.charset = charset;
-        schema.collation = collation;
+        if self.remaining() > 0 {
+            let magic = self.take(SCHEMA_EXT_MAGIC.len())?;
+            if magic != SCHEMA_EXT_MAGIC {
+                return Err(corruption("invalid schema extension marker"));
+            }
+            let ncols = self.u32()? as usize;
+            if ncols != schema.columns.len() {
+                return Err(corruption("schema extension column count mismatch"));
+            }
+            for col in &mut schema.columns {
+                col.charset = self.str()?.into();
+                col.collation = self.str()?.into();
+            }
+            schema.charset = self.str()?;
+            schema.collation = self.str()?;
+        }
         Ok(schema)
     }
 }
@@ -1002,4 +1012,51 @@ pub fn parse_frames(buf: &[u8]) -> (Vec<WalRecord>, usize) {
         pos = start + len;
     }
     (records, pos)
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use yasql_core::types::{Column, DataType};
+
+    fn sample_schema() -> TableSchema {
+        let mut c = Column::new("name", DataType::VarChar(8));
+        c.charset = Arc::from("gbk");
+        c.collation = Arc::from("gbk_chinese_ci");
+        let mut s = TableSchema::new("t", vec![Column::new("id", DataType::Int), c]);
+        s.charset = "gbk".to_string();
+        s.collation = "gbk_bin".to_string();
+        s
+    }
+
+    #[test]
+    fn schema_charset_roundtrip_and_legacy_decode() {
+        let rec = WalRecord::CreateTable(sample_schema());
+        let bytes = rec.encode();
+        let pos = bytes
+            .windows(SCHEMA_EXT_MAGIC.len())
+            .rposition(|w| w == SCHEMA_EXT_MAGIC)
+            .expect("extension marker");
+        let legacy = bytes[..pos].to_vec();
+        match WalRecord::decode(&bytes).unwrap() {
+            WalRecord::CreateTable(d) => {
+                assert_eq!(d.charset, "gbk");
+                assert_eq!(d.collation, "gbk_bin");
+                assert_eq!(&*d.columns[1].charset, "gbk");
+                assert_eq!(&*d.columns[1].collation, "gbk_chinese_ci");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match WalRecord::decode(&legacy).unwrap() {
+            WalRecord::CreateTable(d) => {
+                assert_eq!(d.charset, "utf8mb4");
+                assert_eq!(d.collation, "utf8mb4_0900_bin");
+                assert_eq!(&*d.columns[1].charset, "");
+                assert_eq!(&*d.columns[1].collation, "");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
 }

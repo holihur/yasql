@@ -612,6 +612,11 @@ use super::*;
             )
             .unwrap() else { panic!("expected rows") };
             assert_eq!(rows, vec![vec![Value::Int(8)]]);
+            execute_sql(storage.as_ref(), &mut session, "CREATE TABLE c_u (id INT PRIMARY KEY, u VARCHAR(8) UNIQUE COLLATE utf8mb4_general_ci)").unwrap();
+            execute_sql(storage.as_ref(), &mut session, "INSERT INTO c_u VALUES (1, 'a')").unwrap();
+            assert_eq!(execute_sql(storage.as_ref(), &mut session, "INSERT INTO c_u VALUES (2, 'A')").unwrap_err().code, 1062);
+            let Outcome::Rows { rows, .. } = execute_sql(storage.as_ref(), &mut session, "SELECT id FROM c_u WHERE u = 'A'").unwrap() else { panic!("expected rows") };
+            assert_eq!(rows, vec![vec![Value::Int(1)]]);
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
