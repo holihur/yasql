@@ -7,5 +7,6 @@ ok real-client cp1251
 ok real-client latin1
 ok real-client ascii
 ok real-client metadata/errors
+ok raw-protocol field charset ids/bytes
 ok real-client restart persistence
 PASS: charset real-client interoperability

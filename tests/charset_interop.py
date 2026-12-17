@@ -168,10 +168,10 @@ def run_raw_protocol_checks():
     fields, rows = utf.query("SELECT '中文😀'", "utf8")
     assert fields == [255], fields
     assert rows == [[b"\xe4\xb8\xad\xe6\x96\x87\xf0\x9f\x98\x80"]], rows
-    fields, rows = utf.query("SELECT s FROM charset_rt WHERE id=2", "utf8")
+    fields, rows = utf.query("SELECT v FROM charset_rt WHERE id=2", "utf8")
     assert fields == [255], fields
     assert rows == [[b"\xe4\xb8\xad\xe6\x96\x87"]], rows
-    fields, rows = gbk.query("SELECT s FROM charset_rt WHERE id=2", "gbk")
+    fields, rows = gbk.query("SELECT v FROM charset_rt WHERE id=2", "gbk")
     assert fields == [28], fields
     assert rows == [[b"\xd6\xd0\xce\xc4"]], rows
     print("ok raw-protocol field charset ids/bytes")

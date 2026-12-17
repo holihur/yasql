@@ -1,13 +1,10 @@
 == build ==
-   Compiling yasql-exec v1.0.0 (/root/yasql/crates/yasql-exec)
-   Compiling yasql-protocol-pg v1.0.0 (/root/yasql/crates/yasql-protocol-pg)
+    Finished `release` profile [optimized] target(s) in 0.05s
    Compiling yasql v1.0.0 (/root/yasql)
-    Finished `release` profile [optimized] target(s) in 3m 28s
-   Compiling yasql v1.0.0 (/root/yasql)
-    Finished `release` profile [optimized] target(s) in 9.51s
+    Finished `release` profile [optimized] target(s) in 9.02s
 loadgen writers=8 readers=16 ops=1000 statements=24000 errors=0
-summary qps=13846.1 p50_us=441 p95_us=1551 p99_us=2028 max_us=185358
+summary qps=14121.4 p50_us=437 p95_us=1525 p99_us=1794 max_us=203672
 verify updates=800 counter=800 ok
-  ok   qps 13846.1 >= 10000
-  ok   p99 2028us <= 60000us
+  ok   qps 14121.4 >= 10000
+  ok   p99 1794us <= 60000us
 PASS: load gate

@@ -78,15 +78,15 @@ p99 1.89–2.23ms、errors=0、`verify updates=800 counter=800 ok`。
 
 | 文件 | QPS | p50 (us) | p95 (us) | p99 (us) | 结果 |
 | --- | --- | --- | --- | --- | --- |
-| `charset_run1.log` | 13846.1 | 441 | 1551 | 2028 | PASS |
-| `charset_run2.log` | 13965.3 | 462 | 1513 | 1883 | PASS |
-| `charset_run3.log` | 14253.2 | 403 | 1476 | 1761 | PASS |
+| `charset_run1.log` | 14121.4 | 437 | 1525 | 1794 | PASS |
+| `charset_run2.log` | 14139.6 | 406 | 1516 | 1761 | PASS |
+| `charset_run3.log` | 13990.0 | 428 | 1538 | 1899 | PASS |
 
-中位 = **13965.3 QPS**（≥13359 门槛通过）；p99 1.76–2.03ms、errors=0、`verify updates=800 counter=800 ok`。
+中位 = **14121.4 QPS**（≥13359 门槛通过）；p99 1.76–1.90ms、errors=0、`verify updates=800 counter=800 ok`。
 
 同一批变更的恢复/协议原始输出：
 - `charset_recovery_wal.log`：`tests/recovery_drill.sh 3307`，12 passed / 0 failed（wal）。
 - `charset_recovery_fast.log`：`STORAGE=wal-fast tests/recovery_drill.sh 3395`，12 passed / 0 failed（wal-fast）。
 - `charset_pg_redis.log`：`tests/pg_redis_test.sh`，memory/wal/wal-fast 与 auth 全通过。
-- `charset_real_client.log`：`tests/charset_test.sh`，mysql-connector-python 真实客户端 8 字符集（utf8mb4/gbk/big5/sjis/euckr/cp1251/latin1/ascii）预编译参数、结果转码、元数据/错误与重启持久化通过。
+- `charset_real_client.log`：`tests/charset_test.sh`，mysql-connector-python 真实客户端 8 字符集（utf8mb4/gbk/big5/sjis/euckr/cp1251/latin1/ascii）预编译参数、结果转码、元数据/错误、原始协议字段 charset id/字节断言与 `kill -9` 重启持久化通过。
 - `charset_gates.log`：recovery_drill（wal/wal-fast）、kill9_load（wal/wal-fast）、schema_objects、isolation_locks、foreign_keys、multidb_permissions、shutdown、fast_wal_cross_db、fast_wal_parallel_ack、indexes、joins_subquery、pg_redis 全部通过。
