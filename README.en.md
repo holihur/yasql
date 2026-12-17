@@ -92,7 +92,7 @@ rollback policy.
 
 - Deployment scope: single-node process. The specialized `wal-fast` engine's
   measured baseline (8 writers / 16 readers × 1000, 10% concurrent UPDATE,
-  2 vCPU) is now **~13.6–13.8k QPS with p99 ~1.86–1.93 ms** after the second optimization round
+  2 vCPU) is now **~12.8–13.8k QPS with p99 ~1.89–2.23 ms** after the second optimization round
 (same-batch parallel ACKs, CPU affinity/RT scheduling with automatic fallback); the generic `wal` engine's
   baseline is ~2100–2250 QPS with p99 ~28–34 ms. WAL append+fsync and ordered
   MVCC apply remain the global commit point.
@@ -112,7 +112,7 @@ rollback policy.
   fixtures. The real `mysql-connector-python` runner uses strict comparison of
   column names/order, typed row values, NULL/BLOB/temporal values, error codes,
   affected rows and insert IDs.
-- Current coverage: **194** Rust tests (`cargo test`, including protocol, fuzz and
+- Current coverage: **196** Rust tests (`cargo test`, including protocol, fuzz and
   concurrency suites), and **3445 enabled / 0 failing** of **6201** upstream
   candidates with **2756** individually classified skip/xfail entries and a
   cumulative **3445-ID historical-pass regression gate**.

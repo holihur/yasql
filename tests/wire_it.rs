@@ -2443,3 +2443,50 @@ fn fast_wal_parallel_ack_workers_concurrent_writers_and_readers_wire() {
     assert_eq!(r.rows(), &vec![vec![Some((4 * 2).to_string())]]);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+
+#[test]
+fn fast_wal_pipelined_same_connection_responses_stay_fifo() {
+    let dir = std::env::temp_dir().join(format!(
+        "yasql-fast-wire-fifo-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let server = start(&Config {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        storage: yasql::storage::StorageKind::FastWal,
+        data_dir: Some(dir.to_string_lossy().into_owned()),
+        ..Config::default()
+    })
+    .expect("start fast server");
+    let addr = server.addr;
+    std::mem::forget(server);
+    let mut c = Client::connect(addr, "root", "");
+    c.query("CREATE TABLE pipe (id INT PRIMARY KEY AUTO_INCREMENT, v INT)");
+    for i in 0..60u64 {
+        // Pipeline INSERT + SELECT without reading the INSERT response first.
+        c.seq = 0;
+        let mut p = vec![COM_QUERY];
+        p.extend_from_slice(format!("INSERT INTO pipe (v) VALUES ({})", i).as_bytes());
+        c.write_packet(&p);
+        c.seq = 0;
+        let mut p2 = vec![COM_QUERY];
+        p2.extend_from_slice(format!("SELECT v FROM pipe WHERE id = {}", i + 1).as_bytes());
+        c.write_packet(&p2);
+        c.seq = 1;
+        let first = c.read_resultset(false);
+        let (affected, insert_id) = first.ok();
+        assert_eq!(affected, 1);
+        assert_eq!(insert_id, i + 1);
+        c.seq = 1;
+        let second = c.read_resultset(false);
+        assert_eq!(second.rows(), &vec![vec![Some(i.to_string())]]);
+    }
+    let r = c.query("SELECT COUNT(*) FROM pipe");
+    assert_eq!(r.rows(), &vec![vec![Some("60".to_string())]]);
+    let _ = std::fs::remove_dir_all(&dir);
+}

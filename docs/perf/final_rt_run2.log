@@ -1,7 +1,7 @@
 == build ==
 loadgen writers=8 readers=16 ops=1000 statements=24000 errors=0
-summary qps=13778.6 p50_us=417 p95_us=1623 p99_us=1886 max_us=398250
+summary qps=13791.4 p50_us=411 p95_us=1621 p99_us=1890 max_us=383427
 verify updates=800 counter=800 ok
-  ok   qps 13778.6 >= 10000
-  ok   p99 1886us <= 60000us
+  ok   qps 13791.4 >= 10000
+  ok   p99 1890us <= 60000us
 PASS: load gate

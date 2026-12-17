@@ -272,6 +272,60 @@ impl Drop for ActiveGuard {
     }
 }
 
+struct AckGate {
+    pending: std::sync::atomic::AtomicUsize,
+    waiters: std::sync::atomic::AtomicUsize,
+    lock: std::sync::Mutex<()>,
+    cv: std::sync::Condvar,
+}
+
+impl AckGate {
+    fn new() -> AckGate {
+        AckGate {
+            pending: std::sync::atomic::AtomicUsize::new(0),
+            waiters: std::sync::atomic::AtomicUsize::new(0),
+            lock: std::sync::Mutex::new(()),
+            cv: std::sync::Condvar::new(),
+        }
+    }
+
+    fn hold(self: &Arc<Self>) -> AckHold {
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.pending
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        AckHold { gate: self.clone() }
+    }
+
+    fn wait_idle(&self) {
+        use std::sync::atomic::Ordering;
+        if self.pending.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        while self.pending.load(Ordering::Acquire) > 0 {
+            self.waiters.fetch_add(1, Ordering::SeqCst);
+            guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+            self.waiters.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
+struct AckHold {
+    gate: Arc<AckGate>,
+}
+
+impl Drop for AckHold {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
+        if self.gate.pending.fetch_sub(1, Ordering::SeqCst) == 1
+            && self.gate.waiters.load(Ordering::SeqCst) > 0
+        {
+            let _guard = self.gate.lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.gate.cv.notify_all();
+        }
+    }
+}
+
 fn handle_connection(
     stream: TcpStream,
     storage: Arc<dyn Storage>,
@@ -289,6 +343,7 @@ fn handle_connection(
 
     let ack_stream: Option<Arc<std::net::TcpStream>> =
         io.plain_clone_stream().map(Arc::new);
+    let ack_gate: Option<Arc<AckGate>> = ack_stream.as_ref().map(|_| Arc::new(AckGate::new()));
     let mut session = Session::new(conn_id, &login_user);
     session.isolation = storage.global_isolation();
     if let Some(db) = initial_db {
@@ -305,6 +360,11 @@ fn handle_connection(
     loop {
         if io.read_packet_into(&mut packet_buf).is_err() {
             return Ok(());
+        }
+        // A pipelined next command must not overtake a pending deferred ACK on
+        // the same connection: keep per-connection response order FIFO.
+        if let Some(gate) = &ack_gate {
+            gate.wait_idle();
         }
         if packet_buf.is_empty() {
             continue;
@@ -344,6 +404,7 @@ fn handle_connection(
                     &shutdown,
                     &mut query_cache,
                     ack_stream.as_ref(),
+                    ack_gate.as_ref(),
                 )?;
             }
             COM_STMT_PREPARE => {
@@ -895,6 +956,7 @@ fn fast_root_insert(
     sql: &str,
     cfg: &Arc<Config>,
     ack_stream: Option<&Arc<std::net::TcpStream>>,
+    ack_gate: Option<&Arc<AckGate>>,
 ) -> Option<FastInsertResult> {
     if !session.autocommit || session.txn.is_some() || !session.user.eq_ignore_ascii_case("root") {
         return None;
@@ -1078,15 +1140,19 @@ fn fast_root_insert(
         let db2 = session.db_name().to_string();
         let sql2 = sql.to_string();
         let stream2 = stream.clone();
-        let callback = Box::new(move |res: SqlResult<(u64, u64)>| match res {
-            Ok((affected, last)) => {
-                let _ = write_ok_raw_packet(&stream2, 1, affected, last, status);
+        let hold = ack_gate.map(|gate| gate.hold());
+        let callback = Box::new(move |res: SqlResult<(u64, u64)>| {
+            match res {
+                Ok((affected, last)) => {
+                    let _ = write_ok_raw_packet(&stream2, 1, affected, last, status);
+                }
+                Err(e) => {
+                    log_query_error(&cfg2, &e, &db2, &sql2);
+                    let payload = err_packet(e.code, e.state, &e.msg);
+                    let _ = write_raw_packet(&stream2, 1, &payload);
+                }
             }
-            Err(e) => {
-                log_query_error(&cfg2, &e, &db2, &sql2);
-                let payload = err_packet(e.code, e.state, &e.msg);
-                let _ = write_raw_packet(&stream2, 1, &payload);
-            }
+            drop(hold);
         });
         return match storage.insert_auto_deferred(qual, vec![row], ai, callback) {
             Ok(true) => Some(FastInsertResult::Deferred),
@@ -1112,6 +1178,7 @@ fn fast_root_update(
     sql: &str,
     cfg: &Arc<Config>,
     ack_stream: Option<&Arc<std::net::TcpStream>>,
+    ack_gate: Option<&Arc<AckGate>>,
 ) -> Option<FastUpdateResult> {
     if !session.autocommit || session.txn.is_some() || !session.user.eq_ignore_ascii_case("root") {
         return None;
@@ -1197,15 +1264,19 @@ fn fast_root_update(
         let db2 = session.db_name().to_string();
         let sql2 = sql.to_string();
         let stream2 = stream.clone();
-        let callback = Box::new(move |res: SqlResult<u64>| match res {
-            Ok(affected) => {
-                let _ = write_ok_raw_packet(&stream2, 1, affected, 0, status);
+        let hold = ack_gate.map(|gate| gate.hold());
+        let callback = Box::new(move |res: SqlResult<u64>| {
+            match res {
+                Ok(affected) => {
+                    let _ = write_ok_raw_packet(&stream2, 1, affected, 0, status);
+                }
+                Err(e) => {
+                    log_query_error(&cfg2, &e, &db2, &sql2);
+                    let payload = err_packet(e.code, e.state, &e.msg);
+                    let _ = write_raw_packet(&stream2, 1, &payload);
+                }
             }
-            Err(e) => {
-                log_query_error(&cfg2, &e, &db2, &sql2);
-                let payload = err_packet(e.code, e.state, &e.msg);
-                let _ = write_raw_packet(&stream2, 1, &payload);
-            }
+            drop(hold);
         });
         return match storage.increment_by_unique_deferred(
             &qual,
@@ -1767,6 +1838,7 @@ fn run_query(
     shutdown: &std::sync::atomic::AtomicBool,
     query_cache: &mut Vec<(String, crate::sql::ast::Stmt)>,
     ack_stream: Option<&Arc<std::net::TcpStream>>,
+    ack_gate: Option<&Arc<AckGate>>,
 ) -> io::Result<()> {
     let trimmed = sql.trim();
     if trimmed.is_empty() {
@@ -1791,7 +1863,7 @@ fn run_query(
             && (b.len() == 6 || b[6].is_ascii_whitespace());
         if is_insert && cfg.slow_query_ms == 0 {
             if let Some(res) =
-                fast_root_insert(storage, session, trimmed, cfg, ack_stream)
+                fast_root_insert(storage, session, trimmed, cfg, ack_stream, ack_gate)
             {
                 return match res {
                     FastInsertResult::Deferred => Ok(()),
@@ -1814,7 +1886,7 @@ fn run_query(
             && (b.len() == 6 || b[6].is_ascii_whitespace());
         if is_update && cfg.slow_query_ms == 0 {
             if let Some(res) =
-                fast_root_update(storage, session, trimmed, cfg, ack_stream)
+                fast_root_update(storage, session, trimmed, cfg, ack_stream, ack_gate)
             {
                 return match res {
                     FastUpdateResult::Deferred => Ok(()),
@@ -2182,4 +2254,30 @@ pub fn execute_direct(
     sql: &str,
 ) -> SqlResult<Outcome> {
     engine::execute_sql(storage, session, sql)
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deferred_ack_gate_waits_for_pending_ack_release() {
+        let gate = Arc::new(AckGate::new());
+        gate.wait_idle();
+        let hold = gate.hold();
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let gate2 = gate.clone();
+        let done2 = done.clone();
+        let h = thread::spawn(move || {
+            gate2.wait_idle();
+            done2.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        thread::sleep(std::time::Duration::from_millis(20));
+        assert!(!done.load(std::sync::atomic::Ordering::SeqCst));
+        drop(hold);
+        h.join().unwrap();
+        assert!(done.load(std::sync::atomic::Ordering::SeqCst));
+        gate.wait_idle();
+    }
 }
