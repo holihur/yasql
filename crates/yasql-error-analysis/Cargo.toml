@@ -1,0 +1,10 @@
+[package]
+name = "yasql-error-analysis"
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+description = "Optional compile-time error analysis for yasql"
+
+[features]
+default = []
+error-analysis = []

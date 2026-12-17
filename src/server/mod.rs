@@ -79,6 +79,7 @@ impl Default for Config {
 pub struct RunningServer {
     pub addr: SocketAddr,
     pub storage: Arc<dyn Storage>,
+    pub ir_runtime: Arc<yasql_ir::IrRuntime>,
 }
 
 /// Bind and start accepting connections in a background thread.
@@ -106,21 +107,25 @@ pub fn start(cfg: &Config) -> io::Result<RunningServer> {
     let tls = load_tls(cfg)?;
     let shared_cfg = Arc::new(cfg.clone());
     let storage_for_thread = storage.clone();
+    let ir_runtime = Arc::new(yasql_ir::IrRuntime::new());
     let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
     if let Some(pg) = pg_listener {
         let st = storage.clone();
-        let cf = shared_cfg.clone();
+        let cf = Arc::new(yasql_protocol_pg::server::PgConfig { user: cfg.user.clone(), password: cfg.password.clone(), ir_runtime: ir_runtime.clone() });
         let sd = shutdown.clone();
-        thread::spawn(move || pg::accept_loop(pg, st, cf, sd));
+        let sig: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(crate::signals::requested);
+        thread::spawn(move || yasql_protocol_pg::server::accept_loop(pg, st, cf, sd, sig));
     }
     if let Some(redis) = redis_listener {
         let st = storage.clone();
-        let cf = shared_cfg.clone();
+        let cf = Arc::new(yasql_protocol_redis::server::RedisConfig { password: cfg.password.clone(), ir_runtime: ir_runtime.clone() });
         let sd = shutdown.clone();
-        thread::spawn(move || redis::accept_loop(redis, st, cf, sd));
+        let sig: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(crate::signals::requested);
+        thread::spawn(move || yasql_protocol_redis::server::accept_loop(redis, st, cf, sd, sig));
     }
-    thread::spawn(move || accept_loop(listener, storage_for_thread, shared_cfg, tls, shutdown));
-    Ok(RunningServer { addr, storage })
+    let rt = ir_runtime.clone();
+    thread::spawn(move || accept_loop(listener, storage_for_thread, shared_cfg, tls, shutdown, rt));
+    Ok(RunningServer { addr, storage, ir_runtime })
 }
 
 /// Bind and accept connections on the calling thread (never returns).
@@ -174,17 +179,20 @@ pub fn serve(cfg: &Config) -> io::Result<()> {
     crate::signals::install()?;
     let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let shared_cfg = Arc::new(cfg.clone());
+    let ir_runtime = Arc::new(yasql_ir::IrRuntime::new());
     if let Some(pg) = pg_listener {
         let st = storage.clone();
-        let cf = shared_cfg.clone();
+        let cf = Arc::new(yasql_protocol_pg::server::PgConfig { user: cfg.user.clone(), password: cfg.password.clone(), ir_runtime: ir_runtime.clone() });
         let sd = shutdown.clone();
-        thread::spawn(move || pg::accept_loop(pg, st, cf, sd));
+        let sig: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(crate::signals::requested);
+        thread::spawn(move || yasql_protocol_pg::server::accept_loop(pg, st, cf, sd, sig));
     }
     if let Some(redis) = redis_listener {
         let st = storage.clone();
-        let cf = shared_cfg.clone();
+        let cf = Arc::new(yasql_protocol_redis::server::RedisConfig { password: cfg.password.clone(), ir_runtime: ir_runtime.clone() });
         let sd = shutdown.clone();
-        thread::spawn(move || redis::accept_loop(redis, st, cf, sd));
+        let sig: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(crate::signals::requested);
+        thread::spawn(move || yasql_protocol_redis::server::accept_loop(redis, st, cf, sd, sig));
     }
     accept_loop(
         listener,
@@ -192,6 +200,7 @@ pub fn serve(cfg: &Config) -> io::Result<()> {
         shared_cfg,
         tls,
         shutdown,
+        ir_runtime,
     );
     if crate::signals::requested() {
         println!("yasql: signal received, shutting down gracefully");
@@ -259,6 +268,7 @@ fn accept_loop(
     cfg: Arc<Config>,
     tls: Option<Arc<rustls::ServerConfig>>,
     shutdown: Arc<std::sync::atomic::AtomicBool>,
+    ir_runtime: Arc<yasql_ir::IrRuntime>,
 ) {
     use std::sync::atomic::Ordering;
 
@@ -308,10 +318,11 @@ fn accept_loop(
         let cfg = cfg.clone();
         let tls = tls.clone();
         let shutdown = shutdown.clone();
+        let runtime = ir_runtime.clone();
         let slot = ActiveGuard(active.clone());
         thread::spawn(move || {
             let _slot = slot;
-            let _ = handle_connection(stream, storage, cfg, conn_id, tls, shutdown);
+            let _ = handle_connection(stream, storage, cfg, conn_id, tls, shutdown, runtime);
         });
     }
 }
@@ -319,8 +330,6 @@ fn accept_loop(
 mod conn;
 mod fast;
 mod query;
-mod pg;
-mod redis;
 
 use conn::{handle_connection, ActiveGuard};
 #[cfg(feature = "error-analysis")]

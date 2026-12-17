@@ -1,7 +1,7 @@
 //! IR scalar expressions and AST constant folding/validation helpers.
 
 use yasql_core::types::{MysqlError, SqlResult, Value};
-use crate::ast::{BinOp, Expr, JoinClause, SelectItem, SelectStmt, SetBranch, Cte, Stmt};
+use yasql_sql::ast::{BinOp, Expr, JoinClause, SelectItem, SelectStmt, SetBranch, Cte, Stmt};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum IrExpr {

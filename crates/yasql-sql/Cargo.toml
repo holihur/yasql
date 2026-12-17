@@ -1,0 +1,10 @@
+[package]
+name = "yasql-sql"
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+description = "SQL lexer, parser and syntax AST for yasql"
+
+[dependencies]
+yasql-core = { path = "../yasql-core" }
+serde_json = "1"

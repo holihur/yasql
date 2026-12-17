@@ -289,3 +289,9 @@ WAL record codec、conformance）、`crates/yasql-storage-memory`、`crates/yasq
 - `yasql-ir::IrRuntime` 使用 `Mutex<HashMap<u64, Arc<CompiledPlan>>>` 缓存按 SQL/命令形状哈希的计划，编译与命中统计使用原子计数；只读计划共享 `Arc`，不会在并发执行时写回旧 AST（执行以当前语句折叠后 AST 为准）。
 - 新增 `--pg-port` 与 `--redis-port` 监听线程（默认 0 禁用，不改变 MySQL 默认启动）：PG 每连接独立 `Session` 并串行执行该连接 SQL，经同一 IR VM/存储层；Redis 每连接独立 RESP 循环，跨连接 KV read-modify-write 由全局 `kv_lock` 串行化，底层 `Storage` 引擎本身保持原有线程安全/WAL 组提交与 ACK 语义。
 - Redis 隐藏表 `yasql.__yasql_kv` 的写操作使用现有 Storage DDL/DML（WAL 先 fdatasync 再 ACK，wal-fast 组提交/并行 ACK 不变），因此 Redis 数据与 SQL 表共享同一崩溃恢复/checkpoint 机制；PG/Redis 监听线程在 shutdown/信号时退出，不改变 MySQL 连接线程的 active guard/limit 行为。
+
+
+## 实例级 IR Runtime 与架构收口
+
+- 每个 `RunningServer` 创建独立 `Arc<yasql_ir::IrRuntime>`，包含有界（2048）插入序淘汰的计划缓存、`Ir_compiled_plans/Ir_cache_hits/Ir_executions/Ir_evictions/Ir_cached_plans` 统计与独立 KV 锁；MySQL/PG/Redis 连接会话通过 `Session.ir_runtime`/协议配置共享该实例 runtime，测试仍可回退进程级 runtime。计划缓存热路径使用线程本地 last-shape 微缓存，跨连接共享计划时只读 `RwLock`，不出现全局 `kv_lock` 静态串行点。
+- 架构边界：`yasql-sql`（lexer/parser/AST）→ `yasql-ir`（IR/计划缓存/VM）→ `yasql-exec`（Session/事务/执行器）→ `Storage`；协议适配位于 `yasql-protocol-{mysql,pg,redis}`，根 crate 只负责配置、监听线程、信号/日志组装与 storage 选择。

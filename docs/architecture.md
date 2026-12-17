@@ -20,7 +20,7 @@ yasql-core (Value / Column / 错误类型) + yasql-storage-api（共享 State、
 
 - **零核心依赖**：存储引擎、WAL、MVCC、索引、SQL 解析与执行、MySQL 协议、
   SHA-1 全部自研。第三方 crate 只有白名单里的 `rustls` + `rustls-pemfile`（TLS）与 `serde_json`（JSON 函数）；
-  `Cargo.lock` 共 45 个包（含 yasql 自身、6 个内部 workspace crate 与 38 个传递依赖，如 ring/getrandom 等）。
+  `Cargo.lock` 共 51 个包（含 yasql 自身、12 个内部 workspace crate 与 38 个传递依赖，如 ring/getrandom 等）。
 - **Workspace 子 crate 边界**：`crates/yasql-core` 提供共享类型；`crates/yasql-storage-api`
   提供 `Storage` trait、schema/index/key/校验/锁、MVCC `State` 与通用 WAL record codec；
   `yasql-storage-memory`、`yasql-storage-wal`、`yasql-storage-fast` 三个引擎 crate 只依赖
@@ -227,7 +227,7 @@ WAL 记录类型：`CreateTable`、`DropTable`、`Truncate`、`Insert`（显式 
   加载声明级 setup fixture；`runner.py` 使用真实 `mysql-connector-python` 连接
   release 内存实例，严格比较列名/列序、类型化行值（整数/浮点/十进制/字符串/字节/
   NULL/日期时间）、错误码、影响行数/InsertID，仅对文档化非确定性值归一化。
-- **当前覆盖统计**：`cargo test --workspace` 共 203 项（根 `yasql` lib 104、`yasql-ir` 5、`yasql-storage-api` 11、`yasql-storage-fast` 7、`yasql-storage-memory` 3、`yasql-storage-wal` 15、main 6、concurrency 7、fuzz 17、wire 28）；go-mysql-server 6201 条候选中启用 **3445 条全部通过、0 失败、
+- **当前覆盖统计**：`cargo test --workspace` 共 203 项（根 `yasql` lib 10、`yasql-exec` 68、`yasql-sql` 15、`yasql-ir` 4、`yasql-storage-api` 11、`yasql-storage-fast` 7、`yasql-storage-memory` 3、`yasql-storage-wal` 15、`yasql-protocol-mysql` 10、`yasql-protocol-redis` 2、main 6、concurrency 7、fuzz 17、wire 28）；go-mysql-server 6201 条候选中启用 **3445 条全部通过、0 失败、
   0 unexpected error**，其余 **2756 条**逐条记录在 `tests/go_mysql_server/manifest.tsv`
   （`id<TAB>category<TAB>reason`）；主要边界类别为 result-mismatch 620、
   out-of-scope-feature 610、unsupported-warning-assertions 300、setup-error 191、

@@ -7,3 +7,4 @@ description = "Protocol-independent IR, safe JIT compiler and VM for yasql"
 
 [dependencies]
 yasql-core = { path = "../yasql-core" }
+yasql-sql = { path = "../yasql-sql" }

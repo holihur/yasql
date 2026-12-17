@@ -2,9 +2,27 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 use yasql_core::types::{MysqlError, SqlResult};
-use crate::resp::RespValue;
+
 use crate::compiler::IrOp;
 
+#[derive(Debug, Clone, PartialEq)]
+pub enum RespValue {
+    Simple(String),
+    Error(String),
+    Integer(i64),
+    Bulk(Option<Vec<u8>>),
+    Array(Option<Vec<RespValue>>),
+}
+
+impl RespValue {
+    pub fn ok() -> RespValue {
+        RespValue::Simple("OK".to_string())
+    }
+
+    pub fn err(msg: impl Into<String>) -> RespValue {
+        RespValue::Error(msg.into())
+    }
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KvOpcode {
     Ping, Echo, Auth, Select, Quit, Command, Client, Info,

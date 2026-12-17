@@ -1,0 +1,11 @@
+[package]
+name = "yasql-protocol-mysql"
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+description = "MySQL wire protocol framing and TLS connection transport for yasql"
+
+[dependencies]
+yasql-core = { path = "../yasql-core" }
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-pemfile = "2.2.0"

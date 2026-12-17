@@ -6,10 +6,10 @@ use std::sync::{Arc, RwLock};
 
 use yasql_core::types::{MysqlError, SqlResult};
 
-use crate::ast;
+use yasql_sql::ast;
 use crate::ir::{fold_stmt, stmt_has_foldable, stmt_has_write, validate_stmt_exprs};
 use crate::kv::{execute_kv_with_opcode, KvCommand, KvOpcode, KvStore};
-use crate::resp::RespValue;
+use crate::RespValue;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlanKind {
@@ -45,15 +45,23 @@ pub struct RuntimeStats {
     pub compiles: u64,
     pub cache_hits: u64,
     pub executions: u64,
+    pub evictions: u64,
 }
 
 const CACHE_LIMIT: usize = 2048;
 
+struct PlanCache {
+    map: HashMap<u64, Arc<CompiledPlan>>,
+    order: VecDeque<u64>,
+}
+
 pub struct IrRuntime {
-    cache: RwLock<HashMap<u64, Arc<CompiledPlan>>>,
+    cache: RwLock<PlanCache>,
     compiles: AtomicU64,
     cache_hits: AtomicU64,
     executions: AtomicU64,
+    evictions: AtomicU64,
+    kv_lock: std::sync::Mutex<()>,
     id: u64,
 }
 
@@ -213,6 +221,16 @@ fn kv_cache_key(cmd: &KvCommand) -> u64 {
     fnv1a(&[b"kv", shape.as_bytes()])
 }
 
+impl std::fmt::Debug for IrRuntime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IrRuntime")
+            .field("id", &self.id)
+            .field("stats", &self.stats())
+            .field("cached_plans", &self.cache_len())
+            .finish()
+    }
+}
+
 impl Default for IrRuntime {
     fn default() -> Self {
         Self::new()
@@ -222,10 +240,12 @@ impl Default for IrRuntime {
 impl IrRuntime {
     pub fn new() -> IrRuntime {
         IrRuntime {
-            cache: RwLock::new(HashMap::new()),
+            cache: RwLock::new(PlanCache { map: HashMap::new(), order: VecDeque::new() }),
             compiles: AtomicU64::new(0),
             cache_hits: AtomicU64::new(0),
             executions: AtomicU64::new(0),
+            evictions: AtomicU64::new(0),
+            kv_lock: std::sync::Mutex::new(()),
             id: NEXT_RUNTIME_ID.fetch_add(1, Ordering::Relaxed),
         }
     }
@@ -235,23 +255,39 @@ impl IrRuntime {
             compiles: self.compiles.load(Ordering::Relaxed),
             cache_hits: self.cache_hits.load(Ordering::Relaxed),
             executions: self.executions.load(Ordering::Relaxed),
+            evictions: self.evictions.load(Ordering::Relaxed),
         }
     }
 
     pub fn cache_len(&self) -> usize {
-        self.cache.read().unwrap_or_else(|e| e.into_inner()).len()
+        self.cache.read().unwrap_or_else(|e| e.into_inner()).map.len()
     }
 
     pub fn clear_cache(&self) {
-        self.cache.write().unwrap_or_else(|e| e.into_inner()).clear();
+        let mut cache = self.cache.write().unwrap_or_else(|e| e.into_inner());
+        cache.map.clear();
+        cache.order.clear();
+    }
+
+    /// Per-server KV serialization lock (replaces global static lock).
+    pub fn kv_lock_handle(&self) -> &std::sync::Mutex<()> {
+        &self.kv_lock
     }
 
     fn insert_plan(&self, key: u64, plan: Arc<CompiledPlan>) {
         let mut cache = self.cache.write().unwrap_or_else(|e| e.into_inner());
-        if cache.len() >= CACHE_LIMIT && !cache.contains_key(&key) {
-            cache.clear();
+        if let std::collections::hash_map::Entry::Occupied(mut e) = cache.map.entry(key) {
+            e.insert(plan);
+            return;
         }
-        cache.insert(key, plan);
+        if cache.map.len() >= CACHE_LIMIT {
+            if let Some(old) = cache.order.pop_front() {
+                cache.map.remove(&old);
+                self.evictions.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        cache.map.insert(key, plan);
+        cache.order.push_back(key);
     }
 
     /// Lower/optimize a parsed SQL statement and compile a shape-cached plan.
@@ -261,6 +297,7 @@ impl IrRuntime {
             .cache
             .read()
             .unwrap_or_else(|e| e.into_inner())
+            .map
             .get(&key)
             .cloned()
         {
@@ -295,6 +332,7 @@ impl IrRuntime {
             .cache
             .read()
             .unwrap_or_else(|e| e.into_inner())
+            .map
             .get(&key)
             .cloned()
         {
@@ -359,6 +397,7 @@ impl IrRuntime {
             .cache
             .read()
             .unwrap_or_else(|e| e.into_inner())
+            .map
             .get(&key)
             .cloned()
         {
@@ -391,7 +430,7 @@ impl IrRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ast::{BinOp, Expr, SelectItem, SelectStmt, Stmt};
+    use yasql_sql::ast::{BinOp, Expr, SelectItem, SelectStmt, Stmt};
     use crate::ir::IrExpr;
     use crate::kv::KvEntry;
     use std::collections::HashMap;

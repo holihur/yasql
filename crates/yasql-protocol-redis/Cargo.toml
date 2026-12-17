@@ -1,0 +1,14 @@
+[package]
+name = "yasql-protocol-redis"
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+description = "Redis RESP2 protocol adapter and kernel for yasql"
+
+[dependencies]
+yasql-core = { path = "../yasql-core" }
+yasql-ir = { path = "../yasql-ir" }
+yasql-storage-api = { path = "../yasql-storage-api" }
+
+[dev-dependencies]
+yasql-storage-memory = { path = "../yasql-storage-memory" }

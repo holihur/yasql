@@ -1,11 +1,18 @@
 # Changelog
 
 
+### 架构收口：执行层与协议 crate 拆分、实例级 IR Runtime
+- 新增 `crates/yasql-sql`（lexer/parser/AST）、`crates/yasql-exec`（Session/事务/执行器）、`crates/yasql-error-analysis`、`crates/yasql-protocol-mysql`、`crates/yasql-protocol-pg`、`crates/yasql-protocol-redis`；RESP2 编解码从 `yasql-ir` 移入 Redis 协议 crate，IR 保持协议无关。
+- 根 `src/sql/` 仅保留 facade re-export；MySQL/PG/Redis 协议适配不再依赖根 server 内部模块，`engine` 通过 `yasql-exec` crate 统一提供给三协议。
+- `IrRuntime` 增加有界 FIFO 计划缓存与 evictions 统计、实例级 `kv_lock`；`RunningServer` 持有独立 `IrRuntime` 并注入连接 Session/PG/Redis 配置，`SHOW STATUS` 暴露实例级 `Ir_*` 指标；没有全局静态 KV 锁串行点。
+- 文档/统计同步：工作区 12 个成员 crate、Cargo.lock 51 个包、203 项测试；架构图与并发说明更新。
+
+
 ### IR、安全 JIT 编译层与 PostgreSQL/Redis 协议
 - 新增 workspace crate `crates/yasql-ir`：协议无关 SQL/KV IR、常量折叠与验证、按 SQL/命令形状缓存的安全 JIT 式计划编译、SQL/KV VM；SQL AST 移入该 crate 并由根 crate re-export，无新外部依赖、零 `unsafe`。
 - MySQL `execute_sql` 路径接入 IR 编译/缓存/VM（`server` 查询路径与快速路径保持兼容）；新增 `--pg-port`（PostgreSQL wire v3：Startup/认证/Simple Query/基础 Extended Query/错误与类型映射）与 `--redis-port`（Redis RESP2：AUTH 与首批字符串/哈希/集合/列表/TTL 命令，经 IR KV VM 持久化到存储层隐藏表，覆盖 memory/wal/wal-fast 并在 kill -9 后恢复）。
 - IR 热路径优化：`sql_shape` 哈希改为无分配流式计算、计划缓存改用 `RwLock`、快路径线程本地 last-shape 微缓存、无常量可折叠 SQL 跳过 AST 克隆、MySQL prepared 语句复用原始 SQL 作为 IR 缓存键（不再 `format!("{:?}", bound)`）。
-- 新增 `tests/pg_redis_test.sh`/`tests/pg_redis_interop.py` 真实协议回归与 IR/MySQL 经 IR 回归；`cargo test --workspace` 共 203 项；`Cargo.lock` 共 45 个包（内部 path crate 新增 `yasql-ir`）；policy/CI/文档/`COMPATIBILITY.md` 同步。
+- 新增 `tests/pg_redis_test.sh`/`tests/pg_redis_interop.py` 真实协议回归与 IR/MySQL 经 IR 回归；`cargo test --workspace` 共 203 项；`Cargo.lock` 共 51 个包（内部 path crate 新增 `yasql-ir`）；policy/CI/文档/`COMPATIBILITY.md` 同步。
 
 
 ### 存储层重构为 workspace 子 crate

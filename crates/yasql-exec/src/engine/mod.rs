@@ -1,0 +1,180 @@
+//! SQL executor: parses, plans and runs statements against a pluggable
+//! [`Storage`] backend. It owns all SQL semantics (type coercion, NULL
+//! handling, ordering, projection) and never reaches into storage internals.
+
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use yasql_sql::ast::*;
+use yasql_sql::parser;
+use crate::txn::{StoreAccess, TableAccess, Txn, TxnAccess};
+use yasql_storage_api::{DbLockMode, Grant, IndexDef, RoutineDef, RowId, Storage, StoredRow, TableSchema, TriggerDef, UserDef, ViewDef};
+use yasql_core::types::*;
+
+pub const SERVER_VERSION: &str = "8.0.0-yasql";
+pub const SERVER_VERSION_COMMENT: &str = "yasql - zero-dependency MySQL-compatible server";
+
+#[derive(Debug, Clone)]
+pub struct Session {
+    pub conn_id: u32,
+    pub user: String,
+    pub db: String,
+    /// Open transaction, if the client issued BEGIN and has not committed yet.
+    pub txn: Option<Txn>,
+    /// `SET autocommit`: when false, statements run inside an implicit txn.
+    pub autocommit: bool,
+    /// Session user variables (`@name`) used by CALL OUT/INOUT and `SET @x`.
+    pub user_vars: HashMap<String, Value>,
+    /// Session `sql_mode` (default enables ONLY_FULL_GROUP_BY).
+    pub sql_mode: String,
+    pub system_vars: HashMap<String, Value>,
+    pub prepared_sql: HashMap<String, String>,
+    pub isolation: IsolationLevel,
+    pub lock_wait_timeout_secs: u64,
+    /// Per-server IR runtime/cache (falls back to process runtime in tests).
+    pub ir_runtime: Option<Arc<yasql_ir::IrRuntime>>,
+}
+
+impl Session {
+    pub fn new(conn_id: u32, user: &str) -> Session {
+        Session {
+            conn_id,
+            user: user.to_string(),
+            db: String::new(),
+            txn: None,
+            autocommit: true,
+            user_vars: HashMap::new(),
+            sql_mode: "ONLY_FULL_GROUP_BY".to_string(),
+            system_vars: HashMap::new(),
+            prepared_sql: HashMap::new(),
+            isolation: IsolationLevel::RepeatableRead,
+            lock_wait_timeout_secs: 50,
+            ir_runtime: None,
+        }
+    }
+
+    /// Logical database name (\`yasql\` when unset).
+    pub fn db_name(&self) -> &str {
+        if self.db.is_empty() {
+            "yasql"
+        } else {
+            &self.db
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum Outcome {
+    Ok {
+        affected: u64,
+        last_insert_id: u64,
+        info: String,
+    },
+    Rows {
+        columns: Vec<Column>,
+        rows: Vec<Vec<Value>>,
+    },
+}
+
+impl Outcome {
+    pub fn ok(affected: u64, last_insert_id: u64) -> Outcome {
+        Outcome::Ok {
+            affected,
+            last_insert_id,
+            info: String::new(),
+        }
+    }
+
+    pub fn ok_empty() -> Outcome {
+        Outcome::ok(0, 0)
+    }
+
+    pub fn is_rows(&self) -> bool {
+        matches!(self, Outcome::Rows { .. })
+    }
+}
+
+struct EngineSqlBackend<'a> {
+    storage: &'a dyn Storage,
+    session: &'a mut Session,
+}
+
+impl<'a> yasql_ir::SqlExecutor for EngineSqlBackend<'a> {
+    type Outcome = Outcome;
+
+    fn execute_ast(&mut self, stmt: &Stmt) -> SqlResult<Outcome> {
+        execute(self.storage, self.session, stmt)
+    }
+}
+
+pub fn execute_sql(storage: &dyn Storage, session: &mut Session, sql: &str) -> SqlResult<Outcome> {
+    // `EXPLAIN <statement>` produces a query plan; `EXPLAIN <table>` falls
+    // through to the DESCRIBE handling in the parser.
+    let trimmed = sql.trim_start();
+    if let Some(rest) = strip_prefix_ci(trimmed, "EXPLAIN") {
+        let rest = rest.trim_start();
+        if !rest.is_empty() && parser::parse(rest).is_ok() {
+            return explain_outcome(storage, session, rest);
+        }
+    }
+    let stmt = parser::parse(sql)?;
+    execute_parsed(storage, session, sql, stmt)
+}
+
+/// Execute an already parsed/bound statement through the shared IR layer.
+pub fn execute_parsed(
+    storage: &dyn Storage,
+    session: &mut Session,
+    sql: &str,
+    stmt: Stmt,
+) -> SqlResult<Outcome> {
+    let runtime = session.ir_runtime.clone();
+    let mut backend = EngineSqlBackend { storage, session };
+    match runtime {
+        Some(rt) => rt.execute_sql(sql, stmt, &mut backend),
+        None => yasql_ir::runtime().execute_sql(sql, stmt, &mut backend),
+    }
+}
+
+fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() < prefix.len() || !s[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        return None;
+    }
+    let rest = &s[prefix.len()..];
+    if rest.is_empty() || rest.starts_with(|c: char| c.is_whitespace()) {
+        Some(rest)
+    } else {
+        None
+    }
+}
+
+
+mod aggregates;
+mod auth;
+mod ddl;
+mod dml;
+mod executor;
+mod expr;
+mod info;
+mod join;
+mod plan;
+mod query;
+mod routines;
+mod select;
+
+pub(crate) use aggregates::*;
+pub use auth::*;
+pub(crate) use ddl::*;
+pub(crate) use dml::*;
+pub use executor::*;
+pub use expr::*;
+pub(crate) use info::*;
+pub(crate) use join::*;
+pub use plan::*;
+pub(crate) use query::*;
+pub(crate) use routines::*;
+pub(crate) use select::*;
+
+#[cfg(test)]
+mod tests;

@@ -6,6 +6,12 @@ members = [
     "crates/yasql-storage-wal",
     "crates/yasql-storage-fast",
     "crates/yasql-ir",
+    "crates/yasql-sql",
+    "crates/yasql-exec",
+    "crates/yasql-error-analysis",
+    "crates/yasql-protocol-mysql",
+    "crates/yasql-protocol-pg",
+    "crates/yasql-protocol-redis",
 ]
 resolver = "2"
 
@@ -25,7 +31,7 @@ default = ["storage-memory", "storage-wal", "storage-fast-wal"]
 storage-memory = ["dep:yasql-storage-memory"]
 storage-wal = ["dep:yasql-storage-wal"]
 storage-fast-wal = ["dep:yasql-storage-fast"]
-error-analysis = []
+error-analysis = ["yasql-error-analysis/error-analysis", "yasql-exec/error-analysis"]
 
 [dependencies]
 yasql-core = { path = "crates/yasql-core" }
@@ -34,6 +40,12 @@ yasql-storage-memory = { path = "crates/yasql-storage-memory", optional = true }
 yasql-storage-wal = { path = "crates/yasql-storage-wal", optional = true }
 yasql-storage-fast = { path = "crates/yasql-storage-fast", optional = true }
 yasql-ir = { path = "crates/yasql-ir" }
+yasql-sql = { path = "crates/yasql-sql" }
+yasql-exec = { path = "crates/yasql-exec" }
+yasql-error-analysis = { path = "crates/yasql-error-analysis" }
+yasql-protocol-mysql = { path = "crates/yasql-protocol-mysql" }
+yasql-protocol-pg = { path = "crates/yasql-protocol-pg" }
+yasql-protocol-redis = { path = "crates/yasql-protocol-redis" }
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rustls-pemfile = "2.2.0"
 serde_json = "1"

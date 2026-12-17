@@ -1,0 +1,13 @@
+[package]
+name = "yasql-protocol-pg"
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+description = "PostgreSQL wire protocol v3 adapter for yasql"
+
+[dependencies]
+yasql-core = { path = "../yasql-core" }
+yasql-sql = { path = "../yasql-sql" }
+yasql-ir = { path = "../yasql-ir" }
+yasql-exec = { path = "../yasql-exec" }
+yasql-storage-api = { path = "../yasql-storage-api" }

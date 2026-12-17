@@ -6,9 +6,9 @@
 //! through default-enabled `storage-*` features.
 
 pub mod logging;
-pub mod conn;
-pub mod error_analysis;
-pub mod protocol;
+pub use yasql_protocol_mysql::conn;
+pub use yasql_error_analysis as error_analysis;
+pub use yasql_protocol_mysql::protocol;
 pub mod server;
 pub mod sha1;
 pub mod signals;

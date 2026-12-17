@@ -1,0 +1,22 @@
+[package]
+name = "yasql-exec"
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+description = "Protocol-independent SQL execution engine for yasql"
+
+[features]
+default = []
+error-analysis = ["yasql-error-analysis/error-analysis"]
+
+[dependencies]
+yasql-core = { path = "../yasql-core" }
+yasql-ir = { path = "../yasql-ir" }
+yasql-sql = { path = "../yasql-sql" }
+yasql-storage-api = { path = "../yasql-storage-api" }
+yasql-error-analysis = { path = "../yasql-error-analysis" }
+serde_json = "1"
+
+[dev-dependencies]
+yasql-storage-memory = { path = "../yasql-storage-memory" }
+yasql-storage-fast = { path = "../yasql-storage-fast" }

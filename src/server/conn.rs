@@ -82,6 +82,7 @@ pub(super) fn handle_connection(
     conn_id: u32,
     tls: Option<Arc<rustls::ServerConfig>>,
     shutdown: Arc<std::sync::atomic::AtomicBool>,
+    ir_runtime: Arc<yasql_ir::IrRuntime>,
 ) -> io::Result<()> {
     let mut io = PacketIo::new(Conn::plain(stream));
     let login = match handshake(&mut io, &cfg, conn_id, tls.as_ref(), storage.as_ref())? {
@@ -94,6 +95,7 @@ pub(super) fn handle_connection(
         io.plain_clone_stream().map(Arc::new);
     let ack_gate: Option<Arc<AckGate>> = ack_stream.as_ref().map(|_| Arc::new(AckGate::new()));
     let mut session = Session::new(conn_id, &login_user);
+    session.ir_runtime = Some(ir_runtime);
     session.isolation = storage.global_isolation();
     if let Some(db) = initial_db {
         session.db = db;

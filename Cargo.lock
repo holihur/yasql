@@ -305,7 +305,13 @@ dependencies = [
  "rustls-pemfile",
  "serde_json",
  "yasql-core",
+ "yasql-error-analysis",
+ "yasql-exec",
  "yasql-ir",
+ "yasql-protocol-mysql",
+ "yasql-protocol-pg",
+ "yasql-protocol-redis",
+ "yasql-sql",
  "yasql-storage-api",
  "yasql-storage-fast",
  "yasql-storage-memory",
@@ -317,9 +323,66 @@ name = "yasql-core"
 version = "1.0.0"
 
 [[package]]
+name = "yasql-error-analysis"
+version = "1.0.0"
+
+[[package]]
+name = "yasql-exec"
+version = "1.0.0"
+dependencies = [
+ "serde_json",
+ "yasql-core",
+ "yasql-error-analysis",
+ "yasql-ir",
+ "yasql-sql",
+ "yasql-storage-api",
+ "yasql-storage-fast",
+ "yasql-storage-memory",
+]
+
+[[package]]
 name = "yasql-ir"
 version = "1.0.0"
 dependencies = [
+ "yasql-core",
+ "yasql-sql",
+]
+
+[[package]]
+name = "yasql-protocol-mysql"
+version = "1.0.0"
+dependencies = [
+ "rustls",
+ "rustls-pemfile",
+ "yasql-core",
+]
+
+[[package]]
+name = "yasql-protocol-pg"
+version = "1.0.0"
+dependencies = [
+ "yasql-core",
+ "yasql-exec",
+ "yasql-ir",
+ "yasql-sql",
+ "yasql-storage-api",
+]
+
+[[package]]
+name = "yasql-protocol-redis"
+version = "1.0.0"
+dependencies = [
+ "yasql-core",
+ "yasql-ir",
+ "yasql-storage-api",
+ "yasql-storage-memory",
+]
+
+[[package]]
+name = "yasql-sql"
+version = "1.0.0"
+dependencies = [
+ "serde_json",
  "yasql-core",
 ]
 
