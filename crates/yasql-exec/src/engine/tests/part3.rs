@@ -639,4 +639,7 @@ fn column_collation_compare_and_like() {
     assert_eq!(rows, vec![vec![Value::Int(1)]]);
     let (_, rows) = db.rows("SELECT id FROM coll_t WHERE bin LIKE 'A%'");
     assert!(rows.is_empty());
+    db.run("INSERT INTO coll_t VALUES (2, 'B', 'B'), (3, 'c', 'c')");
+    let (_, rows) = db.rows("SELECT ci FROM coll_t ORDER BY ci");
+    assert_eq!(rows.iter().map(|r| r[0].to_text().unwrap().to_ascii_lowercase()).collect::<Vec<_>>(), vec!["a", "b", "c"]);
 }

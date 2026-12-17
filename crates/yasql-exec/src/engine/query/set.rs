@@ -248,7 +248,7 @@ pub(crate) fn sort_output_rows(
     cols: &[Column],
     order: &[(String, bool)],
 ) -> SqlResult<()> {
-    let mut specs: Vec<(usize, bool)> = Vec::with_capacity(order.len());
+    let mut specs: Vec<(usize, bool, Option<String>)> = Vec::with_capacity(order.len());
     for (name, asc) in order {
         if let Some(expr_sql) = name.strip_prefix("__expr:") {
             let e = yasql_sql::parser::parse_expr_sql(expr_sql)?;
@@ -281,13 +281,14 @@ pub(crate) fn sort_output_rows(
                 format!("Unknown column '{}' in 'order clause'", name),
             ));
         };
-        specs.push((idx, *asc));
+        let coll = cols.get(idx).map(|c| c.collation.to_string()).filter(|c| !c.is_empty());
+        specs.push((idx, *asc, coll));
     }
     rows.sort_by(|a, b| {
-        for (idx, asc) in &specs {
+        for (idx, asc, coll) in &specs {
             let av = a.get(*idx).unwrap_or(&Value::Null);
             let bv = b.get(*idx).unwrap_or(&Value::Null);
-            let ord = cmp_for_sort(av, bv);
+            let ord = cmp_for_sort_coll(av, bv, coll.as_deref());
             if ord != Ordering::Equal {
                 return if *asc { ord } else { ord.reverse() };
             }

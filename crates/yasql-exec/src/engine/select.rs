@@ -993,9 +993,16 @@ pub(crate) fn exec_select_single(
             Expr(Expr),
         }
         let mut ord_srcs: Vec<OrdSrc> = Vec::with_capacity(sel.order.len());
+        let mut ord_colls: Vec<Option<String>> = Vec::with_capacity(sel.order.len());
         for (name, _) in &sel.order {
             if let Some(expr_sql) = name.strip_prefix("__expr:") {
-                ord_srcs.push(OrdSrc::Expr(yasql_sql::parser::parse_expr_sql(expr_sql)?));
+                let expr = yasql_sql::parser::parse_expr_sql(expr_sql)?;
+                let coll = match &expr {
+                    Expr::Col(n) => find_column(&src_cols, n).and_then(|i| src_cols.get(i)).map(|c| c.collation.to_string()).filter(|c| !c.is_empty()),
+                    _ => None,
+                };
+                ord_colls.push(coll);
+                ord_srcs.push(OrdSrc::Expr(expr));
                 continue;
             }
             let src = if let Ok(n) = name.parse::<usize>() {
@@ -1021,6 +1028,15 @@ pub(crate) fn exec_select_single(
                     format!("Unknown column '{}' in 'order clause'", name),
                 ));
             };
+            let coll = match &src {
+                OrdSrc::Out(oi) => out_cols.get(*oi).map(|c| c.collation.to_string()).filter(|c| !c.is_empty()),
+                OrdSrc::Src(si) => src_cols.get(*si).map(|c| c.collation.to_string()).filter(|c| !c.is_empty()),
+                OrdSrc::Expr(e) => match e {
+                    Expr::Col(n) => find_column(&src_cols, n).and_then(|i| src_cols.get(i)).map(|c| c.collation.to_string()).filter(|c| !c.is_empty()),
+                    _ => None,
+                },
+            };
+            ord_colls.push(coll.clone());
             ord_srcs.push(src);
         }
         let n = matched.len();
@@ -1048,7 +1064,7 @@ pub(crate) fn exec_select_single(
         let mut idx: Vec<usize> = (0..n).collect();
         let cmp = |a: &usize, b: &usize| -> Ordering {
             for (k, (_, asc)) in sel.order.iter().enumerate() {
-                let ord = cmp_for_sort(&keys[*a][k], &keys[*b][k]);
+                let ord = cmp_for_sort_coll(&keys[*a][k], &keys[*b][k], ord_colls.get(k).and_then(|c| c.as_deref()));
                 if ord != Ordering::Equal {
                     return if *asc { ord } else { ord.reverse() };
                 }
@@ -1232,10 +1248,21 @@ pub(crate) fn exec_select_single(
             }
             keys.push(row_keys);
         }
+        let order_colls: Vec<Option<String>> = sel.order.iter().map(|(name, _)| {
+            let expr_name = name.strip_prefix("__expr:").unwrap_or(name);
+            if let Ok(Expr::Col(n)) = yasql_sql::parser::parse_expr_sql(expr_name) {
+                return find_column(&out_cols, &n).and_then(|i| out_cols.get(i))
+                    .or_else(|| find_column(&src_cols, &n).and_then(|i| src_cols.get(i)))
+                    .map(|c| c.collation.to_string()).filter(|c| !c.is_empty());
+            }
+            find_column(&out_cols, name).and_then(|i| out_cols.get(i))
+                .or_else(|| find_column(&src_cols, name).and_then(|i| src_cols.get(i)))
+                .map(|c| c.collation.to_string()).filter(|c| !c.is_empty())
+        }).collect();
         let mut idx: Vec<usize> = (0..out_rows.len()).collect();
         idx.sort_by(|a, b| {
             for (k, (_, asc)) in sel.order.iter().enumerate() {
-                let ord = cmp_for_sort(&keys[*a][k], &keys[*b][k]);
+                let ord = cmp_for_sort_coll(&keys[*a][k], &keys[*b][k], order_colls.get(k).and_then(|c| c.as_deref()));
                 if ord != Ordering::Equal {
                     return if *asc { ord } else { ord.reverse() };
                 }

@@ -367,6 +367,21 @@ pub(crate) fn cmp_for_sort(a: &Value, b: &Value) -> Ordering {
     }
 }
 
+pub(crate) fn cmp_for_sort_coll(a: &Value, b: &Value, collation: Option<&str>) -> Ordering {
+    match (a.is_null(), b.is_null()) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Less,
+        (false, true) => Ordering::Greater,
+        (false, false) => {
+            if let (Value::Str(x), Value::Str(y), Some(coll)) = (a, b, collation) {
+                yasql_core::charset::compare_collation(x, y, coll).unwrap_or_else(|_| cmp_values(a, b).unwrap_or(Ordering::Equal))
+            } else {
+                cmp_values(a, b).unwrap_or(Ordering::Equal)
+            }
+        }
+    }
+}
+
 pub(crate) fn order_key_value(
     access: &mut dyn TableAccess,
     session: &mut Session,

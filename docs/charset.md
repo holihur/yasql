@@ -21,7 +21,7 @@
 - 未实现 MySQL 8 全部 200+ collation 的严格 UCA/语言 tailoring 权重；当前仅支持目录中标记 `supported=true` 的 79 个主流/默认/bin collation，使用自研规则（casefold + 常见 Latin 重音剥离 + PAD/NO PAD + 字节/码点比较），不等价于 MySQL 内部 UCA 权重表。未支持 collation 返回 `UnsupportedCollation`/`UnknownCollation`，不静默按 binary/UTF-8 回退。
 - `eucjpms` 映射由离线 EUC-JP（`euc_jp`）数据生成，MS 扩展边界以已提交静态表为准。
 - `latin1` 使用 ISO-8859-1 字节映射（Python offline codec），与 MySQL latin1 对 0x80–0x9F 的历史映射可能存在差异。
-- **已接入部分元数据与执行**：`SHOW CHARACTER SET`、`SHOW COLLATION`、`information_schema.character_sets/collations/collation_character_set_applicability`、`SET NAMES` 校验/默认 collation（错误 1115/1253/1273）、列级 `COLLATE` 解析并写入 `Column`/WAL/snapshot、information_schema.columns 与 MySQL 协议列 charset ID、表达式 `=`/比较与 `LIKE` 使用列 collation 已接入；**仍未完成**：表级/库级 charset/collation DDL 元数据、索引/唯一键/ORDER BY/GROUP BY/DISTINCT/JOIN/前缀索引按 collation 执行、MySQL 协议握手/结果按连接 charset 转码、非 UTF-8 原始字节经所有存储/协议路径无损、三引擎重启旧数据兼容与真实客户端字符集全矩阵测试。
+- **已接入部分元数据与执行**：`SHOW CHARACTER SET`、`SHOW COLLATION`、`information_schema.character_sets/collations/collation_character_set_applicability`、`SET NAMES` 校验/默认 collation（错误 1115/1253/1273）、列级 `COLLATE` 解析并写入 `Column`/WAL/snapshot、information_schema.columns 与 MySQL 协议列 charset ID、表达式 `=`/比较、`LIKE` 与简单结果集 `ORDER BY` 使用列 collation 已接入；**仍未完成**：表级/库级 charset/collation DDL 元数据、索引/唯一键/ORDER BY/GROUP BY/DISTINCT/JOIN/前缀索引按 collation 执行、MySQL 协议握手/结果按连接 charset 转码、非 UTF-8 原始字节经所有存储/协议路径无损、三引擎重启旧数据兼容与真实客户端字符集全矩阵测试。
 
 ## 静态表来源与复现
 
