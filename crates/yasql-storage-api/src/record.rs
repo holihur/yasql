@@ -580,6 +580,8 @@ impl Writer {
         }
         self.str(&c.type_name);
         self.str(&c.comment);
+        self.str(&c.charset);
+        self.str(&c.collation);
     }
 
     fn grant(&mut self, g: &Grant) {
@@ -770,6 +772,8 @@ impl<'a> Reader<'a> {
         };
         let type_name = self.str()?;
         let comment = self.str()?;
+        let charset = self.str()?;
+        let collation = self.str()?;
         Ok(Column {
             qualifier: Arc::from(""),
             qualifier_full: Arc::from(""),
@@ -783,6 +787,8 @@ impl<'a> Reader<'a> {
             type_name: type_name.into(),
             comment: comment.into(),
             merged_away: false,
+            charset: charset.into(),
+            collation: collation.into(),
         })
     }
 

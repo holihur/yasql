@@ -44,10 +44,24 @@ impl Parser {
             } else if self.eat_word("COMMENT") {
                 col.comment = self.parse_string_literal()?.into();
             } else if self.eat_word("COLLATE") {
-                self.ident()?;
+                let coll = self.ident()?;
+                let info = yasql_core::charset::find_collation(&coll)
+                    .ok_or_else(|| MysqlError::new(1273, "HY000", format!("Unknown collation: '{}'", coll)))?;
+                if !info.supported {
+                    return Err(MysqlError::new(1273, "HY000", format!("Unsupported collation: '{}'", coll)));
+                }
+                col.charset = info.charset.into();
+                col.collation = info.name.into();
             } else if self.eat_word("CHARACTER") {
                 self.expect_word("SET")?;
-                self.ident()?;
+                let cs = self.ident()?;
+                let info = yasql_core::charset::find_charset(&cs)
+                    .filter(|c| c.supported)
+                    .ok_or_else(|| MysqlError::new(1115, "42000", format!("Unknown character set: '{}'", cs)))?;
+                col.charset = info.name.into();
+                if col.collation.is_empty() {
+                    col.collation = info.default_collation.into();
+                }
             } else if self.eat_word("ON") {
                 // ON UPDATE CURRENT_TIMESTAMP
                 self.eat_word("UPDATE");

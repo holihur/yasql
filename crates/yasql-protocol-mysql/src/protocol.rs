@@ -3,6 +3,7 @@
 
 use crate::conn::Conn;
 use yasql_core::types::{Column, DataType, Value};
+use yasql_core::charset::find_collation;
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 
@@ -361,12 +362,14 @@ impl PacketIo {
             push_lenenc_bytes(p, col.name.as_bytes());
             push_lenenc_bytes(p, col.name.as_bytes());
             p.push(0x0c);
-            let charset: u8 = if matches!(col.ty, DataType::Blob) {
-                CHARSET_BINARY
+            let charset: u16 = if !col.collation.is_empty() {
+                find_collation(&col.collation).map(|c| c.id).unwrap_or(if matches!(col.ty, DataType::Blob) { CHARSET_BINARY as u16 } else { CHARSET_UTF8 as u16 })
+            } else if matches!(col.ty, DataType::Blob) {
+                CHARSET_BINARY as u16
             } else {
-                CHARSET_UTF8
+                CHARSET_UTF8 as u16
             };
-            p.extend_from_slice(&(charset as u16).to_le_bytes());
+            p.extend_from_slice(&charset.to_le_bytes());
             p.extend_from_slice(&col.ty.column_length().to_le_bytes());
             p.push(col.ty.mysql_type());
             let mut flags = 0u16;
@@ -713,12 +716,14 @@ pub fn column_def_packet(col: &Column, table: &str) -> Vec<u8> {
     push_lenenc_bytes(&mut p, col.name.as_bytes()); // name
     push_lenenc_bytes(&mut p, col.name.as_bytes()); // org name
     p.push(0x0c); // length of fixed fields
-    let charset: u8 = if matches!(col.ty, DataType::Blob) {
-        CHARSET_BINARY
+    let charset: u16 = if !col.collation.is_empty() {
+        find_collation(&col.collation).map(|c| c.id).unwrap_or(if matches!(col.ty, DataType::Blob) { CHARSET_BINARY as u16 } else { CHARSET_UTF8 as u16 })
+    } else if matches!(col.ty, DataType::Blob) {
+        CHARSET_BINARY as u16
     } else {
-        CHARSET_UTF8
+        CHARSET_UTF8 as u16
     };
-    p.extend_from_slice(&(charset as u16).to_le_bytes());
+    p.extend_from_slice(&charset.to_le_bytes());
     p.extend_from_slice(&col.ty.column_length().to_le_bytes());
     p.push(col.ty.mysql_type());
 

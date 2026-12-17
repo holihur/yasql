@@ -437,12 +437,12 @@ pub(crate) fn information_schema_rows(
                     num_scale,
                     Value::Null,
                     if is_string {
-                        Value::Str("utf8mb4".to_string())
+                        Value::Str(if c.charset.is_empty() { "utf8mb4".to_string() } else { c.charset.to_string() })
                     } else {
                         Value::Null
                     },
                     if is_string {
-                        Value::Str("utf8mb4_0900_bin".to_string())
+                        Value::Str(if c.collation.is_empty() { "utf8mb4_0900_bin".to_string() } else { c.collation.to_string() })
                     } else {
                         Value::Null
                     },

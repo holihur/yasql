@@ -609,6 +609,9 @@ pub struct Column {
     /// Runtime-only: column is an original USING/NATURAL column kept for
     /// qualified references; hidden from SELECT * and unqualified lookup.
     pub merged_away: bool,
+    /// Explicit column charset/collation (empty = inherit server default).
+    pub charset: Arc<str>,
+    pub collation: Arc<str>,
 }
 
 impl Column {
@@ -626,6 +629,8 @@ impl Column {
             type_name: Arc::from(""),
             comment: Arc::from(""),
             merged_away: false,
+            charset: Arc::from(""),
+            collation: Arc::from(""),
         }
     }
 
@@ -643,6 +648,8 @@ impl Column {
             type_name: Arc::from(""),
             comment: Arc::from(""),
             merged_away: false,
+            charset: Arc::from(""),
+            collation: Arc::from(""),
         }
     }
 }
