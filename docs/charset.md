@@ -27,7 +27,7 @@
   - 前缀索引长度仍按既有解析规则接受并作为全列索引处理（非 MySQL 前缀截断语义）；前缀索引的独立截断/唯一性语义未实现。
   - `JOIN` 的索引顺序/哈希连接未单独按 collation 重写，`ON` 表达式走通用比较（显式不同 collation 报 1267，已验证）；复杂聚合 DISTINCT/窗口排序内部未全部按 collation 归一化（窗口分区已归一化）。
   - `ucs2`/`utf16`/`utf32` 等宽字符协议传输目前按内部 Unicode 字符串经连接 charset 编码；真实 mysql-connector 回归覆盖 8 个常见字符集，未对全部 38 字符集建立客户端全矩阵。
-  - 已完成门禁：`cargo test --workspace` 211 项、clippy、error-analysis feature、policy、`generate_compat --check`；`tests/charset_test.sh`（真实 mysql-connector 8 字符集 + 重启持久化）、`tests/pg_redis_test.sh`、wal/wal-fast `recovery_drill`（各 12 passed）、`kill9_load`、`schema_objects`、`isolation_locks`、`foreign_keys`、`multidb_permissions`、`shutdown`、`fast_wal_cross_db`、`fast_wal_parallel_ack`、`indexes`、`joins_subquery` 均通过；连续 3 次 `tests/load.sh 3360` = 14277.0 / 13939.3 / 14251.8 QPS（中位 14251.8，p99 1.78–2.18ms），原始日志归档 `docs/perf/charset_*`。
+  - 已完成门禁：`cargo test --workspace` 211 项、clippy、error-analysis feature、policy、`generate_compat --check`；`tests/charset_test.sh`（真实 mysql-connector 8 字符集 + 重启持久化）、`tests/pg_redis_test.sh`、wal/wal-fast `recovery_drill`（各 12 passed）、`kill9_load`、`schema_objects`、`isolation_locks`、`foreign_keys`、`multidb_permissions`、`shutdown`、`fast_wal_cross_db`、`fast_wal_parallel_ack`、`indexes`、`joins_subquery` 均通过；连续 3 次 `tests/load.sh 3360` = 13846.1 / 13965.3 / 14253.2 QPS（中位 13965.3，p99 1.76–2.03ms），原始日志归档 `docs/perf/charset_*`。
 
 ## 静态表来源与复现
 
