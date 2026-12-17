@@ -1,6 +1,6 @@
 //! IR compiler, safe JIT-style plan cache, and VM dispatch.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
@@ -433,7 +433,6 @@ mod tests {
     use yasql_sql::ast::{BinOp, Expr, SelectItem, SelectStmt, Stmt};
     use crate::ir::IrExpr;
     use crate::kv::KvEntry;
-    use std::collections::HashMap;
     use yasql_core::types::Value;
 
     fn select_stmt(expr: Expr) -> Stmt {

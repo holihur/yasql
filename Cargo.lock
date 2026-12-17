@@ -325,6 +325,9 @@ version = "1.0.0"
 [[package]]
 name = "yasql-error-analysis"
 version = "1.0.0"
+dependencies = [
+ "serde_json",
+]
 
 [[package]]
 name = "yasql-exec"
