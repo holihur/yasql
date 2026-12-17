@@ -629,6 +629,21 @@ fn charset_metadata_show_information_schema_and_set_names() {
     assert!(ddl.contains("DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci"), "ddl={ddl}");
     let (_, rows) = db.rows("SELECT TABLE_COLLATION FROM information_schema.tables WHERE TABLE_NAME = 'cs_t'");
     assert_eq!(rows, vec![vec![s("latin1_swedish_ci")]]);
+    assert_eq!(db.err("CREATE DATABASE bad_cs CHARACTER SET dec8").code, 1115);
+    assert_eq!(db.err("CREATE DATABASE bad_coll DEFAULT CHARSET utf8mb4 COLLATE latin1_bin").code, 1253);
+    assert_eq!(db.err("CREATE DATABASE bad_coll2 COLLATE no_such").code, 1273);
+    db.run("CREATE DATABASE cs_db DEFAULT CHARACTER SET latin1 COLLATE latin1_swedish_ci");
+    let (_, rows) = db.rows("SHOW CREATE DATABASE cs_db");
+    let ddl = rows[0][1].to_text().unwrap();
+    assert!(ddl.contains("latin1") && ddl.contains("latin1_swedish_ci"), "ddl={ddl}");
+    let (_, rows) = db.rows("SELECT DEFAULT_CHARACTER_SET_NAME, DEFAULT_COLLATION_NAME FROM information_schema.schemata WHERE SCHEMA_NAME='cs_db'");
+    assert_eq!(rows, vec![vec![s("latin1"), s("latin1_swedish_ci")]]);
+    db.run("USE cs_db");
+    db.run("CREATE TABLE inherited (id INT PRIMARY KEY, v VARCHAR(16))");
+    let (_, rows) = db.rows("SHOW CREATE TABLE inherited");
+    let ddl = rows[0][1].to_text().unwrap();
+    assert!(ddl.contains("latin1") && ddl.contains("latin1_swedish_ci"), "ddl={ddl}");
+    db.run("USE yasql");
 }
 
 
@@ -672,4 +687,14 @@ fn column_collation_compare_and_like() {
     assert_eq!(rows.len(), 3);
     let (_, rows) = db.rows("SELECT DISTINCT bin FROM coll_t");
     assert_eq!(rows.len(), 4);
+    let (_, rows) = db.rows("SELECT id FROM coll_t WHERE ci IN ('A', 'c') ORDER BY id");
+    assert_eq!(rows, vec![vec![Value::Int(1)], vec![Value::Int(3)], vec![Value::Int(4)]]);
+    let (_, rows) = db.rows("SELECT id FROM coll_t WHERE ci BETWEEN 'A' AND 'b' ORDER BY id");
+    assert_eq!(rows, vec![vec![Value::Int(1)], vec![Value::Int(2)], vec![Value::Int(4)]]);
+    let (_, rows) = db.rows("SELECT CASE ci WHEN 'A' THEN 1 ELSE 0 END FROM coll_t WHERE id=1");
+    assert_eq!(rows, vec![vec![Value::Int(1)]]);
+    assert_eq!(db.rows("SELECT COUNT(DISTINCT ci), COUNT(DISTINCT bin) FROM coll_t").1, vec![vec![Value::Int(3), Value::Int(4)]]);
+    assert_eq!(db.rows("SELECT SUM(v) FROM (SELECT SUM(v) OVER (PARTITION BY ci) AS v FROM (SELECT ci, 1 AS v FROM coll_t) s) t").1, vec![vec![Value::Int(6)]]);
+    assert_eq!(db.rows("SELECT COUNT(*) FROM coll_t t1 JOIN coll_t t2 ON t1.ci = t2.ci").1, vec![vec![Value::Int(6)]]);
+    assert_eq!(db.err("SELECT COUNT(*) FROM coll_t t1 JOIN coll_t t2 ON t1.ci = t2.bin").code, 1267);
 }

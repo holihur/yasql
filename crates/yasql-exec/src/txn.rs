@@ -570,6 +570,17 @@ pub trait TableAccess {
 
     // -- databases / users --------------------------------------------------
     fn create_database(&mut self, name: &str, if_not_exists: bool) -> SqlResult<()>;
+    fn create_database_charset(
+        &mut self,
+        name: &str,
+        if_not_exists: bool,
+        charset: &str,
+        collation: &str,
+    ) -> SqlResult<()> {
+        let _ = (charset, collation);
+        self.create_database(name, if_not_exists)
+    }
+    fn database_charset(&self, name: &str) -> (String, String);
     fn drop_database(&mut self, name: &str, if_exists: bool) -> SqlResult<()>;
     fn list_databases(&self) -> Vec<String>;
     fn database_exists(&self, name: &str) -> bool;
@@ -761,6 +772,23 @@ impl TableAccess for StoreAccess<'_> {
 
     fn create_database(&mut self, name: &str, if_not_exists: bool) -> SqlResult<()> {
         self.storage.create_database(name, if_not_exists)
+    }
+
+    fn create_database_charset(
+        &mut self,
+        name: &str,
+        if_not_exists: bool,
+        charset: &str,
+        collation: &str,
+    ) -> SqlResult<()> {
+        self.storage
+            .create_database_charset(name, if_not_exists, charset, collation)
+    }
+
+    fn database_charset(&self, name: &str) -> (String, String) {
+        self.storage.database_charset(name).unwrap_or_else(|| {
+            ("utf8mb4".to_string(), "utf8mb4_0900_bin".to_string())
+        })
     }
 
     fn drop_database(&mut self, name: &str, if_exists: bool) -> SqlResult<()> {
@@ -1264,6 +1292,23 @@ impl TableAccess for TxnAccess<'_> {
 
     fn create_database(&mut self, name: &str, if_not_exists: bool) -> SqlResult<()> {
         self.storage.create_database(name, if_not_exists)
+    }
+
+    fn create_database_charset(
+        &mut self,
+        name: &str,
+        if_not_exists: bool,
+        charset: &str,
+        collation: &str,
+    ) -> SqlResult<()> {
+        self.storage
+            .create_database_charset(name, if_not_exists, charset, collation)
+    }
+
+    fn database_charset(&self, name: &str) -> (String, String) {
+        self.storage.database_charset(name).unwrap_or_else(|| {
+            ("utf8mb4".to_string(), "utf8mb4_0900_bin".to_string())
+        })
     }
 
     fn drop_database(&mut self, name: &str, if_exists: bool) -> SqlResult<()> {

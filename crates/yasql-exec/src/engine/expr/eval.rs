@@ -174,7 +174,7 @@ pub fn eval_expr(access: &mut dyn TableAccess, e: &Expr, cols: &[Column], row: &
                     saw_null = true;
                     continue;
                 }
-                if cmp_values(&lv, &iv) == Some(Ordering::Equal) {
+                if cmp_expr_values(left, item, &lv, &iv, cols)? == Some(Ordering::Equal) {
                     found = true;
                     break;
                 }
@@ -195,8 +195,12 @@ pub fn eval_expr(access: &mut dyn TableAccess, e: &Expr, cols: &[Column], row: &
             if vv.is_null() || lov.is_null() || hiv.is_null() {
                 return Ok(Value::Null);
             }
-            let ge_lo = cmp_values(&vv, &lov).map(|o| o != Ordering::Less).unwrap_or(false);
-            let le_hi = cmp_values(&vv, &hiv).map(|o| o != Ordering::Greater).unwrap_or(false);
+            let ge_lo = cmp_expr_values(v, lo, &vv, &lov, cols)?
+                .map(|o| o != Ordering::Less)
+                .unwrap_or(false);
+            let le_hi = cmp_expr_values(v, hi, &vv, &hiv, cols)?
+                .map(|o| o != Ordering::Greater)
+                .unwrap_or(false);
             let inside = ge_lo && le_hi;
             let result = if *negated { !inside } else { inside };
             Ok(Value::Int(result as i64))
@@ -214,7 +218,7 @@ pub fn eval_expr(access: &mut dyn TableAccess, e: &Expr, cols: &[Column], row: &
                         if a.is_null() || b.is_null() {
                             false
                         } else {
-                            cmp_values(&a, &b) == Some(Ordering::Equal)
+                            cmp_expr_values(op, cond, &a, &b, cols)? == Some(Ordering::Equal)
                         }
                     }
                     None => eval_bool(access, cond, cols, row, session)?,
@@ -587,6 +591,32 @@ fn resolve_collation(l: &Expr, r: &Expr, cols: &[Column]) -> SqlResult<Option<St
 
 pub(crate) fn collation_for_expr(e: &Expr, cols: &[Column]) -> Option<String> {
     collation_with_coercibility(e, cols).map(|(c, _)| c)
+}
+
+pub(crate) fn collation_dedup_key(value: &Value, expr: &Expr, cols: &[Column]) -> SqlResult<String> {
+    if let (Some(coll), Value::Str(text)) = (collation_for_expr(expr, cols), value) {
+        let norm = yasql_core::charset::normalize_collation(text, &coll)
+            .map_err(map_charset_err)?;
+        return Ok(format!("c\u{1f}{}\u{1f}{}", coll, norm));
+    }
+    Ok(dedup_key(value))
+}
+
+pub(crate) fn cmp_expr_values(
+    left_expr: &Expr,
+    right_expr: &Expr,
+    left: &Value,
+    right: &Value,
+    cols: &[Column],
+) -> SqlResult<Option<Ordering>> {
+    if let (Value::Str(ls), Value::Str(rs)) = (left, right) {
+        if let Some(coll) = resolve_collation(left_expr, right_expr, cols)? {
+            return yasql_core::charset::compare_collation(ls, rs, &coll)
+                .map(Some)
+                .map_err(map_charset_err);
+        }
+    }
+    Ok(cmp_values(left, right))
 }
 
 pub(crate) fn map_charset_err(e: yasql_core::charset::CharsetError) -> MysqlError {

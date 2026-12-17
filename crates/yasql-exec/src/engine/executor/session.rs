@@ -284,8 +284,16 @@ pub(crate) fn execute_with(
         Stmt::CreateDatabase {
             name,
             if_not_exists,
+            charset,
+            collation,
         } => {
-            access.create_database(name, *if_not_exists)?;
+            let cs = charset.clone().unwrap_or_else(|| "utf8mb4".to_string());
+            let coll = collation.clone().unwrap_or_else(|| {
+                yasql_core::charset::find_charset(&cs)
+                    .map(|c| c.default_collation.to_string())
+                    .unwrap_or_else(|| "utf8mb4_0900_bin".to_string())
+            });
+            access.create_database_charset(name, *if_not_exists, &cs, &coll)?;
             Ok(Outcome::ok(1, 0))
         }
         Stmt::DropDatabase { name, if_exists } => {
@@ -494,6 +502,7 @@ pub(crate) fn execute_with(
                     format!("Unknown database '{}'", name),
                 ));
             }
+            let (cs, coll) = access.database_charset(name);
             Ok(Outcome::Rows {
                 columns: vec![
                     Column::new("Database", DataType::VarChar(64)),
@@ -502,8 +511,8 @@ pub(crate) fn execute_with(
                 rows: vec![vec![
                     Value::Str(name.clone()),
                     Value::Str(format!(
-                        "CREATE DATABASE `{}` /*!40100 DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin */",
-                        name
+                        "CREATE DATABASE `{}` /*!40100 DEFAULT CHARACTER SET {} COLLATE {} */",
+                        name, cs, coll
                     )),
                 ]],
             })

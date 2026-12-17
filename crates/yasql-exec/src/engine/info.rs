@@ -731,11 +731,12 @@ pub(crate) fn information_schema_rows(
                 db.eq_ignore_ascii_case("information_schema") || can_see_db_name(db)
             })
             .map(|db| {
+                let (cs, coll) = access.database_charset(&db);
                 vec![
                     Value::Str("def".to_string()),
                     Value::Str(db),
-                    Value::Str("utf8".to_string()),
-                    Value::Str("utf8_general_ci".to_string()),
+                    Value::Str(cs),
+                    Value::Str(coll),
                 ]
             })
             .collect();

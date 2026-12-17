@@ -248,7 +248,7 @@ pub(crate) fn compute_aggregate(
                             has_null = true;
                             break;
                         }
-                        parts.push(dedup_key(&v));
+                        parts.push(collation_dedup_key(&v, e, cols)?);
                     }
                     if !has_null {
                         seen.insert(parts.join("|"));
@@ -293,7 +293,7 @@ pub(crate) fn compute_aggregate(
                 if v.is_null() {
                     continue;
                 }
-                if distinct && !seen.insert(dedup_key(&v)) {
+                if distinct && !seen.insert(collation_dedup_key(&v, e, cols)?) {
                     continue;
                 }
                 values.push(v);

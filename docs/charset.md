@@ -21,12 +21,13 @@
 - 未实现 MySQL 8 全部 200+ collation 的严格 UCA/语言 tailoring 权重；当前仅支持目录中标记 `supported=true` 的 79 个主流/默认/bin collation，使用自研规则（casefold + 常见 Latin 重音剥离 + PAD/NO PAD + 字节/码点比较），不等价于 MySQL 内部 UCA 权重表。未支持 collation 返回 `UnsupportedCollation`/`UnknownCollation`，不静默按 binary/UTF-8 回退。
 - `eucjpms` 映射由离线 EUC-JP（`euc_jp`）数据生成，MS 扩展边界以已提交静态表为准。
 - `latin1` 使用 ISO-8859-1 字节映射（Python offline codec），与 MySQL latin1 对 0x80–0x9F 的历史映射可能存在差异。
-- **已接入**：`SHOW CHARACTER SET`、`SHOW COLLATION`、`information_schema.character_sets/collations/collation_character_set_applicability`、`SET NAMES` 校验/默认 collation（错误 1115/1253/1273）、列级 `COLLATE` 与表级 `DEFAULT CHARSET/COLLATE` 解析并写入 `Column`/`TableSchema`/WAL/snapshot、`SHOW CREATE TABLE`/`information_schema` 元数据、MySQL 协议列 charset ID、握手 collation 映射与客户端 SQL 解码、结果集按 `character_set_results` 编码、表达式 `=`/比较/`LIKE`/`ORDER BY`、`GROUP BY`/`DISTINCT`、`COLLATE` 表达式与 1267 混合 collation、Memory State 与 FastWal/fast_state 唯一键/二级索引/范围查找按列 collation、旧 WAL/snapshot schema 记录兼容（无扩展标记时按旧格式解码并采用默认字符集）。
+- **已接入**：`SHOW CHARACTER SET`、`SHOW COLLATION`、`information_schema.character_sets/collations/collation_character_set_applicability`、`SET NAMES` 校验/默认 collation（错误 1115/1253/1273）、库级 `CREATE DATABASE DEFAULT CHARACTER SET/COLLATE` 校验与持久化（`SHOW CREATE DATABASE`/`information_schema.schemata`/建表继承）、列级 `COLLATE` 与表级 `DEFAULT CHARSET/COLLATE` 解析并写入 `Column`/`TableSchema`/WAL/snapshot、`SHOW CREATE TABLE`/`information_schema` 元数据、MySQL 协议列 charset ID、握手 collation 映射与客户端 SQL 解码、预编译字符串参数按客户端字符集解码、结果集按 `character_set_results` 编码、表达式 `=`/比较/`BETWEEN`/`IN`/`CASE`/`LIKE`/`ORDER BY`/`GROUP BY`/`DISTINCT`/窗口分区、`COLLATE` 表达式与 1267 混合 collation、Memory State 与 FastWal/fast_state 唯一键/二级索引/范围查找/TOP-K 按列 collation、旧 WAL/snapshot schema/数据库记录兼容（无扩展标记时按旧格式解码并采用默认字符集）。
 - **仍未完成（边界）**：
   - 未实现 MySQL 8 全部 200+ collation 的严格 UCA/语言 tailoring；未支持和未在目录中标记 `supported=true` 的 collation 直接报错，不静默回退。
   - 前缀索引长度仍按既有解析规则接受并作为全列索引处理（非 MySQL 前缀截断语义）；前缀索引的独立截断/唯一性语义未实现。
-  - `JOIN` 的索引顺序/哈希连接未单独按 collation 重写，仅 `ON` 表达式走通用比较（显式不同 collation 报 1267）；复杂聚合 DISTINCT/窗口分区未全面按 collation 归一化。
-  - `ucs2`/`utf16`/`utf32` 等宽字符协议传输目前按内部 UTF-8 字符串经连接 charset 编码，未对所有客户端组合做真实客户端全矩阵；完整字符集客户端矩阵、3 次性能门禁与恢复/kill9 复测尚待最后门禁批次。
+  - `JOIN` 的索引顺序/哈希连接未单独按 collation 重写，`ON` 表达式走通用比较（显式不同 collation 报 1267，已验证）；复杂聚合 DISTINCT/窗口排序内部未全部按 collation 归一化（窗口分区已归一化）。
+  - `ucs2`/`utf16`/`utf32` 等宽字符协议传输目前按内部 Unicode 字符串经连接 charset 编码；真实 mysql-connector 回归覆盖 8 个常见字符集，未对全部 38 字符集建立客户端全矩阵。
+  - 已完成门禁：`cargo test --workspace` 211 项、clippy、error-analysis feature、policy、`generate_compat --check`；`tests/charset_test.sh`、`tests/pg_redis_test.sh`、wal/wal-fast `recovery_drill`（各 12 passed）；连续 3 次 `tests/load.sh 3360` = 14224.2 / 14220.4 / 14307.1 QPS（中位 14224.2，p99 1.73–1.82ms），原始日志归档 `docs/perf/charset_*`。
 
 ## 静态表来源与复现
 

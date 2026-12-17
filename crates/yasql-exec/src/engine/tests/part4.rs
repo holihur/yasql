@@ -591,6 +591,7 @@ use super::*;
             )
             .unwrap() else { panic!("expected rows") };
             assert_eq!(rows, vec![vec![Value::Int(3)]]);
+            execute_sql(storage.as_ref(), &mut session, "CREATE DATABASE cs_db DEFAULT CHARACTER SET latin1 COLLATE latin1_swedish_ci").unwrap();
             // Simulate a crash before checkpoint: drop without running Drop so
             // recovery must replay the persisted WAL frames.
             std::mem::forget(storage);
@@ -612,6 +613,13 @@ use super::*;
             )
             .unwrap() else { panic!("expected rows") };
             assert_eq!(rows, vec![vec![Value::Int(8)]]);
+            let Outcome::Rows { rows, .. } = execute_sql(
+                storage.as_ref(),
+                &mut session,
+                "SELECT DEFAULT_CHARACTER_SET_NAME, DEFAULT_COLLATION_NAME FROM information_schema.schemata WHERE SCHEMA_NAME='cs_db'",
+            )
+            .unwrap() else { panic!("expected rows") };
+            assert_eq!(rows, vec![vec![s("latin1"), s("latin1_swedish_ci")]]);
             execute_sql(storage.as_ref(), &mut session, "CREATE TABLE c_u (id INT PRIMARY KEY, u VARCHAR(8) UNIQUE COLLATE utf8mb4_general_ci)").unwrap();
             execute_sql(storage.as_ref(), &mut session, "INSERT INTO c_u VALUES (1, 'a')").unwrap();
             assert_eq!(execute_sql(storage.as_ref(), &mut session, "INSERT INTO c_u VALUES (2, 'A')").unwrap_err().code, 1062);

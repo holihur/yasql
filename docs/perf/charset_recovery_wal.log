@@ -1,0 +1,36 @@
+== build ==
+   Compiling yasql-core v1.0.0 (/root/yasql/crates/yasql-core)
+   Compiling yasql-error-analysis v1.0.0 (/root/yasql/crates/yasql-error-analysis)
+   Compiling yasql-storage-api v1.0.0 (/root/yasql/crates/yasql-storage-api)
+   Compiling yasql-sql v1.0.0 (/root/yasql/crates/yasql-sql)
+   Compiling yasql-ir v1.0.0 (/root/yasql/crates/yasql-ir)
+   Compiling yasql-exec v1.0.0 (/root/yasql/crates/yasql-exec)
+   Compiling yasql-protocol-pg v1.0.0 (/root/yasql/crates/yasql-protocol-pg)
+   Compiling yasql-protocol-redis v1.0.0 (/root/yasql/crates/yasql-protocol-redis)
+   Compiling yasql-storage-fast v1.0.0 (/root/yasql/crates/yasql-storage-fast)
+   Compiling yasql-storage-memory v1.0.0 (/root/yasql/crates/yasql-storage-memory)
+   Compiling yasql-storage-wal v1.0.0 (/root/yasql/crates/yasql-storage-wal)
+   Compiling yasql-protocol-mysql v1.0.0 (/root/yasql/crates/yasql-protocol-mysql)
+   Compiling yasql v1.0.0 (/root/yasql)
+    Finished `release` profile [optimized] target(s) in 6m 15s
+== round 1: data must survive kill -9 ==
+  ok   200 rows visible before crash
+  ok   auto-increment reached 200
+  ok   200 rows after kill -9 + restart
+  ok   first id preserved
+  ok   last id preserved
+  ok   row content preserved
+  ok   schema preserved
+  ok   auto-increment counter preserved
+== round 2: torn tail must be truncated ==
+  ok   201 rows survive a torn tail
+  ok   torn tail truncated (8658 -> 8608 bytes)
+== round 3: further commits survive another crash ==
+  ok   251 rows after second crash
+  ok   newest row visible
+
+== files in data dir ==
+  total 12
+  -rw-r--r-- 1 root root 10727 Dec 18 02:48 wal.log
+
+== summary: 12 passed, 0 failed ==

@@ -1,6 +1,7 @@
 use super::*;
 
 const SCHEMA_EXT_MAGIC: &[u8] = b"YCH1";
+const DB_EXT_MAGIC: &[u8] = b"YDB1";
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum WalRecord {
@@ -70,6 +71,8 @@ pub enum WalRecord {
     AlterTable(TableSchema),
     CreateDatabase {
         name: String,
+        charset: String,
+        collation: String,
     },
     DropDatabase {
         name: String,
@@ -253,9 +256,12 @@ impl WalRecord {
                 w.u8(KIND_ALTER_TABLE);
                 w.schema(schema);
             }
-            WalRecord::CreateDatabase { name } => {
+            WalRecord::CreateDatabase { name, charset, collation } => {
                 w.u8(KIND_CREATE_DATABASE);
                 w.str(name);
+                w.buf.extend_from_slice(DB_EXT_MAGIC);
+                w.str(charset);
+                w.str(collation);
             }
             WalRecord::DropDatabase { name } => {
                 w.u8(KIND_DROP_DATABASE);
@@ -415,7 +421,19 @@ impl WalRecord {
                 kind: r.str()?,
             },
             KIND_ALTER_TABLE => WalRecord::AlterTable(r.schema()?),
-            KIND_CREATE_DATABASE => WalRecord::CreateDatabase { name: r.str()? },
+            KIND_CREATE_DATABASE => {
+                let name = r.str()?;
+                let (charset, collation) = if r.remaining() > 0 {
+                    let magic = r.take(DB_EXT_MAGIC.len())?;
+                    if magic != DB_EXT_MAGIC {
+                        return Err(corruption("invalid database extension marker"));
+                    }
+                    (r.str()?, r.str()?)
+                } else {
+                    ("utf8mb4".to_string(), "utf8mb4_0900_bin".to_string())
+                };
+                WalRecord::CreateDatabase { name, charset, collation }
+            }
             KIND_DROP_DATABASE => WalRecord::DropDatabase { name: r.str()? },
             KIND_CREATE_USER => WalRecord::CreateUser(r.user()?),
             KIND_DROP_USER => WalRecord::DropUser { name: r.str()? },
@@ -1068,6 +1086,28 @@ mod tests {
                 assert_eq!(d.collation, "utf8mb4_0900_bin");
                 assert_eq!(&*d.columns[1].charset, "");
                 assert_eq!(&*d.columns[1].collation, "");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        let db = WalRecord::CreateDatabase {
+            name: "d".to_string(),
+            charset: "latin1".to_string(),
+            collation: "latin1_swedish_ci".to_string(),
+        };
+        let db_bytes = db.encode();
+        let pos = db_bytes
+            .windows(DB_EXT_MAGIC.len())
+            .rposition(|w| w == DB_EXT_MAGIC)
+            .expect("db extension marker");
+        match WalRecord::decode(&db_bytes).unwrap() {
+            WalRecord::CreateDatabase { name, charset, collation } => {
+                assert_eq!((name.as_str(), charset.as_str(), collation.as_str()), ("d", "latin1", "latin1_swedish_ci"));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match WalRecord::decode(&db_bytes[..pos]).unwrap() {
+            WalRecord::CreateDatabase { name, charset, collation } => {
+                assert_eq!((name.as_str(), charset.as_str(), collation.as_str()), ("d", "utf8mb4", "utf8mb4_0900_bin"));
             }
             other => panic!("unexpected {other:?}"),
         }

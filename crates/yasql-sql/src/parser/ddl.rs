@@ -187,10 +187,57 @@ impl Parser {
                 false
             };
             let db = self.ident()?;
-            self.drain();
+            let mut charset: Option<String> = None;
+            let mut collation: Option<String> = None;
+            while !self.at_end() && !self.at_sym(";") {
+                if self.eat_word("DEFAULT") || self.is_word("CHARSET") || self.is_word("CHARACTER") || self.is_word("COLLATE") {
+                    if self.eat_word("CHARSET")
+                        || (self.eat_word("CHARACTER") && {
+                            self.expect_word("SET")?;
+                            true
+                        })
+                    {
+                        let _ = self.eat_sym("=");
+                        let v = self.ident()?;
+                        let info = yasql_core::charset::find_charset(&v)
+                            .filter(|c| c.supported)
+                            .ok_or_else(|| MysqlError::new(1115, "42000", format!("Unknown character set: '{}'", v)))?;
+                        charset = Some(info.name.to_string());
+                    } else if self.eat_word("COLLATE") {
+                        let _ = self.eat_sym("=");
+                        let v = self.ident()?;
+                        let info = yasql_core::charset::find_collation(&v)
+                            .filter(|c| c.supported)
+                            .ok_or_else(|| MysqlError::new(1273, "HY000", format!("Unknown collation: '{}'", v)))?;
+                        collation = Some(info.name.to_string());
+                        if charset.is_none() {
+                            charset = Some(info.charset.to_string());
+                        }
+                    } else {
+                        self.advance();
+                    }
+                } else {
+                    self.advance();
+                }
+            }
+            let mut final_coll = collation;
+            if let Some(cs) = &charset {
+                let info = yasql_core::charset::find_charset(cs).unwrap();
+                if let Some(c) = &final_coll {
+                    let ci = yasql_core::charset::require_supported_collation(c)
+                        .map_err(|_| MysqlError::new(1273, "HY000", format!("Unknown collation: '{}'", c)))?;
+                    if !ci.charset.eq_ignore_ascii_case(cs) {
+                        return Err(MysqlError::new(1253, "42000", format!("COLLATION '{}' is not valid for CHARACTER SET '{}'", c, cs)));
+                    }
+                } else {
+                    final_coll = Some(info.default_collation.to_string());
+                }
+            }
             Ok(Stmt::CreateDatabase {
                 name: db,
                 if_not_exists,
+                charset,
+                collation: final_coll,
             })
         } else if self.is_word("INDEX") || self.is_word("UNIQUE") {
             let unique = self.eat_word("UNIQUE");

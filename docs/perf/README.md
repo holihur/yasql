@@ -70,3 +70,22 @@ p99 1.89–2.23ms、errors=0、`verify updates=800 counter=800 ok`。
 | `ir_protocol_run3.log` | 13998.5 | 422 | 1562 | 1951 | PASS |
 
 中位 = **14189.2 QPS**（≥13359 门槛通过）；p99 1.78–1.95ms、errors=0、`verify updates=800 counter=800 ok`。
+
+
+## 字符集/collation 改动回归验证
+
+字符集/ collation 主要实现（A）完成后的同一 2 vCPU 主机与 `tests/load.sh 3360` 连续 3 次：
+
+| 文件 | QPS | p50 (us) | p95 (us) | p99 (us) | 结果 |
+| --- | --- | --- | --- | --- | --- |
+| `charset_run1.log` | 14224.2 | 434 | 1482 | 1822 | PASS |
+| `charset_run2.log` | 14220.4 | 454 | 1456 | 1727 | PASS |
+| `charset_run3.log` | 14307.1 | 431 | 1458 | 1787 | PASS |
+
+中位 = **14224.2 QPS**（≥13359 门槛通过）；p99 1.73–1.82ms、errors=0、`verify updates=800 counter=800 ok`。
+
+同一批变更的恢复/协议原始输出：
+- `charset_recovery_wal.log`：`tests/recovery_drill.sh 3307`，12 passed / 0 failed（wal）。
+- `charset_recovery_fast.log`：`STORAGE=wal-fast tests/recovery_drill.sh 3395`，12 passed / 0 failed（wal-fast）。
+- `charset_pg_redis.log`：`tests/pg_redis_test.sh`，memory/wal/wal-fast 与 auth 全通过。
+- `charset_real_client.log`：`tests/charset_test.sh`，mysql-connector-python 真实客户端 8 字符集（utf8mb4/gbk/big5/sjis/euckr/cp1251/latin1/ascii）预编译参数、结果转码、元数据/错误与重启持久化通过。

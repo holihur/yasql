@@ -69,6 +69,21 @@ impl Storage for MemoryStorage {
         self.write().create_database(name, if_not_exists)
     }
 
+    fn create_database_charset(
+        &self,
+        name: &str,
+        if_not_exists: bool,
+        charset: &str,
+        collation: &str,
+    ) -> SqlResult<()> {
+        self.write()
+            .create_database_charset(name, if_not_exists, charset, collation)
+    }
+
+    fn database_charset(&self, name: &str) -> Option<(String, String)> {
+        Some(self.read().database_charset(name))
+    }
+
     fn drop_database(&self, name: &str, if_exists: bool) -> SqlResult<()> {
         self.write().drop_database(name, if_exists)
     }

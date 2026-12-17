@@ -707,8 +707,14 @@ pub(crate) fn exec_create_table(
         }
     }
     let (table_charset, table_collation) = {
-        let cs = charset_opt.and_then(yasql_core::charset::find_charset).filter(|c| c.supported)
-            .map(|c| c.name.to_string()).unwrap_or_else(|| "utf8mb4".to_string());
+        let (db_cs, db_coll) = access.database_charset(session.db_name());
+        let cs = charset_opt
+            .and_then(yasql_core::charset::find_charset)
+            .filter(|c| c.supported)
+            .map(|c| c.name.to_string())
+            .unwrap_or_else(|| {
+                if db_cs.is_empty() { "utf8mb4".to_string() } else { db_cs.clone() }
+            });
         let coll = if let Some(n) = collation_opt {
             let ci = yasql_core::charset::require_supported_collation(n)
                 .map_err(|e| MysqlError::new(1273, "HY000", e.to_string()))?;
@@ -716,8 +722,12 @@ pub(crate) fn exec_create_table(
                 return Err(MysqlError::new(1253, "42000", format!("COLLATION '{}' is not valid for CHARACTER SET '{}'", n, cs)));
             }
             ci.name.to_string()
+        } else if charset_opt.is_none() && !db_coll.is_empty() && cs.eq_ignore_ascii_case(&db_cs) {
+            db_coll.clone()
         } else {
-            yasql_core::charset::find_charset(&cs).map(|c| c.default_collation.to_string()).unwrap_or_else(|| "utf8mb4_0900_bin".to_string())
+            yasql_core::charset::find_charset(&cs)
+                .map(|c| c.default_collation.to_string())
+                .unwrap_or_else(|| "utf8mb4_0900_bin".to_string())
         };
         (cs, coll)
     };

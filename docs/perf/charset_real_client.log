@@ -1,0 +1,11 @@
+ok real-client utf8mb4
+ok real-client gbk
+ok real-client big5
+ok real-client sjis
+ok real-client euckr
+ok real-client cp1251
+ok real-client latin1
+ok real-client ascii
+ok real-client metadata/errors
+ok real-client restart persistence
+PASS: charset real-client interoperability

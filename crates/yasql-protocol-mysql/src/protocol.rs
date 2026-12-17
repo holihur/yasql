@@ -862,6 +862,18 @@ fn push_binary_value(p: &mut Vec<u8>, col: &Column, v: &Value) {
 
 /// Decode a single binary-protocol parameter value given its MySQL type code.
 pub fn decode_binary_param(buf: &[u8], pos: &mut usize, ty: u8, unsigned: bool) -> Option<Value> {
+    decode_binary_param_charset(buf, pos, ty, unsigned, "utf8mb4")
+}
+
+/// Decode a binary-protocol parameter using the connection character set for
+/// string-typed values (UTF-8/binary keep the legacy behavior).
+pub fn decode_binary_param_charset(
+    buf: &[u8],
+    pos: &mut usize,
+    ty: u8,
+    unsigned: bool,
+    charset: &str,
+) -> Option<Value> {
     match ty {
         MYSQL_TYPE_NULL => Some(Value::Null),
         MYSQL_TYPE_TINY => {
@@ -909,11 +921,19 @@ pub fn decode_binary_param(buf: &[u8], pos: &mut usize, ty: u8, unsigned: bool) 
         }
         _ => {
             // VAR_STRING, VARCHAR, STRING, DECIMAL, and anything unknown:
-            // valid UTF-8 stays text, arbitrary bytes are preserved as Bytes.
+            // decode text parameters using the connection character set;
+            // utf8mb4/binary retain the legacy UTF-8-or-Bytes behavior.
             let bytes = read_lenenc_bytes(buf, pos)?;
-            match String::from_utf8(bytes) {
+            let lower = charset.to_ascii_lowercase();
+            if matches!(lower.as_str(), "utf8" | "utf8mb3" | "utf8mb4" | "binary" | "") {
+                return match String::from_utf8(bytes) {
+                    Ok(s) => Some(Value::Str(s)),
+                    Err(e) => Some(Value::Bytes(e.into_bytes())),
+                };
+            }
+            match yasql_core::charset::decode_bytes(charset, &bytes) {
                 Ok(s) => Some(Value::Str(s)),
-                Err(e) => Some(Value::Bytes(e.into_bytes())),
+                Err(_) => Some(Value::Bytes(bytes)),
             }
         }
     }

@@ -409,6 +409,8 @@ pub(crate) struct FastState {
     pub trigger_order: Vec<String>,
     pub routines: BTreeMap<String, RoutineDef>,
     pub databases: BTreeSet<String>,
+    /// Database default charset/collation keyed by lowercase database name.
+    pub database_charsets: BTreeMap<String, (String, String)>,
     pub users: BTreeMap<String, UserDef>,
     pub global_isolation: IsolationLevel,
     pub uncommitted: BTreeMap<u32, BTreeMap<String, UncommittedTable>>,

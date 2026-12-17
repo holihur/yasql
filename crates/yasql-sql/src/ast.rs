@@ -255,6 +255,8 @@ pub enum Stmt {
     CreateDatabase {
         name: String,
         if_not_exists: bool,
+        charset: Option<String>,
+        collation: Option<String>,
     },
     DropDatabase {
         name: String,

@@ -689,6 +689,19 @@ pub trait Storage: Send + Sync {
 
     // -- databases / users / grants ----------------------------------------
     fn create_database(&self, name: &str, if_not_exists: bool) -> SqlResult<()>;
+    fn create_database_charset(
+        &self,
+        name: &str,
+        if_not_exists: bool,
+        charset: &str,
+        collation: &str,
+    ) -> SqlResult<()> {
+        let _ = (charset, collation);
+        self.create_database(name, if_not_exists)
+    }
+    fn database_charset(&self, _name: &str) -> Option<(String, String)> {
+        None
+    }
     fn drop_database(&self, name: &str, if_exists: bool) -> SqlResult<()>;
     fn list_databases(&self) -> Vec<String>;
     fn database_exists(&self, name: &str) -> bool;

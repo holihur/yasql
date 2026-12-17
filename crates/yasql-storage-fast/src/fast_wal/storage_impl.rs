@@ -33,6 +33,16 @@ impl Storage for FastWalStorage {
     }
 
     fn create_database(&self, name: &str, if_not_exists: bool) -> SqlResult<()> {
+        self.create_database_charset(name, if_not_exists, "utf8mb4", "utf8mb4_0900_bin")
+    }
+
+    fn create_database_charset(
+        &self,
+        name: &str,
+        if_not_exists: bool,
+        charset: &str,
+        collation: &str,
+    ) -> SqlResult<()> {
         {
             let st = self.inner.state.read().unwrap_or_else(|e| e.into_inner());
             if st.database_exists(name) {
@@ -48,8 +58,20 @@ impl Storage for FastWalStorage {
         }
         self.submit_op(WalRecord::CreateDatabase {
             name: name.to_string(),
+            charset: charset.to_string(),
+            collation: collation.to_string(),
         })
         .map(|_| ())
+    }
+
+    fn database_charset(&self, name: &str) -> Option<(String, String)> {
+        Some(
+            self.inner
+                .state
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .database_charset(name),
+        )
     }
 
     fn drop_database(&self, name: &str, if_exists: bool) -> SqlResult<()> {

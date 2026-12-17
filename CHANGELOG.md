@@ -4,6 +4,7 @@
 
 - 新增 38 个字符集编解码（静态表由仓库脚本离线生成，未支持 `dec8`/`keybcs2`/`swe7` 明确报错）、41 项字符集目录与 286 项目录 collation（79 个标记支持）；`SHOW CHARACTER SET`/`SHOW COLLATION`/`information_schema`/系统变量/`SET NAMES`/DDL `CHARSET`/`COLLATE`/`SHOW CREATE`/错误码 1115/1253/1273/1267。
 - 列/表字符集与 collation 持久化到 WAL/snapshot（兼容旧 schema 记录），Memory State 与 FastWal/fast_state 唯一键、二级索引、范围查找、排序、LIKE、GROUP BY/DISTINCT 与表达式 `COLLATE` 使用列 collation；MySQL 协议握手 collation、客户端 SQL 解码与结果集按连接字符集编码接通。
+- 库级 `CREATE DATABASE ... CHARACTER SET/COLLATE` 元数据持久化并在 `SHOW CREATE DATABASE`/`information_schema.schemata`/建表继承中生效；新增 `tests/charset_test.sh`（mysql-connector 真实客户端 8 字符集 + 重启持久化），3 次 load 中位 14224.2 QPS 归档 `docs/perf/charset_*`。
 - `cargo test --workspace` 共 211 项（原 203 项完整保留并新增 8 项）；支持矩阵与边界见 `docs/charset.md`。
 
 

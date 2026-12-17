@@ -247,6 +247,11 @@ pub(super) fn exec_prepared(
         };
 
         let mut values: Vec<Value> = vec![Value::Null; prepared.param_count];
+        let param_charset = session
+            .system_vars
+            .get("character_set_client")
+            .and_then(|v| v.to_text())
+            .unwrap_or_else(|| "utf8mb4".to_string());
         if prepared.param_count > 0 {
             let bitmap_len = prepared.param_count.div_ceil(8);
             if pos + bitmap_len + 1 > data.len() {
@@ -295,7 +300,7 @@ pub(super) fn exec_prepared(
                     continue;
                 }
                 let (ty, unsigned) = prepared.types[i];
-                match decode_binary_param(data, &mut pos, ty, unsigned) {
+                match decode_binary_param_charset(data, &mut pos, ty, unsigned, &param_charset) {
                     Some(v) => values[i] = v,
                     None => {
                         write_err(

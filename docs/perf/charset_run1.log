@@ -1,0 +1,10 @@
+== build ==
+    Finished `release` profile [optimized] target(s) in 0.05s
+   Compiling yasql v1.0.0 (/root/yasql)
+    Finished `release` profile [optimized] target(s) in 8.97s
+loadgen writers=8 readers=16 ops=1000 statements=24000 errors=0
+summary qps=14224.2 p50_us=434 p95_us=1482 p99_us=1822 max_us=141799
+verify updates=800 counter=800 ok
+  ok   qps 14224.2 >= 10000
+  ok   p99 1822us <= 60000us
+PASS: load gate

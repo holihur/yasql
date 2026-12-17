@@ -109,8 +109,8 @@ pub(super) fn apply_replay(state: &mut State, rec: &WalRecord) -> SqlResult<()> 
             Ok(())
         }
         WalRecord::AlterTable(schema) => state.alter_table_schema(schema.clone()),
-        WalRecord::CreateDatabase { name } => {
-            let _ = state.create_database(name, true);
+        WalRecord::CreateDatabase { name, charset, collation } => {
+            let _ = state.create_database_charset(name, true, charset, collation);
             Ok(())
         }
         WalRecord::DropDatabase { name } => {
@@ -218,7 +218,10 @@ pub(super) fn write_snapshot(dir: &Path, state: &State) -> SqlResult<()> {
         );
     }
     for db in state.list_databases() {
-        buf.extend_from_slice(&frame(&WalRecord::CreateDatabase { name: db }.encode()));
+        let (charset, collation) = state.database_charset(&db);
+        buf.extend_from_slice(&frame(
+            &WalRecord::CreateDatabase { name: db, charset, collation }.encode(),
+        ));
     }
     for user in state.list_users() {
         buf.extend_from_slice(&frame(&WalRecord::CreateUser(user).encode()));

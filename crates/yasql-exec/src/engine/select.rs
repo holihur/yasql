@@ -1130,7 +1130,7 @@ pub(crate) fn exec_select_single(
             let mut key = Vec::with_capacity(group_exprs.len());
             for e in &group_exprs {
                 let v = eval_expr(access, e, &src_cols, &row.values, session)?;
-                key.push(collation_dedup_key(&v, e, &src_cols)?);
+                key.push(crate::engine::expr::collation_dedup_key(&v, e, &src_cols)?);
             }
             match index.get(&key) {
                 Some(gi) => groups[*gi].push(i),
@@ -1171,7 +1171,7 @@ pub(crate) fn exec_select_single(
         let group_wins: Option<Vec<HashMap<String, Value>>> = if !windows.is_empty() {
             let cols_ref = &src_cols;
             let ctxs_ref = &ctxs;
-            Some(compute_windows_with(&windows, ctxs.len(), |e, gi| {
+            Some(compute_windows_with(&windows, ctxs.len(), &src_cols, |e, gi| {
                 let ctx = &ctxs_ref[gi];
                 let rewritten = substitute_aggs(e, &ctx.aggs);
                 eval_expr(access, &rewritten, cols_ref, &ctx.first, session)
@@ -1315,19 +1315,3 @@ pub(crate) fn exec_select_single(
     })
 }
 
-
-fn collation_dedup_key(
-    value: &Value,
-    expr: &Expr,
-    cols: &[yasql_core::types::Column],
-) -> SqlResult<String> {
-    if let (Some(coll), Value::Str(s)) = (
-        crate::engine::expr::collation_for_expr(expr, cols),
-        value,
-    ) {
-        let norm = yasql_core::charset::normalize_collation(s, &coll)
-            .map_err(crate::engine::expr::map_charset_err)?;
-        return Ok(format!("c\u{1f}{}\u{1f}{}", coll, norm));
-    }
-    Ok(crate::engine::expr::dedup_key(value))
-}

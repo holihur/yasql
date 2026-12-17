@@ -455,7 +455,9 @@ pub(super) fn apply_record_owned(state: &mut State, rec: WalRecord) -> SqlResult
             .map(|_| 0),
         WalRecord::DropRoutine { name, kind } => state.drop_routine(&name, &kind).map(|_| 0),
         WalRecord::AlterTable(schema) => state.alter_table_schema(schema).map(|_| 0),
-        WalRecord::CreateDatabase { name } => state.create_database(&name, false).map(|_| 0),
+        WalRecord::CreateDatabase { name, charset, collation } => state
+            .create_database_charset(&name, false, &charset, &collation)
+            .map(|_| 0),
         WalRecord::DropDatabase { name } => state.drop_database(&name, false).map(|_| 0),
         WalRecord::CreateUser(user) => state.create_user(user).map(|_| 0),
         WalRecord::DropUser { name } => state.drop_user(&name).map(|_| 0),
@@ -551,7 +553,9 @@ pub(super) fn apply_record(state: &mut State, rec: &WalRecord) -> SqlResult<u64>
             .map(|_| 0),
         WalRecord::DropRoutine { name, kind } => state.drop_routine(name, kind).map(|_| 0),
         WalRecord::AlterTable(schema) => state.alter_table_schema(schema.clone()).map(|_| 0),
-        WalRecord::CreateDatabase { name } => state.create_database(name, false).map(|_| 0),
+        WalRecord::CreateDatabase { name, charset, collation } => state
+            .create_database_charset(name, false, charset, collation)
+            .map(|_| 0),
         WalRecord::DropDatabase { name } => state.drop_database(name, false).map(|_| 0),
         WalRecord::CreateUser(user) => state.create_user(user.clone()).map(|_| 0),
         WalRecord::DropUser { name } => state.drop_user(name).map(|_| 0),

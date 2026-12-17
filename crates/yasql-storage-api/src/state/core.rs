@@ -109,6 +109,16 @@ impl State {
     }
 
     pub fn create_database(&mut self, name: &str, if_not_exists: bool) -> SqlResult<()> {
+        self.create_database_charset(name, if_not_exists, "utf8mb4", "utf8mb4_0900_bin")
+    }
+
+    pub fn create_database_charset(
+        &mut self,
+        name: &str,
+        if_not_exists: bool,
+        charset: &str,
+        collation: &str,
+    ) -> SqlResult<()> {
         let n = key_dir(name);
         if self.databases.contains(&n) {
             if if_not_exists {
@@ -120,12 +130,22 @@ impl State {
                 format!("Can't create database '{}'; database exists", name),
             ));
         }
-        self.databases.insert(n);
+        self.databases.insert(n.clone());
+        self.database_charsets
+            .insert(n, (charset.to_string(), collation.to_string()));
         Ok(())
+    }
+
+    pub fn database_charset(&self, name: &str) -> (String, String) {
+        self.database_charsets
+            .get(&key_dir(name))
+            .cloned()
+            .unwrap_or_else(|| ("utf8mb4".to_string(), "utf8mb4_0900_bin".to_string()))
     }
 
     pub fn drop_database(&mut self, name: &str, if_exists: bool) -> SqlResult<()> {
         let n = key_dir(name);
+        self.database_charsets.remove(&n);
         if !self.databases.remove(&n) {
             if if_exists {
                 return Ok(());

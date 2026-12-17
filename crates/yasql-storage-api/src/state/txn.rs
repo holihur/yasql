@@ -255,7 +255,7 @@ impl State {
                     sim.truncated = false;
                     sim.schema = Some(schema.clone());
                 }
-                WalRecord::CreateDatabase { name } => {
+                WalRecord::CreateDatabase { name, .. } => {
                     if self.database_exists(name) {
                         return Err(MysqlError::new(
                             1007,
