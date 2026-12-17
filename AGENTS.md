@@ -69,7 +69,7 @@ a reproducible targeted command and pass/fail report in its PR summary.
 ## Definition of done
 
 - Targeted cases are green; new unit + wire/real-client regressions exist.
-- `cargo test --workspace` (203 tests at time of writing across root + 12 workspace member crates), `cargo clippy --workspace --all-targets -- -D warnings`, `repo_policy_check.sh` pass.
+- `cargo test --workspace` (207 tests at time of writing across root + 12 workspace member crates), `cargo clippy --workspace --all-targets -- -D warnings`, `repo_policy_check.sh` pass.
 - Protocol frontends (MySQL/PostgreSQL/Redis) must execute through `crates/yasql-ir`; safe JIT is IR→bytecode/plan cache only (no native JIT, no new external deps, no `unsafe`).
 - Storage engine crates (`yasql-storage-memory`, `yasql-storage-wal`, `yasql-storage-fast`) may depend only on `yasql-core` + `yasql-storage-api`, never on each other; `fast_wal` and `fast_state` stay together.
 - No historical pass ID regressed; manifest entries each have a concrete category/reason.

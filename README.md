@@ -110,12 +110,13 @@ cargo build --release
 
 | 文档 | 内容 |
 | --- | --- |
+| [`docs/charset.md`](docs/charset.md) | 字符集/collation 支持矩阵：已实现/未实现项、静态表来源、测试与边界 |
 | [`docs/architecture.md`](docs/architecture.md) | 组件与代码结构、workspace 子 crate 依赖图与 feature 默认值、存储引擎、WAL/快照格式、持久性保证、MVCC 设计、读写路径 |
 | [`docs/sql.md`](docs/sql.md) | SQL 支持矩阵、列类型、表达式/函数、系统变量、事务语义、不支持项与已知行为 |
 | [`docs/protocol.md`](docs/protocol.md) | 协议支持矩阵、认证、TLS、预处理参数绑定、多库与 `information_schema`、错误码 |
 | [`docs/operations.md`](docs/operations.md) | CLI 选项、配置文件、日志、优雅关闭/信号、备份恢复、Docker 部署、压测基线 |
 | [`docs/concurrency.md`](docs/concurrency.md) | 并发模型、组提交/MVCC、专用 `wal-fast` 引擎 10k QPS 优化、压测历史与后续路线 |
-| [`docs/testing.md`](docs/testing.md) | 203 项测试清单、门禁脚本（含 TLS、视图/触发器/存储程序、JOIN/子查询、外键、索引/优化器、多库/权限、隔离/锁/死锁 WAL 重启、Docker 卷持久化）、自撰 mtr 套件、官方 mysql-test 子集与 go-mysql-server 移植套件、CI |
+| [`docs/testing.md`](docs/testing.md) | 207 项测试清单、门禁脚本（含 TLS、视图/触发器/存储程序、JOIN/子查询、外键、索引/优化器、多库/权限、隔离/锁/死锁 WAL 重启、Docker 卷持久化）、自撰 mtr 套件、官方 mysql-test 子集与 go-mysql-server 移植套件、CI |
 | [`COMPATIBILITY.md`](COMPATIBILITY.md) | 自动生成的兼容性矩阵、覆盖统计与明确产品边界 |
 | [`docs/security.md`](docs/security.md) / [`SECURITY.md`](SECURITY.md) | 威胁模型、默认安全行为、部署加固与漏洞私密报告流程 |
 | [`docs/release.md`](docs/release.md) | 版本策略、Linux 发布资产/校验和/SBOM、GHCR 镜像与升级回滚流程 |
@@ -161,7 +162,7 @@ cargo build --release
 ## 测试
 
 ```bash
-cargo test --workspace               # 203 项单元/集成/并发/协议/fuzz 测试（workspace 全 crate）
+cargo test --workspace               # 207 项单元/集成/并发/协议/fuzz 测试（workspace 全 crate）
 tests/recovery_drill.sh 3307         # WAL 崩溃恢复演练（3 轮，12/12）
 tests/kill9_load.sh 3370             # 并发 kill -9 持久性（7/7）
 tests/interop.sh 3306                # 真实 mysql/mariadb 客户端（23/23）
