@@ -48,7 +48,7 @@ multidb/shutdown 门禁，确保 10k 门禁采用的专用引擎同样通过真�
 | `tests/go_mysql_server_test.sh 3391` | vendor 自 dolthub/go-mysql-server 固定 commit 的 `enginetest/queries` 6201 条候选（真实 mysql-connector 严格比较；结构化 manifest 逐条 skip/xfail 原因；enabled 用例 0 失败） | 3445 enabled 全过，2756 逐条分类 skip/xfail |
 | `tests/shutdown_test.sh 3331` | `SHUTDOWN` / SIGTERM 优雅关闭、退出码 0、checkpoint 后重启一致 | 13/13 |
 | `tests/dump_roundtrip.sh 3350 3351` | mysqldump 导出 → 新实例导入 → 逐行比对 | 5/5 |
-| `tests/load.sh 3360` | 8 写 16 读 × 1000（写者混入 10% UPDATE 共享计数器，专用 `wal-fast` 引擎）：0 错误、无丢失更新、QPS ≥ 10000、p99 ≤ 60ms | PASS（最终 3 次 12493.8 / 14117.3 / 13838.7 QPS，中位 13838.7 ≥13359，p99 1.84–4.47ms，verify ok；同批并行 ACK + CPU 亲和 + `scripts/sched_exec.sh` SCHED_RR/自动回退；原始日志见 `docs/perf/`） |
+| `tests/load.sh 3360` | 8 写 16 读 × 1000（写者混入 10% UPDATE 共享计数器，专用 `wal-fast` 引擎）：0 错误、无丢失更新、QPS ≥ 10000、p99 ≤ 60ms | PASS（最终 3 次 14200.1 / 14161.8 / 13815.2 QPS，中位 14161.8 ≥13359，p99 1.72–1.83ms，verify ok；同批并行 ACK + CPU 亲和 + `scripts/sched_exec.sh` SCHED_RR/自动回退；原始日志见 `docs/perf/`） |
 | `tests/repo_policy_check.sh` | 仓库策略：扫描 `src`/`tests`/`crates` 零 Rust `unsafe`、workspace 各 manifest 外部依赖白名单（内部 path crate 仅限 workspace 且引擎间无互相依赖）、上游 provenance hash 一致、无跟踪 `.pyc`、`COMPATIBILITY.md` 未漂移、发布/许可文档存在 | PASS |
 | `tests/log_rotation_test.sh 3393` | `--log-file` 内置 JSON 日志滚动：按大小（900B/保留 2 文件）与按时间（1s）轮转、时间戳命名、活动/历史/新活动文件内容与保留数量 | 12/12 |
 | `python3 tests/driver_interop.py <port>` | mysql-connector-python：文本 + 预处理二进制协议、错误恢复、BLOB 二进制参数逐字节往返 | 全过 |

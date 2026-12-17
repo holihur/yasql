@@ -4,6 +4,7 @@
 
 - 系统变量 `character_set_*`/`collation_*` 在 `SET` 时校验（未知/未支持字符集报 1115、未知/未支持 collation 报 1273 且不污染会话），字符集与配对 collation 联动（`SET character_set_connection=gbk` 同步 `gbk_chinese_ci`，反之同步字符集并支持 DEFAULT 重置）；服务端/连接/库默认统一为目录默认 `utf8mb4`/`utf8mb4_0900_ai_ci`，`SHOW VARIABLES`/`@@` 与会话值一致。
 - 列级 `CHARACTER SET`/`COLLATE` 在 CREATE/ALTER 中任意顺序均校验配对一致性（不匹配 1253、未知字符集 1115、未知/未支持 collation 1273），不落库矛盾元数据；协议列定义中的表名/列名标签按 `character_set_results` 编码（含数值列标签），非 UTF-8 客户端不再乱码/报错。
+- 排序规则 coercibility/derivation 贯通字面量与字符串函数：字面量按 `collation_connection`（coercibility 4）、列/`CONVERT`/`UPPER`/`LOWER`/`CONCAT`/`TRIM`/`SUBSTRING` 等派生字符串表达式继承字符串参数最低 coercibility（2）、显式 `COLLATE` 为 0；同 coercibility 冲突报 1267；字符串函数参与比较/LIKE/IN/BETWEEN/CASE/GROUP BY/DISTINCT/窗口分区均按结果 collation 归一化。
 - `SHOW CREATE TABLE` 回显列级 `CHARACTER SET`/`COLLATE`（与表默认不同时输出，可重建无损保留列字符集语义）；`SHOW FULL COLUMNS` 与 `SHOW TABLE STATUS` 的 collation 取自真实列/schema 元数据（移除硬编码）。
 - `SET CHARACTER SET` 按 MySQL 语义设置 client/results 为目标字符集、connection/collation 为当前库默认值；`SET NAMES DEFAULT`/`SET CHARACTER SET DEFAULT` 使用当前库默认值；`USE`/`COM_INIT_DB` 刷新 `@@character_set_database`/`@@collation_database`；WAL/FastWal `create_database` 默认统一为 `utf8mb4_0900_ai_ci`；docs/sql、operations、concurrency 与 CLI 帮助同步字符集行为。
 - MySQL 协议列 charset id 按结果字符集/二进制列动态设置（gbk=28、utf8mb4=255、binary/BLOB=63），不再硬编码 33；原始协议回归脚本覆盖字段 id 与字节。
