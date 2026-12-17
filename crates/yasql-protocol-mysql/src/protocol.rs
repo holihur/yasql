@@ -368,8 +368,9 @@ impl PacketIo {
         {
             let p = &mut self.wbuf;
             let charset = field_charset_id(col, default_charset);
-            let table_b = encode_meta_text(table, charset);
-            let name_b = encode_meta_text(&col.name, charset);
+            let meta_charset = default_charset.unwrap_or(charset);
+            let table_b = encode_meta_text(table, meta_charset);
+            let name_b = encode_meta_text(&col.name, meta_charset);
             push_lenenc_bytes(p, b"def");
             push_lenenc_bytes(p, b"");
             push_lenenc_bytes(p, &table_b);
@@ -760,8 +761,9 @@ pub fn column_def_packet_with_charset(
 ) -> Vec<u8> {
     let mut p = Vec::with_capacity(64);
     let charset = field_charset_id(col, default_charset);
-    let table_b = encode_meta_text(table, charset);
-    let name_b = encode_meta_text(&col.name, charset);
+    let meta_charset = default_charset.unwrap_or(charset);
+    let table_b = encode_meta_text(table, meta_charset);
+    let name_b = encode_meta_text(&col.name, meta_charset);
     push_lenenc_bytes(&mut p, b"def"); // catalog
     push_lenenc_bytes(&mut p, b""); // schema
     push_lenenc_bytes(&mut p, &table_b); // table alias

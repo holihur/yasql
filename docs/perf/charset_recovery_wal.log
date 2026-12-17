@@ -1,5 +1,5 @@
 == build ==
-    Finished `release` profile [optimized] target(s) in 0.38s
+    Finished `release` profile [optimized] target(s) in 0.30s
 == round 1: data must survive kill -9 ==
   ok   200 rows visible before crash
   ok   auto-increment reached 200
@@ -18,6 +18,6 @@
 
 == files in data dir ==
   total 12
-  -rw-r--r-- 1 root root 10727 Dec 18 04:38 wal.log
+  -rw-r--r-- 1 root root 10727 Dec 18 04:59 wal.log
 
 == summary: 12 passed, 0 failed ==
