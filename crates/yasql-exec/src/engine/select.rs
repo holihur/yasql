@@ -1130,7 +1130,8 @@ pub(crate) fn exec_select_single(
             let mut key = Vec::with_capacity(group_exprs.len());
             for e in &group_exprs {
                 let v = eval_expr(access, e, &src_cols, &row.values, session)?;
-                key.push(crate::engine::expr::collation_dedup_key(&v, e, &src_cols)?);
+                let conn_coll = crate::engine::expr::connection_collation(session);
+                key.push(crate::engine::expr::collation_dedup_key(&v, e, &src_cols, &conn_coll)?);
             }
             match index.get(&key) {
                 Some(gi) => groups[*gi].push(i),
@@ -1171,7 +1172,8 @@ pub(crate) fn exec_select_single(
         let group_wins: Option<Vec<HashMap<String, Value>>> = if !windows.is_empty() {
             let cols_ref = &src_cols;
             let ctxs_ref = &ctxs;
-            Some(compute_windows_with(&windows, ctxs.len(), &src_cols, |e, gi| {
+            let conn_coll = crate::engine::expr::connection_collation(session);
+            Some(compute_windows_with(&windows, ctxs.len(), &src_cols, &conn_coll, |e, gi| {
                 let ctx = &ctxs_ref[gi];
                 let rewritten = substitute_aggs(e, &ctx.aggs);
                 eval_expr(access, &rewritten, cols_ref, &ctx.first, session)
@@ -1230,7 +1232,10 @@ pub(crate) fn exec_select_single(
                         .map(|c| c.collation.to_string())
                         .filter(|c| !c.is_empty()),
                     Some(Proj::Value(e)) => {
-                        crate::engine::expr::collation_for_expr(e, &src_cols)
+                        {
+                            let conn_coll = crate::engine::expr::connection_collation(session);
+                            crate::engine::expr::collation_for_expr(e, &src_cols, &conn_coll)?
+                        }
                     }
                     None => None,
                 };

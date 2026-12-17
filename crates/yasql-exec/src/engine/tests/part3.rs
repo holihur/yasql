@@ -799,4 +799,18 @@ fn column_collation_compare_and_like() {
     assert_eq!(db.rows("SELECT SUM(v) FROM (SELECT SUM(v) OVER (PARTITION BY ci) AS v FROM (SELECT ci, 1 AS v FROM coll_t) s) t").1, vec![vec![Value::Int(6)]]);
     assert_eq!(db.rows("SELECT COUNT(*) FROM coll_t t1 JOIN coll_t t2 ON t1.ci = t2.ci").1, vec![vec![Value::Int(6)]]);
     assert_eq!(db.err("SELECT COUNT(*) FROM coll_t t1 JOIN coll_t t2 ON t1.ci = t2.bin").code, 1267);
+    assert_eq!(
+        db.rows("SELECT 'abc' = 'ABC', 'abc' LIKE 'A%', 'x' IN ('X'), 'x' BETWEEN 'X' AND 'Y', CASE 'a' WHEN 'A' THEN 1 ELSE 0 END, _latin1'x' = _latin1'X'").1,
+        vec![vec![Value::Int(1), Value::Int(1), Value::Int(1), Value::Int(1), Value::Int(1), Value::Int(1)]]
+    );
+    db.run("CREATE TABLE ci1 (v VARCHAR(20) COLLATE utf8mb4_0900_ai_ci)");
+    db.run("INSERT INTO ci1 VALUES ('Café'), ('cafe'), ('CAFE')");
+    assert_eq!(db.rows("SELECT COUNT(*) FROM ci1 WHERE v = 'cafe'").1, vec![vec![Value::Int(3)]]);
+    assert_eq!(db.rows("SELECT COUNT(*) FROM ci1 WHERE CONCAT(v, '') = 'cafe'").1, vec![vec![Value::Int(3)]]);
+    assert_eq!(db.rows("SELECT COUNT(*) FROM ci1 WHERE UPPER(v) = 'CAFE'").1, vec![vec![Value::Int(3)]]);
+    assert_eq!(db.rows("SELECT COUNT(*) FROM ci1 WHERE UPPER(v) LIKE 'caf%'").1, vec![vec![Value::Int(3)]]);
+    assert_eq!(db.rows("SELECT COUNT(*) FROM ci1 GROUP BY UPPER(v)").1, vec![vec![Value::Int(3)]]);
+    assert_eq!(db.rows("SELECT DISTINCT UPPER(v) FROM ci1").1.len(), 1);
+    assert_eq!(db.rows("SELECT COUNT(*) FROM ci1 WHERE TRIM(v) = 'CAFE'").1, vec![vec![Value::Int(3)]]);
+    assert_eq!(db.rows("SELECT UPPER(v) = 'CAFE' FROM ci1 ORDER BY v").1, vec![vec![Value::Int(1)], vec![Value::Int(1)], vec![Value::Int(1)]]);
 }

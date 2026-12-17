@@ -20,7 +20,7 @@
 ### Collation 与索引/执行语义
 
 - 目录支持 79 个 collation（含 `utf8mb4_bin`/`utf8mb4_0900_bin`/`utf8mb4_general_ci`/`utf8mb4_0900_ai_ci`/`utf8mb4_unicode_ci`、`utf8mb3_general_ci`/`utf8mb3_bin`、`latin1_swedish_ci`/`latin1_bin`、`ascii_general_ci`/`ascii_bin`、`binary`、`gbk_chinese_ci`/`gbk_bin` 等）；`utf8mb4_bin`/`latin1_bin` 等 legacy `_bin` 为 `PAD SPACE`，`_0900_*` 与 `binary` 为 `NO PAD`，并反映到 `SHOW COLLATION.Pad_attribute` 与比较/唯一键（`'a ' = 'a'` 在 `utf8mb4_bin` 成立、在 `utf8mb4_0900_bin` 不成立）。
-- 表达式：`=` `<>` `<` `<=` `>` `>=`、`LIKE`、`BETWEEN`、`IN`、`CASE` 操作数、`COLLATE` 显式覆盖（coercibility：显式 0 / 列 2 / 字面量 4）、混合不兼容 collation 报 1267、`ORDER BY`、`GROUP BY`、`DISTINCT`、窗口分区、`JOIN ON` 均使用 collation 语义；排序/分组键按 collation 归一化。
+- 表达式：`=` `<>` `<` `<=` `>` `>=`、`LIKE`、`BETWEEN`、`IN`、`CASE` 操作数、`COLLATE` 显式覆盖、混合不兼容 collation 报 1267、`ORDER BY`、`GROUP BY`、`DISTINCT`、窗口分区、`JOIN ON` 均使用 collation 语义；coercibility 规则：显式 `COLLATE`/`CONVERT` 目标为 0/2，列与字符串派生表达式（`UPPER/LOWER/CONCAT/TRIM/SUBSTRING/...` 继承字符串参数最低 coercibility）为 2，字面量为 4，同 coercibility 混合不同 collation 报 1267；排序/分组/去重键按 collation 归一化。
 - 存储索引：Memory State 与 FastWal/fast_state 的唯一键/主键/唯一索引、二级索引、范围/等值/排序扫描与 TOP-K 使用列 collation；`CREATE UNIQUE INDEX ... (v(n))` 及表内 `KEY (v(n))` 支持前缀截断键与唯一前缀冲突检测（按字符集字符边界截断后再按 collation 归一化）；查询规划器对带前缀的索引保守走全表扫描/过滤以保证完整值语义，唯一性由存储层前缀键强制执行。
 
 ### 元数据、存储与协议

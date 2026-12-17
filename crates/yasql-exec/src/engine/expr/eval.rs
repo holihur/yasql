@@ -111,7 +111,8 @@ pub fn eval_expr(access: &mut dyn TableAccess, e: &Expr, cols: &[Column], row: &
             }
             let text = lv.to_text().unwrap_or_default();
             let pattern = pv.to_text().unwrap_or_default();
-            let m = if let Some(coll) = resolve_collation(l, pat, cols)? {
+            let conn_coll = connection_collation(session);
+            let m = if let Some(coll) = resolve_collation(l, pat, cols, &conn_coll)? {
                 yasql_core::charset::like_match_collation(&text, &pattern, Some('\\'), &coll).map_err(map_charset_err)?
             } else {
                 like_match(&text, &pattern)
@@ -174,7 +175,8 @@ pub fn eval_expr(access: &mut dyn TableAccess, e: &Expr, cols: &[Column], row: &
                     saw_null = true;
                     continue;
                 }
-                if cmp_expr_values(left, item, &lv, &iv, cols)? == Some(Ordering::Equal) {
+                let conn_coll = connection_collation(session);
+                if cmp_expr_values(left, item, &lv, &iv, cols, &conn_coll)? == Some(Ordering::Equal) {
                     found = true;
                     break;
                 }
@@ -195,10 +197,11 @@ pub fn eval_expr(access: &mut dyn TableAccess, e: &Expr, cols: &[Column], row: &
             if vv.is_null() || lov.is_null() || hiv.is_null() {
                 return Ok(Value::Null);
             }
-            let ge_lo = cmp_expr_values(v, lo, &vv, &lov, cols)?
+            let conn_coll = connection_collation(session);
+            let ge_lo = cmp_expr_values(v, lo, &vv, &lov, cols, &conn_coll)?
                 .map(|o| o != Ordering::Less)
                 .unwrap_or(false);
-            let le_hi = cmp_expr_values(v, hi, &vv, &hiv, cols)?
+            let le_hi = cmp_expr_values(v, hi, &vv, &hiv, cols, &conn_coll)?
                 .map(|o| o != Ordering::Greater)
                 .unwrap_or(false);
             let inside = ge_lo && le_hi;
@@ -218,7 +221,8 @@ pub fn eval_expr(access: &mut dyn TableAccess, e: &Expr, cols: &[Column], row: &
                         if a.is_null() || b.is_null() {
                             false
                         } else {
-                            cmp_expr_values(op, cond, &a, &b, cols)? == Some(Ordering::Equal)
+                            let conn_coll = connection_collation(session);
+                            cmp_expr_values(op, cond, &a, &b, cols, &conn_coll)? == Some(Ordering::Equal)
                         }
                     }
                     None => eval_bool(access, cond, cols, row, session)?,
@@ -543,49 +547,156 @@ pub(crate) fn eval_row_operand(
     }
 }
 
-fn collation_with_coercibility(e: &Expr, cols: &[Column]) -> Option<(String, u8)> {
-    match e {
-        Expr::Col(name) => find_column(cols, name)
-            .and_then(|i| cols.get(i))
-            .map(|c| c.collation.to_string())
-            .filter(|c| !c.is_empty())
-            .map(|c| (c, 2)),
-        Expr::Cast(inner, _) => collation_with_coercibility(inner, cols),
-        Expr::Func(name, args) if name.eq_ignore_ascii_case("__COLLATE") => args
-            .get(1)
-            .and_then(|a| match a {
-                Expr::Lit(Value::Str(c)) => Some((c.clone(), 0)),
-                _ => None,
-            }),
-        _ => None,
-    }
+pub(crate) fn connection_collation(session: &Session) -> String {
+    session
+        .system_vars
+        .get("collation_connection")
+        .and_then(|v| v.to_text())
+        .filter(|c| !c.is_empty())
+        .unwrap_or_else(|| yasql_core::charset::DEFAULT_COLLATION.to_string())
 }
 
-fn resolve_collation(l: &Expr, r: &Expr, cols: &[Column]) -> SqlResult<Option<String>> {
-    let lc = collation_with_coercibility(l, cols);
-    let rc = collation_with_coercibility(r, cols);
-    match (lc, rc) {
-        (Some((a, ca)), Some((b, cb))) => {
-            if ca < cb {
-                Ok(Some(a))
-            } else if cb < ca {
-                Ok(Some(b))
-            } else if a == b {
-                Ok(Some(a))
-            } else {
-                Err(MysqlError::new(
+fn is_string_result_function(name: &str) -> bool {
+    matches!(
+        name.to_ascii_uppercase().as_str(),
+        "UPPER"
+            | "UCASE"
+            | "LOWER"
+            | "LCASE"
+            | "CONCAT"
+            | "CONCAT_WS"
+            | "TRIM"
+            | "TRIM_EXT"
+            | "LTRIM"
+            | "RTRIM"
+            | "SUBSTRING"
+            | "SUBSTR"
+            | "MID"
+            | "LEFT"
+            | "RIGHT"
+            | "REPLACE"
+            | "REVERSE"
+            | "LPAD"
+            | "RPAD"
+            | "INSERT"
+            | "REPEAT"
+            | "SPACE"
+            | "FORMAT"
+            | "QUOTE"
+            | "EXPORT_SET"
+            | "MAKE_SET"
+            | "CHAR"
+            | "IFNULL"
+            | "COALESCE"
+            | "IF"
+    )
+}
+
+fn combine_collation(
+    best: &mut Option<(String, u8)>,
+    cand: (String, u8),
+) -> SqlResult<()> {
+    match best {
+        None => {
+            *best = Some(cand);
+            Ok(())
+        }
+        Some((bc, bco)) => {
+            let (c, co) = cand;
+            if co < *bco {
+                *best = Some((c, co));
+            } else if co == *bco && !bc.eq_ignore_ascii_case(&c) {
+                return Err(MysqlError::new(
                     1267,
                     "HY000",
                     format!(
                         "Illegal mix of collations ({}, IMPLICIT) and ({}, IMPLICIT) for operation",
-                        a, b
+                        bc, c
                     ),
-                ))
+                ));
             }
+            Ok(())
         }
-        (Some((a, _)), None) | (None, Some((a, _))) => Ok(Some(a)),
-        (None, None) => Ok(None),
     }
+}
+
+fn collation_with_coercibility(
+    e: &Expr,
+    cols: &[Column],
+    conn_coll: &str,
+) -> SqlResult<Option<(String, u8)>> {
+    match e {
+        Expr::Col(name) => {
+            if let Some(c) = find_column(cols, name).and_then(|i| cols.get(i)) {
+                let is_string = matches!(c.ty, DataType::VarChar(_) | DataType::Text);
+                if is_string {
+                    let coll = if c.collation.is_empty() {
+                        crate::engine::expr::effective_column_collation(c)
+                    } else {
+                        c.collation.to_string()
+                    };
+                    if !coll.is_empty() {
+                        return Ok(Some((coll, 2)));
+                    }
+                }
+            }
+            Ok(None)
+        }
+        Expr::Lit(Value::Str(_)) => Ok(Some((conn_coll.to_string(), 4))),
+        Expr::Cast(inner, _) => collation_with_coercibility(inner, cols, conn_coll),
+        Expr::Func(name, args) if name.eq_ignore_ascii_case("__COLLATE") => {
+            Ok(args.get(1).and_then(|a| match a {
+                Expr::Lit(Value::Str(c)) => Some((c.clone(), 0)),
+                _ => None,
+            }))
+        }
+        Expr::Func(name, args) if name.eq_ignore_ascii_case("__CONVERT_CHARSET") => {
+            if let Some(Expr::Lit(Value::Str(cs))) = args.get(1) {
+                if let Some(info) = yasql_core::charset::find_charset(cs)
+                    .filter(|c| c.supported)
+                {
+                    let coll = if info.name == "binary" {
+                        "binary".to_string()
+                    } else {
+                        info.default_collation.to_string()
+                    };
+                    return Ok(Some((coll, 2)));
+                }
+            }
+            Ok(None)
+        }
+        Expr::Func(name, _) if name.eq_ignore_ascii_case("__BINARY") => {
+            Ok(Some(("binary".to_string(), 2)))
+        }
+        Expr::Func(name, args) if is_string_result_function(name) => {
+            let mut best: Option<(String, u8)> = None;
+            for arg in args {
+                if let Some(c) = collation_with_coercibility(arg, cols, conn_coll)? {
+                    combine_collation(&mut best, c)?;
+                }
+            }
+            Ok(best)
+        }
+        _ => Ok(None),
+    }
+}
+
+fn resolve_collation(
+    l: &Expr,
+    r: &Expr,
+    cols: &[Column],
+    conn_coll: &str,
+) -> SqlResult<Option<String>> {
+    let lc = collation_with_coercibility(l, cols, conn_coll)?;
+    let rc = collation_with_coercibility(r, cols, conn_coll)?;
+    let mut best: Option<(String, u8)> = None;
+    if let Some(c) = lc {
+        combine_collation(&mut best, c)?;
+    }
+    if let Some(c) = rc {
+        combine_collation(&mut best, c)?;
+    }
+    Ok(best.map(|(c, _)| c))
 }
 
 pub(crate) fn expr_charset_collation(
@@ -666,12 +777,21 @@ pub(crate) fn expr_charset_collation(
     }
 }
 
-pub(crate) fn collation_for_expr(e: &Expr, cols: &[Column]) -> Option<String> {
-    collation_with_coercibility(e, cols).map(|(c, _)| c)
+pub(crate) fn collation_for_expr(
+    e: &Expr,
+    cols: &[Column],
+    conn_coll: &str,
+) -> SqlResult<Option<String>> {
+    Ok(collation_with_coercibility(e, cols, conn_coll)?.map(|(c, _)| c))
 }
 
-pub(crate) fn collation_dedup_key(value: &Value, expr: &Expr, cols: &[Column]) -> SqlResult<String> {
-    if let (Some(coll), Value::Str(text)) = (collation_for_expr(expr, cols), value) {
+pub(crate) fn collation_dedup_key(
+    value: &Value,
+    expr: &Expr,
+    cols: &[Column],
+    conn_coll: &str,
+) -> SqlResult<String> {
+    if let (Some(coll), Value::Str(text)) = (collation_for_expr(expr, cols, conn_coll)?, value) {
         let norm = yasql_core::charset::normalize_collation(text, &coll)
             .map_err(map_charset_err)?;
         return Ok(format!("c\u{1f}{}\u{1f}{}", coll, norm));
@@ -685,9 +805,10 @@ pub(crate) fn cmp_expr_values(
     left: &Value,
     right: &Value,
     cols: &[Column],
+    conn_coll: &str,
 ) -> SqlResult<Option<Ordering>> {
     if let (Value::Str(ls), Value::Str(rs)) = (left, right) {
-        if let Some(coll) = resolve_collation(left_expr, right_expr, cols)? {
+        if let Some(coll) = resolve_collation(left_expr, right_expr, cols, conn_coll)? {
             return yasql_core::charset::compare_collation(ls, rs, &coll)
                 .map(Some)
                 .map_err(map_charset_err);
@@ -797,7 +918,8 @@ where
         }
     }
     if let (Value::Str(ls), Value::Str(rs)) = (&lv, &rv) {
-        if let Some(coll) = resolve_collation(l, r, cols)? {
+        let conn_coll = connection_collation(session);
+        if let Some(coll) = resolve_collation(l, r, cols, &conn_coll)? {
             let o = yasql_core::charset::compare_collation(ls, rs, &coll).map_err(map_charset_err)?;
             return Ok(Value::Int(pred(o) as i64));
         }

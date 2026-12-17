@@ -330,7 +330,8 @@ pub(crate) fn compute_windows(
     cols: &[Column],
     session: &mut Session,
 ) -> SqlResult<Vec<HashMap<String, Value>>> {
-    compute_windows_with(windows, rows.len(), cols, |e, ri| {
+    let conn_coll = connection_collation(session);
+    compute_windows_with(windows, rows.len(), cols, &conn_coll, |e, ri| {
         eval_expr(access, e, cols, &rows[ri].values, session)
     })
 }
@@ -339,6 +340,7 @@ pub(crate) fn compute_windows_with<F>(
     windows: &[Expr],
     nrows: usize,
     cols: &[Column],
+    conn_coll: &str,
     mut eval: F,
 ) -> SqlResult<Vec<HashMap<String, Value>>>
 where
@@ -374,7 +376,7 @@ where
             let mut k = Vec::with_capacity(partition_by.len());
             for e in partition_by {
                 let v = eval(e, ri)?;
-                k.push(collation_dedup_key(&v, e, cols)?);
+                k.push(collation_dedup_key(&v, e, cols, conn_coll)?);
             }
             match index.get(&k) {
                 Some(pi) => partitions[*pi].push(ri),

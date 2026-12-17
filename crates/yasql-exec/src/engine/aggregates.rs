@@ -248,7 +248,8 @@ pub(crate) fn compute_aggregate(
                             has_null = true;
                             break;
                         }
-                        parts.push(collation_dedup_key(&v, e, cols)?);
+                        let conn_coll = connection_collation(session);
+                        parts.push(collation_dedup_key(&v, e, cols, &conn_coll)?);
                     }
                     if !has_null {
                         seen.insert(parts.join("|"));
@@ -293,7 +294,8 @@ pub(crate) fn compute_aggregate(
                 if v.is_null() {
                     continue;
                 }
-                if distinct && !seen.insert(collation_dedup_key(&v, e, cols)?) {
+                let conn_coll = connection_collation(session);
+                if distinct && !seen.insert(collation_dedup_key(&v, e, cols, &conn_coll)?) {
                     continue;
                 }
                 values.push(v);

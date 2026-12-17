@@ -21,7 +21,7 @@
 | 聚合 `COUNT/SUM/AVG/MIN/MAX`、`COUNT(DISTINCT x)`、`GROUP_CONCAT`、`BIT_AND/BIT_OR/BIT_XOR`、`STD/STDDEV/VAR*`、`ANY_VALUE` | 无 `GROUP BY` 时整表一组；与 `GROUP BY`/`HAVING` 配合；`ANY_VALUE` 为非聚合标量语义（在含聚合查询中取组内代表值）；`GROUP_CONCAT` 支持 `DISTINCT/ORDER BY/SEPARATOR` |
 | `[INNER\|CROSS] JOIN t [AS a] [ON ... \| USING (cols)]` / `LEFT\|RIGHT [OUTER] JOIN` / `NATURAL [LEFT\|RIGHT] [OUTER] JOIN` | 表别名、`ON`、`USING (col, ...)` 列合并（公共列只输出一次、裸列名唯一、`t.col` 限定仍指向原表列、外连接合并列取 `COALESCE`）、`NATURAL` 自动取同名公共列；歧义 `1052`、USING 列不存在 `1054`、NATURAL 带 ON/USING `1064`；`FULL`/`STRAIGHT_JOIN`/`LATERAL` 返回 `1235` |
 | `expr [NOT] IN (SELECT ...)`、`[NOT] EXISTS (SELECT ...)`、标量 `(SELECT ...)` | 非相关与相关子查询：支持引用外层列（可多层嵌套、限定/非限定、别名、内外层同名时内层优先），可用于 SELECT/WHERE/HAVING/聚合/JOIN ON 与 DML 的 WHERE/SET；标量子查询 0 行→`NULL`、多行→`1242`、多列→`1241`；`IN`/`NOT IN` 遵循 NULL/空集的 SQL 三值逻辑；未知列 `1054`、外层歧义 `1052` |
-| `CASE [expr] WHEN ... THEN ... [ELSE ...] END`、`CAST(x AS SIGNED/CHAR/DECIMAL/...)` | |
+| `CASE [expr] WHEN ... THEN ... [ELSE ...] END`、`CAST(x AS SIGNED/CHAR/DECIMAL/...)` | 比较/分支按列 collation 与 coercibility（显式 0 / 列与字符串派生表达式 2 / 字面量 4；混合不兼容报 1267）；`CAST(... AS CHAR CHARACTER SET cs)`/`CONVERT(... USING cs)` 保留目标字符集元数据；`UPPER/LOWER/CONCAT/TRIM/SUBSTRING` 等字符串函数继承字符串参数 collation |
 | `UPDATE t SET c = expr, ... [WHERE ...]` | 表达式可引用旧值 |
 | `DELETE FROM t [WHERE ...] [ORDER BY col [ASC\|DESC], ...] [LIMIT n]` | 按过滤结果排序后删除前 n 行（`ORDER BY` 引用未知列 `1054`） |
 | `SELECT ... FOR UPDATE [OF ...] [NOWAIT\|SKIP LOCKED]` / `FOR SHARE` / `LOCK IN SHARE MODE` | 表意向锁 + 命中行排他/共享行锁，锁持有到事务结束；锁定读为当前读（获取锁后刷新快照并重读最新已提交行，超时 `1205`、死锁 `1213`）；`NOWAIT`/`SKIP LOCKED` 解析后忽略（按等待处理） |
