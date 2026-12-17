@@ -1,0 +1,432 @@
+use super::*;
+use super::conn::{log_json, log_query_error, AckGate, Prepared};
+use super::fast::{fast_root_insert, fast_root_update, fast_root_select, fast_root_select_text, FastInsertResult, FastUpdateResult};
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_query(
+    io: &mut PacketIo,
+    storage: &dyn Storage,
+    session: &mut Session,
+    sql: &str,
+    multi_statements: bool,
+    cfg: &Arc<Config>,
+    shutdown: &std::sync::atomic::AtomicBool,
+    query_cache: &mut Vec<(String, crate::sql::ast::Stmt)>,
+    ack_stream: Option<&Arc<std::net::TcpStream>>,
+    ack_gate: Option<&Arc<AckGate>>,
+) -> io::Result<()> {
+    let trimmed = sql.trim();
+    if trimmed.is_empty() {
+        return write_ok(io, session_status(session));
+    }
+    if trimmed.eq_ignore_ascii_case("SHUTDOWN") {
+        shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
+        return write_ok(io, session_status(session));
+    }
+
+    // Fast path for the overwhelmingly common single statement without a
+    // semicolon: avoid the statement-splitting scan/allocation entirely.
+    if !sql.as_bytes().contains(&b';') {
+        let started = if cfg.slow_query_ms > 0 {
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
+        let b = trimmed.as_bytes();
+        let is_insert = b.len() >= 7
+            && b[..6].eq_ignore_ascii_case(b"INSERT")
+            && (b.len() == 6 || b[6].is_ascii_whitespace());
+        if is_insert && cfg.slow_query_ms == 0 {
+            if let Some(res) =
+                fast_root_insert(storage, session, trimmed, cfg, ack_stream, ack_gate)
+            {
+                return match res {
+                    FastInsertResult::Deferred => Ok(()),
+                    FastInsertResult::Respond(Ok((affected, last_id))) => io.write_ok_packet(
+                        affected,
+                        last_id,
+                        session_status(session),
+                        0,
+                        "",
+                    ),
+                    FastInsertResult::Respond(Err(e)) => {
+                        log_query_error(cfg, &e, &session.db, trimmed);
+                        write_err(io, &e)
+                    }
+                };
+            }
+        }
+        let is_update = b.len() >= 7
+            && b[..6].eq_ignore_ascii_case(b"UPDATE")
+            && (b.len() == 6 || b[6].is_ascii_whitespace());
+        if is_update && cfg.slow_query_ms == 0 {
+            if let Some(res) =
+                fast_root_update(storage, session, trimmed, cfg, ack_stream, ack_gate)
+            {
+                return match res {
+                    FastUpdateResult::Deferred => Ok(()),
+                    FastUpdateResult::Respond(Ok(affected)) => {
+                        io.write_ok_packet(affected, 0, session_status(session), 0, "")
+                    }
+                    FastUpdateResult::Respond(Err(e)) => {
+                        log_query_error(cfg, &e, &session.db, trimmed);
+                        write_err(io, &e)
+                    }
+                };
+            }
+        }
+        let is_select = b.len() >= 7
+            && b[..6].eq_ignore_ascii_case(b"SELECT")
+            && b[6].is_ascii_whitespace();
+        if is_select && cfg.slow_query_ms == 0 {
+            if let Some(res) = fast_root_select_text(io, storage, session, trimmed) {
+                return res;
+            }
+        }
+        let is_explain = b.len() >= 7 && b[..7].eq_ignore_ascii_case(b"EXPLAIN");
+        let cacheable = b.len() >= 6
+            && (b[..6].eq_ignore_ascii_case(b"SELECT")
+                || b[..6].eq_ignore_ascii_case(b"UPDATE"));
+        let result = if is_explain || !cacheable {
+            engine::execute_sql(storage, session, trimmed)
+        } else {
+            let hit = query_cache.iter().position(|(sql, _)| sql == trimmed);
+            if let Some(i) = hit {
+                let entry = query_cache.remove(i);
+                query_cache.push(entry);
+            } else {
+                match parser::parse(trimmed) {
+                    Ok(stmt) => {
+                        if query_cache.len() >= 16 {
+                            query_cache.remove(0);
+                        }
+                        query_cache.push((trimmed.to_string(), stmt));
+                    }
+                    Err(e) => {
+                        log_query_error(cfg, &e, &session.db, trimmed);
+                        return write_err(io, &e);
+                    }
+                }
+            }
+            let stmt = &query_cache.last().unwrap().1;
+            if let Some(res) = fast_root_select(io, storage, session, stmt, trimmed) {
+                return res;
+            }
+            engine::execute(storage, session, stmt)
+        };
+        if let Some(t0) = started {
+            let elapsed_ms = t0.elapsed().as_millis() as u64;
+            if elapsed_ms >= cfg.slow_query_ms {
+                log_json(
+                    cfg,
+                    "warn",
+                    "slow_query",
+                    &[
+                        ("ms", elapsed_ms.to_string()),
+                        ("db", session.db_name().to_string()),
+                        ("sql", trimmed.to_string()),
+                    ],
+                );
+            }
+        }
+        return match result {
+            Ok(outcome) => write_outcome(io, outcome, session_status(session)),
+            Err(e) => {
+                log_query_error(cfg, &e, &session.db, trimmed);
+                write_err(io, &e)
+            }
+        };
+    }
+    let mut parts = lexer::split_statements(sql);
+    if parts.is_empty() {
+        return write_ok(io, session_status(session));
+    }
+    if !multi_statements && parts.len() > 1 {
+        // The client expects a single response. Execute the leading statements
+        // silently and report only the last one.
+        let last = parts.pop().unwrap();
+        for stmt in &parts {
+            let result = engine::execute_sql(storage, session, stmt);
+            if let Err(e) = result {
+                log_query_error(cfg, &e, &session.db, stmt);
+                return write_err(io, &e);
+            }
+        }
+        parts.clear();
+        parts.push(last);
+    }
+
+    let total = parts.len();
+    for (i, stmt) in parts.iter().enumerate() {
+        let started = if cfg.slow_query_ms > 0 {
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
+        let result = engine::execute_sql(storage, session, stmt);
+        if let Some(t0) = started {
+            let elapsed_ms = t0.elapsed().as_millis() as u64;
+            if elapsed_ms >= cfg.slow_query_ms {
+                log_json(
+                    cfg,
+                    "warn",
+                    "slow_query",
+                    &[
+                        ("ms", elapsed_ms.to_string()),
+                        ("db", session.db_name().to_string()),
+                        ("sql", stmt.clone()),
+                    ],
+                );
+            }
+        }
+        match result {
+            Ok(outcome) => {
+                let mut status = session_status(session);
+                if i + 1 < total {
+                    status |= SERVER_MORE_RESULTS_EXISTS;
+                }
+                write_outcome(io, outcome, status)?;
+            }
+            Err(e) => {
+                log_query_error(cfg, &e, &session.db, stmt);
+                return write_err(io, &e);
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn exec_prepared(
+    io: &mut PacketIo,
+    storage: &dyn Storage,
+    session: &mut Session,
+    stmts: &mut HashMap<u32, Prepared>,
+    data: &[u8],
+) -> io::Result<bool> {
+    if data.len() < 9 {
+        write_err(
+            io,
+            &MysqlError::new(1243, "HY000", "Malformed COM_STMT_EXECUTE packet"),
+        )?;
+        return Ok(false);
+    }
+    let id = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+    let mut pos = 4usize;
+    let _flags = data[pos];
+    pos += 1;
+    pos += 4; // iteration count
+
+    let prepared_stmt = {
+        let prepared = match stmts.get_mut(&id) {
+            Some(p) => p,
+            None => {
+                write_err(
+                    io,
+                    &MysqlError::new(
+                        1243,
+                        "HY000",
+                        format!("Unknown prepared statement handler ({}) given to yasql", id),
+                    ),
+                )?;
+                return Ok(false);
+            }
+        };
+
+        let mut values: Vec<Value> = vec![Value::Null; prepared.param_count];
+        if prepared.param_count > 0 {
+            let bitmap_len = prepared.param_count.div_ceil(8);
+            if pos + bitmap_len + 1 > data.len() {
+                write_err(
+                    io,
+                    &MysqlError::new(1243, "HY000", "Truncated COM_STMT_EXECUTE parameters"),
+                )?;
+                return Ok(false);
+            }
+            let bitmap = &data[pos..pos + bitmap_len];
+            pos += bitmap_len;
+            let new_bound = data[pos];
+            pos += 1;
+
+            if new_bound != 0 {
+                prepared.types.clear();
+                for _ in 0..prepared.param_count {
+                    if pos + 2 > data.len() {
+                        write_err(
+                            io,
+                            &MysqlError::new(1243, "HY000", "Truncated COM_STMT_EXECUTE parameter types"),
+                        )?;
+                        return Ok(false);
+                    }
+                    let ty = data[pos] & 0x3f;
+                    let unsigned = data[pos + 1] & 0x80 != 0;
+                    pos += 2;
+                    prepared.types.push((ty, unsigned));
+                }
+            } else if prepared.types.len() != prepared.param_count {
+                write_err(
+                    io,
+                    &MysqlError::new(
+                        1210,
+                        "HY000",
+                        "Incorrect arguments to COM_STMT_EXECUTE: parameter types unknown",
+                    ),
+                )?;
+                return Ok(false);
+            }
+
+            for i in 0..prepared.param_count {
+                let is_null = bitmap[i / 8] & (1 << (i % 8)) != 0;
+                if is_null {
+                    values[i] = Value::Null;
+                    continue;
+                }
+                let (ty, unsigned) = prepared.types[i];
+                match decode_binary_param(data, &mut pos, ty, unsigned) {
+                    Some(v) => values[i] = v,
+                    None => {
+                        write_err(
+                            io,
+                            &MysqlError::new(1243, "HY000", "Truncated COM_STMT_EXECUTE parameter value"),
+                        )?;
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+
+        bind::bind(&prepared.stmt, &values)
+    };
+
+    let bound = match prepared_stmt {
+        Ok(stmt) => stmt,
+        Err(e) => {
+            crate::error_analysis::record(e.code, e.state, &e.msg, session.db_name(), "");
+            write_err(io, &e)?;
+            return Ok(false);
+        }
+    };
+
+    let result = engine::execute(storage, session, &bound);
+
+    match result {
+        Ok(Outcome::Rows { columns, rows }) => {
+            write_binary_resultset(io, &columns, &rows, SERVER_STATUS_AUTOCOMMIT)?
+        }
+        Ok(Outcome::Ok {
+            affected,
+            last_insert_id,
+            info,
+        }) => io.write_packet(&ok_packet(
+            affected,
+            last_insert_id,
+            SERVER_STATUS_AUTOCOMMIT,
+            0,
+            &info,
+        ))?,
+        Err(e) => {
+            crate::error_analysis::record(e.code, e.state, &e.msg, session.db_name(), "");
+            write_err(io, &e)?;
+        }
+    }
+    Ok(true)
+}
+
+// -- packet writers ---------------------------------------------------------
+
+pub(super) fn session_status(session: &Session) -> u16 {
+    if session.autocommit {
+        SERVER_STATUS_AUTOCOMMIT
+    } else {
+        0
+    }
+}
+
+pub(super) fn write_ok(io: &mut PacketIo, status: u16) -> io::Result<()> {
+    io.write_ok_packet(0, 0, status, 0, "")
+}
+
+pub(super) fn write_err(io: &mut PacketIo, e: &MysqlError) -> io::Result<()> {
+    io.write_packet(&err_packet(e.code, e.state, &e.msg))
+}
+
+pub(super) fn write_outcome(io: &mut PacketIo, outcome: Outcome, status: u16) -> io::Result<()> {
+    match outcome {
+        Outcome::Rows { columns, rows } => {
+            if columns.is_empty() {
+                return io.write_ok_packet(0, 0, status, 0, "");
+            }
+            io.write_column_count(columns.len() as u64)?;
+            for c in &columns {
+                io.write_column_def(c, "")?;
+            }
+            io.write_eof_packet(0, status)?;
+            for row in &rows {
+                io.write_text_row(row)?;
+            }
+            io.write_eof_packet(0, status)
+        }
+        Outcome::Ok {
+            affected,
+            last_insert_id,
+            info,
+        } => io.write_ok_packet(affected, last_insert_id, status, 0, &info),
+    }
+}
+
+pub(super) fn write_binary_resultset(
+    io: &mut PacketIo,
+    columns: &[Column],
+    rows: &[Vec<Value>],
+    status: u16,
+) -> io::Result<()> {
+    let mut count = Vec::new();
+    push_lenenc_int(&mut count, columns.len() as u64);
+    io.write_packet(&count)?;
+    for c in columns {
+        io.write_packet(&column_def_packet(c, ""))?;
+    }
+    io.write_packet(&eof_packet(0, status))?;
+    for row in rows {
+        io.write_packet(&binary_row_packet(columns, row))?;
+    }
+    io.write_packet(&eof_packet(0, status))
+}
+
+pub(super) fn write_prepare_ok(
+    io: &mut PacketIo,
+    id: u32,
+    param_count: usize,
+    columns: &[Column],
+) -> io::Result<()> {
+    let mut p = Vec::with_capacity(12);
+    p.push(0x00);
+    p.extend_from_slice(&id.to_le_bytes());
+    p.extend_from_slice(&(columns.len() as u16).to_le_bytes());
+    p.extend_from_slice(&(param_count as u16).to_le_bytes());
+    p.push(0x00); // filler
+    p.extend_from_slice(&0u16.to_le_bytes()); // warning count
+    io.write_packet(&p)?;
+
+    if param_count > 0 {
+        for i in 0..param_count {
+            io.write_packet(&param_def_packet(i))?;
+        }
+        io.write_packet(&eof_packet(0, SERVER_STATUS_AUTOCOMMIT))?;
+    }
+    if !columns.is_empty() {
+        for c in columns {
+            io.write_packet(&column_def_packet(c, ""))?;
+        }
+        io.write_packet(&eof_packet(0, SERVER_STATUS_AUTOCOMMIT))?;
+    }
+    Ok(())
+}
+
+/// Metadata used by tests / callers that want to inspect the engine directly.
+pub fn execute_direct(
+    storage: &dyn Storage,
+    session: &mut Session,
+    sql: &str,
+) -> SqlResult<Outcome> {
+    engine::execute_sql(storage, session, sql)
+}

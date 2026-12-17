@@ -1,0 +1,266 @@
+//! Connection handling: handshake, command loop, prepared statements.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::io::{self, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::thread;
+
+use crate::conn::Conn;
+use crate::protocol::*;
+use crate::sha1;
+use crate::sql::engine::{self, Outcome, Session};
+use crate::sql::bind;
+use crate::sql::lexer;
+use crate::sql::parser;
+use crate::storage::{self, StorageKind, Storage};
+use crate::types::{Column, DataType, MysqlError, SqlResult, Value};
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub password: String,
+    /// Which storage backend to run (`--storage`).
+    pub storage: StorageKind,
+    /// Data directory for persistent backends (`--data-dir`).
+    pub data_dir: Option<String>,
+    /// PEM certificate chain for TLS (`--tls-cert`).
+    pub tls_cert: Option<String>,
+    /// PEM private key for TLS (`--tls-key`).
+    pub tls_key: Option<String>,
+    /// Minimum log level: error | warn | info | debug (`--log-level`).
+    pub log_level: String,
+    /// Statements slower than this are logged; 0 disables (`--slow-query-ms`).
+    pub slow_query_ms: u64,
+    /// Hard cap on concurrent connections (`--max-connections`).
+    pub max_connections: usize,
+    /// Optional JSON log file sink (`--log-file`); None keeps stderr.
+    pub log_file: Option<String>,
+    /// Rotate active log file after this many bytes (`--log-max-size`; 0=off).
+    pub log_max_size: u64,
+    /// Rotate active log file after this many seconds (`--log-rotate-secs`; 0=off).
+    pub log_rotate_secs: u64,
+    /// Number of rotated log files to retain (`--log-keep-files`).
+    pub log_keep_files: usize,
+}
+
+impl Default for Config {
+    fn default() -> Config {
+        Config {
+            host: "127.0.0.1".to_string(),
+            port: 3306,
+            user: "root".to_string(),
+            password: String::new(),
+            storage: StorageKind::Memory,
+            data_dir: None,
+            tls_cert: None,
+            tls_key: None,
+            log_level: "info".to_string(),
+            slow_query_ms: 0,
+            max_connections: 256,
+            log_file: None,
+            log_max_size: 10 * 1024 * 1024,
+            log_rotate_secs: 86_400,
+            log_keep_files: 7,
+        }
+    }
+}
+
+pub struct RunningServer {
+    pub addr: SocketAddr,
+    pub storage: Arc<dyn Storage>,
+}
+
+/// Bind and start accepting connections in a background thread.
+pub fn start(cfg: &Config) -> io::Result<RunningServer> {
+    crate::logging::init(
+        cfg.log_file.as_deref(),
+        cfg.log_max_size,
+        cfg.log_rotate_secs,
+        cfg.log_keep_files,
+    )?;
+    let listener = TcpListener::bind((cfg.host.as_str(), cfg.port))?;
+    let addr = listener.local_addr()?;
+    let storage = storage::open(cfg.storage, cfg.data_dir.as_deref())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+    let tls = load_tls(cfg)?;
+    let shared_cfg = Arc::new(cfg.clone());
+    let storage_for_thread = storage.clone();
+    let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    thread::spawn(move || accept_loop(listener, storage_for_thread, shared_cfg, tls, shutdown));
+    Ok(RunningServer { addr, storage })
+}
+
+/// Bind and accept connections on the calling thread (never returns).
+pub fn serve(cfg: &Config) -> io::Result<()> {
+    crate::logging::init(
+        cfg.log_file.as_deref(),
+        cfg.log_max_size,
+        cfg.log_rotate_secs,
+        cfg.log_keep_files,
+    )?;
+    let listener = TcpListener::bind((cfg.host.as_str(), cfg.port))?;
+    let addr = listener.local_addr()?;
+    println!("yasql {} listening on {}", engine::SERVER_VERSION, addr);
+    println!(
+        "  user: {}   password: {}",
+        cfg.user,
+        if cfg.password.is_empty() { "<empty>" } else { "<set>" }
+    );
+    let storage = storage::open(cfg.storage, cfg.data_dir.as_deref())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+    println!("  storage: {}", storage.kind().as_str());
+    let tls = load_tls(cfg)?;
+    println!(
+        "  tls: {}",
+        if tls.is_some() {
+            "enabled (clients may require SSL)"
+        } else {
+            "disabled (use --tls-cert/--tls-key)"
+        }
+    );
+    crate::signals::install()?;
+    let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    accept_loop(
+        listener,
+        storage.clone(),
+        Arc::new(cfg.clone()),
+        tls,
+        shutdown,
+    );
+    if crate::signals::requested() {
+        println!("yasql: signal received, shutting down gracefully");
+    } else {
+        println!("yasql: shutting down (checkpoint + close)");
+    }
+    if let Err(e) = storage.checkpoint() {
+        eprintln!("yasql: checkpoint on shutdown failed: {}", e);
+    }
+    #[cfg(feature = "error-analysis")]
+    {
+        let fields = crate::error_analysis::summary_fields();
+        if !fields.is_empty() {
+            log_json(cfg, "info", "error_analysis_summary", &fields);
+        }
+    }
+    Ok(())
+}
+
+/// Decode a COM_QUERY payload: valid UTF-8 is preserved as-is; raw bytes that
+/// are not valid UTF-8 (e.g. binary string literals sent by mysql-connector)
+/// are mapped to private-use chars U+E000+byte so they survive parsing and can
+/// be converted back to exact bytes for BLOB columns.
+fn decode_sql_bytes(mut data: &[u8]) -> String {
+    let mut out = String::with_capacity(data.len());
+    while !data.is_empty() {
+        match std::str::from_utf8(data) {
+            Ok(s) => {
+                out.push_str(s);
+                break;
+            }
+            Err(e) => {
+                let valid = e.valid_up_to();
+                if valid > 0 {
+                    out.push_str(std::str::from_utf8(&data[..valid]).unwrap_or(""));
+                }
+                let bad = e.error_len().unwrap_or(data.len() - valid);
+                for &b in &data[valid..valid + bad] {
+                    if let Some(c) = char::from_u32(0xE000 + b as u32) {
+                        out.push(c);
+                    }
+                }
+                data = &data[valid + bad..];
+            }
+        }
+    }
+    out
+}
+
+/// Load the TLS server config once, when both files are provided.
+fn load_tls(cfg: &Config) -> io::Result<Option<Arc<rustls::ServerConfig>>> {
+    match (&cfg.tls_cert, &cfg.tls_key) {
+        (Some(cert), Some(key)) => Ok(Some(crate::conn::load_server_config(cert, key)?)),
+        (None, None) => Ok(None),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "TLS needs both --tls-cert and --tls-key",
+        )),
+    }
+}
+
+fn accept_loop(
+    listener: TcpListener,
+    storage: Arc<dyn Storage>,
+    cfg: Arc<Config>,
+    tls: Option<Arc<rustls::ServerConfig>>,
+    shutdown: Arc<std::sync::atomic::AtomicBool>,
+) {
+    use std::sync::atomic::Ordering;
+
+    use std::sync::atomic::AtomicUsize;
+    let active = Arc::new(AtomicUsize::new(0));
+    let max_connections = cfg.max_connections.max(1);
+
+    let _ = listener.set_nonblocking(true);
+    let mut next_id: u32 = 1;
+    loop {
+        if shutdown.load(Ordering::SeqCst) || crate::signals::requested() {
+            break;
+        }
+        let stream = match listener.accept() {
+            Ok((stream, _)) => stream,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(std::time::Duration::from_millis(20));
+                continue;
+            }
+            Err(_) => {
+                thread::sleep(std::time::Duration::from_millis(50));
+                continue;
+            }
+        };
+        // accepted sockets must go back to blocking mode
+        let _ = stream.set_nonblocking(false);
+
+        if active.fetch_add(1, Ordering::SeqCst) >= max_connections {
+            // ERROR 1040 (HY000): Too many connections — ERR is the very first
+            // packet, exactly as mysqld does.
+            let payload = err_packet(1040, "08004", "Too many connections");
+            let hdr = [
+                (payload.len() & 0xff) as u8,
+                ((payload.len() >> 8) & 0xff) as u8,
+                ((payload.len() >> 16) & 0xff) as u8,
+                0,
+            ];
+            let _ = (&stream).write_all(&hdr);
+            let _ = (&stream).write_all(&payload);
+            active.fetch_sub(1, Ordering::SeqCst);
+            continue;
+        }
+        let conn_id = next_id;
+        next_id = next_id.wrapping_add(1);
+        let _ = stream.set_nodelay(true);
+        let storage = storage.clone();
+        let cfg = cfg.clone();
+        let tls = tls.clone();
+        let shutdown = shutdown.clone();
+        let slot = ActiveGuard(active.clone());
+        thread::spawn(move || {
+            let _slot = slot;
+            let _ = handle_connection(stream, storage, cfg, conn_id, tls, shutdown);
+        });
+    }
+}
+
+mod conn;
+mod fast;
+mod query;
+
+use conn::{handle_connection, ActiveGuard};
+pub use query::execute_direct;
+
+#[cfg(test)]
+mod tests;
