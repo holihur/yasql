@@ -71,7 +71,14 @@ pub(crate) fn eval_scalar_fn(
         "LENGTH" | "OCTET_LENGTH" => Ok(Some(match arg_value(access, args, 0, cols, row, session)? {
             Value::Null => Value::Null,
             Value::Bytes(b) => Value::Int(b.len() as i64),
-            other => Value::Int(other.to_text().unwrap_or_default().len() as i64),
+            other => {
+                let text = other.to_text().unwrap_or_default();
+                let cs = charset_for_expr_arg(args.first(), cols, session);
+                let n = yasql_core::charset::encode_string(&cs, &text)
+                    .map(|b| b.len())
+                    .unwrap_or(text.len());
+                Value::Int(n as i64)
+            }
         })),
         "CHAR_LENGTH" | "CHARACTER_LENGTH" => Ok(Some(match text_arg_val(access, args, 0, cols, row, session)? {
             Some(s) => Value::Int(s.chars().count() as i64),
@@ -803,5 +810,46 @@ pub(crate) fn eval_scalar_fn(
             Ok(Some(Value::Str(helpers_b64_encode(&b))))
         }
         _ => eval_extra_scalar_fn(access, &upper, args, cols, row, session),
+    }
+}
+
+
+fn charset_for_expr_arg(
+    expr: Option<&Expr>,
+    cols: &[Column],
+    session: &Session,
+) -> String {
+    match expr {
+        Some(Expr::Col(name)) => {
+            if let Some(i) = find_column(cols, name) {
+                if let Some(c) = cols.get(i) {
+                    if !c.charset.is_empty() {
+                        return c.charset.to_string();
+                    }
+                    if !c.collation.is_empty() {
+                        if let Some(ci) = yasql_core::charset::find_collation(&c.collation) {
+                            return ci.charset.to_string();
+                        }
+                    }
+                }
+            }
+            session
+                .system_vars
+                .get("character_set_connection")
+                .and_then(|v| v.to_text())
+                .unwrap_or_else(|| "utf8mb4".to_string())
+        }
+        Some(Expr::Func(name, args)) if name.eq_ignore_ascii_case("__CONVERT_CHARSET") => args
+            .get(1)
+            .and_then(|a| match a {
+                Expr::Lit(Value::Str(cs)) => Some(cs.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| "utf8mb4".to_string()),
+        _ => session
+            .system_vars
+            .get("character_set_connection")
+            .and_then(|v| v.to_text())
+            .unwrap_or_else(|| "utf8mb4".to_string()),
     }
 }

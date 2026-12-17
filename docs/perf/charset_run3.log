@@ -2,8 +2,8 @@
     Finished `release` profile [optimized] target(s) in 0.05s
     Finished `release` profile [optimized] target(s) in 0.05s
 loadgen writers=8 readers=16 ops=1000 statements=24000 errors=0
-summary qps=14307.1 p50_us=431 p95_us=1458 p99_us=1787 max_us=276977
+summary qps=14251.8 p50_us=419 p95_us=1468 p99_us=1784 max_us=194859
 verify updates=800 counter=800 ok
-  ok   qps 14307.1 >= 10000
-  ok   p99 1787us <= 60000us
+  ok   qps 14251.8 >= 10000
+  ok   p99 1784us <= 60000us
 PASS: load gate

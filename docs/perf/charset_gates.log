@@ -1,0 +1,14 @@
+recovery_wal rc=0
+recovery_fast rc=0
+kill9_wal rc=0
+kill9_fast rc=0
+schema_objects rc=0
+isolation_locks rc=0
+foreign_keys rc=0
+multidb_permissions rc=0
+shutdown rc=0
+fast_wal_cross_db rc=0
+fast_wal_parallel_ack rc=0
+indexes rc=0
+joins_subquery rc=0
+pg_redis rc=0

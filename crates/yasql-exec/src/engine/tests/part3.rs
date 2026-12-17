@@ -604,6 +604,9 @@ fn gms_round14_system_vars_numeric_and_window_validation() {
 #[test]
 fn charset_metadata_show_information_schema_and_set_names() {
     let mut db = Db::new();
+    db.run("SET NAMES gbk");
+    assert_eq!(db.rows("SELECT LENGTH('中文'), CHAR_LENGTH('中文')").1, vec![vec![Value::Int(4), Value::Int(2)]]);
+    db.run("SET NAMES utf8mb4");
     let (_, rows) = db.rows("SHOW CHARACTER SET LIKE 'utf8mb4'");
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0][0].to_text().as_deref(), Some("utf8mb4"));
