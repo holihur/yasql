@@ -618,6 +618,7 @@ pub fn handshake_packet(server_version: &str, conn_id: u32, seed: &[u8; 20], cap
 #[derive(Debug, Clone)]
 pub struct HandshakeResponse {
     pub caps: u32,
+    pub charset: u8,
     pub username: String,
     pub auth_response: Vec<u8>,
     pub database: Option<String>,
@@ -632,6 +633,7 @@ pub fn parse_handshake_response(p: &[u8]) -> Option<HandshakeResponse> {
     let mut pos = 0usize;
     let caps = read_u32(p, &mut pos)?;
     pos += 4; // max packet size
+    let charset = *p.get(pos)?;
     pos += 1; // charset
     pos += 23; // reserved
 
@@ -667,6 +669,7 @@ pub fn parse_handshake_response(p: &[u8]) -> Option<HandshakeResponse> {
 
     Some(HandshakeResponse {
         caps,
+        charset,
         username,
         auth_response,
         database,
@@ -806,9 +809,10 @@ fn push_binary_value(p: &mut Vec<u8>, col: &Column, v: &Value) {
             let d = v.as_f64().unwrap_or(0.0);
             p.extend_from_slice(&d.to_le_bytes());
         }
-        DataType::VarChar(_) | DataType::Text => {
-            push_lenenc_bytes(p, v.to_text().unwrap_or_default().as_bytes());
-        }
+        DataType::VarChar(_) | DataType::Text => match v {
+            Value::Bytes(b) => push_lenenc_bytes(p, b),
+            other => push_lenenc_bytes(p, other.to_text().unwrap_or_default().as_bytes()),
+        },
         DataType::Blob => match v {
             Value::Bytes(b) => push_lenenc_bytes(p, b),
             other => push_lenenc_bytes(p, other.to_text().unwrap_or_default().as_bytes()),

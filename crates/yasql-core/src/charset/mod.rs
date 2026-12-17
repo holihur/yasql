@@ -9,6 +9,10 @@ use std::fmt;
 
 pub use catalog::{find_charset, find_collation, CharsetInfo, CollationInfo, CHARSETS, COLLATIONS};
 
+pub fn find_collation_by_id(id: u16) -> Option<&'static CollationInfo> {
+    COLLATIONS.iter().find(|c| c.id == id)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CharsetError {
     UnknownCharset(String),

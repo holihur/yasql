@@ -89,13 +89,17 @@ pub(super) fn handle_connection(
         Some(v) => v,
         None => return Ok(()),
     };
-    let (client_caps, initial_db, login_user) = login;
+    let (client_caps, initial_db, login_user, client_charset, client_collation) = login;
 
     let ack_stream: Option<Arc<std::net::TcpStream>> =
         io.plain_clone_stream().map(Arc::new);
     let ack_gate: Option<Arc<AckGate>> = ack_stream.as_ref().map(|_| Arc::new(AckGate::new()));
     let mut session = Session::new(conn_id, &login_user);
     session.ir_runtime = Some(ir_runtime);
+    session.system_vars.insert("character_set_client".to_string(), Value::Str(client_charset.clone()));
+    session.system_vars.insert("character_set_connection".to_string(), Value::Str(client_charset.clone()));
+    session.system_vars.insert("character_set_results".to_string(), Value::Str(client_charset));
+    session.system_vars.insert("collation_connection".to_string(), Value::Str(client_collation));
     session.isolation = storage.global_isolation();
     if let Some(db) = initial_db {
         session.db = db;
@@ -137,14 +141,11 @@ pub(super) fn handle_connection(
                 }
             }
             COM_QUERY => {
-                let decoded;
-                let sql: &str = match std::str::from_utf8(data) {
+                let decoded = match decode_query_bytes_for_session(data, &session) {
                     Ok(s) => s,
-                    Err(_) => {
-                        decoded = decode_sql_bytes(data);
-                        &decoded
-                    }
+                    Err(e) => { write_err(&mut io, &e)?; continue; }
                 };
+                let sql: &str = &decoded;
                 run_query(
                     &mut io,
                     storage.as_ref(),
@@ -159,7 +160,10 @@ pub(super) fn handle_connection(
                 )?;
             }
             COM_STMT_PREPARE => {
-                let sql = decode_sql_bytes(data);
+                let sql = match decode_query_bytes_for_session(data, &session) {
+                    Ok(s) => s,
+                    Err(e) => { write_err(&mut io, &e)?; continue; }
+                };
                 let prepared = parser::parse_with_params(&sql).and_then(|(stmt, params)| {
                     let columns = engine::prepare_stmt(storage.as_ref(), &session, &stmt)?;
                     Ok((stmt, params as usize, columns))
@@ -275,7 +279,26 @@ pub(super) fn handle_connection(
     result
 }
 
+fn decode_query_bytes_for_session(data: &[u8], session: &Session) -> Result<String, MysqlError> {
+    let cs = session
+        .system_vars
+        .get("character_set_client")
+        .and_then(|v| v.to_text())
+        .unwrap_or_else(|| "utf8mb4".to_string());
+    let l = cs.to_ascii_lowercase();
+    if l == "utf8mb4" || l == "utf8mb3" || l == "utf8" || l == "binary" {
+        return Ok(match std::str::from_utf8(data) {
+            Ok(s) => s.to_string(),
+            Err(_) => decode_sql_bytes(data),
+        });
+    }
+    yasql_core::charset::decode_bytes(&cs, data)
+        .map_err(|e| MysqlError::new(1366, "HY000", e.to_string()))
+}
+
 // -- handshake --------------------------------------------------------------
+
+type HandshakeLogin = (u32, Option<String>, String, String, String);
 
 pub(super) fn handshake(
     io: &mut PacketIo,
@@ -283,7 +306,7 @@ pub(super) fn handshake(
     conn_id: u32,
     tls: Option<&Arc<rustls::ServerConfig>>,
     storage: &dyn Storage,
-) -> io::Result<Option<(u32, Option<String>, String)>> {
+) -> io::Result<Option<HandshakeLogin>> {
     io.reset_seq();
     let seed = random_seed();
     io.write_packet(&handshake_packet(
@@ -388,7 +411,12 @@ pub(super) fn handshake(
     }
 
     io.write_packet(&ok_packet(0, 0, SERVER_STATUS_AUTOCOMMIT, 0, ""))?;
-    Ok(Some((parsed.caps, parsed.database, parsed.username)))
+    let (client_charset, client_collation) =
+        match yasql_core::charset::find_collation_by_id(parsed.charset as u16) {
+            Some(c) if c.supported => (c.charset.to_string(), c.name.to_string()),
+            _ => ("utf8mb4".to_string(), "utf8mb4_0900_bin".to_string()),
+        };
+    Ok(Some((parsed.caps, parsed.database, parsed.username, client_charset, client_collation)))
 }
 
 pub(super) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
