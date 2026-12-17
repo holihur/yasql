@@ -75,3 +75,8 @@ a reproducible targeted command and pass/fail report in its PR summary.
 - No historical pass ID regressed; manifest entries each have a concrete category/reason.
 - `COMPATIBILITY.md` regenerated; docs/release/security/provenance consistent.
 - Commit/push with concise summary, then confirm GitHub Actions `test` + `docker`.
+
+## 字符集/collation
+
+- 支持矩阵、已实现/未实现边界、静态表来源与复现命令见 `docs/charset.md`；改动画像/元数据/协议/collation 行为时同步 `docs/charset.md` 与 `docs/sql.md`，并运行 `bash tests/charset_test.sh`（需本机 mysql-connector-python）与相关门禁。
+- DDL 的库/表/列 `CHARACTER SET`/`COLLATE` 必须保持配对一致并报 1115/1253/1273；未支持字符集/collation 不得静默回退。

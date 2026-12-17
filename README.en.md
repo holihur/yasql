@@ -16,7 +16,7 @@ are limited to the audited allow-list `rustls`, `rustls-pemfile` and `serde_json
 > experimentation. It is **not** a drop-in replacement for a full production
 > MySQL cluster. See [COMPATIBILITY.md](COMPATIBILITY.md) for the capability
 > matrix and explicit non-goals (replication/binlog, distributed transactions,
-> full charset/collation matrix, GIS, fulltext, vector, events, etc.).
+> full MySQL 200+ collation UCA language tailoring matrix, GIS, fulltext, vector, events, etc.); implemented 38 charsets/79 mainstream collations and boundaries are listed in [docs/charset.md](docs/charset.md).
 
 ## Quick start (Linux)
 
@@ -105,6 +105,8 @@ behavior and durability/ACK semantics. See [docs/architecture.md](docs/architect
 
 ## Status & limitations
 
+- Character sets/collations: 38 MySQL charsets (UTF-8/16/32, GBK/GB18030/Big5, SJIS/UJIS/CP932/EUC-JP/MS/EUC-KR, single-byte families and `binary`) and 79 mainstream collations are implemented (catalog/persistence/protocol/index/prefix index/collation comparisons); `dec8`/`keybcs2`/`swe7`, strict UCA language tailoring and the remaining 200+ collations are explicit boundaries/errors. Full matrix and reproducible commands: [docs/charset.md](docs/charset.md).
+
 - Deployment scope: single-node process. The specialized `wal-fast` engine's
   measured baseline (8 writers / 16 readers × 1000, 10% concurrent UPDATE,
   2 vCPU) is now **~12.8–13.8k QPS with p99 ~1.89–2.23 ms** after the second optimization round
@@ -112,12 +114,12 @@ behavior and durability/ACK semantics. See [docs/architecture.md](docs/architect
   baseline is ~2100–2250 QPS with p99 ~28–34 ms. WAL append+fsync and ordered
   MVCC apply remain the global commit point.
 - Not supported: replication/binlog/GTID, distributed transactions, clustering/
-  sharding, the full charset/collation matrix, GIS/spatial, fulltext, vector,
+  sharding, the full MySQL 200+ collation/UCA tailoring matrix (implemented 38 charsets/79 mainstream collations and explicit boundaries: [docs/charset.md](docs/charset.md)), GIS/spatial, fulltext, vector,
   events, `LOAD DATA`, generated columns, Go-harness-only plan assertions.
 - SQL support is a curated MySQL subset; unsupported cases are tracked
   individually with reasons in the compatibility report and manifest rather than
   silently ignored. See [COMPATIBILITY.md](COMPATIBILITY.md),
-  [docs/sql.md](docs/sql.md), and [docs/protocol.md](docs/protocol.md).
+  [docs/charset.md](docs/charset.md), [docs/sql.md](docs/sql.md), and [docs/protocol.md](docs/protocol.md).
 
 ## Compatibility & testing
 

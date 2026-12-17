@@ -240,8 +240,8 @@ WAL 记录类型：`CreateTable`、`DropTable`、`Truncate`、`Insert`（显式 
   快照与当前基线的累计历史通过 ID（3445 条）；`runner.py --mode gate` 强制历史 ID
   不得进入 manifest、不得被静态 skip 且必须实际通过，否则以 `history-regression`
   失败退出；`tests/go_mysql_server_test.sh 3391` 已接入 CI `test` job。
-- **产品边界**：明确不支持/超出当前产品范围的复制/binlog、分布式、完整
-  charset-collation 矩阵、GIS/空间、全文、向量、事件、Load Data、生成列、表函数、
+- **产品边界**：明确不支持/超出当前产品范围的复制/binlog、分布式、MySQL 8 全部 200+ UCA/
+  语言 tailoring collation 权重矩阵（已实现 38 字符集/79 主流 collation 与显式边界，见 `docs/charset.md`）、GIS/空间、全文、向量、事件、Load Data、生成列、表函数、
   时态表等按类别 skip；Go harness 专有断言（plan/write-info/iter 等）单独分类，不做
   静默丢弃或放宽比较。Phase 1/2/3 范围内缺陷已在 yasql 引擎/执行器/类型/DDL/DML/
   优化器/索引/外键/程序对象代码中修复，并在 `src/sql/engine/tests.rs` 与
@@ -275,3 +275,8 @@ Redis RESP2 (server/redis.rs)     ─┼─> KvCommand::from_args
 - **IR 编译能力**：`sql_shape()` 把字面量/空白归一化为形状用于缓存；编译器对 AST 表达式执行 `lower_expr`→`IrExpr::validate/fold`（支持 Lit/Col/Bin/Not/Neg 及递归子表达式），并做写操作识别；缓存计划不携带旧 AST，执行时折叠当前 AST，避免形状缓存污染字面量。KV 计划记录 opcode/arity，VM 校验并根据 plan opcode 分发；`SHOW STATUS` 暴露 `Ir_compiled_plans/Ir_cache_hits/Ir_executions/Ir_cached_plans`。
 - **Redis 数据模型**：`--redis-port`（默认 0 禁用）通过 RESP2 解析→`KvCommand`→IR KV VM，数据编码为 `KvValue`（string/hash/set/list）存于存储层隐藏表 `yasql.__yasql_kv`，随 memory/wal/wal-fast 的 WAL/checkpoint/snapshot 持久化；进程内 `kv_lock` 串行化跨连接 read-modify-write。支持 AUTH、PING/ECHO、SET/GET/DEL/EXISTS/TTL/EXPIRE/INCR/DECR、Hash/Set/List 基础命令、TYPE/KEYS/SCAN/DBSIZE/FLUSHDB；RESP3/集群/复制/MULTI 不在边界内。
 - **PostgreSQL 支持边界**：`--pg-port`（默认 0 禁用）实现 PG v3 Startup、SSLRequest 返回 `N`、空密码/配置密码 cleartext 认证、Simple Query 与基础 Extended Query（Parse/Bind/Describe/Execute/Sync）、RowDescription/DataRow/CommandComplete/ErrorResponse/ReadyForQuery 及基本类型 OID/text 编码；SQL 统一经 parser→IR→VM→Storage。完整 PG 方言/系统目录/SCRAM/prepared 类型推断不在边界内。
+
+
+## 字符集/collation 统一路径
+
+`yasql-core::charset` 提供 38 字符集静态表/编解码、41 项字符集目录、286 项 collation 元数据与比较 API；`yasql-sql` 在解析/DDL 中强制校验库/表/列字符集与 collation 一致性（1115/1253/1273），`yasql-exec` 统一解析列/表达式字符集元数据（`CHARSET`/`COLLATION`/`CONVERT`/`CAST`/`LENGTH`/`HEX`/`SHOW FULL COLUMNS`/`SHOW TABLE STATUS`），`yasql-storage-api` 与 `yasql-storage-fast` 按 collation/前缀键维护唯一/二级索引并持久化到 WAL/snapshot/checkpoint，MySQL 协议按结果字符集编码列名/值/字段 id；PG/Redis 继续经 IR/存储层运行。

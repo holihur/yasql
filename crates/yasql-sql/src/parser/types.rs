@@ -50,6 +50,18 @@ impl Parser {
                 if !info.supported {
                     return Err(MysqlError::new(1273, "HY000", format!("Unsupported collation: '{}'", coll)));
                 }
+                if !col.charset.is_empty()
+                    && !col.charset.eq_ignore_ascii_case(info.charset)
+                {
+                    return Err(MysqlError::new(
+                        1253,
+                        "42000",
+                        format!(
+                            "COLLATION '{}' is not valid for CHARACTER SET '{}'",
+                            info.name, col.charset
+                        ),
+                    ));
+                }
                 col.charset = info.charset.into();
                 col.collation = info.name.into();
             } else if self.eat_word("CHARACTER") {
@@ -58,10 +70,24 @@ impl Parser {
                 let info = yasql_core::charset::find_charset(&cs)
                     .filter(|c| c.supported)
                     .ok_or_else(|| MysqlError::new(1115, "42000", format!("Unknown character set: '{}'", cs)))?;
-                col.charset = info.name.into();
-                if col.collation.is_empty() {
+                if !col.collation.is_empty() {
+                    let current = yasql_core::charset::find_collation(&col.collation);
+                    if let Some(ci) = current {
+                        if !ci.charset.eq_ignore_ascii_case(info.name) {
+                            return Err(MysqlError::new(
+                                1253,
+                                "42000",
+                                format!(
+                                    "COLLATION '{}' is not valid for CHARACTER SET '{}'",
+                                    ci.name, info.name
+                                ),
+                            ));
+                        }
+                    }
+                } else {
                     col.collation = info.default_collation.into();
                 }
+                col.charset = info.name.into();
             } else if self.eat_word("ON") {
                 // ON UPDATE CURRENT_TIMESTAMP
                 self.eat_word("UPDATE");

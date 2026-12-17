@@ -75,6 +75,10 @@ def run_full():
             raise AssertionError(f"expected error for {sql}")
         except mysql.connector.Error as e:
             assert e.errno == code, (sql, e.errno, code)
+    cur.execute("SELECT LENGTH('中文') AS `长度`")
+    rows = cur.fetchall()
+    assert rows == [(4,)], rows
+    assert cur.description[0][0] == "长度", cur.description
     cur.execute("DROP DATABASE IF EXISTS charset_db")
     cur.execute("CREATE DATABASE charset_db DEFAULT CHARACTER SET latin1 COLLATE latin1_swedish_ci")
     cur.execute("SHOW CREATE DATABASE charset_db")
@@ -130,15 +134,19 @@ class RawClient:
             return first
         ncols, _ = _lenenc(first, 0)
         fields = []
+        names = []
         for _ in range(ncols):
             cd = self._read()
             pos = 0
+            vals = []
             for _ in range(6):
                 l, pos = _lenenc(cd, pos)
+                vals.append(cd[pos:pos + l])
                 pos += l
             assert cd[pos] == 0x0C
             pos += 1
             fields.append(struct.unpack_from("<H", cd, pos)[0])
+            names.append(vals[4])
         self._read()  # column EOF
         rows = []
         while True:
@@ -156,25 +164,30 @@ class RawClient:
                     vals.append(rp[pos:pos + l])
                     pos += l
             rows.append(vals)
-        return fields, rows
+        return fields, names, rows
 
 
 def run_raw_protocol_checks():
     gbk = RawClient(28)
-    fields, rows = gbk.query("SELECT '中文'", "gbk")
+    fields, names, rows = gbk.query("SELECT '中文'", "gbk")
     assert fields == [28], fields
+    assert rows == [[b"\xd6\xd0\xce\xc4"]], rows
+    fields, names, rows = gbk.query("SELECT '中文' AS `名称`", "gbk")
+    assert fields == [28], fields
+    assert names == ["名称".encode("gbk")], names
     assert rows == [[b"\xd6\xd0\xce\xc4"]], rows
     utf = RawClient(255)
-    fields, rows = utf.query("SELECT '中文😀'", "utf8")
+    fields, names, rows = utf.query("SELECT '中文😀' AS `名称`", "utf8")
     assert fields == [255], fields
+    assert names == ["名称".encode("utf8")], names
     assert rows == [[b"\xe4\xb8\xad\xe6\x96\x87\xf0\x9f\x98\x80"]], rows
-    fields, rows = utf.query("SELECT v FROM charset_rt WHERE id=2", "utf8")
+    fields, names, rows = utf.query("SELECT v FROM charset_rt WHERE id=2", "utf8")
     assert fields == [255], fields
     assert rows == [[b"\xe4\xb8\xad\xe6\x96\x87"]], rows
-    fields, rows = gbk.query("SELECT v FROM charset_rt WHERE id=2", "gbk")
+    fields, names, rows = gbk.query("SELECT v FROM charset_rt WHERE id=2", "gbk")
     assert fields == [28], fields
     assert rows == [[b"\xd6\xd0\xce\xc4"]], rows
-    print("ok raw-protocol field charset ids/bytes")
+    print("ok raw-protocol field charset ids/bytes/names")
 
 
 def run_verify():

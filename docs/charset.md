@@ -12,6 +12,7 @@
   - `binary` 使用 0..=255 字符映射实现字节无损往返；`VARCHAR/ TEXT` 的 `CHARACTER SET binary` 存储也保留全部 256 字节（`X'00FF'`/`0xFF` 不再经 lossy UTF-8 替换），BLOB 继续使用 `Value::Bytes`。
   - 列值写入按列字符集校验可表示性：`gbk` 列拒绝 `😀`（错误 1366），`Value::Bytes` 按目标列字符集解码/校验；`CHAR` 保留 MySQL 尾空格裁剪语义，`VARCHAR` 保留尾空格（配合 NO PAD/PAD SPACE 唯一键）。
   - `CHAR_LENGTH` 按字符计数；`LENGTH` 与 `HEX` 按表达式/列的字符集编码后字节计数（`SET NAMES gbk` 下 `LENGTH('中文')=4`，`HEX(gbk 列)` 返回 `D6D0CEC4`，binary 列返回原始字节十六进制）。
+  - 列级 DDL 校验：同一列 `CHARACTER SET`/`COLLATE`（任意顺序、CREATE/ALTER MODIFY）不匹配报 1253，未知/未支持字符集报 1115、未知/未支持 collation 报 1273，不落库矛盾元数据；库/表级同样校验。
   - `CONVERT(... USING cs)`、`CAST(... AS CHAR CHARACTER SET cs)`、`_charset'...'` 保存目标字符集元数据：`CHARSET()`/`COLLATION()` 返回真实目标（如 `_gbk'abc'` 为 `gbk`/`gbk_chinese_ci`，`CAST(... AS CHAR CHARACTER SET latin1)` 为 `latin1`/`latin1_swedish_ci`）；非法字节/不可表示字符按 1366/1115/1273 报错。
   - 非法 UTF/单/多字节序列返回 `InvalidBytes`，不可表示字符返回 `Unrepresentable`；未支持字符集（`dec8`/`keybcs2`/`swe7`）返回 `UnsupportedCharset`。
 - 核心 API：`yasql_core::charset::{find_charset, find_collation, decode_bytes, encode_string, convert_bytes, compare_collation, collation_key, normalize_collation, like_match_collation}`；`compare_collation` 支持大小写/重音折叠、PAD SPACE/NO PAD 与主流 collation 比较；`like_match_collation` 支持 `%`/`_`/转义并按 collation 归一化。
@@ -26,7 +27,7 @@
 
 - 元数据：`SHOW CHARACTER SET`、`SHOW COLLATION`、`information_schema.character_sets/collations/collation_character_set_applicability`；`SET NAMES`/`SET CHARACTER SET` 校验与默认 collation（1115/1253/1273）；`SET character_set_*`/`collation_*` 逐项校验并联动配对（未知/未支持 1115/1273，不污染会话，DEFAULT 可重置）；`SET NAMES DEFAULT`/`SET CHARACTER SET DEFAULT` 使用当前库默认值，`SET CHARACTER SET cs` 的 client/results 取目标字符集、connection/collation 取当前库默认值；`USE db` 刷新 `character_set_database`/`collation_database`；服务端/连接/库默认统一为 `utf8mb4`/`utf8mb4_0900_ai_ci`；`SHOW CREATE TABLE` 输出与表默认不同的列级 `CHARACTER SET`/`COLLATE`；`SHOW FULL COLUMNS`/`SHOW TABLE STATUS` 使用真实列/schema collation；库级 `CREATE DATABASE DEFAULT CHARACTER SET/COLLATE`（校验、`SHOW CREATE DATABASE`、`information_schema.schemata`、建表继承）、表级/列级 `DEFAULT CHARSET/COLLATE` 与 `SHOW CREATE TABLE`/`information_schema.columns` 元数据（`SHOW CREATE TABLE` 回显与表默认不同的列级 `CHARACTER SET`/`COLLATE`）。
 - 持久化：`Column`/`TableSchema`/数据库 charset/collation 写入 memory/wal/wal-fast 的 WAL/snapshot/checkpoint 并恢复；旧 WAL/snapshot schema 与 `CreateDatabase` 记录无扩展标记时按旧格式解码并使用默认值；WAL/FastWal 重启、`kill -9` 后非 UTF-8 字符集值与元数据恢复已验证。
-- MySQL 协议：握手解析客户端 charset/collation 并设置 `character_set_*`/`collation_*`；`COM_QUERY`/`COM_STMT_PREPARE` 按客户端字符集解码 SQL；`COM_STMT_EXECUTE` 字符串参数按客户端字符集解码；结果值按 `character_set_results` 编码；列定义 charset id 按结果字符集（gbk=28、utf8mb4=255，binary/BLOB=63、数值=63）而不是硬编码 33，二进制列使用 binary 编码/原始字节输出。
+- MySQL 协议：握手解析客户端 charset/collation 并设置 `character_set_*`/`collation_*`；`COM_QUERY`/`COM_STMT_PREPARE` 按客户端字符集解码 SQL；`COM_STMT_EXECUTE` 字符串参数按客户端字符集解码；结果值与结果集列名/标签均按 `character_set_results` 编码（例如 `SET NAMES gbk`/gbk 握手时中文列名的列定义 name 字节为 GBK，utf8mb4 连接为 UTF-8）；列定义 charset id 按结果字符集（gbk=28、utf8mb4=255，binary/BLOB=63、数值=63）而不是硬编码 33，二进制列使用 binary 编码/原始字节输出。
 - PostgreSQL/Redis 协议仍走统一 IR/存储路径并通过 `tests/pg_redis_test.sh` 回归。
 
 ### 测试覆盖
@@ -37,7 +38,7 @@
 ## 尚未实现 / 明确边界
 
 - 未实现 3 个字符集：`dec8`, `keybcs2`, `swe7`（本机 Python/iconv 均无可靠映射，目录标记 `supported=false`，编解码返回 `UnsupportedCharset`，DDL/SET NAMES/_charset 报 1115）。
-- 未实现 MySQL 8 全部 200+ collation 的严格 UCA/语言 tailoring 权重；当前仅支持目录中标记 `supported=true` 的 79 个主流/默认/bin collation，使用自研规则（casefold + 常见 Latin 重音剥离 + PAD/NO PAD + 字节/码点比较），不等价于 MySQL 内部 UCA 权重表。未支持 collation 返回 `UnsupportedCollation`/`UnknownCollation`，不静默按 binary/UTF-8 回退。
+- 未实现 MySQL 8 全部 200+ collation 的严格 UCA/语言 tailoring 权重；当前仅支持目录中标记 `supported=true` 的 79 个主流/默认/bin collation，使用自研规则（casefold + 常见 Latin 重音剥离 + PAD/NO PAD + 字节/码点比较），不等价于 MySQL 内部 UCA 权重表。明确边界示例：`gbk_chinese_ci` 按码点而非 MySQL 拼音权重比较（`'阿' < '中'` 不保证与 MySQL 相同）；`utf8mb4_unicode_ci` 不实现 `ß = ss`、`æ = ae` 等 UCA 展开；`latin1_swedish_ci` 使用通用 Latin 折叠而非完整瑞典语 tailoring。未支持 collation 返回 `UnsupportedCollation`/`UnknownCollation`，不静默按 binary/UTF-8 回退。
 - `eucjpms` 映射由离线 EUC-JP（`euc_jp`）数据生成，MS 扩展边界以已提交静态表为准；`latin1` 使用 ISO-8859-1 字节映射（Python offline codec），与 MySQL latin1 对 0x80–0x9F 的历史映射可能存在差异。
 - 前缀索引已实现存储键截断/唯一前缀校验，但查询优化器为正确性对带前缀索引保守使用扫描（未实现前缀索引范围/覆盖扫描优化）。
 - `JOIN` 的索引顺序/哈希连接未单独按 collation 重写，`ON` 表达式走通用比较（显式不同 collation 报 1267，已验证）；复杂聚合 DISTINCT/窗口排序内部未全部按 collation 归一化（窗口分区与聚合 DISTINCT 已归一化）。

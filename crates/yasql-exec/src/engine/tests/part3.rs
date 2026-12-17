@@ -738,6 +738,14 @@ fn charset_metadata_show_information_schema_and_set_names() {
     db.run("USE yasql");
     db.run("SET NAMES DEFAULT");
     assert_eq!(db.rows("SELECT @@character_set_client, @@character_set_connection, @@character_set_results, @@collation_connection").1, vec![vec![s("utf8mb4"), s("utf8mb4"), s("utf8mb4"), s("utf8mb4_0900_ai_ci")]]);
+    assert_eq!(db.err("CREATE TABLE mm2 (a VARCHAR(4) CHARACTER SET utf8mb4 COLLATE gbk_bin)").code, 1253);
+    assert_eq!(db.err("CREATE TABLE tt1 (a VARCHAR(4) CHARACTER SET gbk COLLATE latin1_swedish_ci)").code, 1253);
+    assert_eq!(db.err("CREATE TABLE ord1 (a VARCHAR(4) COLLATE latin1_bin CHARACTER SET gbk)").code, 1253);
+    assert_eq!(db.err("CREATE TABLE uc1 (a VARCHAR(4) CHARACTER SET dec8)").code, 1115);
+    assert_eq!(db.err("CREATE TABLE uc2 (a VARCHAR(4) COLLATE no_such_collation)").code, 1273);
+    assert_eq!(db.err("CREATE TABLE uc3 (a VARCHAR(4) COLLATE latin1_german1_ci)").code, 1273);
+    db.run("CREATE TABLE altchk (v VARCHAR(4))");
+    assert_eq!(db.err("ALTER TABLE altchk MODIFY COLUMN v VARCHAR(10) CHARACTER SET utf8mb4 COLLATE gbk_bin").code, 1253);
 }
 
 

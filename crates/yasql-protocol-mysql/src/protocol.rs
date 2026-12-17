@@ -367,14 +367,16 @@ impl PacketIo {
         let start = self.begin_packet();
         {
             let p = &mut self.wbuf;
+            let charset = field_charset_id(col, default_charset);
+            let table_b = encode_meta_text(table, charset);
+            let name_b = encode_meta_text(&col.name, charset);
             push_lenenc_bytes(p, b"def");
             push_lenenc_bytes(p, b"");
-            push_lenenc_bytes(p, table.as_bytes());
-            push_lenenc_bytes(p, table.as_bytes());
-            push_lenenc_bytes(p, col.name.as_bytes());
-            push_lenenc_bytes(p, col.name.as_bytes());
+            push_lenenc_bytes(p, &table_b);
+            push_lenenc_bytes(p, &table_b);
+            push_lenenc_bytes(p, &name_b);
+            push_lenenc_bytes(p, &name_b);
             p.push(0x0c);
-            let charset = field_charset_id(col, default_charset);
             p.extend_from_slice(&charset.to_le_bytes());
             p.extend_from_slice(&col.ty.column_length().to_le_bytes());
             p.push(col.ty.mysql_type());
@@ -716,6 +718,21 @@ pub fn eof_packet(warnings: u16, status: u16) -> Vec<u8> {
     p
 }
 
+fn encode_meta_text(text: &str, charset_id: u16) -> Vec<u8> {
+    if text.is_ascii() {
+        return text.as_bytes().to_vec();
+    }
+    if let Some(ci) = yasql_core::charset::find_collation_by_id(charset_id) {
+        if ci.charset.eq_ignore_ascii_case("binary") {
+            return text.as_bytes().to_vec();
+        }
+        if let Ok(bytes) = yasql_core::charset::encode_string(ci.charset, text) {
+            return bytes;
+        }
+    }
+    text.as_bytes().to_vec()
+}
+
 fn field_charset_id(col: &Column, default_charset: Option<u16>) -> u16 {
     let is_string = matches!(col.ty, DataType::VarChar(_) | DataType::Text);
     let explicit_binary = is_string && col.charset.eq_ignore_ascii_case("binary");
@@ -742,14 +759,16 @@ pub fn column_def_packet_with_charset(
     default_charset: Option<u16>,
 ) -> Vec<u8> {
     let mut p = Vec::with_capacity(64);
+    let charset = field_charset_id(col, default_charset);
+    let table_b = encode_meta_text(table, charset);
+    let name_b = encode_meta_text(&col.name, charset);
     push_lenenc_bytes(&mut p, b"def"); // catalog
     push_lenenc_bytes(&mut p, b""); // schema
-    push_lenenc_bytes(&mut p, table.as_bytes()); // table alias
-    push_lenenc_bytes(&mut p, table.as_bytes()); // org table
-    push_lenenc_bytes(&mut p, col.name.as_bytes()); // name
-    push_lenenc_bytes(&mut p, col.name.as_bytes()); // org name
+    push_lenenc_bytes(&mut p, &table_b); // table alias
+    push_lenenc_bytes(&mut p, &table_b); // org table
+    push_lenenc_bytes(&mut p, &name_b); // name
+    push_lenenc_bytes(&mut p, &name_b); // org name
     p.push(0x0c); // length of fixed fields
-    let charset = field_charset_id(col, default_charset);
     p.extend_from_slice(&charset.to_le_bytes());
     p.extend_from_slice(&col.ty.column_length().to_le_bytes());
     p.push(col.ty.mysql_type());
