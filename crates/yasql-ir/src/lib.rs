@@ -12,7 +12,7 @@ mod ir;
 mod kv;
 pub mod resp;
 
-pub use compiler::{CompiledPlan, IrOp, IrRuntime, PlanKind, RuntimeStats, SqlExecutor};
+pub use compiler::{sql_shape, CompiledPlan, IrOp, IrRuntime, PlanKind, RuntimeStats, SqlExecutor};
 pub use ir::{fold_expr, fold_select, fold_stmt, stmt_has_write, IrExpr};
 pub use kv::{compile_kv_op, execute_kv, KvCommand, KvEntry, KvOpcode, KvStore, KvValue};
 pub use resp::{encode_reply, read_command, RespValue};

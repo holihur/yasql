@@ -2,12 +2,12 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, RwLock};
 
 use yasql_core::types::{MysqlError, SqlResult};
 
 use crate::ast;
-use crate::ir::{fold_stmt, stmt_has_write, validate_stmt_exprs};
+use crate::ir::{fold_stmt, stmt_has_foldable, stmt_has_write, validate_stmt_exprs};
 use crate::kv::{execute_kv_with_opcode, KvCommand, KvOpcode, KvStore};
 use crate::resp::RespValue;
 
@@ -50,10 +50,11 @@ pub struct RuntimeStats {
 const CACHE_LIMIT: usize = 2048;
 
 pub struct IrRuntime {
-    cache: Mutex<HashMap<u64, Arc<CompiledPlan>>>,
+    cache: RwLock<HashMap<u64, Arc<CompiledPlan>>>,
     compiles: AtomicU64,
     cache_hits: AtomicU64,
     executions: AtomicU64,
+    id: u64,
 }
 
 fn fnv1a(parts: &[&[u8]]) -> u64 {
@@ -120,19 +121,92 @@ pub fn sql_shape(sql: &str) -> String {
     out.trim().to_string()
 }
 
-fn sql_cache_key(sql: &str) -> u64 {
-    let shape = sql_shape(sql);
-    let mut h = fnv1a(&[b"sql-shape", shape.as_bytes()]);
-    h ^= sql_shape_salt(sql);
+fn shape_hash(prefix: &[u8], sql: &str) -> u64 {
+    // Allocation-free equivalent of hashing `sql_shape(sql)`:
+    // literals/numbers -> '?', quotes stripped, whitespace collapsed, lowercase.
+    let mut h = fnv1a(&[prefix]);
+    let feed = |h: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *h ^= b as u64;
+            *h = h.wrapping_mul(0x100000001b3);
+        }
+    };
+    let bytes = sql.as_bytes();
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut pending_space = false;
+    let mut wrote_any = false;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if let Some(q) = quote {
+            if c == q {
+                if i + 1 < bytes.len() && bytes[i + 1] == q {
+                    i += 2;
+                    continue;
+                }
+                quote = None;
+                if pending_space {
+                    feed(&mut h, b" ");
+                    pending_space = false;
+                }
+                feed(&mut h, b"?");
+                wrote_any = true;
+            } else if c == b'\\' && q == b'\'' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            b'\'' | b'"' => {
+                quote = Some(c);
+                i += 1;
+            }
+            b'0'..=b'9' => {
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'.') {
+                    i += 1;
+                }
+                if pending_space && wrote_any {
+                    feed(&mut h, b" ");
+                }
+                pending_space = false;
+                feed(&mut h, b"?");
+                wrote_any = true;
+            }
+            c if c.is_ascii_whitespace() => {
+                if wrote_any {
+                    pending_space = true;
+                }
+                i += 1;
+            }
+            c => {
+                if pending_space && wrote_any {
+                    feed(&mut h, b" ");
+                }
+                pending_space = false;
+                feed(&mut h, &[c.to_ascii_lowercase()]);
+                wrote_any = true;
+                i += 1;
+            }
+        }
+    }
     h
 }
 
-fn sql_shape_salt(_sql: &str) -> u64 { 0 }
+fn sql_cache_key(sql: &str) -> u64 {
+    shape_hash(b"sql-shape", sql)
+}
 
 fn fast_cache_key(sql: &str) -> u64 {
-    let shape = sql_shape(sql);
-    fnv1a(&[b"fast-shape", shape.as_bytes()])
+    shape_hash(b"fast-shape", sql)
 }
+
+thread_local! {
+    static LAST_FAST: std::cell::Cell<Option<(u64, u64)>> = const { std::cell::Cell::new(None) };
+}
+
+static NEXT_RUNTIME_ID: AtomicU64 = AtomicU64::new(1);
 
 fn kv_cache_key(cmd: &KvCommand) -> u64 {
     let shape = format!("{:?}:{}", cmd.opcode(), cmd.arity());
@@ -148,10 +222,11 @@ impl Default for IrRuntime {
 impl IrRuntime {
     pub fn new() -> IrRuntime {
         IrRuntime {
-            cache: Mutex::new(HashMap::new()),
+            cache: RwLock::new(HashMap::new()),
             compiles: AtomicU64::new(0),
             cache_hits: AtomicU64::new(0),
             executions: AtomicU64::new(0),
+            id: NEXT_RUNTIME_ID.fetch_add(1, Ordering::Relaxed),
         }
     }
 
@@ -164,15 +239,15 @@ impl IrRuntime {
     }
 
     pub fn cache_len(&self) -> usize {
-        self.cache.lock().unwrap_or_else(|e| e.into_inner()).len()
+        self.cache.read().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     pub fn clear_cache(&self) {
-        self.cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.cache.write().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
     fn insert_plan(&self, key: u64, plan: Arc<CompiledPlan>) {
-        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cache = self.cache.write().unwrap_or_else(|e| e.into_inner());
         if cache.len() >= CACHE_LIMIT && !cache.contains_key(&key) {
             cache.clear();
         }
@@ -184,7 +259,7 @@ impl IrRuntime {
         let key = sql_cache_key(sql);
         if let Some(plan) = self
             .cache
-            .lock()
+            .read()
             .unwrap_or_else(|e| e.into_inner())
             .get(&key)
             .cloned()
@@ -196,7 +271,7 @@ impl IrRuntime {
             return Err(MysqlError::syntax("empty SQL statement"));
         }
         let lowered = validate_stmt_exprs(stmt)?;
-        let folded = fold_stmt(stmt);
+        let folded = if stmt_has_foldable(stmt) { fold_stmt(stmt) } else { stmt.clone() };
         let kind = if stmt_has_write(&folded) {
             PlanKind::SqlWrite
         } else {
@@ -218,7 +293,7 @@ impl IrRuntime {
         let key = fast_cache_key(sql);
         if let Some(plan) = self
             .cache
-            .lock()
+            .read()
             .unwrap_or_else(|e| e.into_inner())
             .get(&key)
             .cloned()
@@ -241,8 +316,18 @@ impl IrRuntime {
     }
 
     /// Execute a server fast-path SQL stored-plan backend through the IR VM.
+    /// A thread-local last-plan key avoids global cache locks and shape hashing
+    /// state-machine work from affecting the per-connection hot path on repeats.
     pub fn execute_fast<T>(&self, sql: &str, backend: impl FnOnce() -> T) -> SqlResult<T> {
-        let _plan = self.compile_fast_sql(sql)?;
+        let key = fast_cache_key(sql);
+        let cur = (self.id, key);
+        let hot = LAST_FAST.with(|c| c.get() == Some(cur));
+        if hot {
+            self.cache_hits.fetch_add(1, Ordering::Relaxed);
+        } else {
+            let _plan = self.compile_fast_sql(sql)?;
+            LAST_FAST.with(|c| c.set(Some(cur)));
+        }
         self.executions.fetch_add(1, Ordering::Relaxed);
         Ok(backend())
     }
@@ -256,10 +341,12 @@ impl IrRuntime {
     ) -> SqlResult<E::Outcome> {
         let plan = self.compile_sql(sql, &stmt)?;
         self.executions.fetch_add(1, Ordering::Relaxed);
-        let lowered = fold_stmt(&stmt);
+        let use_folded = stmt_has_foldable(&stmt);
+        let folded = if use_folded { Some(fold_stmt(&stmt)) } else { None };
+        let stmt_ref = folded.as_ref().unwrap_or(&stmt);
         for op in &plan.ops {
             if let IrOp::SqlShape(_, _) = op {
-                return backend.execute_ast(&lowered);
+                return backend.execute_ast(stmt_ref);
             }
         }
         Err(MysqlError::new(1105, "HY000", "ir: compiled SQL plan has no executable op"))
@@ -270,7 +357,7 @@ impl IrRuntime {
         let key = kv_cache_key(cmd);
         if let Some(plan) = self
             .cache
-            .lock()
+            .read()
             .unwrap_or_else(|e| e.into_inner())
             .get(&key)
             .cloned()

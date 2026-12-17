@@ -6,6 +6,9 @@ pub(super) struct Prepared {
     pub(super) stmt: crate::sql::ast::Stmt,
     pub(super) param_count: usize,
     pub(super) types: Vec<(u8, bool)>,
+    /// Original prepared SQL text used as the IR shape-cache key (avoids
+    /// formatting/debug-allocating the bound AST on every execute).
+    pub(super) sql_key: String,
 }
 
 /// Decrements the active-connection counter when the connection thread ends.
@@ -172,6 +175,7 @@ pub(super) fn handle_connection(
                                 stmt,
                                 param_count,
                                 types: Vec::new(),
+                                sql_key: sql,
                             },
                         );
                         write_prepare_ok(&mut io, id, param_count, &columns)?;

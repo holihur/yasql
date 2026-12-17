@@ -265,3 +265,42 @@ pub fn validate_stmt_exprs(stmt: &Stmt) -> SqlResult<usize> {
     }
     Ok(lowered)
 }
+
+
+fn expr_has_foldable(e: &Expr) -> bool {
+    match e {
+        Expr::Bin(l, op, r) => matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Mod) || expr_has_foldable(l) || expr_has_foldable(r),
+        Expr::Neg(x) | Expr::Not(x) | Expr::IsNull(x, _) | Expr::Cast(x, _) => expr_has_foldable(x),
+        Expr::Like(a, b, _) => expr_has_foldable(a) || expr_has_foldable(b),
+        Expr::In(a, list, _) => expr_has_foldable(a) || list.iter().any(expr_has_foldable),
+        Expr::Between(a, b, c, _) => expr_has_foldable(a) || expr_has_foldable(b) || expr_has_foldable(c),
+        Expr::Func(_, args) | Expr::Row(args) => args.iter().any(expr_has_foldable),
+        Expr::Case { operand, whens, default } => operand.as_deref().map(expr_has_foldable).unwrap_or(false)
+            || whens.iter().any(|(a, b)| expr_has_foldable(a) || expr_has_foldable(b))
+            || default.as_deref().map(expr_has_foldable).unwrap_or(false),
+        _ => false,
+    }
+}
+
+fn select_has_foldable(sel: &SelectStmt) -> bool {
+    sel.joins.iter().any(|j| j.on.as_ref().map(expr_has_foldable).unwrap_or(false))
+        || sel.filter.as_ref().map(expr_has_foldable).unwrap_or(false)
+        || sel.group_by.iter().any(expr_has_foldable)
+        || sel.having.as_ref().map(expr_has_foldable).unwrap_or(false)
+        || sel.ctes.iter().any(|c| select_has_foldable(&c.query))
+        || sel.set_ops.iter().any(|b| select_has_foldable(&b.stmt))
+        || sel.derived.as_ref().map(|d| select_has_foldable(d)).unwrap_or(false)
+}
+
+/// True when `fold_stmt` can change this statement (avoid cloning hot ASTs).
+pub fn stmt_has_foldable(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Select(s) => select_has_foldable(s),
+        Stmt::Insert { rows, .. } => rows.iter().any(|r| r.iter().any(expr_has_foldable)),
+        Stmt::InsertOnDup { rows, updates, .. } => rows.iter().any(|r| r.iter().any(expr_has_foldable)) || updates.iter().any(|(_, e)| expr_has_foldable(e)),
+        Stmt::InsertSelect { query, .. } | Stmt::CreateTableAs { query, .. } => select_has_foldable(query),
+        Stmt::Update { sets, filter, .. } | Stmt::UpdateJoin { sets, filter, .. } => sets.iter().any(|(_, e)| expr_has_foldable(e)) || filter.as_ref().map(expr_has_foldable).unwrap_or(false),
+        Stmt::Delete { filter, .. } | Stmt::DeleteJoin { filter, .. } => filter.as_ref().map(expr_has_foldable).unwrap_or(false),
+        _ => false,
+    }
+}

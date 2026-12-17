@@ -2,7 +2,7 @@
 
 ## 测试清单
 
-`cargo test --workspace` 共 **203** 项（拆分后按 workspace 汇总，原 203 项完整保留）：
+`cargo test --workspace` 共 **203** 项（拆分后按 workspace 汇总，原 196 项完整保留）：
 
 | 测试 | 内容 |
 | --- | --- |

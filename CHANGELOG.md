@@ -4,6 +4,7 @@
 ### IR、安全 JIT 编译层与 PostgreSQL/Redis 协议
 - 新增 workspace crate `crates/yasql-ir`：协议无关 SQL/KV IR、常量折叠与验证、按 SQL/命令形状缓存的安全 JIT 式计划编译、SQL/KV VM；SQL AST 移入该 crate 并由根 crate re-export，无新外部依赖、零 `unsafe`。
 - MySQL `execute_sql` 路径接入 IR 编译/缓存/VM（`server` 查询路径与快速路径保持兼容）；新增 `--pg-port`（PostgreSQL wire v3：Startup/认证/Simple Query/基础 Extended Query/错误与类型映射）与 `--redis-port`（Redis RESP2：AUTH 与首批字符串/哈希/集合/列表/TTL 命令，经 IR KV VM 持久化到存储层隐藏表，覆盖 memory/wal/wal-fast 并在 kill -9 后恢复）。
+- IR 热路径优化：`sql_shape` 哈希改为无分配流式计算、计划缓存改用 `RwLock`、快路径线程本地 last-shape 微缓存、无常量可折叠 SQL 跳过 AST 克隆、MySQL prepared 语句复用原始 SQL 作为 IR 缓存键（不再 `format!("{:?}", bound)`）。
 - 新增 `tests/pg_redis_test.sh`/`tests/pg_redis_interop.py` 真实协议回归与 IR/MySQL 经 IR 回归；`cargo test --workspace` 共 203 项；`Cargo.lock` 共 45 个包（内部 path crate 新增 `yasql-ir`）；policy/CI/文档/`COMPATIBILITY.md` 同步。
 
 
@@ -19,7 +20,7 @@
 - `tests/repo_policy_check.sh` 扩展为扫描 `crates/` 零 `unsafe`、检查 workspace 各 manifest
   的依赖白名单及引擎间无互相依赖；`scripts/generate_compat.py` 与测试统计改为汇总
   workspace 全部 crate（203 项测试完整保留）；CI/release 工作流改用 `--workspace`。
-  `Cargo.lock` 包数变为 44（新增 6 个内部 workspace crate）；文档同步 workspace 依赖图、
+  `Cargo.lock` 包数变为 44（新增 5 个内部 workspace crate）；文档同步 workspace 依赖图、
   crate 职责、feature 默认值、policy/CI 与测试分布。
 - 拆分后验证：`cargo test --workspace` 203 项全过、`cargo clippy --workspace --all-targets -- -D warnings`、
   `tests/repo_policy_check.sh`、`wal`/`wal-fast` 恢复/ kill9/隔离锁/外键/多库/关闭/跨库/并行 ACK 门禁全过；

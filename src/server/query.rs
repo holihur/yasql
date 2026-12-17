@@ -306,20 +306,19 @@ pub(super) fn exec_prepared(
             }
         }
 
-        bind::bind(&prepared.stmt, &values)
+        (bind::bind(&prepared.stmt, &values), prepared.sql_key.clone())
     };
 
-    let bound = match prepared_stmt {
-        Ok(stmt) => stmt,
-        Err(e) => {
+    let (bound, sql_key) = match prepared_stmt {
+        (Ok(stmt), key) => (stmt, key),
+        (Err(e), _) => {
             crate::error_analysis::record(e.code, e.state, &e.msg, session.db_name(), "");
             write_err(io, &e)?;
             return Ok(false);
         }
     };
 
-    let key = format!("prepared:{:?}", bound);
-    let result = engine::execute_parsed(storage, session, &key, bound);
+    let result = engine::execute_parsed(storage, session, &sql_key, bound);
 
     match result {
         Ok(Outcome::Rows { columns, rows }) => {
