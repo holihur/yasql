@@ -21,7 +21,7 @@
 - 未实现 MySQL 8 全部 200+ collation 的严格 UCA/语言 tailoring 权重；当前仅支持目录中标记 `supported=true` 的 79 个主流/默认/bin collation，使用自研规则（casefold + 常见 Latin 重音剥离 + PAD/NO PAD + 字节/码点比较），不等价于 MySQL 内部 UCA 权重表。未支持 collation 返回 `UnsupportedCollation`/`UnknownCollation`，不静默按 binary/UTF-8 回退。
 - `eucjpms` 映射由离线 EUC-JP（`euc_jp`）数据生成，MS 扩展边界以已提交静态表为准。
 - `latin1` 使用 ISO-8859-1 字节映射（Python offline codec），与 MySQL latin1 对 0x80–0x9F 的历史映射可能存在差异。
-- **协议/执行器/存储/DDL 元数据集成仍在进行中**：当前核心 charset API 已实现并有单测，但 `SHOW CHARACTER SET/COLLATION`、`information_schema`、系统变量/握手/`SET NAMES`、表/列 `CHARSET/COLLATE` 持久化、索引/唯一键/LIKE/ORDER BY 按列 collation 执行、MySQL 协议列 charset ID 与结果转码、三引擎恢复与旧数据兼容等尚未全部接入；后续按里程碑补齐并更新本矩阵。
+- **已接入部分元数据**：`SHOW CHARACTER SET`、`SHOW COLLATION`、`information_schema.character_sets/collations/collation_character_set_applicability`、`SET NAMES` 校验/默认 collation（错误 1115/1253/1273）已接入；**仍未完成**：表/列 `CHARSET/COLLATE` 持久化与 DDL 生效、索引/唯一键/LIKE/ORDER BY 按列 collation 执行、MySQL 协议列 charset ID/握手与结果转码、非 UTF-8 原始字节经所有存储/协议路径无损、三引擎重启兼容与真实客户端字符集测试。
 
 ## 静态表来源与复现
 

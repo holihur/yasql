@@ -767,10 +767,18 @@ impl Parser {
             }
             self.drain();
             Ok(Stmt::ShowGrants { user, host })
-        } else if self.eat_word("ENGINES")
+        } else if self.is_word("CHARACTER") && matches!(self.peek_at(1), Some(Tok::Word(w)) if w.eq_ignore_ascii_case("SET"))
             || self.eat_word("CHARSET")
-            || self.eat_word("COLLATION")
         {
+            if self.is_word("CHARACTER") { self.advance(); self.advance(); }
+            let like = if self.eat_word("LIKE") { Some(self.parse_string_literal()?) } else { None };
+            let filter = if self.eat_word("WHERE") { Some(self.parse_expr()?) } else { None };
+            Ok(Stmt::ShowCharacterSet { like, filter })
+        } else if self.eat_word("COLLATION") {
+            let like = if self.eat_word("LIKE") { Some(self.parse_string_literal()?) } else { None };
+            let filter = if self.eat_word("WHERE") { Some(self.parse_expr()?) } else { None };
+            Ok(Stmt::ShowCollation { like, filter })
+        } else if self.eat_word("ENGINES") {
             Err(MysqlError::new(
                 1235,
                 "42000",

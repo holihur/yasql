@@ -599,3 +599,28 @@ fn gms_round14_system_vars_numeric_and_window_validation() {
     assert_eq!(rows, vec![vec![Value::Decimal(123456, 5)]]);
 }
 
+
+
+#[test]
+fn charset_metadata_show_information_schema_and_set_names() {
+    let mut db = Db::new();
+    let (_, rows) = db.rows("SHOW CHARACTER SET LIKE 'utf8mb4'");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0][0].to_text().as_deref(), Some("utf8mb4"));
+    assert_eq!(rows[0][1].to_text().as_deref(), Some("utf8mb4 character set"));
+    assert_eq!(rows[0][2].to_text().as_deref(), Some("utf8mb4_0900_ai_ci"));
+    let (_, rows) = db.rows("SHOW COLLATION LIKE 'utf8mb4_0900_bin'");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0][1].to_text().as_deref(), Some("utf8mb4"));
+    assert_eq!(rows[0][2].to_text().as_deref(), Some("309"));
+    let (_, rows) = db.rows("SELECT CHARACTER_SET_NAME, DEFAULT_COLLATE_NAME FROM information_schema.character_sets WHERE CHARACTER_SET_NAME = 'gbk'");
+    assert_eq!(rows, vec![vec![s("gbk"), s("gbk_chinese_ci")]]);
+    let (_, rows) = db.rows("SELECT COLLATION_NAME, ID FROM information_schema.collations WHERE COLLATION_NAME = 'latin1_swedish_ci'");
+    assert_eq!(rows, vec![vec![s("latin1_swedish_ci"), Value::Int(8)]]);
+    db.run("SET NAMES utf8mb4 COLLATE utf8mb4_general_ci");
+    let (_, rows) = db.rows("SELECT @@character_set_client, @@collation_connection");
+    assert_eq!(rows, vec![vec![s("utf8mb4"), s("utf8mb4_general_ci")]]);
+    assert_eq!(db.err("SET NAMES dec8").code, 1115);
+    assert_eq!(db.err("SET NAMES utf8mb4 COLLATE latin1_swedish_ci").code, 1253);
+    assert_eq!(db.err("SET NAMES utf8mb4 COLLATE no_such_collation").code, 1273);
+}

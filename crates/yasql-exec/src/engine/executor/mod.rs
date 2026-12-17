@@ -87,6 +87,8 @@ pub fn execute(storage: &dyn Storage, session: &mut Session, stmt: &Stmt) -> Sql
                     | Stmt::ShowWarnings
                     | Stmt::ShowIndex { .. }
                     | Stmt::ShowStatus { .. }
+                    | Stmt::ShowCharacterSet { .. }
+                    | Stmt::ShowCollation { .. }
                     | Stmt::ShowCreateTable { .. }
                     | Stmt::Describe { .. }
             );

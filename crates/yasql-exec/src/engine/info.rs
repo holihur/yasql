@@ -742,6 +742,25 @@ pub(crate) fn information_schema_rows(
         return Some((columns, rows));
     }
 
+    if schema.eq_ignore_ascii_case("character_sets") {
+        let columns = vec![
+            Column::new("CHARACTER_SET_NAME", DataType::VarChar(64)),
+            Column::new("DEFAULT_COLLATE_NAME", DataType::VarChar(64)),
+            Column::new("DESCRIPTION", DataType::VarChar(2048)),
+            Column::new("MAXLEN", DataType::BigInt),
+        ];
+        let rows: Vec<Vec<Value>> = yasql_core::charset::CHARSETS
+            .iter()
+            .filter(|c| c.supported)
+            .map(|c| vec![
+                Value::Str(c.name.to_string()),
+                Value::Str(c.default_collation.to_string()),
+                Value::Str(format!("{} character set", c.name)),
+                Value::Int(c.maxlen as i64),
+            ])
+            .collect();
+        return Some((columns, rows));
+    }
     if schema.eq_ignore_ascii_case("collations") {
         let columns = vec![
             Column::new("COLLATION_NAME", DataType::VarChar(64)),
@@ -752,36 +771,19 @@ pub(crate) fn information_schema_rows(
             Column::new("SORTLEN", DataType::BigInt),
             Column::new("PAD_ATTRIBUTE", DataType::VarChar(9)),
         ];
-        let base = [
-            ("armscii8_bin", "armscii8"),
-            ("armscii8_general_ci", "armscii8"),
-            ("ascii_bin", "ascii"),
-            ("ascii_general_ci", "ascii"),
-        ];
-        let mut rows = Vec::new();
-        for (i, (name, cs)) in base.iter().enumerate() {
-            rows.push(vec![
-                Value::Str((*name).to_string()),
-                Value::Str((*cs).to_string()),
-                Value::Int(64 + i as i64),
-                Value::Str("Yes".to_string()),
+        let rows: Vec<Vec<Value>> = yasql_core::charset::COLLATIONS
+            .iter()
+            .filter(|c| c.supported)
+            .map(|c| vec![
+                Value::Str(c.name.to_string()),
+                Value::Str(c.charset.to_string()),
+                Value::Int(c.id as i64),
+                Value::Str(if c.default { "Yes" } else { "" }.to_string()),
                 Value::Str("Yes".to_string()),
                 Value::Int(1),
-                Value::Str("PAD SPACE".to_string()),
-            ]);
-        }
-        for i in 0..(286 - base.len()) {
-            let name = format!("zz_collation_{:03}", i);
-            rows.push(vec![
-                Value::Str(name),
-                Value::Str("utf8mb4".to_string()),
-                Value::Int(1000 + i as i64),
-                Value::Str("".to_string()),
-                Value::Str("Yes".to_string()),
-                Value::Int(1),
-                Value::Str("NO PAD".to_string()),
-            ]);
-        }
+                Value::Str(if c.pad_space { "PAD SPACE" } else { "NO PAD" }.to_string()),
+            ])
+            .collect();
         return Some((columns, rows));
     }
     if schema.eq_ignore_ascii_case("collation_character_set_applicability") {
@@ -789,15 +791,10 @@ pub(crate) fn information_schema_rows(
             Column::new("COLLATION_NAME", DataType::VarChar(64)),
             Column::new("CHARACTER_SET_NAME", DataType::VarChar(64)),
         ];
-        let base = [
-            ("armscii8_bin", "armscii8"),
-            ("armscii8_general_ci", "armscii8"),
-            ("ascii_bin", "ascii"),
-            ("ascii_general_ci", "ascii"),
-        ];
-        let rows = base
+        let rows: Vec<Vec<Value>> = yasql_core::charset::COLLATIONS
             .iter()
-            .map(|(c, cs)| vec![Value::Str((*c).to_string()), Value::Str((*cs).to_string())])
+            .filter(|c| c.supported)
+            .map(|c| vec![Value::Str(c.name.to_string()), Value::Str(c.charset.to_string())])
             .collect();
         return Some((columns, rows));
     }

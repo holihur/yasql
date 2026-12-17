@@ -830,6 +830,76 @@ pub(crate) fn execute_with(
             });
             Ok(Outcome::Rows { columns, rows })
         }
+        Stmt::ShowCharacterSet { like, filter } => {
+            use yasql_core::charset::CHARSETS;
+            let columns = vec![
+                Column::new("Charset", DataType::VarChar(32)),
+                Column::new("Description", DataType::VarChar(64)),
+                Column::new("Default collation", DataType::VarChar(64)),
+                Column::new("Maxlen", DataType::BigInt),
+            ];
+            let mut rows: Vec<Vec<Value>> = CHARSETS
+                .iter()
+                .filter(|c| c.supported)
+                .map(|c| vec![
+                    Value::Str(c.name.to_string()),
+                    Value::Str(format!("{} character set", c.name)),
+                    Value::Str(c.default_collation.to_string()),
+                    Value::Int(c.maxlen as i64),
+                ])
+                .collect();
+            if let Some(pat) = like.as_deref() {
+                let pl = pat.to_ascii_lowercase();
+                rows.retain(|r| r.first().and_then(|v| v.to_text()).map(|n| like_match(&n.to_ascii_lowercase(), &pl)).unwrap_or(false));
+            }
+            if let Some(f) = filter {
+                let mut kept = Vec::with_capacity(rows.len());
+                for row in rows {
+                    if eval_bool(access, f, &columns, &row, session)? { kept.push(row); }
+                }
+                rows = kept;
+            }
+            rows.sort_by(|a, b| a[0].to_text().unwrap_or_default().cmp(&b[0].to_text().unwrap_or_default()));
+            Ok(Outcome::Rows { columns, rows })
+        }
+        Stmt::ShowCollation { like, filter } => {
+            use yasql_core::charset::COLLATIONS;
+            let columns = vec![
+                Column::new("Collation", DataType::VarChar(64)),
+                Column::new("Charset", DataType::VarChar(32)),
+                Column::new("Id", DataType::BigInt),
+                Column::new("Default", DataType::VarChar(3)),
+                Column::new("Compiled", DataType::VarChar(3)),
+                Column::new("Sortlen", DataType::BigInt),
+                Column::new("Pad_attribute", DataType::VarChar(16)),
+            ];
+            let mut rows: Vec<Vec<Value>> = COLLATIONS
+                .iter()
+                .filter(|c| c.supported)
+                .map(|c| vec![
+                    Value::Str(c.name.to_string()),
+                    Value::Str(c.charset.to_string()),
+                    Value::Int(c.id as i64),
+                    Value::Str(if c.default { "Yes" } else { "" }.to_string()),
+                    Value::Str("Yes".to_string()),
+                    Value::Int(1),
+                    Value::Str(if c.pad_space { "PAD SPACE" } else { "NO PAD" }.to_string()),
+                ])
+                .collect();
+            if let Some(pat) = like.as_deref() {
+                let pl = pat.to_ascii_lowercase();
+                rows.retain(|r| r.first().and_then(|v| v.to_text()).map(|n| like_match(&n.to_ascii_lowercase(), &pl)).unwrap_or(false));
+            }
+            if let Some(f) = filter {
+                let mut kept = Vec::with_capacity(rows.len());
+                for row in rows {
+                    if eval_bool(access, f, &columns, &row, session)? { kept.push(row); }
+                }
+                rows = kept;
+            }
+            rows.sort_by(|a, b| a[0].to_text().unwrap_or_default().cmp(&b[0].to_text().unwrap_or_default()));
+            Ok(Outcome::Rows { columns, rows })
+        }
         Stmt::Use { db } => {
             if !access.database_exists(db) {
                 return Err(MysqlError::new(
@@ -1046,27 +1116,34 @@ pub(crate) fn execute_with(
             }
             Ok(Outcome::ok_empty())
         }
-        Stmt::SetNames { charset, collation: _ } => {
-            for key in [
-                "character_set_client",
-                "character_set_connection",
-                "character_set_results",
-            ] {
-                session
-                    .system_vars
-                    .insert(key.to_string(), Value::Str(charset.clone()));
+        Stmt::SetNames { charset, collation } => {
+            let cs = yasql_core::charset::find_charset(charset)
+                .filter(|c| c.supported)
+                .ok_or_else(|| MysqlError::new(1115, "42000", format!("Unknown character set: '{}'", charset)))?;
+            if let Some(coll) = collation {
+                let ci = yasql_core::charset::require_supported_collation(coll)
+                    .map_err(|_| MysqlError::new(1273, "HY000", format!("Unknown collation: '{}'", coll)))?;
+                if !ci.charset.eq_ignore_ascii_case(cs.name) {
+                    return Err(MysqlError::new(1253, "42000", format!("COLLATION '{}' is not valid for CHARACTER SET '{}'", coll, charset)));
+                }
+                session.system_vars.insert("collation_connection".to_string(), Value::Str(ci.name.to_string()));
+            } else {
+                session.system_vars.insert("collation_connection".to_string(), Value::Str(cs.default_collation.to_string()));
+            }
+            for key in ["character_set_client", "character_set_connection", "character_set_results"] {
+                session.system_vars.insert(key.to_string(), Value::Str(charset.clone()));
             }
             Ok(Outcome::ok_empty())
         }
         Stmt::SetCharacterSet { charset } => {
+            let cs = yasql_core::charset::find_charset(charset)
+                .filter(|c| c.supported)
+                .ok_or_else(|| MysqlError::new(1115, "42000", format!("Unknown character set: '{}'", charset)))?;
             for key in ["character_set_client", "character_set_results"] {
-                session
-                    .system_vars
-                    .insert(key.to_string(), Value::Str(charset.clone()));
+                session.system_vars.insert(key.to_string(), Value::Str(charset.clone()));
             }
-            session
-                .system_vars
-                .insert("character_set_connection".to_string(), Value::Str("utf8mb4".to_string()));
+            session.system_vars.insert("character_set_connection".to_string(), Value::Str("utf8mb4".to_string()));
+            session.system_vars.insert("collation_connection".to_string(), Value::Str(cs.default_collation.to_string()));
             Ok(Outcome::ok_empty())
         }
         Stmt::SetTransaction { global, level, read_only } => {

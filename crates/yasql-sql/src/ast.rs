@@ -390,6 +390,14 @@ pub enum Stmt {
         like: Option<String>,
         filter: Option<Expr>,
     },
+    ShowCharacterSet {
+        like: Option<String>,
+        filter: Option<Expr>,
+    },
+    ShowCollation {
+        like: Option<String>,
+        filter: Option<Expr>,
+    },
     Describe {
         name: String,
         full: bool,
