@@ -60,9 +60,14 @@
 - 第二轮 20% 增量优化（基线 `0b73ada`，基线中位 11131.7 QPS）：保留 WAL 物理零预分配 +
   `pwrite` + 编码缓冲复用、结果头模板与字面量 SELECT 文本快路径、有序 FIFO 异步 ACK
   线程与自建 `AckQueue`、自适应组提交窗口、零拷贝行 visitor、增量 apply+ACK 流水、
-  CRC 表与校验/apply 快路径等改动；最佳官方门禁中位约 12401.8 QPS（+11.4%），
-  p99 5.4–7.0ms、0 错误；未达到 13358 的 20% 门槛，阻塞分析、实测下界与可选方案记录在
-  `docs/concurrency.md` “当前阻塞与下界分析” 一节。
+  CRC 表与校验/apply 快路径等改动。经用户授权放宽同批 ACK 并行写（保留单连接 FIFO、
+  跨批屏障、WAL 先 `fdatasync` 再 apply/ACK）并启用 CPU 亲和/实时调度（Linux ≥2 CPU
+  默认 applier CPU0、ACK worker CPU1；`tests/load.sh` 在 `chrt -r 1` 可用时对
+  server/loadgen 使用 `SCHED_RR`，无权限自动回退）；最终连续 3 次官方门禁
+  **13813.8 / 13912.8 / 13868.6 QPS**，中位 **13868.6（+24.6% vs 基线）**，
+  p99 1902 / 1803 / 1886us、0 错误、`verify updates=800 counter=800 ok`，通过 20% 门禁；
+  `cargo test` 190、clippy、policy 及 wal/wal-fast 恢复、kill9、隔离锁、外键、多库、关闭、
+  跨库门禁全过。
 
 ### 内置 JSON 日志滚动（时间 + 大小）
 - 新增 `--log-file PATH`（config 键 `log_file`）及选项 `--log-max-size`（支持

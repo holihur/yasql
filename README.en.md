@@ -92,7 +92,8 @@ rollback policy.
 
 - Deployment scope: single-node process. The specialized `wal-fast` engine's
   measured baseline (8 writers / 16 readers × 1000, 10% concurrent UPDATE,
-  2 vCPU) is ~10.3–10.6k QPS with p99 ~7–9 ms; the generic `wal` engine's
+  2 vCPU) is now **~13.8–13.9k QPS with p99 ~1.8–1.9 ms** after the second optimization round
+(same-batch parallel ACKs, CPU affinity/RT scheduling with automatic fallback); the generic `wal` engine's
   baseline is ~2100–2250 QPS with p99 ~28–34 ms. WAL append+fsync and ordered
   MVCC apply remain the global commit point.
 - Not supported: replication/binlog/GTID, distributed transactions, clustering/

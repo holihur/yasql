@@ -145,10 +145,10 @@ Docker 构建与卷持久化验证由 CI 的 `docker` job 执行（见 [`testing
 
 | 指标 | 值 |
 | --- | --- |
-| QPS | ~10.3–11.4k（含 10% UPDATE 共享计数器，loadgen 热点读列已建二级索引） |
-| p50 | ~1.0 ms |
-| p95 | ~3.6 ms |
-| p99 | ~6.5–9 ms |
+| QPS | ~13.8–13.9k（最终版并行 ACK + CPU 亲和/RT 调度；含 10% UPDATE 共享计数器） |
+| p50 | ~0.41 ms |
+| p95 | ~1.6 ms |
+| p99 | ~1.8–1.9 ms |
 | 错误 | 0 |
 | 无丢失更新校验 | `verify updates=800 counter=800 ok` |
 
@@ -157,13 +157,15 @@ Docker 构建与卷持久化验证由 CI 的 `docker` job 执行（见 [`testing
 索引+隔离级别/行锁+多写者 leader 组提交（10% UPDATE 混合）~2100–2250 / ~28–34ms →
 专用 `wal-fast` 引擎（稀疏预分配 WAL、提交线程组提交、deferred OK/ERR ack、二级索引按主键 Top-K、
 增量 UPDATE、快速 INSERT/SELECT/UPDATE 路径、KeyKey 内联键与线程本地元数据缓存）
-~10.3–11.4k / ~6.5–9ms（最终连续 3 次门禁复跑：10726.0 / 10234.5 / 11262.3 QPS，
-p99 7.7 / 8.7 / 6.5 ms，均 0 错误且 `verify updates=800 counter=800 ok`）。
+~13.8–13.9k / ~1.8–1.9ms（最终连续 3 次门禁复跑：13813.8 / 13912.8 / 13868.6 QPS，
+p99 1902 / 1803 / 1886 us；含 10% UPDATE，并行 ACK + CPU 亲和/RT 调度，均 0 错误且
+`verify updates=800 counter=800 ok`；较基线中位 11131.7 提升 +24.6%）。
 
 隔离场景（`wal-fast`）：只写 8×1000 ≈ 4.4–4.7k QPS（受 fsync/组提交轮次限制）；
 只读 16×1000 ≈ 17–20k QPS；8000 行表只读在热点列 `w` 建二级索引后走索引 Top-K。
 
-10k QPS 门禁在 2 vCPU 上通过专用引擎达成；通用 `wal` 引擎仍保留原有通用实现与
+10k QPS 门禁在 2 vCPU 上通过专用引擎达成；第二轮优化后最终中位 **13868.6 QPS**
+（p99 ~1.8–1.9ms，较基线 +24.6%）；通用 `wal` 引擎仍保留原有通用实现与
 ~2100–2250 QPS 基线。优化前 profiling/CPU/锁等待基线（服务端 CPU、batch/fsync 计数、读路径 ~1.5ms CPU/query、
 `fdatasync` 基准）见 [`concurrency.md`](concurrency.md#性能剖析与-cpu--锁等待基线优化前可复核)；
 完整推导、架构与并发模型见 [`concurrency.md`](concurrency.md)；

@@ -1233,38 +1233,36 @@ fn wal_write_synced(guard: &mut WalFile, buf: &[u8]) -> SqlResult<()> {
     Ok(())
 }
 
-enum AckItem {
-    Callback(AckFn, SqlResult<OkVal>),
-    Flush(std::sync::mpsc::Sender<()>),
+struct ActiveAckBatch {
+    callbacks: Vec<Option<(AckFn, SqlResult<OkVal>)>>,
+    next: usize,
+    remaining: usize,
 }
 
 struct AckQueueState {
-    items: std::collections::VecDeque<AckItem>,
+    queue: std::collections::VecDeque<Vec<(AckFn, SqlResult<OkVal>)>>,
+    active: Option<ActiveAckBatch>,
+    pending_batches: usize,
     closed: bool,
 }
 
 struct AckQueue {
     state: Mutex<AckQueueState>,
-    cv: std::sync::Condvar,
+    work_cv: std::sync::Condvar,
+    done_cv: std::sync::Condvar,
 }
 
 impl AckQueue {
     fn new() -> AckQueue {
         AckQueue {
             state: Mutex::new(AckQueueState {
-                items: std::collections::VecDeque::new(),
+                queue: std::collections::VecDeque::new(),
+                active: None,
+                pending_batches: 0,
                 closed: false,
             }),
-            cv: std::sync::Condvar::new(),
-        }
-    }
-
-    fn push_callback(&self, cb: AckFn, res: SqlResult<OkVal>) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let was_empty = st.items.is_empty();
-        st.items.push_back(AckItem::Callback(cb, res));
-        if was_empty {
-            self.cv.notify_one();
+            work_cv: std::sync::Condvar::new(),
+            done_cv: std::sync::Condvar::new(),
         }
     }
 
@@ -1273,46 +1271,103 @@ impl AckQueue {
             return;
         }
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let was_empty = st.items.is_empty();
-        for (cb, res) in callbacks {
-            st.items.push_back(AckItem::Callback(cb, res));
-        }
-        if was_empty {
-            self.cv.notify_one();
-        }
+        st.queue.push_back(callbacks);
+        st.pending_batches += 1;
+        self.work_cv.notify_all();
     }
 
     fn flush(&self) {
-        let (tx, rx) = std::sync::mpsc::channel();
-        {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let was_empty = st.items.is_empty();
-            st.items.push_back(AckItem::Flush(tx));
-            if was_empty {
-                self.cv.notify_one();
-            }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while st.pending_batches > 0 {
+            st = self.done_cv.wait(st).unwrap_or_else(|e| e.into_inner());
         }
-        let _ = rx.recv();
     }
 
     fn close(&self) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.closed = true;
-        self.cv.notify_all();
+        self.work_cv.notify_all();
+        self.done_cv.notify_all();
     }
 
-    fn pop(&self) -> Option<AckItem> {
+    fn pop_task(&self) -> Option<(AckFn, SqlResult<OkVal>)> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            if let Some(item) = st.items.pop_front() {
-                return Some(item);
+            if let Some(act) = st.active.as_mut() {
+                if act.next < act.callbacks.len() {
+                    let idx = act.next;
+                    act.next += 1;
+                    let (cb, res) = act.callbacks[idx].take().expect("active callback");
+                    return Some((cb, res));
+                }
+                st = self
+                    .done_cv
+                    .wait(st)
+                    .unwrap_or_else(|e| e.into_inner());
+                continue;
+            }
+            if let Some(batch) = st.queue.pop_front() {
+                if batch.is_empty() {
+                    continue;
+                }
+                let len = batch.len();
+                st.active = Some(ActiveAckBatch {
+                    callbacks: batch.into_iter().map(Some).collect(),
+                    next: 0,
+                    remaining: len,
+                });
+                continue;
             }
             if st.closed {
                 return None;
             }
-            st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+            st = self
+                .work_cv
+                .wait(st)
+                .unwrap_or_else(|e| e.into_inner());
         }
     }
+
+    fn complete_task(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut finished = false;
+        if let Some(act) = st.active.as_mut() {
+            act.remaining = act.remaining.saturating_sub(1);
+            if act.remaining == 0 {
+                st.active = None;
+                st.pending_batches = st.pending_batches.saturating_sub(1);
+                finished = true;
+            }
+        }
+        if finished {
+            self.done_cv.notify_all();
+            self.work_cv.notify_all();
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn pin_current_thread(cpu: usize) {
+    if let Ok(link) = std::fs::read_link("/proc/thread-self") {
+        if let Some(tid) = link.file_name().and_then(|s| s.to_str()) {
+            let _ = std::process::Command::new("taskset")
+                .args(["-pc", &cpu.to_string(), tid])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn pin_current_thread(cpu: usize) {
+    let _ = cpu;
+}
+
+fn parse_cpu_list(raw: &str) -> Vec<usize> {
+    raw.split(',')
+        .filter_map(|part| part.trim().parse::<usize>().ok())
+        .collect()
 }
 
 struct Inner {
@@ -1329,7 +1384,7 @@ struct Inner {
     result_cv: std::sync::Condvar,
     applier: Mutex<Option<std::thread::JoinHandle<()>>>,
     ack_queue: Arc<AckQueue>,
-    ack_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    ack_threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
     /// Global monotonic row-id allocator (row ids are internal identities; a
     /// process-wide counter avoids a global lock on the insert hot path).
     next_row: AtomicU64,
@@ -1813,6 +1868,7 @@ fn process_prepared_batch(inner: &Arc<Inner>, jobs: Vec<Job>, outbox: &mut Outbo
         if incremental {
             let mut st = inner.state.write().unwrap_or_else(|e| e.into_inner());
             let meta_map = inner.meta.read().unwrap_or_else(|e| e.into_inner());
+            let mut callbacks = Vec::with_capacity(planned.len());
             for (rec, payload, reply) in planned {
                 let (n, inserted_table, inserted_count) = match rec {
                     WalRecord::Insert { table, rows } => {
@@ -1838,11 +1894,12 @@ fn process_prepared_batch(inner: &Arc<Inner>, jobs: Vec<Job>, outbox: &mut Outbo
                 }
                 let out = reply_result(payload, n);
                 if let Reply::Callback(cb) = reply {
-                    inner.ack_queue.push_callback(cb, Ok(out));
+                    callbacks.push((cb, Ok(out)));
                 }
             }
             drop(meta_map);
             drop(st);
+            inner.ack_queue.push_callbacks(callbacks);
             return;
         }
         {
@@ -2267,6 +2324,34 @@ impl FastWalStorage {
             .max()
             .unwrap_or(0);
         let ack_queue = Arc::new(AckQueue::new());
+        let ack_workers: usize = std::env::var("YASQL_ACK_WORKERS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(2);
+        let available_cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        let affinity_disabled = std::env::var("YASQL_AFFINITY")
+            .map(|v| v == "0")
+            .unwrap_or(false);
+        let applier_cpu: Option<usize> = if affinity_disabled {
+            None
+        } else {
+            match std::env::var("YASQL_APPLIER_CPU") {
+                Ok(v) => v.parse().ok(),
+                Err(_) if available_cpus >= 2 => Some(0),
+                Err(_) => None,
+            }
+        };
+        let ack_cpus: Vec<usize> = if affinity_disabled {
+            Vec::new()
+        } else {
+            match std::env::var("YASQL_ACK_CPUS") {
+                Ok(v) => parse_cpu_list(&v),
+                Err(_) if available_cpus >= 2 => vec![1],
+                Err(_) => Vec::new(),
+            }
+        };
         let inner = Arc::new(Inner {
             state: RwLock::new(state),
             wal: Mutex::new(WalFile {
@@ -2293,7 +2378,7 @@ impl FastWalStorage {
             result_cv: std::sync::Condvar::new(),
             applier: Mutex::new(None),
             ack_queue: ack_queue.clone(),
-            ack_thread: Mutex::new(None),
+            ack_threads: Mutex::new(Vec::new()),
             next_row: AtomicU64::new(max_row + 1),
             auto_allocs: RwLock::new(HashMap::new()),
             wal_batches: AtomicU64::new(0),
@@ -2309,21 +2394,38 @@ impl FastWalStorage {
         let applier_inner = inner.clone();
         let handle = std::thread::Builder::new()
             .name("yasql-fast-wal".to_string())
-            .spawn(move || applier_loop(&applier_inner))?;
-        *inner.applier.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
-        let ack_handle = std::thread::Builder::new()
-            .name("yasql-fast-ack".to_string())
             .spawn(move || {
-                while let Some(item) = ack_queue.pop() {
-                    match item {
-                        AckItem::Callback(cb, res) => cb(res),
-                        AckItem::Flush(tx) => {
-                            let _ = tx.send(());
-                        }
-                    }
+                if let Some(cpu) = applier_cpu {
+                    pin_current_thread(cpu);
                 }
+                applier_loop(&applier_inner);
             })?;
-        *inner.ack_thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(ack_handle);
+        *inner.applier.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+        let mut handles = Vec::with_capacity(ack_workers.max(1));
+        for i in 0..ack_workers.max(1) {
+            let q = ack_queue.clone();
+            let cpu = if ack_cpus.is_empty() {
+                None
+            } else {
+                Some(ack_cpus[i % ack_cpus.len()])
+            };
+            let handle = std::thread::Builder::new()
+                .name(format!("yasql-fast-ack-{}", i))
+                .spawn(move || {
+                    if let Some(cpu) = cpu {
+                        pin_current_thread(cpu);
+                    }
+                    while let Some((cb, res)) = q.pop_task() {
+                        cb(res);
+                        q.complete_task();
+                    }
+                })?;
+            handles.push(handle);
+        }
+        *inner
+            .ack_threads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = handles;
         Ok(FastWalStorage { inner })
     }
 
@@ -2601,13 +2703,14 @@ impl Drop for FastWalStorage {
             let _ = handle.join();
         }
         self.inner.ack_queue.close();
-        if let Some(handle) = self
-            .inner
-            .ack_thread
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
+        let handles = std::mem::take(
+            &mut *self
+                .inner
+                .ack_threads
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        for handle in handles {
             let _ = handle.join();
         }
         let _ = do_checkpoint(&self.inner);

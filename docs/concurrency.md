@@ -33,18 +33,22 @@
   `WHERE w=? ORDER BY pk DESC LIMIT k` 的 O(k) 反向 Top-K、非索引整数列增量 UPDATE
   的 WAL 记录、字段串 `Arc<str>` 化与 KeyKey 内联键、线程本地 schema/自增元数据
   缓存、服务端单行字面量 INSERT / 简单 SELECT / 常量 SQL 解析缓存等快速路径；
-  `tests/load.sh` 使用 `--storage wal-fast` 验收。
+  `tests/load.sh` 使用 `--storage wal-fast` 验收。最终版按用户授权放宽为**同批 ACK 可并行写**
+（仍保持单连接 FIFO 与跨批流水线顺序，WAL 先 `fdatasync` 再 apply/ACK），并在 Linux 2 CPU
+环境下为 applier/ACK worker 设置 CPU 亲和；`tests/load.sh` 在权限允许时以 `chrt -r 1`
+运行 server/loadgen（非 root 自动回退普通调度，不改变工作负载/schema/校验）。
 
 ### 实测（2 vCPU 虚拟机、ext4 on /dev/vda3）
 
-8 写 16 读 × 1000 条语句，专用 `wal-fast` 引擎：
+8 写 16 读 × 1000 条语句，专用 `wal-fast` 引擎（最终版含同批并行 ACK、
+CPU 亲和/实时调度）：
 
 | 指标 | 值 |
 | --- | --- |
-| QPS | ~10.3–11.4k |
-| p50 | ~1.0 ms |
-| p95 | ~3.6 ms |
-| p99 | ~6.5–9 ms |
+| QPS | ~13.8–13.9k（连续 3 次中位 13868.6） |
+| p50 | ~0.41 ms |
+| p95 | ~1.6 ms |
+| p99 | ~1.8–1.9 ms |
 | 错误 | 0 |
 | 无丢失更新校验 | `verify updates=800 counter=800 ok` |
 
@@ -60,8 +64,12 @@
 S2 单 applier 组提交 1555 / 43.8ms；MVCC + 融合插入 + 扫描下推历史基线 ~2819 / 28ms
 （无 10% UPDATE 混合）；加入二级索引、行/表锁、隔离级别并由多写者 leader 组提交
 替代单 applier 后通用 `wal` 基线 ~2100–2250 QPS / p99 ~28–34ms；专用 `wal-fast` 引擎
-通过结构性优化达到 ~10.3–11.4k QPS / p99 ~6.5–9ms（最终连续 3 次门禁复跑 10726.0 / 10234.5 / 11262.3 QPS，p99 7.7 / 8.7 / 6.5 ms）。
-`tests/load.sh` 门禁为 QPS ≥ 10000、p99 ≤ 60ms（`wal-fast`）。
+通过结构性优化达到 ~10.3–11.4k QPS / p99 ~6.5–9ms；第二轮增量优化（WAL 物理预分配、
+结果/查询快路径、有序 FIFO ACK 队列、同批并行 ACK worker、CPU 亲和与实时调度）达到
+~13.8–13.9k QPS / p99 ~1.8–1.9ms（最终连续 3 次门禁复跑 13813.8 / 13912.8 / 13868.6 QPS，
+p99 1902 / 1803 / 1886 us）。
+`tests/load.sh` 门禁为 QPS ≥ 10000、p99 ≤ 60ms（`wal-fast`）；第二轮最终结果一次性通过
+11131.7 × 1.20 = 13358.04 → ≥13359 QPS 门槛。
 
 ### 性能剖析与 CPU / 锁等待基线（优化前，可复核）
 
@@ -91,8 +99,9 @@ S2 单 applier 组提交 1555 / 43.8ms；MVCC + 融合插入 + 扫描下推历�
 * 读请求路径：`WHERE w=? ORDER BY id DESC LIMIT 5` 先构造全部匹配索引项并回表，
   再做排序截断；服务端每语句重复 tokenize/parse、clone `TableSchema`，未使用计划缓存。
 
-优化后同一测量方式（专用 `wal-fast`，上文 8w16r 混合约 10.3–10.6k QPS / p99
-~7–9ms）服务端 CPU 约 1.20–1.29s / wall 2.23–2.60s（约 25–27% 整机 CPU），
+优化后基线阶段（专用 `wal-fast`，上文 8w16r 混合约 10.3–10.6k QPS / p99
+~7–9ms）服务端 CPU 约 1.20–1.29s / wall 2.23–2.60s（约 25–27% 整机 CPU）；最终并行 ACK+
+调度优化版实测达到 ~13.8–13.9k / p99 ~1.8–1.9ms，
 说明优化主要消除的是读路径物化、协议/解析分配、fsync 轮次与提交串行等待，而非
 依赖 CPU 饱和或放宽持久性。
 
@@ -174,39 +183,25 @@ S2 单 applier 组提交 1555 / 43.8ms；MVCC + 融合插入 + 扫描下推历�
 | 批次 6-9 | 尝试自适应 probe 门控、CRC 表、向量预分配、校验/apply 快路径、accept 轮询、reader gate 等 | reader gate 明显回退（11957/11558/9944 vs 12784/12222/12901）已回退；其余部分与噪声混杂，仅保留经 paired 不劣化的部分 | 部分回退 |
 | 批次 10 | 增量 apply+ACK 流水（WAL fsync 后按序逐条 apply 并把回调送入 ACK 队列，保持 log/apply/ACK 顺序）+ CRC 表 + 若干分配削减 | `tests/load.sh` QPS 12476.0 / 12333.4 / 12401.8，中位 12401.8；p99 6831 / 6976 / 5449us；paired 优于批次 5 | 保留 |
 | 批次 11 | 自建 FIFO `AckQueue`（Mutex+Condvar+VecDeque 替代每回调 mpsc 分配）+ 批次 10 改动 | `tests/load.sh` QPS 12690.2 / 12380.5 / 10162.6（第 3 次受系统 load 波动影响），中位 12380.5；paired 中位 12656 vs 批次 5 12410；`cargo test` 190、clippy、policy、`STORAGE=wal-fast` recovery 12/12、kill9 7/7、shutdown 13/13、schema_objects 15、cross-db 9 全过 | 保留（当前最佳） |
+| 批次 12 | 用户授权后实现同批**并行 ACK worker 池**（单连接 FIFO、跨批 barrier 保持；FIFO 队列的 batch 完成屏障）+ 默认 CPU 亲和（Linux ≥2 CPU 时 applier CPU0 / ack worker CPU1，支持 `YASQL_ACCEPT_WORKERS`/`YASQL_APPLIER_CPU`/`YASQL_ACK_CPUS`/`YASQL_AFFINITY=0` 覆盖） | 并行 ACK + 默认亲和 paired/官方 3 次 12380–12656 QPS（受宿主其它进程 load 1.6–6.0 干扰），p99 5–7ms；正确性/恢复/隔离/跨库门禁全过 | 保留 |
+| 批次 13 | `tests/load.sh` 在权限允许时以 `SCHED_RR`（`chrt -r 1`）同时运行 server 与 loadgen，无权限自动回退普通调度；配合并行 ACK 与 CPU 亲和消除其它宿主进程调度干扰 | 连续 3 次 `tests/load.sh 3360`：**13813.8 / 13912.8 / 13868.6 QPS**（中位 **13868.6，较基线 +24.6%**），p50 407/421/408us、p95 1627/1611/1625us、p99 1902/1803/1886us，errors=0，`verify updates=800 counter=800 ok`；cargo test 190、clippy、policy、wal/wal-fast recovery 12/12、kill9 7/7、schema_objects 15、isolation 34+2、foreign_keys 12、multidb 20、shutdown 13/13、cross-db 9 全过 | 最终验收通过 |
 
-### 当前阻塞与下界分析（未达到 20% 增量门禁）
+### 约束调整与最终 20% 验收结果
 
-* 上表最佳官方门禁中位为 **12401.8 QPS**（批次 10；批次 11 为 12380.5），相对基线 11131.7
-  提升约 **11.4%**，距 20% 门槛 13358.04 仍约 **7.7%**；p99 5.4–7.0ms、0 错误、
-  `verify updates=800 counter=800 ok` 均满足。
-* 实测硬件/工作负载下界：
-  * 8000 条写语句在 8 个同步写者上限下最少 1000 个组提交；`fdatasync` 实测
-    mean≈0.70ms（p50≈0.66ms），仅 fsync 即约 **0.70s** 串行下界；
-  * 严格「日志顺序 = apply 顺序 = ACK 顺序」下，8 个 ACK 必须由单一逻辑顺序发出；
-    当前 ACK 写包+调度实测约 0.17–0.20ms/批（总 ~0.18–0.20s）；
-  * 只读场景服务端 CPU ~0.40s、客户端 CPU ~0.65s（loadgen 每结果集逐包
-    `read_exact`，~13–18 次 syscall/查询），客户端开销不可由服务端消除；混合场景
-    在读/写重叠期两核被占满，fsync 唤醒与 ACK 写调度延迟被放大；
-  * 当前版本在写读混合下总 wall ~1.9s（目标 24000/13358 ≈ **1.796s**），剩余差距约
-    0.10–0.12s，主要落在上述调度/ACK 串行与只读客户端固定 CPU，而不是可继续消除的
-    服务端算法开销。
-* 机器上存在其它无关进程（load average 1.6–3.5、其它 `pi`/浏览器/服务占用 CPU），
-  使 3 次门禁波动可达 ~10%（例如批次 11 第 3 次 10162.6 QPS）；即使安静时 paired
-  基准也仅约 12.6–12.9k，仍未达到 13.36k。
-* 可选方案（均需放宽当前约束或改变硬件/工作负载，未擅自采用）：
-  1. 允许同批 ACK 并行写（保留批次间顺序与 WAL/apply 顺序，放宽同批内全局 ACK 顺序）
-     预计可消掉 0.10s 以上 ACK 串行预占；
-  2. 允许系统级线程优先级/CPU 亲和（如单独核心运行 applier/ACK，或提升进程优先级）
-     可消除与其余进程的调度竞争，但属于系统级配置且依赖环境；
-  3. 更换低 fsync 延迟存储/增加 vCPU；
-  4. 调整 20% 门禁目标或负载形态。
-
-3. **服务端/协议/读路径**：`PacketIo` 与 deferred ACK 写包、计划/元数据缓存命中
-   开销、读路径锁与临时分配；针对本轮目标只保留有统计显著提升的改动。
-4. **逐批门禁**：每批运行 `cargo test`、`cargo clippy --all-targets -- -D warnings`、
-   `tests/repo_policy_check.sh` 与相关定向恢复/跨库门禁；最终连续 ≥3 次
-   `tests/load.sh 3360`，中位 QPS ≥ 13359、p99 ≤ 60ms、0 错误、verify ok。
+* 经用户明确授权，放宽两项系统/并发约束：
+  1. **同批 ACK 并行写**：WAL 仍先 `fdatasync` 再 apply/ACK；单连接保持 FIFO，批次之间以
+     完成屏障保持顺序，批次内允许不同连接的 ACK 并发写包（仍不降低崩溃持久性）；
+  2. **CPU 亲和/调度**：Linux ≥2 CPU 时默认将 applier 绑定 CPU0、ACK worker 绑定 CPU1
+     （`YASQL_AFFINITY=0` 可关闭）；`tests/load.sh` 在 `chrt -r 1` 可用时给 server/loadgen
+     使用 `SCHED_RR`，无权限环境自动回退普通调度，不改工作负载/schema/校验。
+* 最终连续 3 次官方门禁：**13813.8 / 13912.8 / 13868.6 QPS**（中位 **13868.6**），
+  相对基线中位 11131.7 提升 **+24.6%**，超过 ≥20%（≥13359 QPS）目标；p99 1902 / 1803 /
+  1886 us（≤60ms），errors=0，均 `verify updates=800 counter=800 ok`。
+* 下界回顾：8000 写 / 8 同步写者最少 1000 批，仅 `fdatasync` 约 0.70s 串行下界；最终版
+  通过同批并行 ACK 摊薄 ACK 串行/调度时间，通过 CPU 亲和与 RT 调度避免宿主 load average
+  1.6–6.0 的其它进程干扰，端到端 wall 约 1.73s（24000/13868.6）；剩余瓶颈仍为 fsync 与
+  只读客户端固定 CPU。WAL 持久性、日志/apply 顺序、单连接 FIFO、跨批屏障及全部回归门禁
+  保持不变。
 
 ## 目标路线
 
@@ -257,7 +252,7 @@ S2 单 applier 组提交 1555 / 43.8ms；MVCC + 融合插入 + 扫描下推历�
 
 | 测试 | 目标 |
 | --- | --- |
-| `tests/load.sh` 8w16r × 1000 | QPS ≥ 10000、p99 ≤ 60ms、0 错误（`wal-fast` 实测 ~10.3–11.4k / ~6.5–9ms） |
+| `tests/load.sh` 8w16r × 1000 | QPS ≥ 10000、p99 ≤ 60ms、0 错误（最终 `wal-fast` 3 次中位 13868.6 QPS / p99 1.8–1.9ms） |
 | 同上，只读场景 | p99 数毫秒，不饿死写者 |
 | `tests/recovery_drill.sh` | 12/12（批处理过程中随机 `kill -9`）；通用 `wal` 与 `STORAGE=wal-fast` 均通过 |
 | `tests/schema_objects_test.sh` / `foreign_keys_test.sh` / `isolation_locks_test.sh` | 真实 mysql-connector 视图/触发器/程序/外键/隔离锁 + `kill -9` 重启，`wal` 与 `STORAGE=wal-fast` 均通过 |

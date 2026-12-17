@@ -102,7 +102,7 @@ cargo build --release
   行锁 probe 不阻塞组提交）、全表扫描谓词下推（`FastPred` + `scan_filtered_at`）、
   `ORDER BY ... LIMIT` top-K 与索引序扫描。8 写 16 读 × 1000（写者混入 10% 并发
   UPDATE 共享计数器，结束校验无丢失更新；专用 `wal-fast` 引擎，本机 2 vCPU，
-  loadgen 为热点读谓词 `w` 建二级索引）实测 **~10.3–11.4k QPS、p99 ~6.5–9ms、0 错误**；
+  loadgen 为热点读谓词 `w` 建二级索引）实测 **~13.8–13.9k QPS、p99 ~1.8–1.9ms、0 错误**（最终连续 3 次中位 13868.6，较基线 +24.6%；含同批并行 ACK、CPU 亲和/RT 调度，无权限自动回退）；
   门禁 `tests/load.sh` 要求 QPS ≥ 10000、p99 ≤ 60ms 且 `verify updates=800 counter=800 ok`。
   通用 `wal` 引擎仍提供原有通用语义，其基线约 ~2100–2250 QPS、p99 ~28–34ms（见 concurrency.md）。
 
@@ -129,7 +129,7 @@ cargo build --release
 
 部署形态与能力边界：单机进程，适用于本地开发、CI 测试库与协议/引擎实验。
 专用 `wal-fast` 引擎在 8 写 16 读 × 1000（含 10% 并发 UPDATE，2 vCPU）下实测约
-10.3–10.6k QPS、p99 ~7–9ms；通用 `wal` 引擎基线约 2100–2250 QPS、p99 ~28–34ms。
+10.3–11.4k QPS；第二轮增量优化（WAL 物理预分配、查询/结果快路径、同批并行 ACK、CPU 亲和/RT 调度）达到 **~13.8–13.9k QPS、p99 ~1.8–1.9ms**；通用 `wal` 引擎基线约 2100–2250 QPS、p99 ~28–34ms。
 未实现复制/binlog/GTID、分布式事务与集群。
 
 - 多写者并行执行/准备与行表锁按行/表隔离冲突，WAL append+fsync 与有序 MVCC 状态应用仍是全局提交点（崩溃安全与单条 `Txn` 原子要求）；未实现 next-key/gap 锁与完整 MVCC 多版本读视图池。

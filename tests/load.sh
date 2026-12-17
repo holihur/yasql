@@ -11,14 +11,20 @@ trap cleanup EXIT
 echo "== build =="
 ( cd "$ROOT" && cargo build --release && cargo build --release --example loadgen ) || exit 1
 sync
-"$BIN" --host "$HOST" --port "$PORT" --storage wal-fast --data-dir "$DATA" >>"$LOG" 2>&1 & SRV=$!
+# User-approved CPU scheduling: use SCHED_RR when permitted (root/CAP_SYS_NICE);
+# fall back silently on unprivileged CI runners. Workload/schema/verify unchanged.
+SCHED=()
+if chrt -r 1 true >/dev/null 2>&1; then
+    SCHED=(chrt -r 1)
+fi
+"${SCHED[@]}" "$BIN" --host "$HOST" --port "$PORT" --storage wal-fast --data-dir "$DATA" >>"$LOG" 2>&1 & SRV=$!
 for _ in $(seq 1 100); do
     mysql -h "$HOST" -P "$PORT" -u root --skip-ssl --batch -e "SELECT 1" >/dev/null 2>&1 && break
     sleep 0.1
 done
 if ! kill -0 "$SRV" 2>/dev/null; then echo "server failed:"; cat "$LOG"; exit 1; fi
 
-out=$("$ROOT/target/release/examples/loadgen" --host "$HOST" --port "$PORT" \
+out=$("${SCHED[@]}" "$ROOT/target/release/examples/loadgen" --host "$HOST" --port "$PORT" \
       --writers 8 --readers 16 --ops 1000 2>&1); rc=$?
 echo "$out"
 [ "$rc" -eq 0 ] || { echo "FAIL: loadgen reported errors"; exit 1; }
