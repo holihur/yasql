@@ -607,7 +607,7 @@ pub(crate) fn expr_charset_collation(
         .unwrap_or_else(|| {
             yasql_core::charset::find_charset(&conn_cs)
                 .map(|c| c.default_collation.to_string())
-                .unwrap_or_else(|| "utf8mb4_0900_bin".to_string())
+                .unwrap_or_else(|| "utf8mb4_0900_ai_ci".to_string())
         });
     let connection = || (conn_cs.clone(), conn_coll.clone());
     match e {
@@ -971,7 +971,7 @@ pub(crate) fn eval_func(
         "@@VERSION_COMMENT" => Ok(Value::Str(SERVER_VERSION_COMMENT.to_string())),
         "@@CHARACTER_SET_SERVER" | "@@CHARACTER_SET_CLIENT" | "@@CHARACTER_SET_CONNECTION"
         | "@@CHARACTER_SET_RESULTS" => Ok(Value::Str("utf8mb4".to_string())),
-        "@@COLLATION_SERVER" | "@@COLLATION_CONNECTION" => Ok(Value::Str("utf8mb4_0900_bin".to_string())),
+        "@@COLLATION_SERVER" | "@@COLLATION_CONNECTION" => Ok(Value::Str("utf8mb4_0900_ai_ci".to_string())),
         "@@MAX_ALLOWED_PACKET" => Ok(Value::Int(1073741824)),
         "@@AUTOCOMMIT" => Ok(Value::Int(session.autocommit as i64)),
         "@@SQL_MODE" => Ok(Value::Str(session.sql_mode.clone())),
@@ -1001,7 +1001,7 @@ pub(crate) fn eval_func(
         "@@UNIQUE_CHECKS" => Ok(Value::Int(1)),
         "@@TX_READ_ONLY" => Ok(Value::Int(0)),
         "@@CHARACTER_SET_DATABASE" => Ok(Value::Str("utf8mb4".to_string())),
-        "@@COLLATION_DATABASE" => Ok(Value::Str("utf8mb4_0900_bin".to_string())),
+        "@@COLLATION_DATABASE" => Ok(Value::Str("utf8mb4_0900_ai_ci".to_string())),
         "@@CHARACTER_SET_FILESYSTEM" => Ok(Value::Str("binary".to_string())),
         "@@MAX_CONNECTIONS" => Ok(Value::Int(151)),
         "@@NET_BUFFER_LENGTH" => Ok(Value::Int(16384)),

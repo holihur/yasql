@@ -787,7 +787,7 @@ impl TableAccess for StoreAccess<'_> {
 
     fn database_charset(&self, name: &str) -> (String, String) {
         self.storage.database_charset(name).unwrap_or_else(|| {
-            ("utf8mb4".to_string(), "utf8mb4_0900_bin".to_string())
+            ("utf8mb4".to_string(), "utf8mb4_0900_ai_ci".to_string())
         })
     }
 
@@ -1307,7 +1307,7 @@ impl TableAccess for TxnAccess<'_> {
 
     fn database_charset(&self, name: &str) -> (String, String) {
         self.storage.database_charset(name).unwrap_or_else(|| {
-            ("utf8mb4".to_string(), "utf8mb4_0900_bin".to_string())
+            ("utf8mb4".to_string(), "utf8mb4_0900_ai_ci".to_string())
         })
     }
 

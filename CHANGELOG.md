@@ -1,7 +1,9 @@
 # Changelog
 
-## 审计返工：字符集/协议/排序/前缀索引修复
+## 审计返工：字符集/协议/排序/前缀索引/系统变量/SHOW CREATE 修复
 
+- 系统变量 `character_set_*`/`collation_*` 在 `SET` 时校验（未知/未支持字符集报 1115、未知/未支持 collation 报 1273 且不污染会话），字符集与配对 collation 联动（`SET character_set_connection=gbk` 同步 `gbk_chinese_ci`，反之同步字符集并支持 DEFAULT 重置）；服务端/连接/库默认统一为目录默认 `utf8mb4`/`utf8mb4_0900_ai_ci`，`SHOW VARIABLES`/`@@` 与会话值一致。
+- `SHOW CREATE TABLE` 回显列级 `CHARACTER SET`/`COLLATE`（与表默认不同时输出，可重建无损保留列字符集语义）。
 - MySQL 协议列 charset id 按结果字符集/二进制列动态设置（gbk=28、utf8mb4=255、binary/BLOB=63），不再硬编码 33；原始协议回归脚本覆盖字段 id 与字节。
 - legacy `_bin`/general collation 按 PAD SPACE，`_0900_*`/binary 按 NO PAD（TSV 显式 PAD_ATTRIBUTE 列）；移除 VARCHAR 无条件尾空格裁剪（保留 CHAR 语义），NO PAD 唯一键区分 `'a'`/`'a '`；`CHAR_LENGTH`/`LENGTH`/`HEX` 按表达式/列字符集处理。
 - `CONVERT`/`CAST CHARACTER SET`/`_charset` 保留目标字符集/ collation 元数据（`CHARSET()`/`COLLATION()` 真实返回），列写入校验字符集可表示性（gbk 拒绝 emoji 1366），`binary` 字符集列对 `X'00FF'`/`0xFF` 无损往返。
@@ -12,8 +14,8 @@
 
 - 新增 38 个字符集编解码（静态表由仓库脚本离线生成，未支持 `dec8`/`keybcs2`/`swe7` 明确报错）、41 项字符集目录与 286 项目录 collation（79 个标记支持）；`SHOW CHARACTER SET`/`SHOW COLLATION`/`information_schema`/系统变量/`SET NAMES`/DDL `CHARSET`/`COLLATE`/`SHOW CREATE`/错误码 1115/1253/1273/1267。
 - 列/表字符集与 collation 持久化到 WAL/snapshot（兼容旧 schema 记录），Memory State 与 FastWal/fast_state 唯一键、二级索引、范围查找、排序、LIKE、GROUP BY/DISTINCT 与表达式 `COLLATE` 使用列 collation；MySQL 协议握手 collation、客户端 SQL 解码与结果集按连接字符集编码接通。
-- 库级 `CREATE DATABASE ... CHARACTER SET/COLLATE` 元数据持久化并在 `SHOW CREATE DATABASE`/`information_schema.schemata`/建表继承中生效；新增 `tests/charset_test.sh`（mysql-connector 真实客户端 8 字符集 + 重启持久化），3 次 load 中位 13965.3 QPS 归档 `docs/perf/charset_*`。
-- `cargo test --workspace` 共 211 项（原 203 项完整保留并新增 8 项）；支持矩阵与边界见 `docs/charset.md`。
+- 库级 `CREATE DATABASE ... CHARACTER SET/COLLATE` 元数据持久化并在 `SHOW CREATE DATABASE`/`information_schema.schemata`/建表继承中生效；新增 `tests/charset_test.sh`（mysql-connector 真实客户端 8 字符集 + 重启持久化），3 次 load 最终中位见 `docs/perf/README.md` 与 `docs/perf/charset_*`。
+- `cargo test --workspace` 共 212 项（原 203 项完整保留并新增 9 项）；支持矩阵与边界见 `docs/charset.md`。
 
 
 

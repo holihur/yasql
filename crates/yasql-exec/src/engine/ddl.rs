@@ -727,7 +727,7 @@ pub(crate) fn exec_create_table(
         } else {
             yasql_core::charset::find_charset(&cs)
                 .map(|c| c.default_collation.to_string())
-                .unwrap_or_else(|| "utf8mb4_0900_bin".to_string())
+                .unwrap_or_else(|| "utf8mb4_0900_ai_ci".to_string())
         };
         (cs, coll)
     };
@@ -1587,7 +1587,7 @@ pub(crate) fn exec_show_create_view(
             Value::Str(logical.to_string()),
             Value::Str(create),
             Value::Str("utf8mb4".to_string()),
-            Value::Str("utf8mb4_0900_bin".to_string()),
+            Value::Str("utf8mb4_0900_ai_ci".to_string()),
         ]],
     })
 }
@@ -1619,6 +1619,16 @@ fn default_literal(v: &Value) -> String {
 
 pub(crate) fn render_create_table(schema: &TableSchema) -> String {
     let mut parts = Vec::new();
+    let table_charset = if schema.charset.is_empty() {
+        "utf8mb4"
+    } else {
+        schema.charset.as_str()
+    };
+    let table_collation = if schema.collation.is_empty() {
+        "utf8mb4_0900_ai_ci"
+    } else {
+        schema.collation.as_str()
+    };
     for c in &schema.columns {
         let ty = if c.type_name.is_empty() {
             c.ty.sql_name()
@@ -1626,6 +1636,30 @@ pub(crate) fn render_create_table(schema: &TableSchema) -> String {
             c.type_name.to_string()
         };
         let mut s = format!("`{}` {}", c.name, ty);
+        if matches!(c.ty, DataType::VarChar(_) | DataType::Text) {
+            let col_cs = if c.charset.is_empty() {
+                table_charset
+            } else {
+                c.charset.as_ref()
+            };
+            let col_coll = if c.collation.is_empty() {
+                if col_cs.eq_ignore_ascii_case(table_charset) {
+                    table_collation
+                } else {
+                    yasql_core::charset::find_charset(col_cs)
+                        .map(|ch| ch.default_collation)
+                        .unwrap_or(table_collation)
+                }
+            } else {
+                c.collation.as_ref()
+            };
+            if !col_cs.eq_ignore_ascii_case(table_charset) {
+                s.push_str(&format!(" CHARACTER SET {}", col_cs));
+            }
+            if !col_coll.eq_ignore_ascii_case(table_collation) {
+                s.push_str(&format!(" COLLATE {}", col_coll));
+            }
+        }
         if !c.nullable {
             s.push_str(" NOT NULL");
         }
@@ -1720,14 +1754,12 @@ pub(crate) fn render_create_table(schema: &TableSchema) -> String {
         }
         parts.push(s);
     }
-    let charset = if schema.charset.is_empty() { "utf8mb4" } else { schema.charset.as_str() };
-    let collation = if schema.collation.is_empty() { "utf8mb4_0900_bin" } else { schema.collation.as_str() };
     let mut out = format!(
         "CREATE TABLE `{}` (\n  {}\n) ENGINE=InnoDB DEFAULT CHARSET={} COLLATE={}",
         schema.name,
         parts.join(",\n  "),
-        charset,
-        collation
+        table_charset,
+        table_collation
     );
     if !schema.comment.is_empty() {
         out.push_str(" COMMENT='");
@@ -1833,7 +1865,7 @@ pub(crate) fn show_full_columns_outcome(schema: &TableSchema) -> Outcome {
                 c.type_name.to_string()
             };
             let coll = match c.ty {
-                DataType::VarChar(_) | DataType::Text => Value::Str("utf8mb4_0900_bin".to_string()),
+                DataType::VarChar(_) | DataType::Text => Value::Str("utf8mb4_0900_ai_ci".to_string()),
                 _ => Value::Null,
             };
             vec![

@@ -414,7 +414,7 @@ pub(super) fn handshake(
     let (client_charset, client_collation) =
         match yasql_core::charset::find_collation_by_id(parsed.charset as u16) {
             Some(c) if c.supported => (c.charset.to_string(), c.name.to_string()),
-            _ => ("utf8mb4".to_string(), "utf8mb4_0900_bin".to_string()),
+            _ => ("utf8mb4".to_string(), "utf8mb4_0900_ai_ci".to_string()),
         };
     Ok(Some((parsed.caps, parsed.database, parsed.username, client_charset, client_collation)))
 }

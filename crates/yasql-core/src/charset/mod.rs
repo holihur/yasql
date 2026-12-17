@@ -9,6 +9,10 @@ use std::fmt;
 
 pub use catalog::{find_charset, find_collation, CharsetInfo, CollationInfo, CHARSETS, COLLATIONS};
 
+/// Server default character set/collation (MySQL 8 utf8mb4 default).
+pub const DEFAULT_CHARSET: &str = "utf8mb4";
+pub const DEFAULT_COLLATION: &str = "utf8mb4_0900_ai_ci";
+
 pub fn find_collation_by_id(id: u16) -> Option<&'static CollationInfo> {
     COLLATIONS.iter().find(|c| c.id == id)
 }

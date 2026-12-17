@@ -81,7 +81,7 @@ impl TableSchema {
             indexes: Vec::new(),
             comment: String::new(),
             charset: "utf8mb4".to_string(),
-            collation: "utf8mb4_0900_bin".to_string(),
+            collation: "utf8mb4_0900_ai_ci".to_string(),
         }
     }
 

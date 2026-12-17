@@ -38,6 +38,29 @@ pub struct Session {
 
 impl Session {
     pub fn new(conn_id: u32, user: &str) -> Session {
+        let mut system_vars = HashMap::new();
+        for key in [
+            "character_set_server",
+            "character_set_client",
+            "character_set_connection",
+            "character_set_results",
+            "character_set_database",
+        ] {
+            system_vars.insert(
+                key.to_string(),
+                Value::Str(yasql_core::charset::DEFAULT_CHARSET.to_string()),
+            );
+        }
+        for key in ["collation_server", "collation_connection", "collation_database"] {
+            system_vars.insert(
+                key.to_string(),
+                Value::Str(yasql_core::charset::DEFAULT_COLLATION.to_string()),
+            );
+        }
+        system_vars.insert(
+            "character_set_filesystem".to_string(),
+            Value::Str("binary".to_string()),
+        );
         Session {
             conn_id,
             user: user.to_string(),
@@ -46,7 +69,7 @@ impl Session {
             autocommit: true,
             user_vars: HashMap::new(),
             sql_mode: "ONLY_FULL_GROUP_BY".to_string(),
-            system_vars: HashMap::new(),
+            system_vars,
             prepared_sql: HashMap::new(),
             isolation: IsolationLevel::RepeatableRead,
             lock_wait_timeout_secs: 50,

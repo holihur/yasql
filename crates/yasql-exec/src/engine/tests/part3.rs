@@ -604,6 +604,10 @@ fn gms_round14_system_vars_numeric_and_window_validation() {
 #[test]
 fn charset_metadata_show_information_schema_and_set_names() {
     let mut db = Db::new();
+    assert_eq!(
+        db.rows("SELECT @@character_set_server, @@collation_server, @@character_set_connection, @@collation_connection, @@character_set_database, @@collation_database, @@character_set_filesystem").1,
+        vec![vec![s("utf8mb4"), s("utf8mb4_0900_ai_ci"), s("utf8mb4"), s("utf8mb4_0900_ai_ci"), s("utf8mb4"), s("utf8mb4_0900_ai_ci"), s("binary")]]
+    );
     db.run("SET NAMES gbk");
     assert_eq!(db.rows("SELECT LENGTH('中文'), CHAR_LENGTH('中文')").1, vec![vec![Value::Int(4), Value::Int(2)]]);
     db.run("SET NAMES utf8mb4");
@@ -677,6 +681,33 @@ fn charset_metadata_show_information_schema_and_set_names() {
     assert_eq!(db.rows("SELECT id FROM pfx WHERE v='ab1'").1, vec![vec![Value::Int(1)]]);
     assert_eq!(db.rows("SELECT COUNT(*) FROM pfx WHERE v LIKE 'ab%'").1, vec![vec![Value::Int(1)]]);
     db.run("CREATE INDEX k_pfx ON pfx (v(3))");
+    assert_eq!(db.err("SET character_set_client = dec8").code, 1115);
+    assert_eq!(db.err("SET character_set_client = not_a_charset").code, 1115);
+    assert_eq!(db.err("SET character_set_results = dec8").code, 1115);
+    assert_eq!(db.err("SET character_set_connection = keybcs2").code, 1115);
+    assert_eq!(db.err("SET character_set_filesystem = swe7").code, 1115);
+    assert_eq!(db.err("SET collation_connection = latin1_german1_ci").code, 1273);
+    assert_eq!(db.err("SET collation_connection = utf8mb4_0900_as_cs").code, 1273);
+    assert_eq!(db.err("SET collation_server = no_such_collation").code, 1273);
+    db.run("SET character_set_connection = gbk");
+    assert_eq!(db.rows("SELECT @@character_set_connection, @@collation_connection").1, vec![vec![s("gbk"), s("gbk_chinese_ci")]]);
+    db.run("SET collation_connection = gbk_bin");
+    assert_eq!(db.rows("SELECT @@character_set_connection, @@collation_connection").1, vec![vec![s("gbk"), s("gbk_bin")]]);
+    db.run("SET NAMES utf8mb4");
+    assert_eq!(db.rows("SELECT 1").1, vec![vec![Value::Int(1)]]);
+    db.run("CREATE TABLE t4 (a VARCHAR(16) CHARACTER SET latin1 COLLATE latin1_bin, b VARCHAR(16) CHARACTER SET gbk, c VARCHAR(16) COLLATE utf8mb4_bin) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci");
+    let (_, rows) = db.rows("SHOW CREATE TABLE t4");
+    let ddl = rows[0][1].to_text().unwrap();
+    assert!(ddl.contains("`a` varchar(16) CHARACTER SET latin1 COLLATE latin1_bin"), "ddl={ddl}");
+    assert!(ddl.contains("`b` varchar(16) CHARACTER SET gbk COLLATE gbk_chinese_ci"), "ddl={ddl}");
+    assert!(ddl.contains("`c` varchar(16) COLLATE utf8mb4_bin"), "ddl={ddl}");
+    assert!(ddl.contains("DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci"), "ddl={ddl}");
+    db.run("CREATE TABLE def_t (id INT PRIMARY KEY, v VARCHAR(8) UNIQUE)");
+    let (_, rows) = db.rows("SHOW CREATE TABLE def_t");
+    let ddl = rows[0][1].to_text().unwrap();
+    assert!(ddl.contains("DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci"), "ddl={ddl}");
+    db.run("INSERT INTO def_t VALUES (1, 'a')");
+    assert_eq!(db.err("INSERT INTO def_t VALUES (2, 'A')").code, 1062);
 }
 
 

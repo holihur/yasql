@@ -984,6 +984,9 @@ impl<'a> Reader<'a> {
             }
             schema.charset = self.str()?;
             schema.collation = self.str()?;
+        } else {
+            schema.charset = "utf8mb4".to_string();
+            schema.collation = "utf8mb4_0900_bin".to_string();
         }
         Ok(schema)
     }

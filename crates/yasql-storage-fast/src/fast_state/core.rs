@@ -109,7 +109,7 @@ impl FastState {
     }
 
     pub fn create_database(&mut self, name: &str, if_not_exists: bool) -> SqlResult<()> {
-        self.create_database_charset(name, if_not_exists, "utf8mb4", "utf8mb4_0900_bin")
+        self.create_database_charset(name, if_not_exists, "utf8mb4", "utf8mb4_0900_ai_ci")
     }
 
     pub fn create_database_charset(
@@ -140,7 +140,7 @@ impl FastState {
         self.database_charsets
             .get(&key_dir(name))
             .cloned()
-            .unwrap_or_else(|| ("utf8mb4".to_string(), "utf8mb4_0900_bin".to_string()))
+            .unwrap_or_else(|| ("utf8mb4".to_string(), "utf8mb4_0900_ai_ci".to_string()))
     }
 
     pub fn drop_database(&mut self, name: &str, if_exists: bool) -> SqlResult<()> {

@@ -133,6 +133,91 @@ pub(crate) fn apply_system_var(
             format!("Unknown system variable '{}'", key),
         ));
     }
+    let is_charset_var = matches!(
+        key,
+        "character_set_server"
+            | "character_set_client"
+            | "character_set_connection"
+            | "character_set_results"
+            | "character_set_database"
+            | "character_set_filesystem"
+    );
+    let is_collation_var = matches!(
+        key,
+        "collation_server" | "collation_connection" | "collation_database"
+    );
+    if is_charset_var || is_collation_var {
+        let (cs, coll) = if is_charset_var {
+            let text = match value.as_ref() {
+                Some(v) => v.to_text().unwrap_or_default(),
+                None => yasql_core::charset::DEFAULT_CHARSET.to_string(),
+            };
+            let info = yasql_core::charset::find_charset(text.trim())
+                .filter(|c| c.supported)
+                .ok_or_else(|| {
+                    MysqlError::new(1115, "42000", format!("Unknown character set: '{}'", text.trim()))
+                })?;
+            (
+                info.name.to_string(),
+                info.default_collation.to_string(),
+            )
+        } else {
+            let text = match value.as_ref() {
+                Some(v) => v.to_text().unwrap_or_default(),
+                None => yasql_core::charset::DEFAULT_COLLATION.to_string(),
+            };
+            let info = yasql_core::charset::find_collation(text.trim())
+                .filter(|c| c.supported)
+                .ok_or_else(|| {
+                    MysqlError::new(1273, "HY000", format!("Unknown collation: '{}'", text.trim()))
+                })?;
+            (info.charset.to_string(), info.name.to_string())
+        };
+        if is_charset_var {
+            session
+                .system_vars
+                .insert(key.to_string(), Value::Str(cs.clone()));
+        } else {
+            session
+                .system_vars
+                .insert(key.to_string(), Value::Str(coll.clone()));
+        }
+        match key {
+            "character_set_connection" => {
+                session
+                    .system_vars
+                    .insert("collation_connection".to_string(), Value::Str(coll));
+            }
+            "character_set_server" => {
+                session
+                    .system_vars
+                    .insert("collation_server".to_string(), Value::Str(coll));
+            }
+            "character_set_database" => {
+                session
+                    .system_vars
+                    .insert("collation_database".to_string(), Value::Str(coll));
+            }
+            "collation_connection" => {
+                session
+                    .system_vars
+                    .insert("character_set_connection".to_string(), Value::Str(cs));
+            }
+            "collation_server" => {
+                session
+                    .system_vars
+                    .insert("character_set_server".to_string(), Value::Str(cs));
+            }
+            "collation_database" => {
+                session
+                    .system_vars
+                    .insert("character_set_database".to_string(), Value::Str(cs));
+            }
+            "character_set_filesystem" => {}
+            _ => {}
+        }
+        return Ok(());
+    }
     let Some(v) = value else {
         if key == "sql_mode" {
             session.sql_mode = "ONLY_FULL_GROUP_BY".to_string();
@@ -292,7 +377,7 @@ pub(crate) fn execute_with(
             let coll = collation.clone().unwrap_or_else(|| {
                 yasql_core::charset::find_charset(&cs)
                     .map(|c| c.default_collation.to_string())
-                    .unwrap_or_else(|| "utf8mb4_0900_bin".to_string())
+                    .unwrap_or_else(|| "utf8mb4_0900_ai_ci".to_string())
             });
             access.create_database_charset(name, *if_not_exists, &cs, &coll)?;
             Ok(Outcome::ok(1, 0))
@@ -575,7 +660,7 @@ pub(crate) fn execute_with(
                     Value::Null,
                     Value::Null,
                     Value::Null,
-                    Value::Str("utf8mb4_0900_bin".to_string()),
+                    Value::Str("utf8mb4_0900_ai_ci".to_string()),
                     Value::Null,
                     Value::Str(String::new()),
                     Value::Str(t.comment.clone()),
@@ -1145,7 +1230,7 @@ pub(crate) fn execute_with(
                 session.system_vars.insert("collation_connection".to_string(), Value::Str(cs.default_collation.to_string()));
             }
             for key in ["character_set_client", "character_set_connection", "character_set_results"] {
-                session.system_vars.insert(key.to_string(), Value::Str(charset.clone()));
+                session.system_vars.insert(key.to_string(), Value::Str(cs.name.to_string()));
             }
             Ok(Outcome::ok_empty())
         }
