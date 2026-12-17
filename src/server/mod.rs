@@ -323,6 +323,8 @@ mod pg;
 mod redis;
 
 use conn::{handle_connection, ActiveGuard};
+#[cfg(feature = "error-analysis")]
+use conn::log_json;
 pub use query::execute_direct;
 
 #[cfg(test)]
