@@ -39,7 +39,7 @@ impl Storage for WalStorage {
     }
 
     fn create_database(&self, name: &str, if_not_exists: bool) -> SqlResult<()> {
-        self.create_database_charset(name, if_not_exists, "utf8mb4", "utf8mb4_0900_bin")
+        self.create_database_charset(name, if_not_exists, "utf8mb4", "utf8mb4_0900_ai_ci")
     }
 
     fn create_database_charset(

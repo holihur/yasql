@@ -1864,8 +1864,22 @@ pub(crate) fn show_full_columns_outcome(schema: &TableSchema) -> Outcome {
             } else {
                 c.type_name.to_string()
             };
+            let table_cs = if schema.charset.is_empty() { "utf8mb4" } else { schema.charset.as_str() };
+            let table_coll = if schema.collation.is_empty() { "utf8mb4_0900_ai_ci" } else { schema.collation.as_str() };
             let coll = match c.ty {
-                DataType::VarChar(_) | DataType::Text => Value::Str("utf8mb4_0900_ai_ci".to_string()),
+                DataType::VarChar(_) | DataType::Text => {
+                    let cs = if c.charset.is_empty() { table_cs } else { c.charset.as_ref() };
+                    let coll_name = if !c.collation.is_empty() {
+                        c.collation.to_string()
+                    } else if cs.eq_ignore_ascii_case(table_cs) {
+                        table_coll.to_string()
+                    } else {
+                        yasql_core::charset::find_charset(cs)
+                            .map(|ch| ch.default_collation.to_string())
+                            .unwrap_or_else(|| table_coll.to_string())
+                    };
+                    Value::Str(coll_name)
+                }
                 _ => Value::Null,
             };
             vec![

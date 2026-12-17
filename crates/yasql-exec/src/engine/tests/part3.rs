@@ -708,6 +708,36 @@ fn charset_metadata_show_information_schema_and_set_names() {
     assert!(ddl.contains("DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci"), "ddl={ddl}");
     db.run("INSERT INTO def_t VALUES (1, 'a')");
     assert_eq!(db.err("INSERT INTO def_t VALUES (2, 'A')").code, 1062);
+    let (cols, rows) = db.rows("SHOW FULL COLUMNS FROM t4");
+    let coll_idx = cols.iter().position(|c| c == "Collation").unwrap();
+    let field_idx = cols.iter().position(|c| c == "Field").unwrap();
+    let coll_of = |name: &str| rows.iter().find(|r| r[field_idx].to_text().as_deref() == Some(name)).unwrap()[coll_idx].to_text().unwrap();
+    assert_eq!(coll_of("a"), "latin1_bin");
+    assert_eq!(coll_of("b"), "gbk_chinese_ci");
+    assert_eq!(coll_of("c"), "utf8mb4_bin");
+    let (cols, rows) = db.rows("SHOW TABLE STATUS LIKE 't4'");
+    let tcoll = cols.iter().position(|c| c == "Collation").unwrap();
+    assert_eq!(rows[0][tcoll].to_text().as_deref(), Some("utf8mb4_0900_ai_ci"));
+    db.run("CREATE DATABASE dchars CHARACTER SET gbk COLLATE gbk_bin");
+    db.run("USE dchars");
+    assert_eq!(db.rows("SELECT @@character_set_database, @@collation_database").1, vec![vec![s("gbk"), s("gbk_bin")]]);
+    db.run("CREATE TABLE dft (a VARCHAR(10))");
+    let (cols, rows) = db.rows("SHOW FULL COLUMNS FROM dft");
+    let coll_idx = cols.iter().position(|c| c == "Collation").unwrap();
+    assert_eq!(rows[0][coll_idx].to_text().as_deref(), Some("gbk_bin"));
+    let (cols, rows) = db.rows("SHOW TABLE STATUS LIKE 'dft'");
+    let tcoll = cols.iter().position(|c| c == "Collation").unwrap();
+    assert_eq!(rows[0][tcoll].to_text().as_deref(), Some("gbk_bin"));
+    db.run("SET CHARACTER SET gbk");
+    assert_eq!(db.rows("SELECT @@character_set_client, @@character_set_connection, @@character_set_results, @@collation_connection").1, vec![vec![s("gbk"), s("gbk"), s("gbk"), s("gbk_bin")]]);
+    assert_eq!(db.rows("SELECT CHARSET('x'), COLLATION('x')").1, vec![vec![s("gbk"), s("gbk_bin")]]);
+    db.run("SET CHARACTER SET DEFAULT");
+    assert_eq!(db.rows("SELECT @@character_set_client, @@character_set_connection, @@character_set_results, @@collation_connection").1, vec![vec![s("gbk"), s("gbk"), s("gbk"), s("gbk_bin")]]);
+    db.run("SET NAMES DEFAULT");
+    assert_eq!(db.rows("SELECT @@character_set_client, @@character_set_connection, @@character_set_results, @@collation_connection").1, vec![vec![s("gbk"), s("gbk"), s("gbk"), s("gbk_bin")]]);
+    db.run("USE yasql");
+    db.run("SET NAMES DEFAULT");
+    assert_eq!(db.rows("SELECT @@character_set_client, @@character_set_connection, @@character_set_results, @@collation_connection").1, vec![vec![s("utf8mb4"), s("utf8mb4"), s("utf8mb4"), s("utf8mb4_0900_ai_ci")]]);
 }
 
 

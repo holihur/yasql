@@ -3,7 +3,8 @@
 ## 审计返工：字符集/协议/排序/前缀索引/系统变量/SHOW CREATE 修复
 
 - 系统变量 `character_set_*`/`collation_*` 在 `SET` 时校验（未知/未支持字符集报 1115、未知/未支持 collation 报 1273 且不污染会话），字符集与配对 collation 联动（`SET character_set_connection=gbk` 同步 `gbk_chinese_ci`，反之同步字符集并支持 DEFAULT 重置）；服务端/连接/库默认统一为目录默认 `utf8mb4`/`utf8mb4_0900_ai_ci`，`SHOW VARIABLES`/`@@` 与会话值一致。
-- `SHOW CREATE TABLE` 回显列级 `CHARACTER SET`/`COLLATE`（与表默认不同时输出，可重建无损保留列字符集语义）。
+- `SHOW CREATE TABLE` 回显列级 `CHARACTER SET`/`COLLATE`（与表默认不同时输出，可重建无损保留列字符集语义）；`SHOW FULL COLUMNS` 与 `SHOW TABLE STATUS` 的 collation 取自真实列/schema 元数据（移除硬编码）。
+- `SET CHARACTER SET` 按 MySQL 语义设置 client/results 为目标字符集、connection/collation 为当前库默认值；`SET NAMES DEFAULT`/`SET CHARACTER SET DEFAULT` 使用当前库默认值；`USE`/`COM_INIT_DB` 刷新 `@@character_set_database`/`@@collation_database`；WAL/FastWal `create_database` 默认统一为 `utf8mb4_0900_ai_ci`；docs/sql、operations、concurrency 与 CLI 帮助同步字符集行为。
 - MySQL 协议列 charset id 按结果字符集/二进制列动态设置（gbk=28、utf8mb4=255、binary/BLOB=63），不再硬编码 33；原始协议回归脚本覆盖字段 id 与字节。
 - legacy `_bin`/general collation 按 PAD SPACE，`_0900_*`/binary 按 NO PAD（TSV 显式 PAD_ATTRIBUTE 列）；移除 VARCHAR 无条件尾空格裁剪（保留 CHAR 语义），NO PAD 唯一键区分 `'a'`/`'a '`；`CHAR_LENGTH`/`LENGTH`/`HEX` 按表达式/列字符集处理。
 - `CONVERT`/`CAST CHARACTER SET`/`_charset` 保留目标字符集/ collation 元数据（`CHARSET()`/`COLLATION()` 真实返回），列写入校验字符集可表示性（gbk 拒绝 emoji 1366），`binary` 字符集列对 `X'00FF'`/`0xFF` 无损往返。

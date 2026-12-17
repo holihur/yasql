@@ -4,7 +4,7 @@
 
 | 语句 | 说明 |
 | --- | --- |
-| `CREATE TABLE [IF NOT EXISTS] name (...)` / `CREATE TABLE ... LIKE other` / `CREATE TABLE ... AS SELECT ...` | 列定义（`NOT NULL`、`DEFAULT`、`AUTO_INCREMENT`、`PRIMARY KEY`、`UNIQUE`、`COMMENT`、`COLLATE`、`ENUM/SET/YEAR/BIT` 等）、表级 `PRIMARY KEY`/`UNIQUE`/外键/内联 `KEY|INDEX`/`CHECK`（CHECK 接受并忽略）、索引前缀 `col(n)`；`LIKE` 复制表结构与索引，`AS SELECT` 由查询结果建表并填充数据；表选项（`ENGINE=`、`CHARSET=` 等）解析后忽略 |
+| `CREATE TABLE [IF NOT EXISTS] name (...)` / `CREATE TABLE ... LIKE other` / `CREATE TABLE ... AS SELECT ...` | 列定义（`NOT NULL`、`DEFAULT`、`AUTO_INCREMENT`、`PRIMARY KEY`、`UNIQUE`、`COMMENT`、`COLLATE`、`ENUM/SET/YEAR/BIT` 等）、表级 `PRIMARY KEY`/`UNIQUE`/外键/内联 `KEY|INDEX`/`CHECK`（CHECK 接受并忽略）、索引前缀 `col(n)`；`LIKE` 复制表结构与索引，`AS SELECT` 由查询结果建表并填充数据；表选项 `ENGINE=` 解析接受；`DEFAULT CHARACTER SET`/`CHARSET`/`COLLATE` 校验并持久化到 `TableSchema`，字符串列继承表级字符集/collation（库级默认可继承），`SHOW CREATE TABLE` 输出表级默认并对与表默认不同的列输出列级 `CHARACTER SET`/`COLLATE` |
 | `DROP TABLE [IF EXISTS] name [, name ...]` | 支持一次删除多张表（被外键引用且未同时删除子表时返回 `ERROR 3730`） |
 | `ALTER TABLE t ...` | 支持 `ADD/DROP/MODIFY/CHANGE COLUMN`、`ADD/DROP INDEX|KEY`、`ADD/DROP PRIMARY KEY`、`ADD/DROP FOREIGN KEY|CONSTRAINT`、`ADD CONSTRAINT ... CHECK`（接受忽略）、`COMMENT = '...'`；外键 `ADD` 校验现有子表行（孤儿行 `1452`）、`DROP` 不存在 `1091`；其它未识别形态按 no-op 处理 |
 | `CREATE [UNIQUE] INDEX name ON t (col[(len)] [ASC|DESC], ...)` / `DROP INDEX name ON t` | 普通/唯一/复合索引与前缀索引（`USING BTREE`、`ASC/DESC` 解析按普通语义处理）；唯一索引创建时校验现有行重复（`1062`），重名 `1061`、未知列 `1072`、BLOB/TEXT 无前缀 `1170`、非法前缀 `1071/1089`、删除不存在 `1091`、删除被外键引用的唯一索引 `1553`；索引（含前缀）随 `ALTER TABLE` schema 记录与快照持久化 |
@@ -25,7 +25,7 @@
 | `UPDATE t SET c = expr, ... [WHERE ...]` | 表达式可引用旧值 |
 | `DELETE FROM t [WHERE ...] [ORDER BY col [ASC\|DESC], ...] [LIMIT n]` | 按过滤结果排序后删除前 n 行（`ORDER BY` 引用未知列 `1054`） |
 | `SELECT ... FOR UPDATE [OF ...] [NOWAIT\|SKIP LOCKED]` / `FOR SHARE` / `LOCK IN SHARE MODE` | 表意向锁 + 命中行排他/共享行锁，锁持有到事务结束；锁定读为当前读（获取锁后刷新快照并重读最新已提交行，超时 `1205`、死锁 `1213`）；`NOWAIT`/`SKIP LOCKED` 解析后忽略（按等待处理） |
-| `SHOW` 系列 | `SHOW DATABASES`、`SHOW TABLES [FULL] [FROM\|IN db] [LIKE/WHERE ...]`、`SHOW COLUMNS/FULL COLUMNS [FROM t] [LIKE/WHERE]`、`SHOW CREATE TABLE/VIEW/DATABASE/TRIGGER`、`SHOW INDEX/KEYS [FROM t] [WHERE]`（15 列，含 `Sub_part`/`Collation`/`Index_type`）、`SHOW VARIABLES [LIKE/WHERE]`、`SHOW STATUS [LIKE/WHERE]`、`SHOW TABLE STATUS`、`SHOW PLUGINS`、`SHOW WARNINGS`、`SHOW FUNCTION/PROCEDURE STATUS`、`SHOW GRANTS [FOR ...]`；`SHOW TABLES FROM db` 校验库存在 `1049` 与权限 `1044` 并按库过滤 |
+| `SHOW` 系列 | `SHOW DATABASES`、`SHOW TABLES [FULL] [FROM\|IN db] [LIKE/WHERE ...]`、`SHOW COLUMNS/FULL COLUMNS [FROM t] [LIKE/WHERE]`（列 collation 来自真实列/schema 元数据）、`SHOW CREATE TABLE/VIEW/DATABASE/TRIGGER`（表/列级 `CHARACTER SET`/`COLLATE` 回显）、`SHOW INDEX/KEYS [FROM t] [WHERE]`（15 列，含 `Sub_part`/`Collation`/`Index_type`）、`SHOW VARIABLES [LIKE/WHERE]`、`SHOW STATUS [LIKE/WHERE]`、`SHOW TABLE STATUS`（表 Collation 来自 schema）、`SHOW PLUGINS`、`SHOW WARNINGS`、`SHOW FUNCTION/PROCEDURE STATUS`、`SHOW GRANTS [FOR ...]`；`SHOW TABLES FROM db` 校验库存在 `1049` 与权限 `1044` 并按库过滤 |
 | `DESCRIBE t` / `DESC t` / `EXPLAIN t` | 输出 `Field/Type/Null/Key/Default/Extra` |
 | `EXPLAIN SELECT ...` | 单表输出一行、JOIN 按连接路径逐表输出一行：`type=const`（唯一/主键完整等值）、`ref`/`eq_ref`（索引左前缀等值，`eq_ref` 为完整唯一键连接查找）、`range`（索引范围/等值前缀+范围）、`index`（索引序全/前缀扫描）或 `ALL`（全表扫描）；`possible_keys`/`key`、命中索引、行数/扫描估计 `rows`、`Extra` 仅在真实发生对应优化时输出（覆盖索引 `Using index`、回表前过滤索引列残余谓词 `Using index condition`、剩余回表/连接后过滤 `Using where`、避免排序的索引序扫描 `Using index for order by`） |
 | `SHOW INDEX FROM t` | 主键/唯一约束（`HASH`）与显式索引（`BTREE`）的索引元数据；`information_schema.statistics` 同步展示 |
@@ -40,11 +40,11 @@
 | `SET [SESSION\|GLOBAL\|@@session] TRANSACTION ISOLATION LEVEL READ UNCOMMITTED\|READ COMMITTED\|REPEATABLE READ\|SERIALIZABLE` / `SET [SESSION\|GLOBAL] tx_isolation = '...'` | 设置会话或全局隔离级别（默认 `REPEATABLE-READ`）；事务进行中修改会话隔离级别返回 `1568`；`SELECT @@transaction_isolation`/`@@tx_isolation` 返回当前会话值；非法值 `1231`/语法错误 |
 | `SET SESSION innodb_lock_wait_timeout = n` / `SELECT @@innodb_lock_wait_timeout` | 行/表锁等待超时秒数（默认 50）；`GLOBAL` 修改需超级用户 |
 | `SET [SESSION\|@@session] sql_mode = '...'` / `SELECT @@sql_mode` | 默认 `ONLY_FULL_GROUP_BY`；可清空/移除该模式关闭严格分组检查，`SET sql_mode=DEFAULT` 恢复默认 |
-| `CREATE DATABASE [IF NOT EXISTS] db` / `DROP DATABASE [IF EXISTS] db` | 显式数据库目录；重复创建 `1007`、删除不存在 `1008`；DROP 非空库会清理其中的表/视图/触发器/存储程序；库名随 WAL/快照持久化 |
+| `CREATE DATABASE [IF NOT EXISTS] db [DEFAULT] CHARACTER SET cs [COLLATE coll]` / `DROP DATABASE [IF EXISTS] db` | 显式数据库目录与默认字符集/collation（校验 `1115/1273/1253`，`SHOW CREATE DATABASE`/`information_schema.schemata`/建表继承与 `@@character_set_database`/`@@collation_database` 随 `USE` 更新，并随 WAL/快照持久化）；重复创建 `1007`、删除不存在 `1008`；DROP 非空库会清理其中的表/视图/触发器/存储程序 |
 | `CREATE USER [IF NOT EXISTS] 'u'[@'h'] [IDENTIFIED [WITH plugin] BY 'pw']` / `DROP USER [IF EXISTS] 'u'[@'h'] [, ...]` | 用户目录与密码认证数据；用户名大小写不敏感，host 记录/展示但连接认证不按来源地址过滤；重复创建/删除不存在 `1396` |
 | `GRANT priv_list ON [*.* \| db.* \| db.table] TO 'u'[@'h'] [WITH GRANT OPTION]` / `REVOKE priv_list ... FROM 'u'[@'h']` | 支持 `ALL [PRIVILEGES]`、`SELECT/INSERT/UPDATE/DELETE/CREATE/DROP/ALTER/INDEX/REFERENCES/CREATE VIEW/SHOW VIEW/TRIGGER/CREATE ROUTINE/ALTER ROUTINE/EXECUTE` 等；`GRANT` 不存在用户（无 `IDENTIFIED BY` 自动创建时）`1410`，无 `GRANT OPTION` `1227`，`REVOKE` 缺失用户 `1141` |
 | `SHOW GRANTS [FOR 'u'[@'h']]` | 输出当前用户或指定用户的 `GRANT ... ON ... TO ...` 行（无授权显示 `GRANT USAGE ON *.*`） |
-| 多赋值 `SET`、`SET NAMES`、`SET CHARACTER SET`/`CHARSET`、`SET TRANSACTION ... READ ONLY/WRITE`、`PREPARE/EXECUTE/DEALLOCATE PREPARE` | 支持 `SET @@a=..., b=...` / `SET @u=..., @v=...` 顺序求值；系统变量作用域 `@@session.`/`@@global.`、校验错误 `1193/1229/1231/1238/1265`；`sql_mode` 规范化；SQL 级 PREPARE/EXECUTE（含 `?`/`:name` 占位与 `USING`、DDL 校验）；其它未识别 `SET`、`FLUSH`、`LOCK/UNLOCK` 接受但无实际操作 |
+| 多赋值 `SET`、`SET NAMES`、`SET CHARACTER SET`/`CHARSET`、`SET TRANSACTION ... READ ONLY/WRITE`、`PREPARE/EXECUTE/DEALLOCATE PREPARE` | 支持 `SET @@a=..., b=...` / `SET @u=..., @v=...` 顺序求值；系统变量作用域 `@@session.`/`@@global.`、校验错误 `1193/1229/1231/1238/1265`；`sql_mode` 规范化；`SET NAMES cs [COLLATE c]`、`SET CHARACTER SET cs` 与 `SET NAMES/CHARACTER SET DEFAULT` 按会话/当前库默认值设置（字符集校验 1115、未知/未支持 collation 1273、字符集/collation 不匹配 1253），`SET character_set_*`/`collation_*` 逐项校验并联动配对、DEFAULT 可重置；SQL 级 PREPARE/EXECUTE（含 `?`/`:name` 占位与 `USING`、DDL 校验）；其它未识别 `SET`、`FLUSH`、`LOCK/UNLOCK` 接受但无实际操作 |
 
 ## 列类型
 

@@ -295,3 +295,16 @@ WAL record codec、conformance）、`crates/yasql-storage-memory`、`crates/yasq
 
 - 每个 `RunningServer` 创建独立 `Arc<yasql_ir::IrRuntime>`，包含有界（2048）插入序淘汰的计划缓存、`Ir_compiled_plans/Ir_cache_hits/Ir_executions/Ir_evictions/Ir_cached_plans` 统计与独立 KV 锁；MySQL/PG/Redis 连接会话通过 `Session.ir_runtime`/协议配置共享该实例 runtime，测试仍可回退进程级 runtime。计划缓存热路径使用线程本地 last-shape 微缓存，跨连接共享计划时只读 `RwLock`，不出现全局 `kv_lock` 静态串行点。
 - 架构边界：`yasql-sql`（lexer/parser/AST）→ `yasql-ir`（IR/计划缓存/VM）→ `yasql-exec`（Session/事务/执行器）→ `Storage`；协议适配位于 `yasql-protocol-{mysql,pg,redis}`，根 crate 只负责配置、监听线程、信号/日志组装与 storage 选择。
+
+
+## 字符集/collation 并发与持久化语义
+
+- 每条连接线程独立持有 `Session.system_vars`（`character_set_client/connection/results`、
+  `collation_connection`、`character_set_database`/`collation_database`）；`SET NAMES`/
+  `SET CHARACTER SET`/系统变量校验与 `USE db` 刷新只修改当前连接，不共享可变字符集状态。
+- 字符集编解码/校验在连接线程解析与结果编码阶段完成；SQL 值以内部 Unicode 字符串 +
+  列/表 charset/collation 元数据表示，storage `State`/`FastWal` 在 group commit 批次内
+  按 schema-aware collation 键维护唯一/前缀/二级索引，索引键与行值在同一提交时间戳应用。
+- 表/库/列字符集元数据写入 WAL/snapshot/checkpoint，`kill -9`/重启/旧记录兼容恢复沿用
+  同一持久化路径；并发写者共享的 `State`/`FastState` 锁保护 schema 与索引结构，字符集
+  默认值/校验不使用全局锁或额外线程。详细矩阵见 [`charset.md`](charset.md)。

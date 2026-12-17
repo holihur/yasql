@@ -318,6 +318,11 @@ pub fn use_database(storage: &dyn Storage, session: &mut Session, db: &str) -> S
         }
     }
     session.db = db.to_string();
+    let (cs, coll) = storage
+        .database_charset(db)
+        .unwrap_or_else(|| ("utf8mb4".to_string(), "utf8mb4_0900_ai_ci".to_string()));
+    session.system_vars.insert("character_set_database".to_string(), Value::Str(cs));
+    session.system_vars.insert("collation_database".to_string(), Value::Str(coll));
     Ok(())
 }
 

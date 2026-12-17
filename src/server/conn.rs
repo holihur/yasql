@@ -102,6 +102,11 @@ pub(super) fn handle_connection(
     session.system_vars.insert("collation_connection".to_string(), Value::Str(client_collation));
     session.isolation = storage.global_isolation();
     if let Some(db) = initial_db {
+        let (cs, coll) = storage
+            .database_charset(&db)
+            .unwrap_or_else(|| ("utf8mb4".to_string(), "utf8mb4_0900_ai_ci".to_string()));
+        session.system_vars.insert("character_set_database".to_string(), Value::Str(cs));
+        session.system_vars.insert("collation_database".to_string(), Value::Str(coll));
         session.db = db;
     }
 

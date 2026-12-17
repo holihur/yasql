@@ -660,7 +660,11 @@ pub(crate) fn execute_with(
                     Value::Null,
                     Value::Null,
                     Value::Null,
-                    Value::Str("utf8mb4_0900_ai_ci".to_string()),
+                    Value::Str(if t.collation.is_empty() {
+                        "utf8mb4_0900_ai_ci".to_string()
+                    } else {
+                        t.collation.clone()
+                    }),
                     Value::Null,
                     Value::Str(String::new()),
                     Value::Str(t.comment.clone()),
@@ -1016,6 +1020,11 @@ pub(crate) fn execute_with(
                 }
             }
             session.db = db.clone();
+            let (cs, coll) = access.database_charset(db);
+            let cs = if cs.is_empty() { yasql_core::charset::DEFAULT_CHARSET.to_string() } else { cs };
+            let coll = if coll.is_empty() { yasql_core::charset::DEFAULT_COLLATION.to_string() } else { coll };
+            session.system_vars.insert("character_set_database".to_string(), Value::Str(cs));
+            session.system_vars.insert("collation_database".to_string(), Value::Str(coll));
             Ok(Outcome::ok_empty())
         }
         Stmt::CreateView {
@@ -1216,33 +1225,77 @@ pub(crate) fn execute_with(
             Ok(Outcome::ok_empty())
         }
         Stmt::SetNames { charset, collation } => {
+            let (db_cs, db_coll) = access.database_charset(session.db_name());
+            let db_cs = if db_cs.is_empty() {
+                yasql_core::charset::DEFAULT_CHARSET.to_string()
+            } else {
+                db_cs
+            };
+            let db_coll = if db_coll.is_empty() {
+                yasql_core::charset::DEFAULT_COLLATION.to_string()
+            } else {
+                db_coll
+            };
+            if charset.eq_ignore_ascii_case("DEFAULT") {
+                if collation.is_some() {
+                    return Err(MysqlError::new(
+                        1253,
+                        "42000",
+                        "COLLATION is not valid with DEFAULT character set",
+                    ));
+                }
+                for key in ["character_set_client", "character_set_connection", "character_set_results"] {
+                    session.system_vars.insert(key.to_string(), Value::Str(db_cs.clone()));
+                }
+                session.system_vars.insert("collation_connection".to_string(), Value::Str(db_coll));
+                return Ok(Outcome::ok_empty());
+            }
             let cs = yasql_core::charset::find_charset(charset)
                 .filter(|c| c.supported)
                 .ok_or_else(|| MysqlError::new(1115, "42000", format!("Unknown character set: '{}'", charset)))?;
-            if let Some(coll) = collation {
-                let ci = yasql_core::charset::require_supported_collation(coll)
-                    .map_err(|_| MysqlError::new(1273, "HY000", format!("Unknown collation: '{}'", coll)))?;
+            let coll_name = if let Some(coll) = collation {
+                let ci = yasql_core::charset::find_collation(coll)
+                    .filter(|c| c.supported)
+                    .ok_or_else(|| MysqlError::new(1273, "HY000", format!("Unknown collation: '{}'", coll)))?;
                 if !ci.charset.eq_ignore_ascii_case(cs.name) {
                     return Err(MysqlError::new(1253, "42000", format!("COLLATION '{}' is not valid for CHARACTER SET '{}'", coll, charset)));
                 }
-                session.system_vars.insert("collation_connection".to_string(), Value::Str(ci.name.to_string()));
+                ci.name.to_string()
             } else {
-                session.system_vars.insert("collation_connection".to_string(), Value::Str(cs.default_collation.to_string()));
-            }
+                cs.default_collation.to_string()
+            };
+            session.system_vars.insert("collation_connection".to_string(), Value::Str(coll_name));
             for key in ["character_set_client", "character_set_connection", "character_set_results"] {
                 session.system_vars.insert(key.to_string(), Value::Str(cs.name.to_string()));
             }
             Ok(Outcome::ok_empty())
         }
         Stmt::SetCharacterSet { charset } => {
-            let cs = yasql_core::charset::find_charset(charset)
-                .filter(|c| c.supported)
-                .ok_or_else(|| MysqlError::new(1115, "42000", format!("Unknown character set: '{}'", charset)))?;
+            let (db_cs, db_coll) = access.database_charset(session.db_name());
+            let db_cs = if db_cs.is_empty() {
+                yasql_core::charset::DEFAULT_CHARSET.to_string()
+            } else {
+                db_cs
+            };
+            let db_coll = if db_coll.is_empty() {
+                yasql_core::charset::DEFAULT_COLLATION.to_string()
+            } else {
+                db_coll
+            };
+            let target = if charset.eq_ignore_ascii_case("DEFAULT") {
+                db_cs.clone()
+            } else {
+                let cs = yasql_core::charset::find_charset(charset)
+                    .filter(|c| c.supported)
+                    .ok_or_else(|| MysqlError::new(1115, "42000", format!("Unknown character set: '{}'", charset)))?;
+                let _ = cs;
+                charset.clone()
+            };
             for key in ["character_set_client", "character_set_results"] {
-                session.system_vars.insert(key.to_string(), Value::Str(charset.clone()));
+                session.system_vars.insert(key.to_string(), Value::Str(target.clone()));
             }
-            session.system_vars.insert("character_set_connection".to_string(), Value::Str("utf8mb4".to_string()));
-            session.system_vars.insert("collation_connection".to_string(), Value::Str(cs.default_collation.to_string()));
+            session.system_vars.insert("character_set_connection".to_string(), Value::Str(db_cs));
+            session.system_vars.insert("collation_connection".to_string(), Value::Str(db_coll));
             Ok(Outcome::ok_empty())
         }
         Stmt::SetTransaction { global, level, read_only } => {

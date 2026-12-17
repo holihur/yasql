@@ -22,6 +22,18 @@
 | `--max-connections <N>` | 并发连接上限，超出返回 `ERROR 1040` | `256` |
 | `--help` / `--version` | 帮助 / 版本 | |
 
+
+## 字符集与会话默认值
+
+CLI 没有新增字符集选项；默认服务端/连接/库字符集与 collation 为 `utf8mb4` /
+`utf8mb4_0900_ai_ci`，每条连接由握手 charset/collation 独立设置
+`character_set_client/connection/results` 与 `collation_connection`，不共享可变状态。
+`SET NAMES`/`SET CHARACTER SET`/`SET character_set_*`/`collation_*` 在 `SET` 时校验
+（未知/未支持字符集 1115、collation 1273、不匹配 1253），支持 `DEFAULT` 重置与
+`USE db` 后刷新 `character_set_database`/`collation_database`；表/库/列 charset 与
+collation 随 WAL/快照/checkpoint 持久化。完整支持矩阵与未实现边界见
+[`charset.md`](charset.md)。
+
 ## 配置文件
 
 `--config FILE` 读取 `key = value`（也接受 `key: value`）的简单配置；`#` / `;` 开头
