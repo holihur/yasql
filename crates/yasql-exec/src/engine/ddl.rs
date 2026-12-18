@@ -1463,6 +1463,61 @@ pub(crate) fn exec_drop_index(
 ) -> SqlResult<Outcome> {
     access.touch(table)?;
     let mut schema = require_schema(&*access, table, session)?;
+    if schema.indexes.iter().all(|i| !i.name.eq_ignore_ascii_case(name)) {
+        // MySQL auto-names an inline/table UNIQUE constraint after its first
+        // column (or the explicit constraint name when one was stored). yasql
+        // stores these in `schema.uniques` rather than `schema.indexes`, but
+        // `DROP INDEX col ON table` must still resolve them.
+        let group_pos = schema.uniques.iter().position(|g| {
+            g.first()
+                .and_then(|i| schema.columns.get(*i))
+                .map(|c| c.name.eq_ignore_ascii_case(name))
+                .unwrap_or(false)
+                || (g.len() == 1
+                    && g.first()
+                        .and_then(|i| schema.columns.get(*i))
+                        .map(|c| c.unique && c.name.eq_ignore_ascii_case(name))
+                        .unwrap_or(false))
+        });
+        if let Some(gi) = group_pos {
+            let group = schema.uniques[gi].clone();
+            let target_q = qualify_table_name(session, table);
+            let col_names: Vec<String> = group
+                .iter()
+                .filter_map(|c| schema.columns.get(*c).map(|c| c.name.to_string()))
+                .collect();
+            for t in access.all_tables() {
+                for fk in &t.foreign_keys {
+                    if fk.ref_table.eq_ignore_ascii_case(&target_q)
+                        && fk.ref_columns.len() == col_names.len()
+                        && fk
+                            .ref_columns
+                            .iter()
+                            .zip(col_names.iter())
+                            .all(|(a, b)| a.eq_ignore_ascii_case(b))
+                    {
+                        return Err(MysqlError::new(
+                            1553,
+                            "HY000",
+                            format!(
+                                "Cannot drop index '{}': needed in a foreign key constraint",
+                                name
+                            ),
+                        ));
+                    }
+                }
+            }
+            schema.uniques.remove(gi);
+            if group.len() == 1 {
+                if let Some(c) = group.first().and_then(|i| schema.columns.get_mut(*i)) {
+                    c.unique = false;
+                }
+            }
+            schema.name = table.to_string();
+            access.alter_table(schema)?;
+            return Ok(Outcome::ok_empty());
+        }
+    }
     let pos = schema
         .indexes
         .iter()

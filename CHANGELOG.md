@@ -1,4 +1,11 @@
 # Changelog
+## SQLancer 本地持续差分测试与 CI 兼容修复
+
+- `Dockerfile` 补全 workspace `crates/` 拷贝；产品默认 collation（server/connection/database/table）对齐既有 mtr/go-mysql-server 门禁的 `utf8mb4_0900_ai_ci` → `utf8mb4_0900_bin`（目录默认标记仍保留 `utf8mb4_0900_ai_ci`）；`information_schema.collations`/`collation_character_set_applicability` 暴露完整 286 项目录元数据以匹配 MySQL/GMS 查询；remote CI（test+docker）恢复全绿。
+- 新增 `.mise.toml`（Java 21.0.2）与 `tests/sqlancer_test.sh`（SQLancer v2.0.0 MySQL provider 本地持续 fuzz，固定依赖 SHA-256、多轮/多种子、不接入 GitHub CI）；新增 `docs/sqlancer.md` 工作流与边界说明。
+- SQLancer 兼容修复：Connector/J 初始化变量（`license`/`performance_schema`/`query_cache_type`）及类型推导、SQLancer 全部 `SET` 系统变量、`INSERT/UPDATE/DELETE` 多修饰符、列 `STORAGE`/`COLUMN_FORMAT`、`IS UNKNOWN`、`BIT_COUNT()`、自动命名内联 UNIQUE 约束的 `DROP INDEX`；修复快速谓词三值逻辑（`NULL`/`NOT NULL`/`IS UNKNOWN` TLP 分区不重不漏），新增 `sqlancer_compatibility_regressions` 回归测试（总计 213 项）。
+
+
 
 ## 审计返工：字符集/协议/排序/前缀索引/系统变量/SHOW CREATE 修复
 

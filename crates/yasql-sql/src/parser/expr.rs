@@ -76,7 +76,7 @@ impl Parser {
             } else if self.is_word("IS") {
                 self.advance();
                 let negated = self.eat_word("NOT");
-                if self.eat_word("NULL") {
+                if self.eat_word("NULL") || self.eat_word("UNKNOWN") {
                     left = Expr::IsNull(Box::new(left), negated);
                 } else if self.eat_word("TRUE") {
                     let cmp = Expr::Bin(

@@ -103,7 +103,22 @@ pub(crate) fn is_known_system_var(key: &str) -> bool {
             | "note_verbosity" | "old_character_set_client" | "old_character_set_results"
             | "old_collation_connection" | "old_sql_mode" | "old_sql_notes"
             | "old_time_zone" | "old_unique_checks" | "old_foreign_key_checks"
-            | "lock_warnings"
+            | "lock_warnings" | "license" | "performance_schema" | "query_cache_type"
+            | "big_tables" | "completion_type" | "bulk_insert_buffer_size"
+            | "concurrent_insert" | "delay_key_write" | "eq_range_index_dive_limit"
+            | "flush" | "histogram_generation_max_mem_size" | "host_cache_size"
+            | "internal_tmp_mem_storage_engine" | "join_buffer_size"
+            | "max_heap_table_size" | "max_length_for_sort_data"
+            | "max_points_in_geometry" | "max_seeks_for_key" | "max_sort_length"
+            | "myisam_data_pointer_size" | "myisam_max_sort_file_size"
+            | "myisam_repair_threads" | "myisam_sort_buffer_size"
+            | "myisam_stats_method" | "myisam_use_mmap" | "old_alter_table"
+            | "optimizer_prune_level" | "optimizer_search_depth" | "parser_max_mem_size"
+            | "preload_buffer_size" | "query_alloc_block_size" | "query_prealloc_size"
+            | "range_alloc_block_size" | "range_optimizer_max_mem_size"
+            | "rbr_exec_mode" | "read_buffer_size" | "read_rnd_buffer_size"
+            | "schema_definition_cache" | "show_create_table_verbosity"
+            | "show_old_temporals" | "tmp_table_size"
     )
 }
 

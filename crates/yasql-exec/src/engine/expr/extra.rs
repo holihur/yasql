@@ -86,6 +86,10 @@ pub(crate) fn eval_extra_scalar_fn(
             Value::Bytes(b) => Value::Int((b.len() * 8) as i64),
             v => Value::Int((v.to_text().unwrap_or_default().len() * 8) as i64),
         })),
+        "BIT_COUNT" => Ok(Some(match av!(0)? {
+            Value::Null => Value::Null,
+            v => Value::Int(v.as_i64().unwrap_or(0).count_ones() as i64),
+        })),
         "SUBSTRING_INDEX" => {
             let (s, d, n) = match (tv!(0)?, tv!(1)?, av!(2)?) {
                 (Some(s), Some(d), v) if !v.is_null() => (s, d, v.as_i64().unwrap_or(0)),

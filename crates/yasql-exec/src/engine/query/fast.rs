@@ -10,7 +10,7 @@ pub(crate) enum FastVal<'a> {
 
 pub(crate) enum FastPred<'a> {
     Col(usize),
-    Const(bool),
+    Const(Option<bool>),
     IsNull(FastVal<'a>, bool),
     Not(Box<FastPred<'a>>),
     Cmp(FastVal<'a>, &'a BinOp, FastVal<'a>),
@@ -80,7 +80,7 @@ pub(crate) fn compile_fast_pred<'a>(e: &'a Expr, cols: &[Column]) -> FastPred<'a
             Ok(idx) => FastPred::Col(idx),
             Err(_) => FastPred::Slow,
         },
-        Expr::Lit(v) => FastPred::Const(v.truthy()),
+        Expr::Lit(v) => FastPred::Const(if v.is_null() { None } else { Some(v.truthy()) }),
         Expr::Bin(l, BinOp::And, r) => FastPred::And(
             Box::new(compile_fast_pred(l, cols)),
             Box::new(compile_fast_pred(r, cols)),
@@ -118,8 +118,10 @@ impl FastPred<'_> {
 
     pub(crate) fn eval_opt(&self, row: &[Value]) -> SqlResult<Option<bool>> {
         match self {
-            FastPred::Col(i) => Ok(Some(row.get(*i).map(|v| v.truthy()).unwrap_or(false))),
-            FastPred::Const(b) => Ok(Some(*b)),
+            FastPred::Col(i) => Ok(row.get(*i).and_then(|v| {
+                if v.is_null() { None } else { Some(v.truthy()) }
+            })),
+            FastPred::Const(b) => Ok(*b),
             FastPred::IsNull(v, neg) => {
                 let is_null = match v {
                     FastVal::Col(i) => row.get(*i).map(|x| x.is_null()).unwrap_or(true),

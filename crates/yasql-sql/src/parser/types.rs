@@ -94,6 +94,8 @@ impl Parser {
                 self.advance();
             } else if self.eat_word("BINARY") {
                 // ignored
+            } else if self.eat_word("COLUMN_FORMAT") || self.eat_word("STORAGE") {
+                let _ = self.advance();
             } else {
                 break;
             }
@@ -341,7 +343,7 @@ impl Parser {
     }
 
     pub(super) fn parse_insert(&mut self) -> SqlResult<Stmt> {
-        self.eat_any_word(&["LOW_PRIORITY", "DELAYED", "HIGH_PRIORITY", "IGNORE"]);
+        while self.eat_any_word(&["LOW_PRIORITY", "DELAYED", "HIGH_PRIORITY", "IGNORE"]) {}
         self.eat_word("INTO");
         let table = self.parse_column_name()?;
 

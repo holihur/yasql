@@ -69,7 +69,7 @@ a reproducible targeted command and pass/fail report in its PR summary.
 ## Definition of done
 
 - Targeted cases are green; new unit + wire/real-client regressions exist.
-- `cargo test --workspace` (212 tests at time of writing across root + 12 workspace member crates), `cargo clippy --workspace --all-targets -- -D warnings`, `repo_policy_check.sh` pass.
+- `cargo test --workspace` (213 tests at time of writing across root + 12 workspace member crates), `cargo clippy --workspace --all-targets -- -D warnings`, `repo_policy_check.sh` pass.
 - Protocol frontends (MySQL/PostgreSQL/Redis) must execute through `crates/yasql-ir`; safe JIT is IR→bytecode/plan cache only (no native JIT, no new external deps, no `unsafe`).
 - Storage engine crates (`yasql-storage-memory`, `yasql-storage-wal`, `yasql-storage-fast`) may depend only on `yasql-core` + `yasql-storage-api`, never on each other; `fast_wal` and `fast_state` stay together.
 - No historical pass ID regressed; manifest entries each have a concrete category/reason.
@@ -80,3 +80,8 @@ a reproducible targeted command and pass/fail report in its PR summary.
 
 - 支持矩阵、已实现/未实现边界、静态表来源与复现命令见 `docs/charset.md`；改动画像/元数据/协议/collation 行为时同步 `docs/charset.md` 与 `docs/sql.md`，并运行 `bash tests/charset_test.sh`（需本机 mysql-connector-python）与相关门禁。
 - DDL 的库/表/列 `CHARACTER SET`/`COLLATE` 必须保持配对一致并报 1115/1253/1273；未支持字符集/collation 不得静默回退。
+
+## SQLancer（本地持续改进）
+
+- 运行 `tests/sqlancer_test.sh [port]`（首次 `mise trust .mise.toml && mise install` 固定 Java 21.0.2）；脚本固定 SQLancer v2.0.0 jar/依赖 SHA-256，支持 `SQLANCER_ROUNDS`/`SQLANCER_SECONDS`/`SQLANCER_SEED`/`SQLANCER_ORACLE`。不接入 GitHub CI。
+- SQLancer 发现的最小复现修复后，必须固化断言到 `crates/yasql-exec/src/engine/tests/part3.rs::sqlancer_compatibility_regressions`（或对应模块单测），并同步测试统计/文档。

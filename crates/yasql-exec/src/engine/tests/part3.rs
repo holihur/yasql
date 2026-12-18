@@ -838,3 +838,32 @@ fn column_collation_compare_and_like() {
     db.run("INSERT INTO bl VALUES (X'00')");
     assert_eq!(db.rows("SELECT CHARSET(b), COLLATION(b) FROM bl").1, vec![vec![s("binary"), s("binary")]]);
 }
+
+#[test]
+fn sqlancer_compatibility_regressions() {
+    let mut db = Db::new();
+    // Three-valued WHERE must not treat !NULL / NULL as TRUE (fast predicate path).
+    db.run("CREATE TABLE sc_t (id INT PRIMARY KEY, v INT)");
+    db.run("INSERT INTO sc_t VALUES (1, 10)");
+    assert!(db.rows("SELECT id FROM sc_t WHERE NULL").1.is_empty());
+    assert!(db.rows("SELECT id FROM sc_t WHERE !NULL").1.is_empty());
+    assert_eq!(db.rows("SELECT id FROM sc_t WHERE (NULL) IS UNKNOWN").1, vec![vec![Value::Int(1)]]);
+    db.run("INSERT HIGH_PRIORITY IGNORE INTO sc_t VALUES (2, 20)");
+    db.run("UPDATE LOW_PRIORITY IGNORE sc_t SET v = 30 WHERE id = 2");
+    db.run("DELETE LOW_PRIORITY QUICK IGNORE FROM sc_t WHERE id = 2");
+    assert_eq!(db.rows("SELECT id FROM sc_t ORDER BY id").1, vec![vec![Value::Int(1)]]);
+    db.run("CREATE TABLE sc_opt (c0 DECIMAL ZEROFILL COLUMN_FORMAT DYNAMIC NULL STORAGE DISK COMMENT 'x', c1 VARCHAR(8) STORAGE MEMORY)");
+    db.run("CREATE TABLE sc_u (c0 INT UNIQUE)");
+    db.run("DROP INDEX c0 ON sc_u ALGORITHM=INPLACE LOCK=SHARED");
+    assert_eq!(db.rows("SELECT BIT_COUNT(15), BIT_COUNT(NULL)").1, vec![vec![Value::Int(4), Value::Null]]);
+    assert_eq!(db.rows("SELECT @@license, @@performance_schema, @@query_cache_type").1, vec![vec![s("GPL"), Value::Int(0), s("OFF")]]);
+    db.run("SET GLOBAL concurrent_insert = 1");
+    db.run("SET SESSION preload_buffer_size = 4096");
+    db.run("CREATE TABLE sc_n (id INT PRIMARY KEY, v FLOAT)");
+    db.run("INSERT INTO sc_n VALUES (1, 0), (2, 1), (3, NULL)");
+    assert_eq!(db.rows("SELECT id FROM sc_n WHERE v").1, vec![vec![Value::Int(2)]]);
+    assert_eq!(db.rows("SELECT id FROM sc_n WHERE NOT (v)").1, vec![vec![Value::Int(1)]]);
+    assert_eq!(db.rows("SELECT id FROM sc_n WHERE (v) IS UNKNOWN").1, vec![vec![Value::Int(3)]]);
+    let (_, rows) = db.rows("SELECT id FROM sc_n WHERE v UNION ALL SELECT id FROM sc_n WHERE NOT (v) UNION ALL SELECT id FROM sc_n WHERE (v) IS UNKNOWN");
+    assert_eq!(rows.len(), 3);
+}

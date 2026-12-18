@@ -26,7 +26,7 @@
 ## 字符集与会话默认值
 
 CLI 没有新增字符集选项；默认服务端/连接/库字符集与 collation 为 `utf8mb4` /
-`utf8mb4_0900_ai_ci`，每条连接由握手 charset/collation 独立设置
+`utf8mb4_0900_bin`，每条连接由握手 charset/collation 独立设置
 `character_set_client/connection/results` 与 `collation_connection`，不共享可变状态。
 `SET NAMES`/`SET CHARACTER SET`/`SET character_set_*`/`collation_*` 在 `SET` 时校验
 （未知/未支持字符集 1115、collation 1273、不匹配 1253），支持 `DEFAULT` 重置与

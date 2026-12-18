@@ -2,7 +2,7 @@ use super::*;
 
 impl Parser {
     pub(super) fn parse_update(&mut self) -> SqlResult<Stmt> {
-        self.eat_any_word(&["LOW_PRIORITY", "IGNORE"]);
+        while self.eat_any_word(&["LOW_PRIORITY", "IGNORE"]) {}
         let table = self.parse_column_name()?;
         let alias = self.parse_alias()?;
         let joins = self.parse_joins()?;
@@ -43,7 +43,7 @@ impl Parser {
     }
 
     pub(super) fn parse_delete(&mut self) -> SqlResult<Stmt> {
-        self.eat_any_word(&["LOW_PRIORITY", "QUICK", "IGNORE"]);
+        while self.eat_any_word(&["LOW_PRIORITY", "QUICK", "IGNORE"]) {}
         let mut targets: Vec<String> = Vec::new();
         let mut explicit_targets = false;
         if !self.is_word("FROM") {

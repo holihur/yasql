@@ -25,14 +25,14 @@
 
 ### 元数据、存储与协议
 
-- 元数据：`SHOW CHARACTER SET`、`SHOW COLLATION`、`information_schema.character_sets/collations/collation_character_set_applicability`；`SET NAMES`/`SET CHARACTER SET` 校验与默认 collation（1115/1253/1273）；`SET character_set_*`/`collation_*` 逐项校验并联动配对（未知/未支持 1115/1273，不污染会话，DEFAULT 可重置）；`SET NAMES DEFAULT`/`SET CHARACTER SET DEFAULT` 使用当前库默认值，`SET CHARACTER SET cs` 的 client/results 取目标字符集、connection/collation 取当前库默认值；`USE db` 刷新 `character_set_database`/`collation_database`；服务端/连接/库默认统一为 `utf8mb4`/`utf8mb4_0900_ai_ci`；`SHOW CREATE TABLE` 输出与表默认不同的列级 `CHARACTER SET`/`COLLATE`；`SHOW FULL COLUMNS`/`SHOW TABLE STATUS` 使用真实列/schema collation；库级 `CREATE DATABASE DEFAULT CHARACTER SET/COLLATE`（校验、`SHOW CREATE DATABASE`、`information_schema.schemata`、建表继承）、表级/列级 `DEFAULT CHARSET/COLLATE` 与 `SHOW CREATE TABLE`/`information_schema.columns` 元数据（`SHOW CREATE TABLE` 回显与表默认不同的列级 `CHARACTER SET`/`COLLATE`）。
+- 元数据：`SHOW CHARACTER SET`、`SHOW COLLATION`、`information_schema.character_sets/collations/collation_character_set_applicability`；`SET NAMES`/`SET CHARACTER SET` 校验与默认 collation（1115/1253/1273）；`SET character_set_*`/`collation_*` 逐项校验并联动配对（未知/未支持 1115/1273，不污染会话，DEFAULT 可重置）；`SET NAMES DEFAULT`/`SET CHARACTER SET DEFAULT` 使用当前库默认值，`SET CHARACTER SET cs` 的 client/results 取目标字符集、connection/collation 取当前库默认值；`USE db` 刷新 `character_set_database`/`collation_database`；服务端/连接/库默认统一为 `utf8mb4`/`utf8mb4_0900_bin`（目录默认标记仍为 `utf8mb4_0900_ai_ci`；兼容 mtr/go-mysql-server 门禁）；`SHOW CREATE TABLE` 输出与表默认不同的列级 `CHARACTER SET`/`COLLATE`；`SHOW FULL COLUMNS`/`SHOW TABLE STATUS` 使用真实列/schema collation；库级 `CREATE DATABASE DEFAULT CHARACTER SET/COLLATE`（校验、`SHOW CREATE DATABASE`、`information_schema.schemata`、建表继承）、表级/列级 `DEFAULT CHARSET/COLLATE` 与 `SHOW CREATE TABLE`/`information_schema.columns` 元数据（`SHOW CREATE TABLE` 回显与表默认不同的列级 `CHARACTER SET`/`COLLATE`）。
 - 持久化：`Column`/`TableSchema`/数据库 charset/collation 写入 memory/wal/wal-fast 的 WAL/snapshot/checkpoint 并恢复；旧 WAL/snapshot schema 与 `CreateDatabase` 记录无扩展标记时按旧格式解码并使用默认值；WAL/FastWal 重启、`kill -9` 后非 UTF-8 字符集值与元数据恢复已验证。
 - MySQL 协议：握手解析客户端 charset/collation 并设置 `character_set_*`/`collation_*`；`COM_QUERY`/`COM_STMT_PREPARE` 按客户端字符集解码 SQL；`COM_STMT_EXECUTE` 字符串参数按客户端字符集解码；结果值与结果集列名/标签均按 `character_set_results` 编码（例如 `SET NAMES gbk`/gbk 握手时中文列名的列定义 name 字节为 GBK，utf8mb4 连接为 UTF-8）；列定义 charset id 按结果字符集（gbk=28、utf8mb4=255，binary/BLOB=63、数值=63）而不是硬编码 33，二进制列使用 binary 编码/原始字节输出。
 - PostgreSQL/Redis 协议仍走统一 IR/存储路径并通过 `tests/pg_redis_test.sh` 回归。
 
 ### 测试覆盖
 
-- 单元测试：目录数量/ID/默认值/别名、38 字符集矩阵（算法字符集 + 所有静态表单字节编码往返/重新解码、非法字节拒绝、binary 256 字节无损）、多字节/Unicode/单字节样本、collation 大小写/重音/PAD/NO PAD/LIKE/错误路径；执行层元数据/DDL/SET NAMES/COLLATE 1267/排序/GROUP BY/DISTINCT/窗口/`CHARSET`/`COLLATION`/`HEX`/`LENGTH`/binary/前缀唯一键；存储层 schema/数据库字符集 WAL/snapshot 往返与旧格式兼容、Memory/FastWal 重启恢复。当前总计 212 项测试。
+- 单元测试：目录数量/ID/默认值/别名、38 字符集矩阵（算法字符集 + 所有静态表单字节编码往返/重新解码、非法字节拒绝、binary 256 字节无损）、多字节/Unicode/单字节样本、collation 大小写/重音/PAD/NO PAD/LIKE/错误路径；执行层元数据/DDL/SET NAMES/COLLATE 1267/排序/GROUP BY/DISTINCT/窗口/`CHARSET`/`COLLATION`/`HEX`/`LENGTH`/binary/前缀唯一键；存储层 schema/数据库字符集 WAL/snapshot 往返与旧格式兼容、Memory/FastWal 重启恢复。当前总计 213 项测试。
 - 真实客户端：`tests/charset_test.sh` 使用 mysql-connector-python 覆盖 8 个字符集（utf8mb4/gbk/big5/sjis/euckr/cp1251/latin1/ascii）预编译参数、字面量、结果转码、元数据/错误，与原始协议字段 charset id/字节断言，并在 `kill -9` 后重启验证持久化。
 
 ## 尚未实现 / 明确边界
@@ -43,7 +43,7 @@
 - 前缀索引已实现存储键截断/唯一前缀校验，但查询优化器为正确性对带前缀索引保守使用扫描（未实现前缀索引范围/覆盖扫描优化）。
 - `JOIN` 的索引顺序/哈希连接未单独按 collation 重写，`ON` 表达式走通用比较（显式不同 collation 报 1267，已验证）；复杂聚合（如 `GROUP_CONCAT` 内部排序）未全部按 collation 归一化；`ORDER BY` 表达式/显式 `COLLATE` 与窗口 `ORDER BY`/peer 判定已按 collation 归一化。
 - `ucs2`/`utf16`/`utf32` 等宽字符协议传输目前按内部 Unicode 字符串经连接 charset 编码；真实 mysql-connector 回归覆盖 8 个常见字符集，未对全部 38 字符集建立客户端矩阵。
-- 已执行门禁：`cargo test --workspace` 212 项、clippy、error-analysis feature、policy、`generate_compat --check`；`tests/charset_test.sh`（含 kill -9 重启）、`tests/pg_redis_test.sh`、wal/wal-fast `recovery_drill`、`kill9_load`、`schema_objects`、`isolation_locks`、`foreign_keys`、`multidb_permissions`、`shutdown`、`fast_wal_cross_db`、`fast_wal_parallel_ack`、`indexes`、`joins_subquery`；3 次 `tests/load.sh 3360` 结果与原始日志见 `docs/perf/README.md` 与 `docs/perf/charset_*`。
+- 已执行门禁：`cargo test --workspace` 213 项、clippy、error-analysis feature、policy、`generate_compat --check`；`tests/charset_test.sh`（含 kill -9 重启）、`tests/pg_redis_test.sh`、wal/wal-fast `recovery_drill`、`kill9_load`、`schema_objects`、`isolation_locks`、`foreign_keys`、`multidb_permissions`、`shutdown`、`fast_wal_cross_db`、`fast_wal_parallel_ack`、`indexes`、`joins_subquery`；3 次 `tests/load.sh 3360` 结果与原始日志见 `docs/perf/README.md` 与 `docs/perf/charset_*`。
 
 ## 静态表来源与复现
 

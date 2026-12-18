@@ -116,6 +116,7 @@ behavior and durability/ACK semantics. See [docs/architecture.md](docs/architect
 - Not supported: replication/binlog/GTID, distributed transactions, clustering/
   sharding, the full MySQL 200+ collation/UCA tailoring matrix (implemented 38 charsets/79 mainstream collations and explicit boundaries: [docs/charset.md](docs/charset.md)), GIS/spatial, fulltext, vector,
   events, `LOAD DATA`, generated columns, Go-harness-only plan assertions.
+- Local differential fuzzing: [docs/sqlancer.md](docs/sqlancer.md) documents the pinned SQLancer v2.0.0 MySQL-provider harness (`tests/sqlancer_test.sh`, mise-managed Java) and regression fixes; it is a local continuous-improvement tool, not a GitHub Actions gate.
 - SQL support is a curated MySQL subset; unsupported cases are tracked
   individually with reasons in the compatibility report and manifest rather than
   silently ignored. See [COMPATIBILITY.md](COMPATIBILITY.md),
@@ -129,7 +130,7 @@ behavior and durability/ACK semantics. See [docs/architecture.md](docs/architect
   fixtures. The real `mysql-connector-python` runner uses strict comparison of
   column names/order, typed row values, NULL/BLOB/temporal values, error codes,
   affected rows and insert IDs.
-- Current coverage: **212** Rust tests (`cargo test --workspace`, including protocol, fuzz and
+- Current coverage: **213** Rust tests (`cargo test --workspace`, including protocol, fuzz and
   concurrency suites), and **3445 enabled / 0 failing** of **6201** upstream
   candidates with **2756** individually classified skip/xfail entries and a
   cumulative **3445-ID historical-pass regression gate**.

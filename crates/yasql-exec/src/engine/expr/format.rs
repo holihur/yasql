@@ -53,7 +53,7 @@ pub fn infer_type(e: &Expr, cols: &[Column]) -> DataType {
                 | "UNIX_TIMESTAMP" | "LAST_INSERT_ID" | "EXTRACT" | "QUARTER" | "DAYOFYEAR"
                 | "DAYOFWEEK" | "WEEKDAY" | "YEARWEEK" | "TIME_TO_SEC" | "INET_ATON"
                 | "IS_IPV4" | "IS_IPV6" | "IS_IPV4_COMPAT" | "IS_IPV4_MAPPED"
-                | "BIT_LENGTH" | "FIND_IN_SET" | "STRCMP" | "COERCIBILITY"
+                | "BIT_LENGTH" | "BIT_COUNT" | "FIND_IN_SET" | "STRCMP" | "COERCIBILITY"
                 | "TIMESTAMPDIFF" | "BIT_AND" | "BIT_OR" | "BIT_XOR"
                 | "__NULLSAFE_EQ" | "__XOR" | "__BIT_AND" | "__BIT_OR" | "__BIT_XOR"
                 | "__SHL" | "__SHR" | "__BIT_NOT" | "__INT_DIV" => {
@@ -181,6 +181,8 @@ pub fn infer_type(e: &Expr, cols: &[Column]) -> DataType {
                         | "@@SOCKET"
                         | "@@DATADIR"
                         | "@@BASEDIR"
+                        | "@@LICENSE"
+                        | "@@QUERY_CACHE_TYPE"
                 ) {
                     DataType::VarChar(255)
                 } else {
