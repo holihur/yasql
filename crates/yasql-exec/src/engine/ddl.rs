@@ -727,7 +727,7 @@ pub(crate) fn exec_create_table(
         } else {
             yasql_core::charset::find_charset(&cs)
                 .map(|c| c.default_collation.to_string())
-                .unwrap_or_else(|| "utf8mb4_0900_ai_ci".to_string())
+                .unwrap_or_else(|| "utf8mb4_0900_bin".to_string())
         };
         (cs, coll)
     };
@@ -1587,7 +1587,7 @@ pub(crate) fn exec_show_create_view(
             Value::Str(logical.to_string()),
             Value::Str(create),
             Value::Str("utf8mb4".to_string()),
-            Value::Str("utf8mb4_0900_ai_ci".to_string()),
+            Value::Str("utf8mb4_0900_bin".to_string()),
         ]],
     })
 }
@@ -1625,7 +1625,7 @@ pub(crate) fn render_create_table(schema: &TableSchema) -> String {
         schema.charset.as_str()
     };
     let table_collation = if schema.collation.is_empty() {
-        "utf8mb4_0900_ai_ci"
+        "utf8mb4_0900_bin"
     } else {
         schema.collation.as_str()
     };
@@ -1865,7 +1865,7 @@ pub(crate) fn show_full_columns_outcome(schema: &TableSchema) -> Outcome {
                 c.type_name.to_string()
             };
             let table_cs = if schema.charset.is_empty() { "utf8mb4" } else { schema.charset.as_str() };
-            let table_coll = if schema.collation.is_empty() { "utf8mb4_0900_ai_ci" } else { schema.collation.as_str() };
+            let table_coll = if schema.collation.is_empty() { "utf8mb4_0900_bin" } else { schema.collation.as_str() };
             let coll = match c.ty {
                 DataType::VarChar(_) | DataType::Text => {
                     let cs = if c.charset.is_empty() { table_cs } else { c.charset.as_ref() };

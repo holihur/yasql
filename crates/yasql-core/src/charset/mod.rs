@@ -11,7 +11,7 @@ pub use catalog::{find_charset, find_collation, CharsetInfo, CollationInfo, CHAR
 
 /// Server default character set/collation (MySQL 8 utf8mb4 default).
 pub const DEFAULT_CHARSET: &str = "utf8mb4";
-pub const DEFAULT_COLLATION: &str = "utf8mb4_0900_ai_ci";
+pub const DEFAULT_COLLATION: &str = "utf8mb4_0900_bin";
 
 pub fn find_collation_by_id(id: u16) -> Option<&'static CollationInfo> {
     COLLATIONS.iter().find(|c| c.id == id)

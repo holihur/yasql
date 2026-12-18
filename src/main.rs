@@ -47,7 +47,7 @@ Options:
       --slow-query-ms <N> Log statements slower than N ms (0=off)  [default: 0]
       --max-connections <N> Concurrent connection cap            [default: 256]
       --help              Print this help
-Character sets: utf8mb4 / utf8mb4_0900_ai_ci server default; per-connection
+Character sets: utf8mb4 / utf8mb4_0900_bin server default; per-connection
 SET NAMES / SET CHARACTER SET / character_set_* variables are validated
 (1115/1273/1253); see docs/charset.md for supported charset/collation matrix.
       --version           Print version

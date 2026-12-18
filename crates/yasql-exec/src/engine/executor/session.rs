@@ -373,11 +373,17 @@ pub(crate) fn execute_with(
             charset,
             collation,
         } => {
-            let cs = charset.clone().unwrap_or_else(|| "utf8mb4".to_string());
+            let cs = charset
+                .clone()
+                .unwrap_or_else(|| yasql_core::charset::DEFAULT_CHARSET.to_string());
             let coll = collation.clone().unwrap_or_else(|| {
-                yasql_core::charset::find_charset(&cs)
-                    .map(|c| c.default_collation.to_string())
-                    .unwrap_or_else(|| "utf8mb4_0900_ai_ci".to_string())
+                if charset.is_some() {
+                    yasql_core::charset::find_charset(&cs)
+                        .map(|c| c.default_collation.to_string())
+                        .unwrap_or_else(|| yasql_core::charset::DEFAULT_COLLATION.to_string())
+                } else {
+                    yasql_core::charset::DEFAULT_COLLATION.to_string()
+                }
             });
             access.create_database_charset(name, *if_not_exists, &cs, &coll)?;
             Ok(Outcome::ok(1, 0))
@@ -661,7 +667,7 @@ pub(crate) fn execute_with(
                     Value::Null,
                     Value::Null,
                     Value::Str(if t.collation.is_empty() {
-                        "utf8mb4_0900_ai_ci".to_string()
+                        "utf8mb4_0900_bin".to_string()
                     } else {
                         t.collation.clone()
                     }),

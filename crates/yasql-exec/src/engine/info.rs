@@ -84,7 +84,7 @@ pub(crate) fn information_schema_rows(
                 Value::Null,
                 Value::Null,
                 Value::Null,
-                Value::Str(if t.collation.is_empty() { "utf8mb4_0900_ai_ci".to_string() } else { t.collation.clone() }),
+                Value::Str(if t.collation.is_empty() { "utf8mb4_0900_bin".to_string() } else { t.collation.clone() }),
                 Value::Null,
                 Value::Str(String::new()),
                 Value::Str(t.comment.clone()),
@@ -202,7 +202,7 @@ pub(crate) fn information_schema_rows(
                     Value::Str("root@localhost".to_string()),
                     Value::Str("DEFINER".to_string()),
                     Value::Str("utf8mb4".to_string()),
-                    Value::Str("utf8mb4_0900_ai_ci".to_string()),
+                    Value::Str("utf8mb4_0900_bin".to_string()),
                 ])
             })
             .collect();
@@ -442,7 +442,7 @@ pub(crate) fn information_schema_rows(
                         Value::Null
                     },
                     if is_string {
-                        Value::Str(if c.collation.is_empty() { "utf8mb4_0900_ai_ci".to_string() } else { c.collation.to_string() })
+                        Value::Str(if c.collation.is_empty() { "utf8mb4_0900_bin".to_string() } else { c.collation.to_string() })
                     } else {
                         Value::Null
                     },
@@ -774,7 +774,6 @@ pub(crate) fn information_schema_rows(
         ];
         let rows: Vec<Vec<Value>> = yasql_core::charset::COLLATIONS
             .iter()
-            .filter(|c| c.supported)
             .map(|c| vec![
                 Value::Str(c.name.to_string()),
                 Value::Str(c.charset.to_string()),
@@ -794,7 +793,6 @@ pub(crate) fn information_schema_rows(
         ];
         let rows: Vec<Vec<Value>> = yasql_core::charset::COLLATIONS
             .iter()
-            .filter(|c| c.supported)
             .map(|c| vec![Value::Str(c.name.to_string()), Value::Str(c.charset.to_string())])
             .collect();
         return Some((columns, rows));
@@ -973,9 +971,9 @@ pub(crate) fn exec_show_variables(like: Option<&str>, sql_mode: &str, isolation:
         ("character_set_server", "utf8mb4".to_string()),
         ("character_set_database", "utf8mb4".to_string()),
         ("character_set_filesystem", "binary".to_string()),
-        ("collation_connection", "utf8mb4_0900_ai_ci".to_string()),
-        ("collation_server", "utf8mb4_0900_ai_ci".to_string()),
-        ("collation_database", "utf8mb4_0900_ai_ci".to_string()),
+        ("collation_connection", "utf8mb4_0900_bin".to_string()),
+        ("collation_server", "utf8mb4_0900_bin".to_string()),
+        ("collation_database", "utf8mb4_0900_bin".to_string()),
         ("hostname", "localhost".to_string()),
         ("init_connect", String::new()),
         ("interactive_timeout", "28800".to_string()),

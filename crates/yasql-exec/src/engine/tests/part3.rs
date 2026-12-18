@@ -606,7 +606,7 @@ fn charset_metadata_show_information_schema_and_set_names() {
     let mut db = Db::new();
     assert_eq!(
         db.rows("SELECT @@character_set_server, @@collation_server, @@character_set_connection, @@collation_connection, @@character_set_database, @@collation_database, @@character_set_filesystem").1,
-        vec![vec![s("utf8mb4"), s("utf8mb4_0900_ai_ci"), s("utf8mb4"), s("utf8mb4_0900_ai_ci"), s("utf8mb4"), s("utf8mb4_0900_ai_ci"), s("binary")]]
+        vec![vec![s("utf8mb4"), s("utf8mb4_0900_bin"), s("utf8mb4"), s("utf8mb4_0900_bin"), s("utf8mb4"), s("utf8mb4_0900_bin"), s("binary")]]
     );
     db.run("SET NAMES gbk");
     assert_eq!(db.rows("SELECT LENGTH('中文'), CHAR_LENGTH('中文')").1, vec![vec![Value::Int(4), Value::Int(2)]]);
@@ -705,9 +705,13 @@ fn charset_metadata_show_information_schema_and_set_names() {
     db.run("CREATE TABLE def_t (id INT PRIMARY KEY, v VARCHAR(8) UNIQUE)");
     let (_, rows) = db.rows("SHOW CREATE TABLE def_t");
     let ddl = rows[0][1].to_text().unwrap();
-    assert!(ddl.contains("DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci"), "ddl={ddl}");
+    assert!(ddl.contains("DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin"), "ddl={ddl}");
     db.run("INSERT INTO def_t VALUES (1, 'a')");
-    assert_eq!(db.err("INSERT INTO def_t VALUES (2, 'A')").code, 1062);
+    db.run("INSERT INTO def_t VALUES (2, 'A')");
+    assert_eq!(db.rows("SELECT COUNT(*) FROM def_t").1, vec![vec![Value::Int(2)]]);
+    db.run("CREATE TABLE def_ci (id INT PRIMARY KEY, v VARCHAR(8) UNIQUE COLLATE utf8mb4_0900_ai_ci)");
+    db.run("INSERT INTO def_ci VALUES (1, 'a')");
+    assert_eq!(db.err("INSERT INTO def_ci VALUES (2, 'A')").code, 1062);
     let (cols, rows) = db.rows("SHOW FULL COLUMNS FROM t4");
     let coll_idx = cols.iter().position(|c| c == "Collation").unwrap();
     let field_idx = cols.iter().position(|c| c == "Field").unwrap();
@@ -737,7 +741,7 @@ fn charset_metadata_show_information_schema_and_set_names() {
     assert_eq!(db.rows("SELECT @@character_set_client, @@character_set_connection, @@character_set_results, @@collation_connection").1, vec![vec![s("gbk"), s("gbk"), s("gbk"), s("gbk_bin")]]);
     db.run("USE yasql");
     db.run("SET NAMES DEFAULT");
-    assert_eq!(db.rows("SELECT @@character_set_client, @@character_set_connection, @@character_set_results, @@collation_connection").1, vec![vec![s("utf8mb4"), s("utf8mb4"), s("utf8mb4"), s("utf8mb4_0900_ai_ci")]]);
+    assert_eq!(db.rows("SELECT @@character_set_client, @@character_set_connection, @@character_set_results, @@collation_connection").1, vec![vec![s("utf8mb4"), s("utf8mb4"), s("utf8mb4"), s("utf8mb4_0900_bin")]]);
     assert_eq!(db.err("CREATE TABLE mm2 (a VARCHAR(4) CHARACTER SET utf8mb4 COLLATE gbk_bin)").code, 1253);
     assert_eq!(db.err("CREATE TABLE tt1 (a VARCHAR(4) CHARACTER SET gbk COLLATE latin1_swedish_ci)").code, 1253);
     assert_eq!(db.err("CREATE TABLE ord1 (a VARCHAR(4) COLLATE latin1_bin CHARACTER SET gbk)").code, 1253);
@@ -799,6 +803,7 @@ fn column_collation_compare_and_like() {
     assert_eq!(db.rows("SELECT SUM(v) FROM (SELECT SUM(v) OVER (PARTITION BY ci) AS v FROM (SELECT ci, 1 AS v FROM coll_t) s) t").1, vec![vec![Value::Int(6)]]);
     assert_eq!(db.rows("SELECT COUNT(*) FROM coll_t t1 JOIN coll_t t2 ON t1.ci = t2.ci").1, vec![vec![Value::Int(6)]]);
     assert_eq!(db.err("SELECT COUNT(*) FROM coll_t t1 JOIN coll_t t2 ON t1.ci = t2.bin").code, 1267);
+    db.run("SET NAMES utf8mb4 COLLATE utf8mb4_0900_ai_ci");
     assert_eq!(
         db.rows("SELECT 'abc' = 'ABC', 'abc' LIKE 'A%', 'x' IN ('X'), 'x' BETWEEN 'X' AND 'Y', CASE 'a' WHEN 'A' THEN 1 ELSE 0 END, _latin1'x' = _latin1'X'").1,
         vec![vec![Value::Int(1), Value::Int(1), Value::Int(1), Value::Int(1), Value::Int(1), Value::Int(1)]]
