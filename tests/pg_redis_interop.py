@@ -53,14 +53,14 @@ class Resp:
         t, rest = line[:1], line[1:]
         if t in (b"+", b"-", b":"):
             return (t.decode(), rest.decode())
-        if t == b"$":
+        if t in (b"$", b"="):
             n = int(rest)
             if n < 0:
                 return ("$", None)
             data = b""
             while len(data) < n + 2:
                 data += self.s.recv(n + 2 - len(data))
-            return ("$", data[:n])
+            return (t.decode(), data[:n])
         if t == b"*":
             n = int(rest)
             return ("*", [self.read() for _ in range(max(0, n))] if n >= 0 else None)
@@ -278,7 +278,7 @@ def redis_checks(rp):
         assert hmap[b"mode"] == ("$", b"standalone")
         assert hmap[b"modules"] == ("*", [])
         assert r.cmd("HELLO", "4") == ("-", "NOPROTO unsupported protocol version")
-        assert r.cmd("INFO", "server")[0] == "$"
+        assert r.cmd("INFO", "server")[0] == "="
         assert r.cmd("CLIENT", "ID") == cid
         assert r.cmd("RESET") == ("+", "RESET")
         assert r.cmd("CLIENT", "GETNAME") == ("$", None)

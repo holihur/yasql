@@ -11,6 +11,28 @@ use yasql_storage_api::{KvStorage, Storage};
 use crate::server::RedisConfig;
 
 const COMMANDS_JSON: &str = include_str!("../../../tests/redis/commands_8.0_full.json");
+const HELP_JSON: &str = include_str!("../../../tests/redis/help_8.0.json");
+
+pub fn help_reply(key: &str) -> RespValue {
+    static HELP: OnceLock<HashMap<String, RespValue>> = OnceLock::new();
+    let map = HELP.get_or_init(|| {
+        let root: serde_json::Value = serde_json::from_str(HELP_JSON).unwrap_or(serde_json::Value::Null);
+        let mut out = HashMap::new();
+        if let Some(obj) = root.as_object() {
+            for (k, v) in obj {
+                if let Some(arr) = v.as_array() {
+                    let items: Vec<RespValue> = arr.iter().map(|x| RespValue::Simple(
+                        x.as_str().unwrap_or("").to_string()
+                    )).collect();
+                    out.insert(k.to_ascii_lowercase(), RespValue::Array(Some(items)));
+                }
+            }
+        }
+        out
+    });
+    map.get(&key.to_ascii_lowercase()).cloned()
+        .unwrap_or_else(|| RespValue::Array(Some(Vec::new())))
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct CommandSpec {
@@ -430,6 +452,15 @@ fn authenticate(state: &mut ConnState, config_pass: &str, username: Option<&[u8]
     let user_name = username
         .map(|u| String::from_utf8_lossy(u).into_owned())
         .unwrap_or_else(|| "default".to_string());
+    if user_name == "default" && username.is_some() {
+        if let Some(user) = acl_get_user("default") {
+            if user.enabled && user.nopass {
+                state.authenticated = true;
+                state.user = "default".to_string();
+                return Ok(());
+            }
+        }
+    }
     if user_name != "default" {
         let Some(user) = acl_get_user(&user_name) else {
             return Err(err("WRONGPASS invalid username-password pair or user is disabled."));
@@ -489,7 +520,8 @@ fn handle_hello(args: &[Vec<u8>], state: &mut ConnState, cfg: &RedisConfig) -> R
         let mut auth: Option<(Option<Vec<u8>>, Vec<u8>)> = None;
         let mut setname: Option<Vec<u8>> = None;
         while i < args.len() {
-            let opt = String::from_utf8_lossy(&args[i]).to_ascii_uppercase();
+            let raw_opt = String::from_utf8_lossy(&args[i]).into_owned();
+            let opt = raw_opt.to_ascii_uppercase();
             match opt.as_str() {
                 "AUTH" => {
                     if i + 2 >= args.len() {
@@ -505,7 +537,7 @@ fn handle_hello(args: &[Vec<u8>], state: &mut ConnState, cfg: &RedisConfig) -> R
                     setname = Some(args[i + 1].clone());
                     i += 2;
                 }
-                other => return err(format!("ERR Syntax error in HELLO option '{}'", other)),
+                _ => return err(format!("ERR Syntax error in HELLO option '{}'", raw_opt)),
             }
         }
         if !state.authenticated && auth.is_none() && !cfg.password.is_empty() {
@@ -607,7 +639,7 @@ fn handle_client(args: &[Vec<u8>], state: &mut ConnState, resolved: &Resolved) -
             }
             simple("OK")
         }
-        "INFO" => bulk_str(client_line(state)),
+        "INFO" => RespValue::Verbatim(client_line(state).into_bytes()),
         "LIST" => {
             if args.len() > 2 {
                 let opt = String::from_utf8_lossy(&args[2]).to_ascii_uppercase();
@@ -615,7 +647,7 @@ fn handle_client(args: &[Vec<u8>], state: &mut ConnState, resolved: &Resolved) -
                     return err(format!("ERR Unknown argument '{}'", opt));
                 }
             }
-            bulk_str(format!("{}\n", client_line(state)))
+            RespValue::Verbatim(format!("{}\n", client_line(state)).into_bytes())
         }
         "GETREDIR" => RespValue::Integer(if state.tracking { state.tracking_redirect } else { -1 }),
         "KILL" => {
@@ -768,16 +800,7 @@ fn handle_client(args: &[Vec<u8>], state: &mut ConnState, resolved: &Resolved) -
             ])
         }
         "UNBLOCK" => RespValue::Integer(0),
-        "HELP" => RespValue::Array(Some(vec![
-            bulk_str("CLIENT <subcommand> [<arg> [value] [opt] ...]. Subcommands are:"),
-            bulk_str("ID"),
-            bulk_str("GETNAME"),
-            bulk_str("SETNAME <name>"),
-            bulk_str("SETINFO <option> <value>"),
-            bulk_str("INFO"),
-            bulk_str("LIST"),
-            bulk_str("HELP"),
-        ])),
+        "HELP" => help_reply("client|help"),
         other => err(format!("ERR Unknown subcommand or wrong number of arguments for '{}'. Try CLIENT HELP.", other)),
     }
 }
@@ -952,7 +975,7 @@ fn handle_command(args: &[Vec<u8>], resolved: &Resolved) -> RespValue {
                     "PATTERN" => pattern = Some(val),
                     "ACLCAT" => aclcat = Some(String::from_utf8_lossy(&val).to_ascii_lowercase()),
                     "MODULE" => module = Some(String::from_utf8_lossy(&val).to_ascii_lowercase()),
-                    _ => return err(format!("ERR Unknown filterby '{}'", kind)),
+                    _ => return err("ERR syntax error"),
                 }
             }
             if pattern.is_none() && aclcat.is_none() && module.is_none() { return reg.list_reply.clone(); }
@@ -975,12 +998,7 @@ fn handle_command(args: &[Vec<u8>], resolved: &Resolved) -> RespValue {
         }
         "GETKEYS" => command_get_keys(args, false),
         "GETKEYSANDFLAGS" => command_get_keys(args, true),
-        "HELP" => RespValue::Array(Some(vec![
-            bulk_str("COMMAND <subcommand> [<arg> [value] [opt] ...]. Subcommands are:"),
-            bulk_str("COUNT"), bulk_str("INFO [<command-name> ...]"), bulk_str("DOCS [<command-name> ...]"),
-            bulk_str("LIST [FILTERBY <filter> <value>]"), bulk_str("GETKEYS <command> [<arg> ...]"),
-            bulk_str("GETKEYSANDFLAGS <command> [<arg> ...]"), bulk_str("HELP"),
-        ])),
+        "HELP" => help_reply("command|help"),
         other => err(format!("ERR Unknown subcommand or wrong number of arguments for '{}'. Try COMMAND HELP.", other)),
     }
 }
@@ -1020,13 +1038,7 @@ fn handle_config(args: &[Vec<u8>], resolved: &Resolved) -> RespValue {
             simple("OK")
         }
         "REWRITE" => err("ERR The server is running without a config file"),
-        "HELP" => RespValue::Array(Some(vec![
-            bulk_str("CONFIG GET <pattern> [<pattern> ...]"),
-            bulk_str("CONFIG SET <parameter> <value> [<parameter> <value> ...]"),
-            bulk_str("CONFIG RESETSTAT"),
-            bulk_str("CONFIG REWRITE"),
-            bulk_str("CONFIG HELP"),
-        ])),
+        "HELP" => help_reply("config|help"),
         other => err(format!("ERR Unknown subcommand or wrong number of arguments for '{}'. Try CONFIG HELP.", other)),
     }
 }
@@ -1103,7 +1115,7 @@ fn handle_info(args: &[Vec<u8>], state: &ConnState, storage: &Arc<dyn Storage>) 
         out.push_str("\r\n");
     }
     let _ = (keys_count, expires);
-    bulk_str(out)
+    RespValue::Verbatim(out.into_bytes())
 }
 
 fn handle_time() -> RespValue {
@@ -1262,18 +1274,28 @@ fn handle_acl(args: &[Vec<u8>], resolved: &Resolved, state: &ConnState) -> RespV
                         let p: String = lower[1..].chars().take(64).collect();
                         user.passwords.retain(|x| x != &p);
                     }
+                    _ if lower == "+@all" || lower == "+all" => {
+                        user.commands = "+@all".to_string();
+                    }
+                    _ if lower == "-@all" => {
+                        user.commands = "-@all".to_string();
+                    }
                     _ if tok.starts_with('+') || tok.starts_with('-') => {
                         if user.commands.is_empty() { user.commands = "-@all".to_string(); }
                         user.commands.push(' ');
                         user.commands.push_str(&tok);
                     }
                     _ if tok.starts_with('~') => {
-                        if !user.keys.is_empty() { user.keys.push(' '); }
-                        user.keys.push_str(&tok);
+                        if !user.keys.split_whitespace().any(|x| x == tok) {
+                            if !user.keys.is_empty() { user.keys.push(' '); }
+                            user.keys.push_str(&tok);
+                        }
                     }
                     _ if tok.starts_with('&') => {
-                        if !user.channels.is_empty() { user.channels.push(' '); }
-                        user.channels.push_str(&tok);
+                        if !user.channels.split_whitespace().any(|x| x == tok) {
+                            if !user.channels.is_empty() { user.channels.push(' '); }
+                            user.channels.push_str(&tok);
+                        }
                     }
                     _ => return err(format!("ERR Error in ACL SETUSER modifier '{}': Syntax error", tok)),
                 }
@@ -1300,13 +1322,50 @@ fn handle_acl(args: &[Vec<u8>], resolved: &Resolved, state: &ConnState) -> RespV
             let Some(name) = args.get(2).map(|u| String::from_utf8_lossy(u).into_owned()) else {
                 return err("ERR wrong number of arguments for 'acl|dryrun' command");
             };
-            match acl_get_user(&name) {
-                Some(user) if user.enabled => simple("OK"),
-                Some(_) => err("ERR User disabled"),
-                None => err(format!("ERR User '{}' not found", name)),
+            let Some(user) = acl_get_user(&name) else {
+                return err(format!("ERR User '{}' not found", name));
+            };
+            if !user.enabled { return err("ERR User disabled"); }
+            if args.len() < 4 { return err("ERR wrong number of arguments for 'acl|dryrun' command"); }
+            let inner = args[3..].to_vec();
+            let cmd_name = String::from_utf8_lossy(&inner[0]).into_owned();
+            let resolved = match resolve_command(&inner) {
+                Ok(r) => r,
+                Err(_) => return err(format!("ERR Command '{}' not found", cmd_name)),
+            };
+            if let Err(e) = validate_arity(resolved.spec, inner.len()) { return e; }
+            if !acl_command_allowed(&user, &resolved) {
+                return bulk_str(format!("User {} has no permissions to run the '{}' command", name, resolved.display_lower));
             }
+            let mut wrapped = Vec::with_capacity(inner.len() + 2);
+            wrapped.push(b"COMMAND".to_vec());
+            wrapped.push(b"GETKEYS".to_vec());
+            wrapped.extend_from_slice(&inner);
+            if let RespValue::Array(Some(items)) = command_get_keys(&wrapped, false) {
+                for item in items {
+                    if let RespValue::Bulk(Some(key)) = item {
+                        if !acl_key_allowed(&user, &key) {
+                            return bulk_str(format!("User {} has no permissions to access the '{}' key", name, String::from_utf8_lossy(&key)));
+                        }
+                    }
+                }
+            }
+            let channel_args: &[Vec<u8>] = match resolved.top {
+                "PUBLISH" | "SPUBLISH" => inner.get(1..2).unwrap_or(&[]),
+                "SUBSCRIBE" | "PSUBSCRIBE" | "SSUBSCRIBE" => inner.get(1..).unwrap_or(&[]),
+                _ => &[],
+            };
+            if !channel_args.is_empty() {
+                let patterns: Vec<&str> = user.channels.split_whitespace().filter_map(|t| t.strip_prefix('&')).collect();
+                for ch in channel_args {
+                    if patterns.is_empty() || !patterns.iter().any(|p| glob_match(p.as_bytes(), ch)) {
+                        return bulk_str(format!("User {} has no permissions to access the '{}' channel", name, String::from_utf8_lossy(ch)));
+                    }
+                }
+            }
+            simple("OK")
         }
-        "HELP" => RespValue::Array(Some(vec![bulk_str("ACL WHOAMI|LIST|USERS|CAT|GETUSER|SETUSER|DELUSER|GENPASS|LOG|LOAD|SAVE|DRYRUN|HELP")])),
+        "HELP" => help_reply("acl|help"),
         other => err(format!("ERR Unknown subcommand '{}' for ACL", other)),
     }
 }
@@ -1338,7 +1397,7 @@ fn handle_memory(args: &[Vec<u8>], resolved: &Resolved, storage: &Arc<dyn Storag
         "DOCTOR" => bulk_str("Sam, I detected a few issues in this Redis instance memory implants:\n * yasql memory statistics are approximate\n"),
         "MALLOC-STATS" => bulk_str("yasql allocator statistics\n"),
         "PURGE" => simple("OK"),
-        "HELP" => RespValue::Array(Some(vec![bulk_str("MEMORY USAGE|STATS|DOCTOR|PURGE|MALLOC-STATS|HELP")])),
+        "HELP" => help_reply("memory|help"),
         _ => err("ERR Unknown subcommand for MEMORY"),
     }
 }
@@ -1347,7 +1406,7 @@ fn handle_slowlog(_args: &[Vec<u8>], resolved: &Resolved) -> RespValue {
         "GET" => RespValue::Array(Some(vec![])),
         "LEN" => RespValue::Integer(0),
         "RESET" => simple("OK"),
-        "HELP" => RespValue::Array(Some(vec![bulk_str("SLOWLOG GET|LEN|RESET|HELP")])),
+        "HELP" => help_reply("slowlog|help"),
         _ => err("ERR Unknown subcommand for SLOWLOG"),
     }
 }
@@ -1355,7 +1414,7 @@ fn handle_latency(_args: &[Vec<u8>], resolved: &Resolved) -> RespValue {
     match resolved.sub.unwrap_or("") {
         "LATEST" | "HISTORY" | "GRAPH" | "DOCTOR" | "HISTOGRAM" => RespValue::Array(Some(vec![])),
         "RESET" => RespValue::Integer(0),
-        "HELP" => RespValue::Array(Some(vec![bulk_str("LATENCY LATEST|HISTORY|RESET|GRAPH|DOCTOR|HISTOGRAM|HELP")])),
+        "HELP" => help_reply("latency|help"),
         _ => err("ERR Unknown subcommand for LATENCY"),
     }
 }
@@ -1503,7 +1562,7 @@ pub fn handle_framework(
         "LATENCY" => Some(handle_latency(args, resolved)),
         "DEBUG" => Some(handle_debug(args, resolved)),
         "MODULE" => Some(handle_module(args, resolved)),
-        "LOLWUT" => Some(bulk_str("yasql 8.0.0-yasql\n")),
+        "LOLWUT" => Some(RespValue::Verbatim(b"Redis ver. 8.0.0\n".to_vec())),
         "LASTSAVE" => Some(RespValue::Integer(SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64)),
         "MIGRATE" => {
             let key = args.get(3).map(|a| a.as_slice()).unwrap_or(b"");

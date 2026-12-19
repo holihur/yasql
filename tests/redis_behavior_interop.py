@@ -661,7 +661,8 @@ def audit_followup_checks(r, rp):
     ok(r, "SET", "smallenc", "abc")
     assert r.cmd("OBJECT", "ENCODING", "smallenc") == ("$", b"embstr")
     assert r.cmd("SCAN", "abc") == ("-", "ERR invalid cursor")
-    assert r.cmd("SCAN", "-1")[0] == "*" and r.cmd("SCAN", "+1")[0] == "*"
+    assert r.cmd("SCAN", "-1") == ("-", "ERR invalid cursor")
+    assert r.cmd("SCAN", "+1")[0] == "*"
     assert r.cmd("CLIENT", "REPLY", "BAD") == ("-", "ERR syntax error")
     bad_caching = r.cmd("CLIENT", "CACHING", "YES")
     assert bad_caching == (
@@ -934,6 +935,113 @@ def latest_audit_checks(r, rp):
     ok(r, "FLUSHALL")
 
 
+def final_audit_checks(r, rp):
+    ok(r, "FLUSHALL")
+    # Arity/auth/SCAN/help/RESP3 framing and Redis 8 hash field TTL semantics.
+    assert r.cmd("PING", "a", "b") == ("-", "ERR wrong number of arguments for 'ping' command")
+    assert r.cmd("HELLO", "2", "x") == ("-", "ERR Syntax error in HELLO option 'x'")
+    assert r.cmd("AUTH", "default", "anything") == ("+", "OK")
+    assert r.cmd("SCAN", "-1") == ("-", "ERR invalid cursor")
+    assert r.cmd("SCAN", "+1")[0] == "*"
+    assert r.cmd("COMMAND", "LIST", "FILTERBY", "BAD", "x") == ("-", "ERR syntax error")
+    assert r.cmd("PFADD", "pfempty") == (":", "1")
+    assert r.cmd("PFADD", "pfempty") == (":", "0")
+    assert integer(r, "GEOADD", "geo1", "13.361389", "38.115556", "Palermo") == 1
+    gp = r.cmd("GEOPOS", "geo1", "Palermo")
+    assert gp == ("*", [("*", [("$", b"13.361389338970184"), ("$", b"38.1155563954963")])]), gp
+
+    # Hash field TTL semantics (Redis 8).
+    assert integer(r, "HSET", "h8", "f1", "v1", "f2", "v2") == 2
+    assert r.cmd("HSETEX", "h8", "EX", "0", "FIELDS", "1", "f0", "v0") == (":", "1")
+    assert r.cmd("HGETALL", "h8") == ("*", [("$", b"f1"), ("$", b"v1"), ("$", b"f2"), ("$", b"v2")])
+    assert r.cmd("HSETEX", "h8", "EX", "100", "KEEPTTL", "FIELDS", "1", "f1", "x") == (
+        "-", "ERR Only one of EX, PX, EXAT, PXAT or KEEPTTL arguments can be specified"
+    )
+    assert r.cmd("HGETEX", "h8", "EX", "100", "PERSIST", "FIELDS", "1", "f1") == (
+        "-", "ERR Mandatory argument FIELDS is missing or not at the right position"
+    )
+    assert r.cmd("HGETEX", "h8", "EX", "0", "FIELDS", "1", "f1") == ("*", [("$", b"v1")])
+    assert r.cmd("HGETALL", "h8") == ("*", [("$", b"f2"), ("$", b"v2")])
+    assert r.cmd("HEXPIRE", "h8", "-1", "FIELDS", "1", "f2") == (
+        "-", "ERR invalid expire time, must be >= 0"
+    )
+    assert r.cmd("HEXPIRE", "h8", "10", "NX", "XX", "FIELDS", "1", "f2") == (
+        "-", "ERR Mandatory argument FIELDS is missing or not at the right position"
+    )
+    assert r.cmd("HEXPIRE", "h8", "0", "FIELDS", "1", "f2") == ("*", [(":", "2")])
+    assert r.cmd("HGETALL", "h8") == ("*", [])
+    assert integer(r, "HSETEX", "honly", "EX", "0", "FIELDS", "1", "f", "v") == 1
+    assert r.cmd("EXISTS", "honly") == (":", "0")
+
+    # Lua 5.1 globals, constants, PUBSUB access, register_function/FCALL errors.
+    ok(r, "FUNCTION", "FLUSH")
+    assert r.cmd("EVAL", "return redis.call('PUBSUB','CHANNELS')", "0") == ("*", [])
+    assert r.cmd("EVAL", "return foo", "0")[0] == "-"
+    assert "nonexistent global variable 'foo'" in r.cmd("EVAL", "return foo", "0")[1]
+    for name, val in (("REPL_NONE", "0"), ("REPL_AOF", "1"), ("REPL_REPLICA", "2"), ("REPL_ALL", "3")):
+        assert r.cmd("EVAL", f"return redis.{name}", "0") == (":", val)
+    for code, msg in (
+        ("#!lua\nredis.register_function('f', function() end)", "ERR Library name was not given"),
+        ("#!notlua name=x\nreturn 1", "ERR Engine 'notlua' not found"),
+        ("#!lua name=x\nredis.register_function('f', function() end, 'extra')",
+         "ERR Error registering functions: ERR wrong number of arguments to redis.register_function"),
+        ("#!lua name=x\nredis.register_function('f')",
+         "ERR Error registering functions: ERR calling redis.register_function with a single argument is only applicable to Lua table (representing named arguments)."),
+    ):
+        assert r.cmd("FUNCTION", "LOAD", code) == ("-", msg), code
+    assert r.cmd("FUNCTION", "LOAD", "#!lua name=lib8\nredis.register_function('ro', function() return 1 end)") == ("$", b"lib8")
+    assert r.cmd("FCALL", "ro", "bad") == ("-", "ERR Bad number of keys provided")
+    assert r.cmd("FCALL", "ro", "-1") == ("-", "ERR Number of keys can't be negative")
+    assert r.cmd("FCALL_RO", "ro", "bad") == ("-", "ERR Bad number of keys provided")
+    ok(r, "FUNCTION", "FLUSH")
+
+    # ACL DRYRUN channel/key/command denial and command normalization.
+    ok(r, "ACL", "SETUSER", "dry8", "on", "nopass", "~*", "+subscribe", "&allowed")
+    assert r.cmd("ACL", "DRYRUN", "dry8", "SUBSCRIBE", "sport") == (
+        "$", b"User dry8 has no permissions to access the 'sport' channel"
+    )
+    assert r.cmd("ACL", "DRYRUN", "dry8", "SUBSCRIBE", "allowed") == ("+", "OK")
+    assert r.cmd("ACL", "DRYRUN", "dry8", "GET", "k") == (
+        "$", b"User dry8 has no permissions to run the 'get' command"
+    )
+    ok(r, "ACL", "SETUSER", "all8", "on", "nopass", "~*", "+@all")
+    gu = _array_entry_map(r.cmd("ACL", "GETUSER", "all8"))
+    assert gu[b"commands"] == ("$", b"+@all"), gu
+    assert r.cmd("ACL", "DELUSER", "dry8", "all8") == (":", "2")
+
+    # Official simple-string help payloads.
+    for args, n in ((("CLIENT", "HELP"), 58), (("COMMAND", "HELP"), 21),
+                    (("ACL", "HELP"), 29), (("PUBSUB", "HELP"), 14),
+                    (("XINFO", "HELP"), 9), (("CONFIG", "HELP"), 11)):
+        h = r.cmd(*args)
+        assert h[0] == "*" and len(h[1]) == n and all(x[0] == "+" for x in h[1]), (args, len(h[1]) if h[0]=="*" else h)
+
+    # RESP3 verbatim strings for INFO / CLIENT INFO / CLIENT LIST / LOLWUT.
+    r3 = Resp(rp)
+    try:
+        assert r3.cmd("HELLO", "3")[0] == "%"
+        for args in (("INFO", "server"), ("CLIENT", "INFO"), ("CLIENT", "LIST"), ("LOLWUT",)):
+            res = r3.cmd(*args)
+            assert res[0] == "=" and res[1].startswith(b"txt:"), (args, res)
+    finally:
+        r3.close()
+
+    # SUBSCRIBE/PING queued inside MULTI/EXEC.
+    m = Resp(rp)
+    try:
+        ok(m, "MULTI")
+        assert m.cmd("SUBSCRIBE", "mch") == ("+", "QUEUED")
+        assert m.cmd("PING") == ("+", "QUEUED")
+        ex = m.cmd("EXEC")
+        assert ex[0] == "*" and len(ex[1]) == 2, ex
+        assert ex[1][0][1][0] == ("$", b"subscribe") and ex[1][1] == (
+            "*", [("$", b"pong"), ("$", b"")]
+        ), ex
+    finally:
+        m.close()
+    ok(r, "FLUSHALL")
+
+
 def redis_behavior_checks(rp):
     r = Resp(rp)
     try:
@@ -947,5 +1055,6 @@ def redis_behavior_checks(rp):
         admin_command_checks(r)
         audit_followup_checks(r, rp)
         latest_audit_checks(r, rp)
+        final_audit_checks(r, rp)
     finally:
         r.close()

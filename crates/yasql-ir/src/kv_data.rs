@@ -40,14 +40,8 @@ pub(crate) fn parse_u64(b: &[u8]) -> SqlResult<u64> {
 pub(crate) fn parse_cursor(b: &[u8]) -> SqlResult<u64> {
     let raw = std::str::from_utf8(b).map_err(|_| error("ERR invalid cursor"))?;
     let bytes = raw.as_bytes();
-    if bytes.is_empty() {
-        return Err(error("ERR invalid cursor"));
-    }
-    let (neg, digits) = match bytes[0] {
-        b'-' => (true, &bytes[1..]),
-        b'+' => (false, &bytes[1..]),
-        _ => (false, bytes),
-    };
+    if bytes.is_empty() { return Err(error("ERR invalid cursor")); }
+    let digits = if bytes[0] == b'+' { &bytes[1..] } else { bytes };
     if digits.is_empty() || !digits.iter().all(|c| c.is_ascii_digit()) {
         return Err(error("ERR invalid cursor"));
     }
@@ -57,12 +51,9 @@ pub(crate) fn parse_cursor(b: &[u8]) -> SqlResult<u64> {
             .checked_mul(10)
             .and_then(|v| v.checked_add((d - b'0') as u128))
             .ok_or_else(|| error("ERR invalid cursor"))?;
-        if value > u64::MAX as u128 {
-            return Err(error("ERR invalid cursor"));
-        }
+        if value > u64::MAX as u128 { return Err(error("ERR invalid cursor")); }
     }
-    let v = value as u64;
-    Ok(if neg { v.wrapping_neg() } else { v })
+    Ok(value as u64)
 }
 
 pub(crate) fn parse_f64(b: &[u8]) -> SqlResult<f64> {
@@ -258,7 +249,10 @@ pub(crate) fn get_string(store: &mut dyn KvStore, key: &[u8]) -> SqlResult<Optio
 
 pub fn execute_data(store: &mut dyn KvStore, name: &str, args: &[Vec<u8>]) -> SqlResult<RespValue> {
     match name {
-        "PING" => Ok(match args.first() { Some(v) => bulk(v), None => simple("PONG") }),
+        "PING" => {
+            if args.len() > 1 { return Err(error("ERR wrong number of arguments for 'ping' command")); }
+            Ok(match args.first() { Some(v) => bulk(v), None => simple("PONG") })
+        }
         "ECHO" => Ok(bulk(&args[0])),
         "SELECT" | "AUTH" => Ok(simple("OK")),
         "DEL" | "UNLINK" => cmd_del(store, args),
@@ -630,7 +624,7 @@ fn cmd_restore(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue
 fn cmd_object(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
     let sub = upper(&args[0]);
     match sub.as_str() {
-        "HELP" => Ok(RespValue::Array(Some(vec![bulk("OBJECT ENCODING|REFCOUNT|IDLETIME|FREQ key")]))),
+        "HELP" => Ok(RespValue::Array(Some(vec![RespValue::Simple("OBJECT <subcommand> [<arg> [value] [opt] ...]. Subcommands are:".into()),RespValue::Simple("ENCODING <key>".into()),RespValue::Simple("    Return the kind of internal representation used in order to store the value".into()),RespValue::Simple("    associated with a <key>.".into()),RespValue::Simple("FREQ <key>".into()),RespValue::Simple("    Return the access frequency index of the <key>. The returned integer is".into()),RespValue::Simple("    proportional to the logarithm of the recent access frequency of the key.".into()),RespValue::Simple("IDLETIME <key>".into()),RespValue::Simple("    Return the idle time of the <key>, that is the approximated number of".into()),RespValue::Simple("    seconds elapsed since the last access to the key.".into()),RespValue::Simple("REFCOUNT <key>".into()),RespValue::Simple("    Return the number of references of the value associated with the specified".into()),RespValue::Simple("    <key>.".into()),RespValue::Simple("HELP".into()),RespValue::Simple("    Print this help.".into()),]))),
         "ENCODING" | "REFCOUNT" | "IDLETIME" | "FREQ" => {
             if args.len() != 2 { return Err(error("ERR wrong number of arguments for 'object|encoding' command")); }
             let Some((v, _)) = load(store, &args[1])? else { return Ok(RespValue::Bulk(None)); };
@@ -1334,36 +1328,57 @@ fn cmd_hscan(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> 
     }
     Ok(RespValue::Array(Some(vec![bulk(next), RespValue::Array(Some(out))])))
 }
+fn mandatory_fields_error() -> MysqlError {
+    error("ERR Mandatory argument FIELDS is missing or not at the right position")
+}
+fn numfields_mismatch() -> MysqlError {
+    error("ERR The `numfields` parameter must match the number of arguments")
+}
 fn parse_fields_clause(args: &[Vec<u8>], start: usize) -> SqlResult<Vec<Vec<u8>>> {
     if start >= args.len() || !eqi(&args[start], "FIELDS") || start + 2 > args.len() {
-        return Err(syntax());
+        return Err(mandatory_fields_error());
     }
     let n = parse_i64(&args[start + 1])?;
     if n < 1 { return Err(error("ERR Parameter `numfields` should be greater than 0")); }
-    let fields = args.get(start + 2..start + 2 + n as usize).ok_or_else(syntax)?.to_vec();
-    if start + 2 + n as usize != args.len() { return Err(syntax()); }
-    Ok(fields)
+    if start + 2 + n as usize != args.len() { return Err(numfields_mismatch()); }
+    Ok(args[start + 2..].to_vec())
+}
+fn hash_pair_fields(args: &[Vec<u8>], start: usize) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
+    if start >= args.len() || !eqi(&args[start], "FIELDS") || start + 2 > args.len() {
+        return Err(mandatory_fields_error());
+    }
+    let n = parse_i64(&args[start + 1])?;
+    if n < 1 { return Err(error("ERR Parameter `numfields` should be greater than 0")); }
+    let need = n as usize * 2;
+    if start + 2 + need != args.len() { return Err(numfields_mismatch()); }
+    Ok(args[start + 2..].as_chunks::<2>().0.iter().map(|p| (p[0].clone(), p[1].clone())).collect())
+}
+fn parse_expire_value(now: i64, _kind: &str, n: i64, ms: bool, absolute: bool) -> i64 {
+    if absolute {
+        if ms { n } else { n.saturating_mul(1000) }
+    } else if ms { now.saturating_add(n) } else { now.saturating_add(n.saturating_mul(1000)) }
 }
 fn cmd_hexpire(store: &mut dyn KvStore, args: &[Vec<u8>], ms: bool, absolute: bool) -> SqlResult<RespValue> {
-    if args.len() < 5 { return Err(syntax()); }
+    if args.len() < 3 { return Err(syntax()); }
     let time = parse_i64(&args[1])?;
-    if time <= 0 { return Err(error("ERR invalid expire time in 'hexpire' command")); }
+    if time < 0 { return Err(error("ERR invalid expire time, must be >= 0")); }
     let mut cond: Option<String> = None;
     let mut i = 2;
-    while i < args.len() && !eqi(&args[i], "FIELDS") {
+    if i < args.len() && !eqi(&args[i], "FIELDS") {
         let o = upper(&args[i]);
-        if !matches!(o.as_str(), "NX" | "XX" | "GT" | "LT") { return Err(syntax()); }
-        if cond.is_some() { return Err(error("ERR NX and XX, GT or LT options at the same time are not compatible")); }
-        cond = Some(o);
-        i += 1;
+        if matches!(o.as_str(), "NX" | "XX" | "GT" | "LT") {
+            cond = Some(o);
+            i += 1;
+        } else {
+            return Err(mandatory_fields_error());
+        }
     }
     let fields = parse_fields_clause(args, i)?;
     let Some((mut h, exp)) = load_hash(store, &args[0])? else {
         return Ok(RespValue::Array(Some(fields.iter().map(|_| RespValue::Integer(-2)).collect())));
     };
     let now = now_ms();
-    let when = if absolute { if ms { time } else { time.saturating_mul(1000) } }
-        else if ms { now.saturating_add(time) } else { now.saturating_add(time.saturating_mul(1000)) };
+    let when = parse_expire_value(now, "", time, ms, absolute);
     let mut out = Vec::new();
     for f in &fields {
         match h.iter_mut().find(|x| x.field == *f) {
@@ -1378,12 +1393,18 @@ fn cmd_hexpire(store: &mut dyn KvStore, args: &[Vec<u8>], ms: bool, absolute: bo
                     _ => false,
                 };
                 if !ok { out.push(RespValue::Integer(0)); }
-                else if when <= now { x.expire_at_ms = Some(0); out.push(RespValue::Integer(1)); }
-                else { x.expire_at_ms = Some(when); out.push(RespValue::Integer(1)); }
+                else if when <= now {
+                    x.expire_at_ms = Some(0);
+                    out.push(RespValue::Integer(2));
+                } else {
+                    x.expire_at_ms = Some(when);
+                    out.push(RespValue::Integer(1));
+                }
             }
         }
     }
-    save_nonempty(store, &args[0], &KvValue::Hash(h), exp, false)?;
+    let h = pruning_hash(h);
+    if h.is_empty() { store.del_raw(&args[0])?; } else { save(store, &args[0], &KvValue::Hash(h), exp)?; }
     Ok(RespValue::Array(Some(out)))
 }
 fn cmd_httl(store: &mut dyn KvStore, args: &[Vec<u8>], ms: bool, absolute: bool) -> SqlResult<RespValue> {
@@ -1435,27 +1456,23 @@ fn cmd_hgetdel(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue
 }
 
 fn cmd_hgetex(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
-    if args.len() < 4 { return Err(syntax()); }
+    if args.len() < 3 { return Err(syntax()); }
     let mut exp: Option<Option<i64>> = None;
     let mut i = 1usize;
-    while i < args.len() && !eqi(&args[i], "FIELDS") {
+    if i < args.len() && !eqi(&args[i], "FIELDS") {
         match upper(&args[i]).as_str() {
             "PERSIST" => { exp = Some(None); i += 1; }
             o @ ("EX" | "PX" | "EXAT" | "PXAT") => {
-                if i + 1 >= args.len() { return Err(syntax()); }
+                if i + 1 >= args.len() { return Err(mandatory_fields_error()); }
                 let n = parse_i64(&args[i + 1])?;
-                if n <= 0 { return Err(error("ERR invalid expire time in 'hgetex' command")); }
+                if n < 0 { return Err(error("ERR invalid expire time, must be >= 0")); }
                 let now = now_ms();
-                let when = match o {
-                    "EX" => now.saturating_add(n.saturating_mul(1000)),
-                    "PX" => now.saturating_add(n),
-                    "EXAT" => n.saturating_mul(1000),
-                    _ => n,
-                };
-                exp = Some(Some(when));
+                let ms = o == "PX" || o == "PXAT";
+                let absolute = o == "EXAT" || o == "PXAT";
+                exp = Some(Some(parse_expire_value(now, o, n, ms, absolute)));
                 i += 2;
             }
-            _ => return Err(syntax()),
+            _ => return Err(mandatory_fields_error()),
         }
     }
     let fields = parse_fields_clause(args, i)?;
@@ -1474,42 +1491,41 @@ fn cmd_hgetex(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue>
     }
     if exp.is_some() {
         let h = pruning_hash(h);
-        save_nonempty(store, &args[0], &KvValue::Hash(h), key_exp, false)?;
+        if h.is_empty() { store.del_raw(&args[0])?; }
+        else { save(store, &args[0], &KvValue::Hash(h), key_exp)?; }
     }
     Ok(RespValue::Array(Some(out)))
 }
 fn cmd_hsetex(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
     if args.len() < 5 { return Err(syntax()); }
     let (mut fnx, mut fxx, mut keepttl) = (false, false, false);
+    let mut exp_kind: Option<String> = None;
     let mut exp: Option<i64> = None;
     let mut i = 1usize;
     while i < args.len() && !eqi(&args[i], "FIELDS") {
         match upper(&args[i]).as_str() {
             "FNX" => { if fxx { return Err(error("ERR Only one of FXX or FNX arguments can be specified")); } fnx = true; i += 1; }
             "FXX" => { if fnx { return Err(error("ERR Only one of FXX or FNX arguments can be specified")); } fxx = true; i += 1; }
-            "KEEPTTL" => { keepttl = true; i += 1; }
+            "KEEPTTL" => {
+                if exp_kind.is_some() { return Err(error("ERR Only one of EX, PX, EXAT, PXAT or KEEPTTL arguments can be specified")); }
+                exp_kind = Some("KEEPTTL".into()); keepttl = true; i += 1;
+            }
             o @ ("EX" | "PX" | "EXAT" | "PXAT") => {
-                if i + 1 >= args.len() { return Err(syntax()); }
+                if exp_kind.is_some() { return Err(error("ERR Only one of EX, PX, EXAT, PXAT or KEEPTTL arguments can be specified")); }
+                if i + 1 >= args.len() { return Err(error("ERR unknown argument: FIELDS".to_string())); }
                 let n = parse_i64(&args[i + 1])?;
-                if n <= 0 { return Err(error("ERR invalid expire time in 'hsetex' command")); }
+                if n < 0 { return Err(error("ERR invalid expire time, must be >= 0")); }
                 let now = now_ms();
-                exp = Some(match o {
-                    "EX" => now.saturating_add(n.saturating_mul(1000)),
-                    "PX" => now.saturating_add(n),
-                    "EXAT" => n.saturating_mul(1000),
-                    _ => n,
-                });
+                let ms = o == "PX" || o == "PXAT";
+                let absolute = o == "EXAT" || o == "PXAT";
+                exp = Some(parse_expire_value(now, o, n, ms, absolute));
+                exp_kind = Some(o.to_string());
                 i += 2;
             }
-            _ => return Err(syntax()),
+            _ => return Err(error(format!("ERR unknown argument: {}", String::from_utf8_lossy(&args[i])))),
         }
     }
-    if i + 2 > args.len() || !eqi(&args[i], "FIELDS") { return Err(syntax()); }
-    let n = parse_i64(&args[i + 1])?;
-    if n < 1 { return Err(error("ERR Parameter `numfields` should be greater than 0")); }
-    let n = n as usize;
-    if args.len() != i + 2 + n * 2 { return Err(syntax()); }
-    let pairs: Vec<(Vec<u8>, Vec<u8>)> = args[i + 2..].as_chunks::<2>().0.iter().map(|p| (p[0].clone(), p[1].clone())).collect();
+    let pairs = hash_pair_fields(args, i)?;
     let loaded = load_hash(store, &args[0])?;
     if loaded.is_none() && fxx { return Ok(RespValue::Integer(0)); }
     let (mut h, key_exp) = match loaded { Some(x) => x, None => (Vec::new(), live_entry_exp(store, &args[0])?) };
@@ -1537,11 +1553,9 @@ fn cmd_hsetex(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue>
             h.push(HashField { field, value, expire_at_ms: exp });
         }
     }
-    let h = if exp.is_some_and(|w| w <= now) {
-        // Expiration in the past: values are stored but immediately pruned.
-        pruning_hash(h)
-    } else { h };
-    save_nonempty(store, &args[0], &KvValue::Hash(h), key_exp, false)?;
+    let h = if exp.is_some_and(|w| w <= now) { pruning_hash(h) } else { h };
+    if h.is_empty() { store.del_raw(&args[0])?; }
+    else { save(store, &args[0], &KvValue::Hash(h), key_exp)?; }
     Ok(RespValue::Integer(1))
 }
 

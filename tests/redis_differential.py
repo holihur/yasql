@@ -400,6 +400,73 @@ DIFF_SCRIPT = [
     ("INFO",),
 ]
 
+LATEST_SCRIPT = [
+    ("PING",),
+    ("PING", "a"),
+    ("PING", "a", "b"),
+    ("HELLO", "2", "x"),
+    ("AUTH", "default", "anything"),
+    ("AUTH", "default", ""),
+    ("SCAN", "-1"),
+    ("SCAN", "+1"),
+    ("SCAN", "abc"),
+    ("ZADD", "lz", "GT", "LT", "1", "m"),
+    ("ZADD", "lz", "NX", "GT", "1", "m"),
+    ("COMMAND", "LIST", "FILTERBY", "BAD", "x"),
+    ("PFADD", "lpf"),
+    ("PFADD", "lpf"),
+    ("GEOADD", "lg", "13.361389", "38.115556", "Palermo"),
+    ("GEOPOS", "lg", "Palermo"),
+    ("HSET", "lh8", "f1", "v1", "f2", "v2"),
+    ("HSETEX", "lh8", "EX", "0", "FIELDS", "1", "f0", "v0"),
+    ("HGETALL", "lh8"),
+    ("HSETEX", "lh8", "EX", "100", "KEEPTTL", "FIELDS", "1", "f1", "x"),
+    ("HGETEX", "lh8", "EX", "100", "PERSIST", "FIELDS", "1", "f1"),
+    ("HGETEX", "lh8", "EX", "0", "FIELDS", "1", "f1"),
+    ("HGETALL", "lh8"),
+    ("HEXPIRE", "lh8", "-1", "FIELDS", "1", "f2"),
+    ("HEXPIRE", "lh8", "10", "NX", "XX", "FIELDS", "1", "f2"),
+    ("HEXPIRE", "lh8", "0", "FIELDS", "1", "f2"),
+    ("HGETALL", "lh8"),
+    ("HSET", "lh8", "f", "v"),
+    ("HGETEX", "lh8", "EX", "0", "FIELDS", "1", "f"),
+    ("EXISTS", "lh8"),
+    ("EVAL", "return redis.call('PUBSUB','CHANNELS')", "0"),
+    ("EVAL", "return foo", "0"),
+    ("EVAL", "return redis.REPL_NONE", "0"),
+    ("EVAL", "return redis.REPL_ALL", "0"),
+    ("FUNCTION", "FLUSH"),
+    ("FUNCTION", "LOAD", ""),
+    ("FUNCTION", "LOAD", "#!notlua name=x\nreturn 1"),
+    ("FUNCTION", "LOAD", "#!lua\nredis.register_function('f', function() end)"),
+    ("FUNCTION", "LOAD", "#!lua name=x\nredis.register_function('f', function() end, 'extra')"),
+    ("FUNCTION", "LOAD", "#!lua name=x\nredis.register_function('f')"),
+    ("FUNCTION", "LOAD", "#!lua name=x\nredis.register_function()"),
+    ("FUNCTION", "LOAD", "#!lua name=lib\nredis.register_function('ro', function() return 1 end)"),
+    ("FCALL", "ro", "bad"),
+    ("FCALL", "ro", "-1"),
+    ("FCALL_RO", "ro", "bad"),
+    ("FCALL_RO", "ro", "0"),
+    ("ACL", "SETUSER", "uall", "on", "nopass", "~*", "+@all"),
+    ("ACL", "GETUSER", "uall"),
+    ("ACL", "SETUSER", "chuser", "on", "nopass", "+subscribe", "~*", "&allowed"),
+    ("ACL", "DRYRUN", "chuser", "SUBSCRIBE", "sport"),
+    ("ACL", "DRYRUN", "chuser", "SUBSCRIBE", "allowed"),
+    ("ACL", "DRYRUN", "chuser", "GET", "k"),
+    ("ACL", "DRYRUN", "chuser", "NOPE"),
+    ("ACL", "DRYRUN", "chuser", "GET"),
+    ("CLIENT", "HELP"),
+    ("COMMAND", "HELP"),
+    ("ACL", "HELP"),
+    ("PUBSUB", "HELP"),
+    ("CONFIG", "HELP"),
+    ("FUNCTION", "HELP"),
+    ("SCRIPT", "HELP"),
+    ("XINFO", "HELP"),
+    ("XGROUP", "HELP"),
+    ("OBJECT", "HELP"),
+]
+
 
 def _run_sequence(r, proto, seq=None):
     # Start from a clean DB and a clean name on each server.
@@ -442,6 +509,47 @@ def differential_checks(yasql_port):
                     if ca is None:
                         continue
                     assert ca == cb, f"RESP{proto} {cmd}: yasql={av!r} redis={bv!r}"
+            finally:
+                ry.close()
+                rr.close()
+        if real_major == 0 or real_major >= 8:
+            for proto in (2, 3):
+                ry = Resp(yasql_port)
+                rr = Resp(real_port)
+                try:
+                    a = _run_sequence(ry, proto, LATEST_SCRIPT)
+                    b = _run_sequence(rr, proto, LATEST_SCRIPT)
+                    for (cmd, av), (_cmd2, bv) in zip(a, b):
+                        ca = _pair_list(cmd, av)
+                        cb = _pair_list(cmd, bv)
+                        assert ca == cb, f"RESP{proto} latest {cmd}: yasql={av!r} redis={bv!r}"
+                finally:
+                    ry.close()
+                    rr.close()
+            # RESP3 verbatim strings for explicitly named commands.
+            ry = Resp(yasql_port)
+            rr = Resp(real_port)
+            try:
+                assert ry.cmd("FLUSHALL") == rr.cmd("FLUSHALL")
+                assert ry.cmd("HELLO", "3")[0] == "%"
+                assert rr.cmd("HELLO", "3")[0] == "%"
+                for cmd in (("INFO", "server"), ("CLIENT", "INFO"), ("CLIENT", "LIST"), ("LOLWUT",)):
+                    yv = ry.cmd(*cmd)
+                    rv = rr.cmd(*cmd)
+                    assert yv[0] == "=" and rv[0] == "=", (cmd, yv[0], rv[0])
+                    assert yv[1].startswith(b"txt:") and rv[1].startswith(b"txt:"), (cmd, yv[1][:20])
+            finally:
+                ry.close()
+                rr.close()
+            # MULTI SUBSCRIBE/PING/EXEC reply shape.
+            ry = Resp(yasql_port)
+            rr = Resp(real_port)
+            try:
+                ry.cmd("FLUSHALL"); rr.cmd("FLUSHALL")
+                for cmd in (("MULTI",), ("SUBSCRIBE", "mch"), ("PING",), ("EXEC",)):
+                    yv = ry.cmd(*cmd)
+                    rv = rr.cmd(*cmd)
+                    assert yv == rv, (cmd, yv, rv)
             finally:
                 ry.close()
                 rr.close()

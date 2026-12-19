@@ -111,11 +111,8 @@ fn cmd_zadd(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
     if nx && xx {
         return Err(error("ERR XX and NX options at the same time are not compatible"));
     }
-    if nx && (gt || lt) {
+    if (nx && (gt || lt)) || (gt && lt) {
         return Err(error("ERR GT, LT, and/or NX options at the same time are not compatible"));
-    }
-    if gt && lt {
-        return Err(error("ERR GT and LT options at the same time are not compatible"));
     }
     if args.len() <= i || !(args.len() - i).is_multiple_of(2) { return Err(syntax()); }
     if incr && args.len() - i != 2 { return Err(error("ERR INCR option supports a single increment-element pair")); }
@@ -649,6 +646,7 @@ fn hll_estimate(regs: &[u8]) -> i64 {
 }
 fn cmd_pfadd(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
     let loaded = load(store, &args[0])?;
+    let created = loaded.is_none();
     let exp = match &loaded { Some((_, e)) => *e, None => live_entry_exp(store, &args[0])? };
     let mut regs = match &loaded {
         None => vec![0u8; HLL_M],
@@ -661,8 +659,9 @@ fn cmd_pfadd(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> 
         let (idx, rank) = hll_hash(v);
         if rank > regs[idx] { regs[idx] = rank; changed = true; }
     }
+    let return_one = changed || (created && args.len() == 1);
     save(store, &args[0], &KvValue::Hll(regs), exp)?;
-    Ok(RespValue::Integer(changed as i64))
+    Ok(RespValue::Integer(return_one as i64))
 }
 fn cmd_pfcount(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
     if args.is_empty() { return Err(error("ERR wrong number of arguments for 'pfcount' command")); }
@@ -812,7 +811,7 @@ fn cmd_geopos(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue>
     let out = args[1..].iter().map(|m| match zscore_val(&z, m) {
         Some(s) => {
             let (lon, lat) = geo_decode(s);
-            RespValue::Array(Some(vec![bulk(format!("{:.17}", lon)), bulk(format!("{:.17}", lat))]))
+            RespValue::Array(Some(vec![RespValue::Double(lon), RespValue::Double(lat)]))
         }
         None => RespValue::Array(None),
     }).collect();
@@ -1448,7 +1447,7 @@ fn cmd_xgroup(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue>
             };
             let last_id = if args[3] == b"$" { s.last_id } else { let (a,b,_) = parse_stream_id_part(&args[3], 0, false)?; (a,b) };
             g.last_id = last_id;
-            if args.len() >= 6 && eqi(&args[4], "ENTRIESREAD") { g.entries_read = Some(parse_u64(&args[5])?); }
+            g.entries_read = if args.len() >= 6 && eqi(&args[4], "ENTRIESREAD") { Some(parse_u64(&args[5])?) } else { None };
             save(store, &args[1], &KvValue::Stream(s), exp)?;
             Ok(simple("OK"))
         }
@@ -1494,7 +1493,7 @@ fn cmd_xgroup(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue>
             save(store, &args[1], &KvValue::Stream(s), exp)?;
             Ok(RespValue::Integer(n))
         }
-        "HELP" => Ok(RespValue::Array(Some(vec![bulk("XGROUP CREATE|SETID|DESTROY|CREATECONSUMER|DELCONSUMER|HELP")]))),
+        "HELP" => Ok(RespValue::Array(Some(vec![RespValue::Simple("XGROUP <subcommand> [<arg> [value] [opt] ...]. Subcommands are:".into()),RespValue::Simple("CREATE <key> <groupname> <id|$> [option]".into()),RespValue::Simple("    Create a new consumer group. Options are:".into()),RespValue::Simple("    * MKSTREAM".into()),RespValue::Simple("      Create the empty stream if it does not exist.".into()),RespValue::Simple("    * ENTRIESREAD entries_read".into()),RespValue::Simple("      Set the group's entries_read counter (internal use).".into()),RespValue::Simple("CREATECONSUMER <key> <groupname> <consumer>".into()),RespValue::Simple("    Create a new consumer in the specified group.".into()),RespValue::Simple("DELCONSUMER <key> <groupname> <consumer>".into()),RespValue::Simple("    Remove the specified consumer.".into()),RespValue::Simple("DESTROY <key> <groupname>".into()),RespValue::Simple("    Remove the specified group.".into()),RespValue::Simple("SETID <key> <groupname> <id|$> [ENTRIESREAD entries_read]".into()),RespValue::Simple("    Set the current group ID and entries_read counter.".into()),RespValue::Simple("HELP".into()),RespValue::Simple("    Print this help.".into()),]))),
         _ => Err(error(format!("ERR Unknown subcommand '{}'", sub))),
     }
 }
@@ -1550,7 +1549,13 @@ fn cmd_xreadgroup(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespVa
             if idb == b">" && !delivered.is_empty() {
                 let new_last = delivered.last().unwrap().id;
                 g.last_id = new_last;
-                g.entries_read = Some(g.entries_read.unwrap_or(0).saturating_add(delivered.len() as u64));
+                g.entries_read = Some(match g.entries_read {
+                    Some(n) => n.saturating_add(delivered.len() as u64),
+                    None => {
+                        if new_last == s.last_id { s.entries_added }
+                        else { s.entries.iter().filter(|e| e.id <= new_last).count() as u64 }
+                    }
+                });
                 if !noack {
                     for e in &delivered {
                         if let Some(p) = g.pending.iter_mut().find(|p| p.id == e.id) {
@@ -1760,13 +1765,7 @@ fn cmd_xautoclaim(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespVa
 fn cmd_xinfo(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
     let sub = upper(args.first().map(|a| a.as_slice()).unwrap_or(b""));
     if sub == "HELP" {
-        return Ok(RespValue::Array(Some(vec![
-            bulk("XINFO <subcommand> [<arg> [value] [opt] ...]. Subcommands are:"),
-            bulk("CONSUMERS <key> <groupname>"),
-            bulk("GROUPS <key>"),
-            bulk("STREAM <key> [FULL [COUNT <count>]"),
-            bulk("HELP"),
-        ])));
+        return Ok(RespValue::Array(Some(vec![RespValue::Simple("XINFO <subcommand> [<arg> [value] [opt] ...]. Subcommands are:".into()),RespValue::Simple("CONSUMERS <key> <groupname>".into()),RespValue::Simple("    Show consumers of <groupname>.".into()),RespValue::Simple("GROUPS <key>".into()),RespValue::Simple("    Show the stream consumer groups.".into()),RespValue::Simple("STREAM <key> [FULL [COUNT <count>]".into()),RespValue::Simple("    Show information about the stream.".into()),RespValue::Simple("HELP".into()),RespValue::Simple("    Print this help.".into()),])));
     }
     if args.len() < 2 { return Err(syntax()); }
     let Some((s, _)) = get_stream(store, &args[1])? else { return Err(error("ERR no such key")); };
@@ -1826,7 +1825,7 @@ fn cmd_xinfo(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> 
             }).collect();
             Ok(RespValue::Array(Some(out)))
         }
-        "HELP" => Ok(RespValue::Array(Some(vec![bulk("XINFO STREAM|GROUPS|CONSUMERS key [group]")]))),
+        "HELP" => Ok(RespValue::Array(Some(vec![RespValue::Simple("XINFO <subcommand> [<arg> [value] [opt] ...]. Subcommands are:".into()),RespValue::Simple("CONSUMERS <key> <groupname>".into()),RespValue::Simple("    Show consumers of <groupname>.".into()),RespValue::Simple("GROUPS <key>".into()),RespValue::Simple("    Show the stream consumer groups.".into()),RespValue::Simple("STREAM <key> [FULL [COUNT <count>]".into()),RespValue::Simple("    Show information about the stream.".into()),RespValue::Simple("HELP".into()),RespValue::Simple("    Print this help.".into()),]))),
         _ => Err(error(format!("ERR Unknown subcommand '{}'", sub))),
     }
 }

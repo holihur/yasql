@@ -408,7 +408,7 @@ fn evict_if_needed(storage: &Arc<dyn Storage>) {
     }
 }
 
-fn run_exec_with_overlay(client: &mut ConnState, cfg: &RedisConfig, storage: &Arc<dyn Storage>) -> RespValue {
+fn run_exec_with_overlay(client: &mut ConnState, cfg: &RedisConfig, storage: &Arc<dyn Storage>, writer: &Arc<Mutex<TcpStream>>) -> RespValue {
     let Some(queue) = client.multi.take() else {
         return RespValue::Error("ERR EXEC without MULTI".into());
     };
@@ -428,6 +428,38 @@ fn run_exec_with_overlay(client: &mut ConnState, cfg: &RedisConfig, storage: &Ar
     let mut overlay = OverlayKvStore::new(base, client.db);
     let mut replies = Vec::with_capacity(queue.len());
     for argv in queue {
+        let top = String::from_utf8_lossy(&argv[0]).to_ascii_uppercase();
+        match top.as_str() {
+            "SUBSCRIBE" | "PSUBSCRIBE" | "SSUBSCRIBE" => {
+                let kind = match top.as_str() {
+                    "SUBSCRIBE" => SubKind::Channel,
+                    "PSUBSCRIBE" => SubKind::Pattern,
+                    _ => SubKind::Shard,
+                };
+                let frames = crate::pubsub::global().subscribe(client.id, kind, &argv[1..], writer, client.proto);
+                replies.push(frames.into_iter().next().unwrap_or(RespValue::Null));
+                continue;
+            }
+            "UNSUBSCRIBE" | "PUNSUBSCRIBE" | "SUNSUBSCRIBE" => {
+                let kind = match top.as_str() {
+                    "UNSUBSCRIBE" => SubKind::Channel,
+                    "PUNSUBSCRIBE" => SubKind::Pattern,
+                    _ => SubKind::Shard,
+                };
+                let frames = crate::pubsub::global().unsubscribe(client.id, kind, &argv[1..], writer, client.proto);
+                replies.push(frames.into_iter().next().unwrap_or(RespValue::Null));
+                continue;
+            }
+            "PING" if client.proto == 2 && crate::pubsub::global().subscription_count(client.id) > 0 => {
+                let msg = argv.get(1).cloned().unwrap_or_default();
+                replies.push(RespValue::Array(Some(vec![
+                    RespValue::Bulk(Some(b"pong".to_vec())),
+                    RespValue::Bulk(Some(msg)),
+                ])));
+                continue;
+            }
+            _ => {}
+        }
         replies.push(execute_inner_with(&argv, client, cfg, storage, Some(&mut overlay)));
     }
     if let Err(e) = overlay.commit() {
@@ -437,7 +469,7 @@ fn run_exec_with_overlay(client: &mut ConnState, cfg: &RedisConfig, storage: &Ar
     RespValue::Array(Some(replies))
 }
 
-fn run_exec(client: &mut ConnState, cfg: &RedisConfig, storage: &Arc<dyn Storage>) -> RespValue { run_exec_with_overlay(client, cfg, storage) }
+fn run_exec(client: &mut ConnState, cfg: &RedisConfig, storage: &Arc<dyn Storage>, writer: &Arc<Mutex<TcpStream>>) -> RespValue { run_exec_with_overlay(client, cfg, storage, writer) }
 
 fn execute_inner(
     args: &[Vec<u8>],
@@ -476,14 +508,7 @@ fn execute_inner_with(
         return reply;
     }
     if top == "SCRIPT" && args.get(1).is_some_and(|a| a.eq_ignore_ascii_case(b"HELP")) {
-        return RespValue::Array(Some(vec![
-            RespValue::Bulk(Some(b"SCRIPT DEBUG (YES|NO|SYNC)".to_vec())),
-            RespValue::Bulk(Some(b"SCRIPT EXISTS sha1 [sha1 ...]".to_vec())),
-            RespValue::Bulk(Some(b"SCRIPT FLUSH [ASYNC|SYNC]".to_vec())),
-            RespValue::Bulk(Some(b"SCRIPT KILL".to_vec())),
-            RespValue::Bulk(Some(b"SCRIPT LOAD script".to_vec())),
-            RespValue::Bulk(Some(b"SCRIPT HELP".to_vec())),
-        ]));
+        return crate::commands::help_reply("script|help");
     }
     if matches!(top, "PUBLISH" | "SPUBLISH" | "PUBSUB") {
         return pubsub_admin(args, top);
@@ -686,7 +711,7 @@ fn handle_connection(
                 continue;
             }
             "EXEC" => {
-                let reply = run_exec(&mut client, &cfg, &storage);
+                let reply = run_exec(&mut client, &cfg, &storage, &writer);
                 write_reply_ctl(&writer, &reply, &mut client)?;
                 continue;
             }
@@ -741,13 +766,7 @@ fn pubsub_admin(args: &[Vec<u8>], top: &str) -> RespValue {
         "NUMSUB" => hub.numsub(&args[2..], false),
         "SHARDNUMSUB" => hub.numsub(&args[2..], true),
         "NUMPAT" => RespValue::Integer(hub.numpat()),
-        "HELP" => RespValue::Array(Some(vec![
-            RespValue::Bulk(Some(b"PUBSUB CHANNELS [<pattern>]".to_vec())),
-            RespValue::Bulk(Some(b"PUBSUB NUMSUB [<channel> ...]".to_vec())),
-            RespValue::Bulk(Some(b"PUBSUB NUMPAT".to_vec())),
-            RespValue::Bulk(Some(b"PUBSUB SHARDCHANNELS [<pattern>]".to_vec())),
-            RespValue::Bulk(Some(b"PUBSUB SHARDNUMSUB [<shardchannel> ...]".to_vec())),
-        ])),
+        "HELP" => crate::commands::help_reply("pubsub|help"),
         _ => RespValue::Error(format!("ERR Unknown subcommand '{}'", sub_arg)),
     }
 }

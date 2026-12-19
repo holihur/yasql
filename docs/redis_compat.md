@@ -8,6 +8,9 @@
   `EVAL`/`EVALSHA`/`SCRIPT`/`FUNCTION`、事务 `MULTI/EXEC/WATCH`、Pub/Sub、阻塞命令、
   核心数据类型（String/Bitmap/HLL、Key/Expire、Hash、List、Set、ZSet、Geo、Stream）、
   过期/`maxmemory` 淘汰、`wal`/`wal-fast` 持久化与 `kill -9` 恢复。
+  运行期另使用真实 Redis 8.0.0 采集的 `tests/redis/help_8.0.json` 对齐各命令容器
+  `HELP` 的官方 RESP 简单字符串输出；`INFO`/`CLIENT INFO`/`CLIENT LIST`/`LOLWUT` 在
+  RESP3 使用 verbatim string（`=len\r\ntxt:...`）。
 - 不纳入：Redis 8.0 内置模块命令（JSON/Query/TimeSeries/概率结构等）、动态
   `MODULE LOAD`、Cluster/Sentinel/主从复制数据同步协议；客户端连接 standalone 时，
   相关命令返回未启用/不支持错误。
@@ -39,7 +42,8 @@
 - 真实 8.0 元数据快照：`COMMAND`/`COUNT`/`INFO`/`DOCS`/`LIST`/`GETKEYS`/
   `GETKEYSANDFLAGS` 与嵌套子命令、key_specs、flags、文档、ACL 类别、完整 arity/未知命令/未知子命令错误。
 - 客户端/运维命令：`CLIENT`（ID/GETNAME/SETNAME/SETINFO/INFO/LIST/GETREDIR/
-  TRACKINGINFO/KILL/REPLY/TRACKING/CACHING 等，含 OPTIN/OPTOUT 与非法参数校验）、
+  TRACKINGINFO/KILL/REPLY/TRACKING/CACHING 等，含 OPTIN/OPTOUT 与非法参数校验、
+  `REPLY OFF/SKIP` 回复抑制）、`AUTH default <pw>` 在默认用户 `nopass` 时成功、
   `CONFIG GET/SET/RESETSTAT`（真实可变 `maxmemory`/`maxmemory-policy` 等）、`INFO` 实时
   统计/内存/keyspace、`MEMORY USAGE/STATS/DOCTOR/PURGE/MALLOC-STATS/HELP`、`ACL` 用户/
   密码/元数据与 `AUTH`（`CAT` 21 类别、大小写与未知类别错误、`GETUSER` 含 `selectors`）、
@@ -67,7 +71,8 @@
 
 - 数据类型：String/Bitmap/Bitfield/LCS、Key/Expire/TTL 条件（NX/XX/GT/LT）、SCAN
   MATCH/COUNT/TYPE、Hash（含字段级 TTL 与 Redis 8 `HGETEX`/`HSETEX`、
-  `HEXPIRE`/`HTTL`/`HPERSIST`/`HGETDEL`）、List（含 `LMOVE`/`LMPOP`/`LPOS`）、
+  `HEXPIRE`/`HTTL`/`HPERSIST`/`HGETDEL`；`HSETEX`/`HGETEX`/`HEXPIRE*` 支持
+  `EX 0` 立即删除字段、`FIELDS numfields` 校验与互斥选项报错）、List（含 `LMOVE`/`LMPOP`/`LPOS`）、
   Set、ZSet（范围/字典序/集合运算/`ZRANGE ... WITHSCORES`/`ZMPOP`）、Geo
   （52-bit geohash、`GEOPOS`/`GEOSEARCH`）、Stream（`XADD`/`XRANGE`/`XGROUP`/
   `XREADGROUP`/`XACK`/`XPENDING`/`XCLAIM`/`XAUTOCLAIM`/`XINFO`）、`SORT BY/GET/STORE`、
@@ -99,6 +104,9 @@
   （允许脚本内 `TIME`/`PUBLISH`/`SELECT`/`INFO`/`COMMAND`/`SLOWLOG` 等服务命令，
   `EVAL_RO`/`FCALL_RO` 拒绝全部写命令；`FUNCTION` 记录并强制 `no-writes` flag，
   `redis.register_function` 支持描述/flag 表形式；`FUNCTION` 重名与 `FLUSH` 选项按官方校验）；
+  缺失全局变量读取报 `Script attempted to access nonexistent global variable 'x'`；
+  提供 `redis.REPL_NONE/REPL_AOF/REPL_REPLICA/REPL_ALL`；脚本内可调用 `PUBSUB CHANNELS/
+  NUMSUB/NUMPAT/SHARD*`；`register_function` 严格校验位置参数/表参数错误并返回官方文本；
   `redis.setresp(3)` 按 Redis 语义暴露 `map` 字段（`x.map.foo`；`x["foo"]` 为 nil），
   直接返回时按协议编码为 map/嵌套 pair；`redis.error_reply` 对无空格消息补 `ERR ` 前缀；
   脚本编译/运行错误采用 `ERR ... script: <sha|name>, on @user_script:N.` 官方形状；

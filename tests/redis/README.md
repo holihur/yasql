@@ -4,6 +4,7 @@
   commit `e91a340e241cf0abe3c6a0c254214fbe4aa1d95f`）采集的 RESP3 类型化元数据快照：
   `COMMAND`（265 顶层命令 + 嵌套子命令）、`COMMAND DOCS`、`COMMAND LIST`（394 命令名）、
   `ACL CAT` 与各 ACL 类别映射；不复制上游实现源码。
+- `help_8.0.json` 是从同一真实 Redis 8.0.0 实例采集的 `HELP` 子命令输出（13 个命令容器家族，RESP 简单字符串数组），用于 `CLIENT/COMMAND/ACL/PUBSUB/CONFIG/FUNCTION/SCRIPT/XINFO/XGROUP/OBJECT/... HELP` 的官方输出对齐。
 - `commands_8.0.tsv` 是该快照的紧凑投影（394 行，供 `yasql-ir` 校验 arity/容器）；
   `scripts/extract_redis_commands.py` 仍可从 Redis 源码 `src/commands/*.json` 生成源码事实清单。
 - 运行时/单测通过 `yasql-protocol-redis` 的 `commands` 模块读取完整 JSON 快照，覆盖

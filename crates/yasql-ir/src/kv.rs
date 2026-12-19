@@ -15,6 +15,8 @@ pub enum RespValue {
     Error(String),
     Integer(i64),
     Bulk(Option<Vec<u8>>),
+    /// RESP3 verbatim string (encoded as bulk under RESP2).
+    Verbatim(Vec<u8>),
     Array(Option<Vec<RespValue>>),
     ScorePairs(Vec<(Vec<u8>, f64)>),
     /// RESP2 array of [member, bulk score] pairs / RESP3 [member, double] pairs.

@@ -56,6 +56,18 @@ pub fn encode_reply_proto(value: &RespValue, proto: u8, out: &mut Vec<u8>) {
             out.extend_from_slice(b"\r\n");
         }
         RespValue::Bulk(Some(data)) => encode_bulk(data, out),
+        RespValue::Verbatim(data) => {
+            if r3 {
+                let n = data.len() + 4;
+                out.push(b'=');
+                out.extend_from_slice(n.to_string().as_bytes());
+                out.extend_from_slice(b"\r\ntxt:");
+                out.extend_from_slice(data);
+                out.extend_from_slice(b"\r\n");
+            } else {
+                encode_bulk(data, out);
+            }
+        }
         RespValue::Bulk(None) | RespValue::Null => {
             if r3 {
                 out.extend_from_slice(b"_\r\n");
