@@ -277,3 +277,62 @@ fn fast_wal_parallel_ack_queue_preserves_batch_barrier_and_fifo() {
         );
     }
 }
+
+
+#[test]
+fn fast_wal_gap_lock_and_read_view_pool_reopen_consistency() {
+    let dir = temp_dir("gap-rv");
+    {
+        let storage = FastWalStorage::open(&dir).expect("open");
+        storage.create_table(schema()).expect("create table");
+        storage
+            .insert_with_ids(
+                "yasql.t",
+                vec![(1, vec![Value::Int(1), Value::Str("a".into()), Value::Int(10)])],
+            )
+            .unwrap();
+        let ts = storage.current_ts();
+        let view = storage.open_read_view(ts);
+        storage
+            .lock_gap(
+                1,
+                "yasql.t",
+                "col:0",
+                GapBound::Included(KeyPart::Int(1)),
+                GapBound::Included(KeyPart::Int(10)),
+                DbLockMode::Exclusive,
+                0,
+            )
+            .unwrap();
+        assert_eq!(
+            storage
+                .lock_insert_intention(2, "yasql.t", "col:0", &KeyPart::Int(5), 0)
+                .unwrap_err()
+                .code,
+            1205
+        );
+        storage
+            .update("yasql.t", &[(1, vec![(2, Value::Int(11))])])
+            .unwrap();
+        assert_eq!(
+            storage.scan_at("yasql.t", ts).unwrap()[0].values[2],
+            Value::Int(10)
+        );
+        assert_eq!(
+            storage.scan("yasql.t").unwrap()[0].values[2],
+            Value::Int(11)
+        );
+        storage.release_locks(1);
+        storage.release_locks(2);
+        storage.close_read_view(view);
+        assert_eq!(storage.active_read_view_count(), 0);
+        std::mem::forget(storage);
+    }
+    let reopened = FastWalStorage::open(&dir).expect("reopen");
+    assert_eq!(
+        reopened.scan("yasql.t").unwrap()[0].values[2],
+        Value::Int(11)
+    );
+    assert_eq!(reopened.active_read_view_count(), 0);
+    let _ = fs::remove_dir_all(&dir);
+}

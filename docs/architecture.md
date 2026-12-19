@@ -138,10 +138,13 @@ WAL 记录类型：`CreateTable`、`DropTable`、`Truncate`、`Insert`（显式 
   插入意向锁；键范围锁阻塞区间内的 INSERT/UPDATE 新键并支持 1205/1213 等待图与
   SAVEPOINT checkpoint 回滚）；`ReadViewPool` 按稳定 view id 和快照时间戳管理活跃读视图，
   `State/FastState::gc` 仅保留最新版本及每个活跃视图可见的版本并回收其余历史版本，
-  提交/回滚/断连/重绑读视图时注销。`State.uncommitted` 保存每连接当前事务的未提交
+  提交/回滚/死锁自动回滚/断连时注销；SAVEPOINT 各自固定一条 read view，回滚/释放/提交
+  时关闭，避免锁定读刷新导致旧版本被 GC 丢失。`State.uncommitted` 保存每连接当前事务的未提交
   insert/update/delete 快照，供 READ UNCOMMITTED 读在 `scan/scan_at/scan_filtered_at`
   叠加；READ COMMITTED / 锁定读通过 `Txn::rebase_read_committed` 刷新读视图并保留本地
-  写。自动提交 DML 的表意向锁/行 probe 不跨越 WAL fsync，保留组提交聚合。
+  写；RR 的锁定读使用临时 current-read 视图，执行后恢复事务快照，普通 SELECT 保持稳定
+  可见性。非唯一二级索引等值/范围谓词同样获取 gap 锁，SAVEPOINT 回滚恢复锁模式升级前的
+  模式。自动提交 DML 的表意向锁/行 probe 不跨越 WAL fsync，保留组提交聚合。
 - 认证/授权：握手阶段从 `State.users` 查询用户口令（`root` 口令由启动参数覆盖），
   `Session.user` 进入执行层；`execute` 入口按语句目标库/表校验全局/库/表作用域授权
   （`1044`/`1142`/`1227`），`SHOW DATABASES`/`SHOW TABLES`/`information_schema`
@@ -230,7 +233,7 @@ WAL 记录类型：`CreateTable`、`DropTable`、`Truncate`、`Insert`（显式 
   加载声明级 setup fixture；`runner.py` 使用真实 `mysql-connector-python` 连接
   release 内存实例，严格比较列名/列序、类型化行值（整数/浮点/十进制/字符串/字节/
   NULL/日期时间）、错误码、影响行数/InsertID，仅对文档化非确定性值归一化。
-- **当前覆盖统计**：`cargo test --workspace` 共 221 项（根 `yasql` lib 10、`yasql-core` 5、`yasql-exec` 76、`yasql-sql` 15、`yasql-ir` 4、`yasql-storage-api` 13、`yasql-storage-fast` 9、`yasql-storage-memory` 3、`yasql-storage-wal` 15、`yasql-protocol-mysql` 10、`yasql-protocol-redis` 2、main 6、concurrency 7、fuzz 17、wire 29）；go-mysql-server 6201 条候选中启用 **3445 条全部通过、0 失败、
+- **当前覆盖统计**：`cargo test --workspace` 共 227 项（根 `yasql` lib 10、`yasql-core` 5、`yasql-exec` 78、`yasql-sql` 15、`yasql-ir` 4、`yasql-storage-api` 14、`yasql-storage-fast` 10、`yasql-storage-memory` 3、`yasql-storage-wal` 16、`yasql-protocol-mysql` 10、`yasql-protocol-redis` 2、main 6、concurrency 7、fuzz 17、wire 30）；go-mysql-server 6201 条候选中启用 **3445 条全部通过、0 失败、
   0 unexpected error**，其余 **2756 条**逐条记录在 `tests/go_mysql_server/manifest.tsv`
   （`id<TAB>category<TAB>reason`）；主要边界类别为 result-mismatch 620、
   out-of-scope-feature 610、unsupported-warning-assertions 300、setup-error 191、

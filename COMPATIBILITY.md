@@ -7,7 +7,7 @@
 ## Snapshot
 
 - Product scope: **single-node MySQL-protocol-compatible SQL server** (not a drop-in MySQL replacement).
-- Rust test suite: **221** tests (`cargo test --workspace`; see [`docs/testing.md`](docs/testing.md)).
+- Rust test suite: **227** tests (`cargo test --workspace`; see [`docs/testing.md`](docs/testing.md)).
 - Upstream compatibility suite: **6201** candidate cases extracted from `dolthub/go-mysql-server` commit `d483d117d2d7e7624c86f3d21afd2b1657d21221` (Apache-2.0; files vendored unmodified).
 - Enabled and passing: **3445** cases, **0** failures, **0** unexpected errors.
 - Structured skip/xfail manifest: **2756** cases, each with category and reason (`tests/go_mysql_server/manifest.tsv`).

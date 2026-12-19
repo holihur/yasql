@@ -48,7 +48,7 @@ yasql，使用真实 MySQL 协议客户端（`mysql-connector-python`）验证�
 - 边界说明：yasql 不宣称通过全部上游用例；未启用的都是结构化 xfail/skip，
   不允许静默丢弃，历史通过用例的 ID 不得回退。每条 manifest 原因保留复现所需
   的错误码/差异/SQL 摘要。
-- 当前仓库 `cargo test --workspace` 共 **221** 项（根 crate 102 + `yasql-storage-api` 13 + `yasql-storage-fast` 9 + `yasql-storage-memory` 3 + `yasql-storage-wal` 15 的 lib 单测，以及 main/concurrency/fuzz/wire 集成回归；含 `wal-fast` 专用引擎单测与 wire 回归），
+- 当前仓库 `cargo test --workspace` 共 **227** 项（根 `yasql` lib 10、`yasql-core` 5、`yasql-exec` 78、`yasql-sql` 15、`yasql-ir` 4、`yasql-storage-api` 14、`yasql-storage-fast` 10、`yasql-storage-memory` 3、`yasql-storage-wal` 16、`yasql-protocol-mysql` 10、`yasql-protocol-redis` 2、main 6、concurrency 7、fuzz 17、wire 30），
   本套件统计保持 enabled 3445、manifest 2756。
 
 ## 比较规则与归一化边界

@@ -2,10 +2,9 @@ use super::*;
 
 /// Commit whatever transaction is open, if any.
 pub(crate) fn commit_open(storage: &dyn Storage, session: &mut Session) -> SqlResult<()> {
-    session.savepoints.clear();
+    session.close_savepoints(storage);
     if let Some(txn) = session.txn.take() {
         let snap = txn.snapshot_ts();
-        let view_id = txn.read_view_id();
         let conn = session.conn_id;
         let result = (|| -> SqlResult<()> {
             let commits = txn.commits()?;
@@ -14,11 +13,7 @@ pub(crate) fn commit_open(storage: &dyn Storage, session: &mut Session) -> SqlRe
             }
             Ok(())
         })();
-        if view_id != 0 {
-            storage.close_read_view(view_id);
-        } else {
-            storage.unregister_snapshot(snap);
-        }
+        close_txn_read_view(storage, &txn);
         storage.clear_uncommitted(conn);
         storage.release_locks(conn);
         result?;
@@ -81,6 +76,15 @@ pub(crate) fn lock_row_for(
     mode: DbLockMode,
 ) -> SqlResult<()> {
     access.lock_row(session.conn_id, table, row, mode, lock_wait_ms(session))
+}
+
+pub(crate) fn close_txn_read_view(storage: &dyn Storage, txn: &Txn) {
+    let view = txn.read_view_id();
+    if view != 0 {
+        storage.close_read_view(view);
+    } else {
+        storage.unregister_snapshot(txn.snapshot_ts());
+    }
 }
 
 pub(crate) fn lock_insert_intention_for(
@@ -322,7 +326,7 @@ pub(crate) fn lock_filter_gaps(
                 let kp = yasql_storage_api::key_part_for_schema_col(schema, ci, &val);
                 if kp == exact {
                     exists = true;
-                    break;
+                    continue;
                 }
                 if kp < exact
                     && pred
@@ -341,7 +345,7 @@ pub(crate) fn lock_filter_gaps(
                     succ = Some(kp);
                 }
             }
-            if exists {
+            if exists && schema.column_is_unique(ci) {
                 continue;
             }
             let lo = pred

@@ -67,16 +67,10 @@ pub fn execute(storage: &dyn Storage, session: &mut Session, stmt: &Stmt) -> Sql
             Ok(Outcome::ok_empty())
         }
         Stmt::Rollback => {
-            session.savepoints.clear();
+            session.close_savepoints(storage);
             if let Some(txn) = session.txn.take() {
-                let snap = txn.snapshot_ts();
-                let view_id = txn.read_view_id();
+                close_txn_read_view(storage, &txn);
                 txn.rollback();
-                if view_id != 0 {
-                    storage.close_read_view(view_id);
-                } else {
-                    storage.unregister_snapshot(snap);
-                }
             }
             session.txn_read_only = false;
             storage.clear_uncommitted(session.conn_id);
@@ -86,9 +80,20 @@ pub fn execute(storage: &dyn Storage, session: &mut Session, stmt: &Stmt) -> Sql
         Stmt::SavePoint(name) => {
             if let Some(txn) = session.txn.as_ref() {
                 let key = name.to_ascii_lowercase();
+                if let Some(pos) = session
+                    .savepoints
+                    .iter()
+                    .rposition(|(n, _, _)| n.eq_ignore_ascii_case(&key))
+                {
+                    let (_, old, _) = session.savepoints.remove(pos);
+                    close_txn_read_view(storage, &old);
+                }
                 let checkpoint = storage.lock_checkpoint(session.conn_id);
-                session.savepoints.retain(|(n, _, _)| !n.eq_ignore_ascii_case(&key));
-                session.savepoints.push((key, txn.clone(), checkpoint));
+                let mut sp_txn = txn.clone();
+                let ts = sp_txn.snapshot_ts();
+                let sp_view = storage.open_read_view(ts);
+                sp_txn.set_read_view(ts, sp_view);
+                session.savepoints.push((key, sp_txn, checkpoint));
             }
             Ok(Outcome::ok_empty())
         }
@@ -99,10 +104,20 @@ pub fn execute(storage: &dyn Storage, session: &mut Session, stmt: &Stmt) -> Sql
                 .iter()
                 .rposition(|(n, _, _)| n.eq_ignore_ascii_case(&key))
             {
-                let txn = session.savepoints[pos].1.clone();
+                let restored_base = session.savepoints[pos].1.clone();
+                let restored_ts = restored_base.snapshot_ts();
                 let checkpoint = session.savepoints[pos].2;
-                session.txn = Some(txn);
-                session.savepoints.truncate(pos + 1);
+                let new_view = storage.open_read_view(restored_ts);
+                if let Some(old) = session.txn.take() {
+                    close_txn_read_view(storage, &old);
+                }
+                let later: Vec<_> = session.savepoints.split_off(pos + 1);
+                for (_, sp, _) in later {
+                    close_txn_read_view(storage, &sp);
+                }
+                let mut restored = restored_base;
+                restored.set_read_view(restored_ts, new_view);
+                session.txn = Some(restored);
                 storage.rollback_locks_to(session.conn_id, checkpoint);
             }
             Ok(Outcome::ok_empty())
@@ -114,7 +129,8 @@ pub fn execute(storage: &dyn Storage, session: &mut Session, stmt: &Stmt) -> Sql
                 .iter()
                 .rposition(|(n, _, _)| n.eq_ignore_ascii_case(&key))
             {
-                session.savepoints.remove(pos);
+                let (_, sp, _) = session.savepoints.remove(pos);
+                close_txn_read_view(storage, &sp);
             }
             Ok(Outcome::ok_empty())
         }
@@ -256,23 +272,28 @@ pub fn execute(storage: &dyn Storage, session: &mut Session, stmt: &Stmt) -> Sql
             if let Some(mut txn) = session.txn.take() {
                 // READ COMMITTED / READ UNCOMMITTED get a fresh read view for
                 // every statement while preserving local uncommitted writes.
-                let locking_read = match other {
-                    Stmt::Select(sel) => {
-                        sel.lock.is_some()
-                            || session.isolation == IsolationLevel::Serializable
-                    }
-                    _ => false,
-                };
-                if locking_read
-                    || matches!(
-                        session.isolation,
-                        IsolationLevel::ReadCommitted | IsolationLevel::ReadUncommitted
-                    )
-                {
+                // RR/SERIALIZABLE locking reads use a temporary current-read
+                // view so the transaction snapshot remains stable afterwards.
+                let permanent_rebase = matches!(
+                    session.isolation,
+                    IsolationLevel::ReadCommitted | IsolationLevel::ReadUncommitted
+                );
+                let locking_select = matches!(
+                    other,
+                    Stmt::Select(sel) if sel.lock.is_some()
+                );
+                let temporary_rr_read = locking_select && !permanent_rebase;
+                let mut restore_txn: Option<Txn> = None;
+                if permanent_rebase || locking_select {
                     let new_ts = storage.current_ts();
                     if new_ts > txn.snapshot_ts() {
                         let old_ts = txn.snapshot_ts();
                         let old_view = txn.read_view_id();
+                        let original = if temporary_rr_read {
+                            Some(txn.clone())
+                        } else {
+                            None
+                        };
                         let new_view = storage.open_read_view(new_ts);
                         let saved_dirty = yasql_storage_api::dirty_view_conn();
                         yasql_storage_api::set_dirty_view_conn(None);
@@ -280,11 +301,13 @@ pub fn execute(storage: &dyn Storage, session: &mut Session, stmt: &Stmt) -> Sql
                         yasql_storage_api::set_dirty_view_conn(saved_dirty);
                         if let Err(e) = rebase_result {
                             storage.close_read_view(new_view);
-                            session.txn = Some(txn);
+                            session.txn = Some(original.unwrap_or(txn));
                             return Err(e);
                         }
                         txn.set_read_view(new_ts, new_view);
-                        if old_view != 0 {
+                        if temporary_rr_read {
+                            restore_txn = original;
+                        } else if old_view != 0 {
                             storage.close_read_view(old_view);
                         } else {
                             storage.unregister_snapshot(old_ts);
@@ -313,6 +336,11 @@ pub fn execute(storage: &dyn Storage, session: &mut Session, stmt: &Stmt) -> Sql
                 if let Err(ref e) = result {
                     if e.code == 1213 {
                         let conn = session.conn_id;
+                        close_txn_read_view(storage, &txn);
+                        if let Some(original) = restore_txn.take() {
+                            close_txn_read_view(storage, &original);
+                        }
+                        session.close_savepoints(storage);
                         txn.rollback();
                         storage.clear_uncommitted(conn);
                         storage.release_locks(conn);
@@ -321,6 +349,10 @@ pub fn execute(storage: &dyn Storage, session: &mut Session, stmt: &Stmt) -> Sql
                     if let Some(b) = backup {
                         txn = b;
                     }
+                }
+                if let Some(original) = restore_txn {
+                    close_txn_read_view(storage, &txn);
+                    txn = original;
                 }
                 if session.txn.is_none() {
                     if let Ok(commits) = txn.commits() {

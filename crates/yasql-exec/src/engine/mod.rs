@@ -97,6 +97,18 @@ impl Session {
         }
     }
 
+    /// Close every savepoint-pinned read view (commit/rollback/disconnect).
+    pub fn close_savepoints(&mut self, storage: &dyn Storage) {
+        for (_, sp_txn, _) in self.savepoints.drain(..) {
+            let view = sp_txn.read_view_id();
+            if view != 0 {
+                storage.close_read_view(view);
+            } else {
+                storage.unregister_snapshot(sp_txn.snapshot_ts());
+            }
+        }
+    }
+
     /// Logical database name (\`yasql\` when unset).
     pub fn db_name(&self) -> &str {
         if self.db.is_empty() {

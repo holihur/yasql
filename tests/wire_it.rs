@@ -2263,6 +2263,71 @@ fn gorm_orm_compat_over_the_wire() {
 }
 
 #[test]
+fn next_key_gap_savepoint_and_rr_views_over_the_wire() {
+    let addr = boot();
+    let mut a = Client::connect(addr, "root", "");
+    let mut b = Client::connect(addr, "root", "");
+    a.query("CREATE TABLE wgap (id INT PRIMARY KEY, k INT, v INT, KEY idx_k (k))");
+    a.query("INSERT INTO wgap VALUES (1, 10, 1), (2, 10, 2), (3, 20, 3)");
+    b.query("SET SESSION innodb_lock_wait_timeout = 0");
+
+    // Secondary index equality/range gap locks block phantom inserts.
+    a.query("BEGIN");
+    a.query("SELECT * FROM wgap WHERE k = 10 FOR UPDATE");
+    b.query("BEGIN");
+    assert_eq!(b.query("INSERT INTO wgap VALUES (4, 10, 99)").err().0, 1205);
+    b.query("ROLLBACK");
+    a.query("ROLLBACK");
+
+    a.query("BEGIN");
+    a.query("SELECT * FROM wgap WHERE k BETWEEN 10 AND 15 FOR UPDATE");
+    b.query("BEGIN");
+    assert_eq!(b.query("INSERT INTO wgap VALUES (5, 12, 99)").err().0, 1205);
+    b.query("ROLLBACK");
+    a.query("ROLLBACK");
+
+    // SAVEPOINT rollback restores a share lock after an X upgrade.
+    a.query("BEGIN");
+    a.query("SELECT * FROM wgap WHERE id = 1 FOR SHARE");
+    a.query("SAVEPOINT sp_up");
+    a.query("SELECT * FROM wgap WHERE id = 1 FOR UPDATE");
+    b.query("BEGIN");
+    assert_eq!(b.query("SELECT * FROM wgap WHERE id = 1 FOR SHARE").err().0, 1205);
+    b.query("ROLLBACK");
+    a.query("ROLLBACK TO SAVEPOINT sp_up");
+    b.query("BEGIN");
+    assert!(matches!(b.query("SELECT * FROM wgap WHERE id = 1 FOR SHARE"), Resp::Rows { .. }));
+    assert_eq!(b.query("SELECT * FROM wgap WHERE id = 1 FOR UPDATE").err().0, 1205);
+    b.query("ROLLBACK");
+    a.query("ROLLBACK");
+
+    // RR locking read is current-read but plain reads keep old snapshot.
+    a.query("BEGIN");
+    let r = a.query("SELECT v FROM wgap WHERE id = 1");
+    assert_eq!(r.rows()[0][0].as_deref(), Some("1"));
+    b.query("UPDATE wgap SET v = 20 WHERE id = 1").ok();
+    let r = a.query("SELECT v FROM wgap WHERE id = 1 FOR UPDATE");
+    assert_eq!(r.rows()[0][0].as_deref(), Some("20"));
+    let r = a.query("SELECT v FROM wgap WHERE id = 1");
+    assert_eq!(r.rows()[0][0].as_deref(), Some("1"));
+    a.query("COMMIT");
+
+    // Savepoint-pinned read view keeps the old version after locking read.
+    b.query("UPDATE wgap SET v = 30 WHERE id = 1").ok();
+    a.query("BEGIN");
+    let r = a.query("SELECT v FROM wgap WHERE id = 1");
+    assert_eq!(r.rows()[0][0].as_deref(), Some("30"));
+    b.query("UPDATE wgap SET v = 40 WHERE id = 1").ok();
+    a.query("SAVEPOINT sp_gc");
+    let r = a.query("SELECT v FROM wgap WHERE id = 1 FOR UPDATE");
+    assert_eq!(r.rows()[0][0].as_deref(), Some("40"));
+    a.query("ROLLBACK TO SAVEPOINT sp_gc");
+    let r = a.query("SELECT id, v FROM wgap WHERE id = 1");
+    assert_eq!(r.rows(), &vec![vec![Some("1".to_string()), Some("30".to_string())]]);
+    a.query("COMMIT");
+}
+
+#[test]
 fn fast_wal_engine_fast_insert_select_increment_wire() {
     let dir = std::env::temp_dir().join(format!(
         "yasql-fast-wire-test-{}-{}",

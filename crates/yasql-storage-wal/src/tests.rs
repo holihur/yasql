@@ -3,8 +3,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
 use yasql_storage_api::{
-    RowId, Storage,
-    TableSchema,
+    DbLockMode, GapBound, KeyPart, RowId, Storage, TableSchema,
 };
 use yasql_storage_api::record::{frame, parse_frames, crc32, WalRecord};
 use yasql_core::types::Value;
@@ -396,4 +395,63 @@ fn concurrent_readers_see_committed_rows() {
     assert_eq!(storage.row_count("t"), 60);
     storage.checkpoint().unwrap();
     assert_eq!(storage.row_count("t"), 60);
+}
+
+
+#[test]
+fn wal_gap_lock_and_read_view_pool_reopen_consistency() {
+    let dir = TempDir::new("gap-rv");
+    {
+        let storage = open(&dir);
+        yasql_storage_api::conformance::seed_simple_table(&storage);
+        let out = storage
+            .insert(
+                "t",
+                vec![vec![Value::Int(1), Value::Str("a".into()), Value::Null]],
+            )
+            .unwrap();
+        let rid = out.row_ids[0];
+        let ts = storage.current_ts();
+        let view = storage.open_read_view(ts);
+        storage
+            .lock_gap(
+                1,
+                "t",
+                "col:0",
+                GapBound::Included(KeyPart::Int(1)),
+                GapBound::Included(KeyPart::Int(10)),
+                DbLockMode::Exclusive,
+                0,
+            )
+            .unwrap();
+        assert_eq!(
+            storage
+                .lock_insert_intention(2, "t", "col:0", &KeyPart::Int(5), 0)
+                .unwrap_err()
+                .code,
+            1205
+        );
+        storage
+            .update("t", &[(rid, vec![(1, Value::Str("changed".into()))])])
+            .unwrap();
+        assert_eq!(
+            storage.scan_at("t", ts).unwrap()[0].values[1],
+            Value::Str("a".into())
+        );
+        assert_eq!(
+            storage.scan("t").unwrap()[0].values[1],
+            Value::Str("changed".into())
+        );
+        storage.release_locks(1);
+        storage.release_locks(2);
+        storage.close_read_view(view);
+        assert_eq!(storage.active_read_view_count(), 0);
+        std::mem::forget(storage);
+    }
+    let reopened = open(&dir);
+    assert_eq!(
+        reopened.scan("t").unwrap()[0].values[1],
+        Value::Str("changed".into())
+    );
+    assert_eq!(reopened.active_read_view_count(), 0);
 }

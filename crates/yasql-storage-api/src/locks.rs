@@ -63,7 +63,9 @@ impl LockKey {
 #[derive(Clone)]
 struct Holder {
     mode: DbLockMode,
-    seq: u64,
+    created_seq: u64,
+    /// Upgrades `(seq, previous_mode)` so rollback to savepoint restores S/X.
+    prior: Vec<(u64, DbLockMode)>,
 }
 
 #[derive(Default)]
@@ -76,7 +78,8 @@ struct GapLockEntry {
     conn: u32,
     key: GapKey,
     mode: DbLockMode,
-    seq: u64,
+    created_seq: u64,
+    prior: Vec<(u64, DbLockMode)>,
 }
 
 #[derive(Clone)]
@@ -191,9 +194,20 @@ impl LockManager {
         let seq = st.next_seq;
         let entry = st.entries.entry(key.clone()).or_default();
         if let Some(h) = entry.holders.get_mut(&conn) {
-            h.mode = merge_mode(h.mode, mode);
+            let merged = merge_mode(h.mode, mode);
+            if merged != h.mode {
+                h.prior.push((seq, h.mode));
+                h.mode = merged;
+            }
         } else {
-            entry.holders.insert(conn, Holder { mode, seq });
+            entry.holders.insert(
+                conn,
+                Holder {
+                    mode,
+                    created_seq: seq,
+                    prior: Vec::new(),
+                },
+            );
         }
     }
 
@@ -308,7 +322,13 @@ impl LockManager {
             .iter_mut()
             .find(|e| e.conn == conn && e.key == key)
         {
-            e.mode = merge_mode(e.mode, mode);
+            let merged = merge_mode(e.mode, mode);
+            if merged != e.mode {
+                st.next_seq = st.next_seq.saturating_add(1);
+                let seq = st.next_seq;
+                e.prior.push((seq, e.mode));
+                e.mode = merged;
+            }
             return false;
         }
         st.next_seq = st.next_seq.saturating_add(1);
@@ -317,7 +337,8 @@ impl LockManager {
             conn,
             key,
             mode,
-            seq,
+            created_seq: seq,
+            prior: Vec::new(),
         });
         true
     }
@@ -471,9 +492,24 @@ impl LockManager {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut empty_keys = Vec::new();
         for (key, entry) in st.entries.iter_mut() {
-            entry
-                .holders
-                .retain(|c, h| !(*c == conn && h.seq > checkpoint));
+            let mut remove_conn = false;
+            if let Some(h) = entry.holders.get_mut(&conn) {
+                if h.created_seq > checkpoint {
+                    remove_conn = true;
+                } else {
+                    while let Some(&(seq, prev)) = h.prior.last() {
+                        if seq > checkpoint {
+                            h.prior.pop();
+                            h.mode = prev;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+            if remove_conn {
+                entry.holders.remove(&conn);
+            }
             if entry.holders.is_empty() {
                 empty_keys.push(key.clone());
             }
@@ -481,8 +517,23 @@ impl LockManager {
         for key in empty_keys {
             st.entries.remove(&key);
         }
-        st.gaps
-            .retain(|g| !(g.conn == conn && g.seq > checkpoint));
+        st.gaps.retain_mut(|g| {
+            if g.conn != conn {
+                return true;
+            }
+            if g.created_seq > checkpoint {
+                return false;
+            }
+            while let Some(&(seq, prev)) = g.prior.last() {
+                if seq > checkpoint {
+                    g.prior.pop();
+                    g.mode = prev;
+                } else {
+                    break;
+                }
+            }
+            true
+        });
         st.inserts
             .retain(|i| !(i.conn == conn && i.seq > checkpoint));
         Self::recount(&st, &self.entries_held);
@@ -564,5 +615,45 @@ impl LockManager {
         st.inserts.retain(|i| i.conn != conn);
         Self::recount(&st, &self.entries_held);
         self.cond.notify_all();
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gap_lock_conflict_and_savepoint_mode_restore() {
+        let lm = LockManager::new();
+        // S lock, savepoint, upgrade to X, rollback to savepoint restores S.
+        lm.lock_row(1, "t", 1, DbLockMode::Shared, 0).unwrap();
+        let cp = lm.lock_checkpoint();
+        lm.lock_row(1, "t", 1, DbLockMode::Exclusive, 0).unwrap();
+        lm.rollback_to(1, cp);
+        lm.lock_row(2, "t", 1, DbLockMode::Shared, 0).unwrap();
+
+        // Range gap lock blocks an insert intention inside, allows outside.
+        lm.lock_gap(
+            1,
+            "t",
+            "col:0",
+            GapBound::Included(KeyPart::Int(10)),
+            GapBound::Included(KeyPart::Int(20)),
+            DbLockMode::Exclusive,
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            lm.lock_insert_intention(2, "t", "col:0", &KeyPart::Int(15), 0)
+                .unwrap_err()
+                .code,
+            1205
+        );
+        lm.lock_insert_intention(2, "t", "col:0", &KeyPart::Int(25), 0)
+            .unwrap();
+        lm.release_all(1);
+        lm.release_all(2);
+        assert!(!lm.has_entries());
     }
 }

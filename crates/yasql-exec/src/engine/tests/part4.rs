@@ -229,6 +229,208 @@ use super::*;
     }
 
     #[test]
+    fn next_key_secondary_savepoint_rr_and_mvcc_views() {
+        let storage = MemoryStorage::new();
+        let mut a = Session::new(1, "root");
+        let mut b = Session::new(2, "root");
+        let mut c = Session::new(3, "root");
+        let run = |s: &dyn Storage, sess: &mut Session, sql: &str| execute_sql(s, sess, sql);
+        run(
+            &storage,
+            &mut a,
+            "CREATE TABLE sec (id INT PRIMARY KEY, k INT, v INT, KEY idx_k (k))",
+        )
+        .unwrap();
+        run(
+            &storage,
+            &mut a,
+            "INSERT INTO sec VALUES (1, 10, 1), (2, 10, 2), (3, 20, 3)",
+        )
+        .unwrap();
+        run(&storage, &mut b, "SET SESSION innodb_lock_wait_timeout = 0").unwrap();
+        run(&storage, &mut c, "SET SESSION innodb_lock_wait_timeout = 0").unwrap();
+
+        // Non-unique secondary index equality must lock the matching value gap
+        // even though rows with k=10 already exist.
+        run(&storage, &mut a, "BEGIN").unwrap();
+        run(&storage, &mut a, "SELECT * FROM sec WHERE k = 10 FOR UPDATE").unwrap();
+        run(&storage, &mut b, "BEGIN").unwrap();
+        let err = run(&storage, &mut b, "INSERT INTO sec VALUES (4, 10, 99)").unwrap_err();
+        assert_eq!(err.code, 1205, "secondary equality phantom must be blocked: {}", err.msg);
+        run(&storage, &mut b, "ROLLBACK").unwrap();
+        run(&storage, &mut a, "ROLLBACK").unwrap();
+
+        run(&storage, &mut a, "BEGIN").unwrap();
+        run(&storage, &mut a, "SELECT * FROM sec WHERE k BETWEEN 10 AND 15 FOR UPDATE").unwrap();
+        run(&storage, &mut b, "BEGIN").unwrap();
+        let err = run(&storage, &mut b, "INSERT INTO sec VALUES (5, 12, 99)").unwrap_err();
+        assert_eq!(err.code, 1205, "secondary range phantom must be blocked: {}", err.msg);
+        run(&storage, &mut b, "ROLLBACK").unwrap();
+        run(&storage, &mut a, "ROLLBACK").unwrap();
+
+        // SAVEPOINT rollback must restore a lock mode upgrade (S -> X -> S),
+        // not keep the X lock or drop the original S lock.
+        run(&storage, &mut a, "BEGIN").unwrap();
+        run(&storage, &mut a, "SELECT * FROM sec WHERE id = 1 FOR SHARE").unwrap();
+        run(&storage, &mut a, "SAVEPOINT sp_up").unwrap();
+        run(&storage, &mut a, "SELECT * FROM sec WHERE id = 1 FOR UPDATE").unwrap();
+        run(&storage, &mut b, "BEGIN").unwrap();
+        let err = run(&storage, &mut b, "SELECT * FROM sec WHERE id = 1 FOR SHARE").unwrap_err();
+        assert_eq!(err.code, 1205, "X upgrade must conflict with share: {}", err.msg);
+        run(&storage, &mut b, "ROLLBACK").unwrap();
+        run(&storage, &mut a, "ROLLBACK TO SAVEPOINT sp_up").unwrap();
+        run(&storage, &mut b, "BEGIN").unwrap();
+        run(&storage, &mut b, "SELECT * FROM sec WHERE id = 1 FOR SHARE").unwrap();
+        let err = run(&storage, &mut b, "SELECT * FROM sec WHERE id = 1 FOR UPDATE").unwrap_err();
+        assert_eq!(err.code, 1205, "original S lock must remain after rollback: {}", err.msg);
+        run(&storage, &mut b, "ROLLBACK").unwrap();
+        run(&storage, &mut a, "ROLLBACK").unwrap();
+
+        // Locking read is a current read in RR but must not advance the
+        // transaction snapshot for subsequent plain reads.
+        run(&storage, &mut a, "BEGIN").unwrap();
+        assert_eq!(run(&storage, &mut a, "SELECT v FROM sec WHERE id = 1").unwrap().rows_first(), Value::Int(1));
+        run(&storage, &mut b, "UPDATE sec SET v = 20 WHERE id = 1").unwrap();
+        assert_eq!(
+            run(&storage, &mut a, "SELECT v FROM sec WHERE id = 1 FOR UPDATE").unwrap().rows_first(),
+            Value::Int(20)
+        );
+        assert_eq!(
+            run(&storage, &mut a, "SELECT v FROM sec WHERE id = 1").unwrap().rows_first(),
+            Value::Int(1)
+        );
+        run(&storage, &mut a, "ROLLBACK").unwrap();
+
+        // RR savepoint + MVCC: rolling back to the savepoint after a locking
+        // read must restore the old snapshot row instead of losing versions.
+        run(&storage, &mut a, "BEGIN").unwrap();
+        assert_eq!(
+            run(&storage, &mut a, "SELECT v FROM sec WHERE id = 1").unwrap().rows_first(),
+            Value::Int(20)
+        );
+        run(&storage, &mut b, "UPDATE sec SET v = 30 WHERE id = 1").unwrap();
+        run(&storage, &mut a, "SAVEPOINT sp_gc").unwrap();
+        assert_eq!(
+            run(&storage, &mut a, "SELECT v FROM sec WHERE id = 1 FOR UPDATE").unwrap().rows_first(),
+            Value::Int(30)
+        );
+        run(&storage, &mut a, "ROLLBACK TO SAVEPOINT sp_gc").unwrap();
+        let rows = match run(&storage, &mut a, "SELECT id, v FROM sec WHERE id = 1").unwrap() {
+            Outcome::Rows { rows, .. } => rows,
+            other => panic!("unexpected {:?}", other),
+        };
+        assert_eq!(rows, vec![vec![Value::Int(1), Value::Int(20)]]);
+        run(&storage, &mut a, "COMMIT").unwrap();
+
+        // READ COMMITTED savepoint rebase also keeps its pinned version alive.
+        run(&storage, &mut b, "UPDATE sec SET v = 40 WHERE id = 1").unwrap();
+        run(&storage, &mut c, "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED").unwrap();
+        run(&storage, &mut c, "BEGIN").unwrap();
+        assert_eq!(
+            run(&storage, &mut c, "SELECT v FROM sec WHERE id = 1").unwrap().rows_first(),
+            Value::Int(40)
+        );
+        run(&storage, &mut b, "UPDATE sec SET v = 50 WHERE id = 1").unwrap();
+        run(&storage, &mut c, "SAVEPOINT sp_rc").unwrap();
+        assert_eq!(
+            run(&storage, &mut c, "SELECT v FROM sec WHERE id = 1 FOR UPDATE").unwrap().rows_first(),
+            Value::Int(50)
+        );
+        run(&storage, &mut c, "ROLLBACK TO SAVEPOINT sp_rc").unwrap();
+        assert_eq!(storage.active_read_view_count(), 2);
+        let rows = match run(&storage, &mut c, "SELECT id, v FROM sec WHERE id = 1").unwrap() {
+            Outcome::Rows { rows, .. } => rows,
+            other => panic!("unexpected {:?}", other),
+        };
+        assert_eq!(rows, vec![vec![Value::Int(1), Value::Int(50)]]);
+        run(&storage, &mut c, "COMMIT").unwrap();
+        assert_eq!(storage.active_read_view_count(), 0);
+    }
+
+    trait OutcomeRowsExt {
+        fn rows_first(&self) -> Value;
+    }
+    impl OutcomeRowsExt for Outcome {
+        fn rows_first(&self) -> Value {
+            match self {
+                Outcome::Rows { rows, .. } => rows
+                    .first()
+                    .and_then(|r| r.first())
+                    .cloned()
+                    .unwrap_or(Value::Null),
+                other => panic!("unexpected {:?}", other),
+            }
+        }
+    }
+
+    #[test]
+    fn deadlock_rollback_releases_read_view() {
+        use std::sync::{mpsc, Arc};
+        let storage = Arc::new(MemoryStorage::new());
+        let mut setup = Session::new(1, "root");
+        execute_sql(
+            storage.as_ref(),
+            &mut setup,
+            "CREATE TABLE dl (id INT PRIMARY KEY, v INT)",
+        )
+        .unwrap();
+        execute_sql(
+            storage.as_ref(),
+            &mut setup,
+            "INSERT INTO dl VALUES (1, 10), (2, 20)",
+        )
+        .unwrap();
+
+        let make_worker = |conn_id: u32, first: &'static str, second: &'static str| {
+            let st = storage.clone();
+            let (ready_tx, ready_rx) = mpsc::channel();
+            let (go_tx, go_rx) = mpsc::channel();
+            let handle = std::thread::spawn(move || {
+                let mut sess = Session::new(conn_id, "root");
+                execute_sql(st.as_ref(), &mut sess, "SET SESSION innodb_lock_wait_timeout = 2").unwrap();
+                execute_sql(st.as_ref(), &mut sess, "BEGIN").unwrap();
+                execute_sql(
+                    st.as_ref(),
+                    &mut sess,
+                    &format!("SELECT * FROM dl WHERE id = {} FOR UPDATE", first),
+                )
+                .unwrap();
+                ready_tx.send(()).unwrap();
+                go_rx.recv().unwrap();
+                let code = execute_sql(
+                    st.as_ref(),
+                    &mut sess,
+                    &format!("SELECT * FROM dl WHERE id = {} FOR UPDATE", second),
+                )
+                .err()
+                .map(|e| e.code);
+                let _ = execute_sql(st.as_ref(), &mut sess, "ROLLBACK");
+                code
+            });
+            (ready_rx, go_tx, handle)
+        };
+        let (r1, g1, h1) = make_worker(2, "1", "2");
+        let (r2, g2, h2) = make_worker(3, "2", "1");
+        r1.recv().unwrap();
+        r2.recv().unwrap();
+        g1.send(()).unwrap();
+        g2.send(()).unwrap();
+        let code1 = h1.join().unwrap();
+        let code2 = h2.join().unwrap();
+        assert!(
+            code1 == Some(1213) || code2 == Some(1213),
+            "expected deadlock victim, got {:?}/{:?}",
+            code1,
+            code2
+        );
+        assert_eq!(
+            storage.active_read_view_count(),
+            0,
+            "deadlock auto-rollback must release its read view"
+        );
+    }
+
+    #[test]
     fn explain_shows_index_usage() {
         let mut db = Db::new();
         db.seed();

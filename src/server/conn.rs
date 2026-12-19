@@ -184,6 +184,7 @@ pub(super) fn handle_connection(
         });
         return Ok(());
     }
+    session.close_savepoints(storage.as_ref());
     if let Some(txn) = session.txn.take() {
         let ts = txn.snapshot_ts();
         let view_id = txn.read_view_id();
@@ -621,6 +622,7 @@ fn process_command(
                 io.write_packet(&eof_packet(0, session_status(session)))?;
             }
             COM_RESET_CONNECTION => {
+                session.close_savepoints(storage);
                 if let Some(txn) = session.txn.take() {
                     let ts = txn.snapshot_ts();
                     let view_id = txn.read_view_id();

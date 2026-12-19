@@ -117,7 +117,7 @@ cargo build --release
 | [`docs/protocol.md`](docs/protocol.md) | 协议支持矩阵、认证、TLS、预处理参数绑定、多库与 `information_schema`、错误码 |
 | [`docs/operations.md`](docs/operations.md) | CLI 选项、配置文件、日志、优雅关闭/信号、备份恢复、Docker 部署、压测基线 |
 | [`docs/concurrency.md`](docs/concurrency.md) | 并发模型、组提交/MVCC、专用 `wal-fast` 引擎 10k QPS 优化、压测历史与后续路线 |
-| [`docs/testing.md`](docs/testing.md) | 221 项测试清单、门禁脚本（含 TLS、视图/触发器/存储程序、JOIN/子查询、外键、索引/优化器、多库/权限、隔离/锁/死锁 WAL 重启、Docker 卷持久化）、自撰 mtr 套件、官方 mysql-test 子集与 go-mysql-server 移植套件、CI |
+| [`docs/testing.md`](docs/testing.md) | 227 项测试清单、门禁脚本（含 TLS、视图/触发器/存储程序、JOIN/子查询、外键、索引/优化器、多库/权限、隔离/锁/死锁 WAL 重启、Docker 卷持久化）、自撰 mtr 套件、官方 mysql-test 子集与 go-mysql-server 移植套件、CI |
 | [`docs/orm_compatibility.md`](docs/orm_compatibility.md) | 主流语言 ORM 与 MySQL 驱动真实客户端兼容质量报告（GORM/XORM/go-sql-driver/mysql/SQLAlchemy/Prisma/Hibernate/Laravel，机器可读 `reports/orm_compatibility.{json,tsv}`，每周 CI 更新） |
 | [`COMPATIBILITY.md`](COMPATIBILITY.md) | 自动生成的兼容性矩阵、覆盖统计与明确产品边界 |
 | [`docs/security.md`](docs/security.md) / [`SECURITY.md`](SECURITY.md) | 威胁模型、默认安全行为、部署加固与漏洞私密报告流程 |
@@ -150,7 +150,7 @@ cargo build --release
 10.3–11.4k QPS；第二轮增量优化（WAL 物理预分配、查询/结果快路径、同批并行 ACK、CPU 亲和/RT 调度）达到 **~12.8–13.8k QPS、p99 ~1.89–2.23ms**；通用 `wal` 引擎基线约 2100–2250 QPS、p99 ~28–34ms。
 未实现复制/binlog/GTID、分布式事务与集群。
 
-- 多写者并行执行/准备与行表锁按行/表隔离冲突，WAL append+fsync 与有序 MVCC 状态应用仍是全局提交点（崩溃安全与单条 `Txn` 原子要求）；已实现 next-key/gap 锁、插入意向锁与 MVCC read view 池（按活跃视图集合精确回收版本、提交/回滚/断连清理视图、SAVEPOINT 回滚锁）；完整 InnoDB 级所有谓词/二级组合锁仍按索引前缀与范围谓词近似。
+- 多写者并行执行/准备与行表锁按行/表隔离冲突，WAL append+fsync 与有序 MVCC 状态应用仍是全局提交点（崩溃安全与单条 `Txn` 原子要求）；已实现 next-key/gap 锁、插入意向锁与 MVCC read view 池（按活跃视图集合精确回收版本、提交/回滚/断连清理视图、SAVEPOINT 回滚锁）；覆盖主键/唯一索引/普通二级索引列上的范围与等值谓词；复杂/不可解析谓词保守锁定相关索引全范围。
 - 索引支持等值/范围/左前缀复合查询、覆盖索引（仅限显式索引声明的列，不含 InnoDB 隐式附带主键列）、索引序扫描、索引条件下推与 JOIN 内表索引嵌套循环；无索引合并/直方图/连接顺序重排；结果集一次性在内存构包。
 - `mysql-test` 门禁含两套：自撰 mtr 形态回归套件（`tests/mtr/`，34 例）与从
   MySQL 8.0.46 `mysql-test` 套件 vendored 的官方子集（`tests/official_mtr/`，
@@ -164,7 +164,7 @@ cargo build --release
 ## 测试
 
 ```bash
-cargo test --workspace               # 221 项单元/集成/并发/协议/fuzz 测试（workspace 全 crate）
+cargo test --workspace               # 227 项单元/集成/并发/协议/fuzz 测试（workspace 全 crate）
 tests/recovery_drill.sh 3307         # WAL 崩溃恢复演练（3 轮，12/12）
 tests/kill9_load.sh 3370             # 并发 kill -9 持久性（7/7）
 tests/interop.sh 3306                # 真实 mysql/mariadb 客户端（23/23）
