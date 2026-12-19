@@ -1050,4 +1050,36 @@ fn orm_client_compatibility_regressions() {
         .contains("DEFAULT CURRENT_TIMESTAMP"));
     db.run("INSERT INTO orm_ts (id) VALUES (1)");
     assert!(!db.rows("SELECT created FROM orm_ts WHERE id = 1").1[0][0].is_null());
+
+    // go-sql-driver/mysql compatibility regressions.
+    db.run("CREATE TABLE gd_aff (id INT PRIMARY KEY, v INT)");
+    db.run("INSERT INTO gd_aff VALUES (1, 0), (2, 0)");
+    assert_eq!(db.affected("UPDATE gd_aff SET v = 0 WHERE id = 1"), 0);
+    db.session.found_rows = true;
+    assert_eq!(db.affected("UPDATE gd_aff SET v = 0 WHERE id = 1"), 1);
+    db.session.found_rows = false;
+
+    db.session.read_only = true;
+    assert_eq!(db.err("CREATE TABLE gd_ro (id INT)").code, 1792);
+    assert_eq!(db.rows("SELECT 1").1, vec![vec![Value::Int(1)]]);
+    db.session.read_only = false;
+
+    db.run("CREATE PROCEDURE gd_sig() BEGIN SELECT 42; SIGNAL SQLSTATE '45001' SET MESSAGE_TEXT = 'boom', MYSQL_ERRNO = 45001; END");
+    match db.run("CALL gd_sig()") {
+        Outcome::Multi { results, error } => {
+            assert_eq!(results.len(), 1);
+            match &results[0] {
+                Outcome::Rows { rows, .. } => assert_eq!(rows, &vec![vec![Value::Int(42)]]),
+                other => panic!("unexpected {:?}", other),
+            }
+            assert_eq!(error.as_ref().map(|e| e.code), Some(45001));
+        }
+        other => panic!("unexpected {:?}", other),
+    }
+    db.run("DROP PROCEDURE gd_sig");
+
+    assert_eq!(
+        db.rows("SELECT CAST('838:59:59' AS TIME), CAST('2011-11-20 21:27:37.1' AS DATETIME(1))").1,
+        vec![vec![s("838:59:59"), s("2011-11-20 21:27:37.1")]]
+    );
 }

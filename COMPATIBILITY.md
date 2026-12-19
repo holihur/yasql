@@ -31,7 +31,7 @@
 | Replication / binlog / distributed | Not supported (boundary) | Single-node product. No binlog, GTID, replication, distributed transactions, sharding or cluster membership. |
 | Full charset/collation matrix, GIS, fulltext, vector, events, LOAD DATA, generated columns | Not supported (boundary) | Classified explicitly in the go-mysql-server manifest (`out-of-scope-feature` etc.); not part of the current product boundary. |
 | Go harness-only assertions | Not supported (test boundary) | Go engine plan/write-info/row-iterator assertions are tracked as structured skips, never used to hide SQL result differences. |
-| ORM compatibility quality report | Supported | Real MySQL-protocol gates for GORM and XORM (upstream full suites), SQLAlchemy, Prisma, Hibernate ORM and Laravel Eloquent via `tests/orm/run_*.sh`; deterministic `reports/orm_compatibility.{json,tsv}` + `docs/orm_compatibility.md` refreshed/checked weekly by `.github/workflows/orm-weekly.yml` with memory storage and runner-temp cleanup. |
+| ORM compatibility quality report | Supported | Real MySQL-protocol gates for GORM and XORM (upstream full suites), go-sql-driver/mysql, SQLAlchemy, Prisma, Hibernate ORM and Laravel Eloquent via `tests/orm/run_*.sh`; deterministic `reports/orm_compatibility.{json,tsv}` + `docs/orm_compatibility.md` refreshed/checked weekly by `.github/workflows/orm-weekly.yml` with memory storage and runner-temp cleanup. |
 
 ## Product boundaries and non-goals
 

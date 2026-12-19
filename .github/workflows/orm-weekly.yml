@@ -34,7 +34,7 @@ jobs:
       - name: Go toolchain
         uses: actions/setup-go@v5
         with:
-          go-version: '1.24.x'
+          go-version: '1.27.x'
           cache: false
 
       - name: Node toolchain
@@ -59,7 +59,7 @@ jobs:
       - name: Install OS build/client tools and Python venv
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends mariadb-client build-essential python3-venv maven
+          sudo apt-get install -y --no-install-recommends mariadb-client build-essential python3-venv maven openssl
           mkdir -p "$RUNNER_TEMP/orm-ci"
           python3 -m venv "$RUNNER_TEMP/orm-ci/venv"
           "$RUNNER_TEMP/orm-ci/venv/bin/pip" install --quiet mysql-connector-python sqlalchemy
@@ -73,6 +73,9 @@ jobs:
 
       - name: Run XORM compatibility gate
         run: bash tests/orm/run_xorm.sh
+
+      - name: Run go-sql-driver/mysql compatibility gate
+        run: bash tests/orm/run_gomysql_driver.sh
 
       - name: Run SQLAlchemy compatibility gate
         run: bash tests/orm/run_sqlalchemy.sh

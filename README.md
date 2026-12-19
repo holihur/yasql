@@ -118,7 +118,7 @@ cargo build --release
 | [`docs/operations.md`](docs/operations.md) | CLI 选项、配置文件、日志、优雅关闭/信号、备份恢复、Docker 部署、压测基线 |
 | [`docs/concurrency.md`](docs/concurrency.md) | 并发模型、组提交/MVCC、专用 `wal-fast` 引擎 10k QPS 优化、压测历史与后续路线 |
 | [`docs/testing.md`](docs/testing.md) | 218 项测试清单、门禁脚本（含 TLS、视图/触发器/存储程序、JOIN/子查询、外键、索引/优化器、多库/权限、隔离/锁/死锁 WAL 重启、Docker 卷持久化）、自撰 mtr 套件、官方 mysql-test 子集与 go-mysql-server 移植套件、CI |
-| [`docs/orm_compatibility.md`](docs/orm_compatibility.md) | 主流语言 ORM 真实客户端兼容质量报告（GORM/XORM/SQLAlchemy/Prisma/Hibernate/Laravel，机器可读 `reports/orm_compatibility.{json,tsv}`，每周 CI 更新） |
+| [`docs/orm_compatibility.md`](docs/orm_compatibility.md) | 主流语言 ORM 与 MySQL 驱动真实客户端兼容质量报告（GORM/XORM/go-sql-driver/mysql/SQLAlchemy/Prisma/Hibernate/Laravel，机器可读 `reports/orm_compatibility.{json,tsv}`，每周 CI 更新） |
 | [`COMPATIBILITY.md`](COMPATIBILITY.md) | 自动生成的兼容性矩阵、覆盖统计与明确产品边界 |
 | [`docs/security.md`](docs/security.md) / [`SECURITY.md`](SECURITY.md) | 威胁模型、默认安全行为、部署加固与漏洞私密报告流程 |
 | [`docs/release.md`](docs/release.md) | 版本策略、Linux 发布资产/校验和/SBOM、GHCR 镜像与升级回滚流程 |

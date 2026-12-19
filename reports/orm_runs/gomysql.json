@@ -1,0 +1,38 @@
+{
+  "driver": "go-sql-driver/mysql 5c4921318b01",
+  "duration_ms": 84212,
+  "environment": {
+    "arch": "x86_64",
+    "os": "linux",
+    "platform": "local",
+    "runtime": "go version go1.27.4 linux/amd64"
+  },
+  "failed": 0,
+  "failure_categories": {},
+  "id": "gomysql",
+  "language": "Go",
+  "last_run_utc": "2026-12-19T10:50:22Z",
+  "name": "go-sql-driver/mysql",
+  "orm_version": "5c4921318b01",
+  "passed": 927,
+  "protocol": "mysql",
+  "reproduce": "bash tests/orm/run_gomysql_driver.sh",
+  "schema": 1,
+  "skip_details": [
+    "TestParsecAuthServer",
+    "TestServerCompression",
+    "TestConnectionAttributes",
+    "FuzzFormatDSN/seed#1",
+    "FuzzFormatDSN/seed#2",
+    "FuzzFormatDSN/seed#15"
+  ],
+  "skip_policy": "upstream-conditional only: MariaDB PARSEC plugin env, external zstd server env, performance_schema connection-attrs env, and invalid-DSN fuzz seeds skip by design; no yasql-specific failures",
+  "skipped": 6,
+  "storage": "memory",
+  "suite_source": "https://github.com/go-sql-driver/mysql@5c4921318b01c71a9a7f940d0680b100484fc708",
+  "suite_version": "5c4921318b01",
+  "total": 933,
+  "yasql_commit": "be697ec89c2751960c94ac040d693f1bb02e6431",
+  "yasql_dirty": true,
+  "yasql_version": "1.0.0"
+}

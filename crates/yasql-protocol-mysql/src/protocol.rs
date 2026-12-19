@@ -1426,6 +1426,42 @@ mod tests {
         let row = text_row_packet(&[Value::Int(1), Value::Null, Value::Str("a".into())]);
         assert_eq!(row, vec![1, b'1', 0xfb, 1, b'a']);
 
+        let mut tiny = Column::with_flags("b", DataType::Int, false, false);
+        tiny.type_name = "tinyint(1)".into();
+        let tp = column_def_packet(&tiny, "t");
+        let mut tpos = 0usize;
+        // skip catalog/schema/table/org/name/org
+        for _ in 0..6 {
+            let _ = read_lenenc_bytes(&tp, &mut tpos).unwrap();
+        }
+        tpos += 1 + 2; // fixed length marker + charset
+        assert_eq!(read_u32(&tp, &mut tpos), Some(1));
+        assert_eq!(tp[tpos], MYSQL_TYPE_TINY);
+        tpos += 1;
+        let tflags = read_u16(&tp, &mut tpos).unwrap();
+        assert!(tflags & NOT_NULL_FLAG != 0);
+
+        let mut dt = Column::new("dt", DataType::DateTime);
+        dt.type_name = "datetime(6)".into();
+        let drow = binary_row_packet(
+            std::slice::from_ref(&dt),
+            &[Value::Str("2011-11-20 21:27:37.123456".into())],
+        );
+        assert_eq!(drow[2], 11);
+        assert_eq!(&drow[10..14], &123456u32.to_le_bytes());
+
+        let mut tm = Column::new("tm", DataType::Time);
+        tm.type_name = "time(6)".into();
+        let trow = binary_row_packet(
+            std::slice::from_ref(&tm),
+            &[Value::Str("-838:59:58.999999".into())],
+        );
+        assert_eq!(trow[2], 12);
+        assert_eq!(trow[3], 1);
+        assert_eq!(u32::from_le_bytes([trow[4], trow[5], trow[6], trow[7]]), 34);
+        assert_eq!(trow[8], 22);
+        assert_eq!(u32::from_le_bytes([trow[11], trow[12], trow[13], trow[14]]), 999999);
+
         let cols = vec![Column::new("id", DataType::Int), Column::new("n", DataType::VarChar(8))];
         let brow = binary_row_packet(&cols, &[Value::Int(7), Value::Null]);
         assert_eq!(brow[0], 0x00);

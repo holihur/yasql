@@ -46,8 +46,8 @@ multidb/shutdown 门禁，确保 10k 门禁采用的专用引擎同样通过真�
 | `tests/fast_wal_parallel_ack_test.sh 3403` | 真实 mysql-connector 并发读写 + 并行 ACK worker/FIFO/增量 apply、CPU 亲和默认与 opt-out、taskset/SCHED_RR 回退路径 | 6+6 checks + fallback |
 | `tests/mtr_subset.sh 3340` | 自撰 mtr 形态套件（34 例）+ **官方 MySQL mysql-test 子集**（33 例，diff 官方 `.result`） | 34/34；官方 30/30 通过 + 3 skip（9%） |
 | `tests/go_mysql_server_test.sh 3391` | vendor 自 dolthub/go-mysql-server 固定 commit 的 `enginetest/queries` 6201 条候选（真实 mysql-connector 严格比较；结构化 manifest 逐条 skip/xfail 原因；enabled 用例 0 失败） | 3445 enabled 全过，2756 逐条分类 skip/xfail |
-| `tests/orm/run_{gorm,xorm,sqlalchemy,prisma,hibernate,laravel}.sh` | 六套真实 MySQL 协议 ORM 门禁：GORM/XORM 上游全量、SQLAlchemy、Prisma、Hibernate ORM、Laravel Eloquent；全部连接 `--storage memory` 临时实例，依赖/源码/缓存位于临时目录 | 全过，报告见 `docs/orm_compatibility.md` |
-| `.github/workflows/orm-weekly.yml` | 每周日 03:00 UTC + 手动触发：在 runner 临时目录准备 Go/Node/Java/PHP/Python 与各 ORM 套件，运行六套门禁、生成/校验 `reports/orm_compatibility.{json,tsv}` 与 `docs/orm_compatibility.md` 并清理全部临时数据（不占本地存储） | 6/6 ORM 门禁全过、报告自动刷新 |
+| `tests/orm/run_{gorm,xorm,gomysql_driver,sqlalchemy,prisma,hibernate,laravel}.sh` | 七套真实 MySQL 协议客户端门禁：GORM/XORM 上游全量、go-sql-driver/mysql 上游全量（含 TLS/LOAD DATA/存储过程/BIT/时间精度）、SQLAlchemy、Prisma、Hibernate ORM、Laravel Eloquent；全部连接 `--storage memory` 临时实例，依赖/源码/缓存位于临时目录 | 全过，报告见 `docs/orm_compatibility.md` |
+| `.github/workflows/orm-weekly.yml` | 每周日 03:00 UTC + 手动触发：在 runner 临时目录准备 Go/Node/Java/PHP/Python 与各 ORM 套件，运行七套门禁、生成/校验 `reports/orm_compatibility.{json,tsv}` 与 `docs/orm_compatibility.md` 并清理全部临时数据（不占本地存储） | 7/7 客户端门禁全过、报告自动刷新 |
 | `tests/shutdown_test.sh 3331` | `SHUTDOWN` / SIGTERM 优雅关闭、退出码 0、checkpoint 后重启一致 | 13/13 |
 | `tests/dump_roundtrip.sh 3350 3351` | mysqldump 导出 → 新实例导入 → 逐行比对 | 5/5 |
 | `tests/load.sh 3360` | 8 写 16 读 × 1000（写者混入 10% UPDATE 共享计数器，专用 `wal-fast` 引擎）：0 错误、无丢失更新、QPS ≥ 10000、p99 ≤ 60ms | PASS（最终 3 次 13405.3 / 14028.2 / 14222.6 QPS，中位 14028.2 ≥13359，p99 1.79–2.47ms，verify ok；同批并行 ACK + CPU 亲和 + `scripts/sched_exec.sh` SCHED_RR/自动回退；原始日志见 `docs/perf/`） |
@@ -139,14 +139,14 @@ cargo llvm-cov --lib --tests            # 覆盖率（需 cargo-llvm-cov）
 ## ORM 兼容质量报告
 
 - 报告入口：`docs/orm_compatibility.md`；机器可读：`reports/orm_compatibility.json` / `.tsv`；原始结果：`reports/orm_runs/*.json`。
-- 覆盖 Go/GORM 与 Go/XORM（均上游 `go test -count=1 ./...` 真实 MySQL 路径）、Python/SQLAlchemy、Node.js/TypeScript/Prisma、Java/Hibernate ORM、PHP/Laravel Eloquent；均通过真实 MySQL 协议连接 `--storage memory` 临时实例执行。
-- 生成/校验：`python3 scripts/generate_orm_report.py` / `python3 scripts/generate_orm_report.py --check`；校验要求六个 ORM 齐全、计数一致、失败数为 0、输出无漂移。
+- 覆盖 Go/GORM、Go/XORM 与 go-sql-driver/mysql（均上游 `go test -count=1 ./...` 真实 MySQL 路径）、Python/SQLAlchemy、Node.js/TypeScript/Prisma、Java/Hibernate ORM、PHP/Laravel Eloquent；均通过真实 MySQL 协议连接 `--storage memory` 临时实例执行。
+- 生成/校验：`python3 scripts/generate_orm_report.py` / `python3 scripts/generate_orm_report.py --check`；校验要求七个客户端套件齐全、计数一致、失败数为 0、输出无漂移。
 - 复现：`cargo build --release` 后依次运行 `bash tests/orm/run_{gorm,xorm,sqlalchemy,prisma,hibernate,laravel}.sh`；每个脚本只使用临时目录并在退出时清理。
-- 跳过策略：GORM 仅允许上游自身方言/已知 MySQL 唯一键匹配限制的显式测试跳过（16 条，报告逐条列明，非 yasql skip）；其它五套套件 0 跳过，发现任何 yasql 不兼容问题均修产品代码并补回归，不允许隐藏失败。
+- 跳过策略：GORM 仅允许上游自身方言/已知 MySQL 唯一键匹配限制的显式测试跳过（16 条，报告逐条列明，非 yasql skip）；go-sql-driver/mysql 仅允许上游环境条件跳过（MariaDB PARSEC 插件、外部 zstd DSN、performance_schema 连接属性、fuzz 无效 DSN seed，共 6 条，逐条列明）；其它五套套件 0 跳过，发现任何 yasql 不兼容问题均修产品代码并补回归，不允许隐藏失败。
 
 ## CI
 
-`.github/workflows/ci.yml` 两个 job（另有 `.github/workflows/release.yml` 在 `v*` tag 上构建 Linux 发布资产与 GHCR Linux amd64 镜像；`.github/workflows/orm-weekly.yml` 每周定时在临时 runner 目录运行六套真实客户端 ORM 门禁并刷新 `docs/orm_compatibility.md` / `reports/orm_compatibility.{json,tsv}`，不保留本地数据）：
+`.github/workflows/ci.yml` 两个 job（另有 `.github/workflows/release.yml` 在 `v*` tag 上构建 Linux 发布资产与 GHCR Linux amd64 镜像；`.github/workflows/orm-weekly.yml` 每周定时在临时 runner 目录运行七套真实客户端兼容门禁并刷新 `docs/orm_compatibility.md` / `reports/orm_compatibility.{json,tsv}`，不保留本地数据）：
 
 - `test`：`cargo build --release`、`cargo test`、Clippy（阻断门禁：
   `cargo clippy --all-targets -- -D warnings`）、`tests/repo_policy_check.sh`、`log_rotation_test.sh`、`recovery_drill.sh`、

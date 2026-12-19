@@ -2224,6 +2224,42 @@ fn gorm_orm_compat_over_the_wire() {
             vec![Some("3".to_string())]
         ]
     );
+
+    // go-sql-driver/mysql metadata, changed-rows, read-only and CALL SIGNAL.
+    c.query("CREATE TABLE gd_meta (tiny TINYINT(1) NOT NULL, b BIT(8), dt DATETIME(6), tm TIME(6), y YEAR NOT NULL)");
+    c.query("INSERT INTO gd_meta VALUES (1, 0x42, '2011-11-20 21:27:37.123456', '-838:59:58.999999', 2006)");
+    let r = c.query("SELECT tiny, b, dt, tm, y FROM gd_meta");
+    assert_eq!(r.cols()[0].1, MYSQL_TYPE_TINY);
+    assert_eq!(r.cols()[1].1, MYSQL_TYPE_BIT);
+    assert_eq!(r.cols()[2].1, MYSQL_TYPE_DATETIME);
+    assert_eq!(r.cols()[3].1, MYSQL_TYPE_TIME);
+    assert_eq!(r.cols()[4].1, MYSQL_TYPE_YEAR);
+    assert_eq!(
+        r.rows(),
+        &vec![vec![
+            Some("1".to_string()),
+            Some("B".to_string()),
+            Some("2011-11-20 21:27:37.123456".to_string()),
+            Some("-838:59:58.999999".to_string()),
+            Some("2006".to_string()),
+        ]]
+    );
+
+    c.query("CREATE TABLE gd_aff (id INT PRIMARY KEY, v INT)");
+    c.query("INSERT INTO gd_aff VALUES (1, 0), (2, 0)");
+    assert_eq!(c.query("UPDATE gd_aff SET v = 0 WHERE id = 1").ok().0, 0);
+    assert_eq!(c.query("UPDATE gd_aff SET v = 1 WHERE id = 1").ok().0, 1);
+
+    c.query("SET SESSION TRANSACTION READ ONLY");
+    assert_eq!(c.query("CREATE TABLE gd_ro (id INT)").err().0, 1792);
+    c.query("SET SESSION TRANSACTION READ WRITE");
+
+    c.query("CREATE PROCEDURE gd_sig() BEGIN SELECT 42; SIGNAL SQLSTATE '45001' SET MESSAGE_TEXT = 'boom', MYSQL_ERRNO = 45001; END");
+    let responses = c.query_all("CALL gd_sig()");
+    assert_eq!(responses.len(), 2);
+    assert_eq!(responses[0].rows(), &vec![vec![Some("42".to_string())]]);
+    assert_eq!(responses[1].err().0, 45001);
+    c.query("DROP PROCEDURE gd_sig");
 }
 
 #[test]

@@ -12,11 +12,12 @@ SRV_PID=""
 
 start_yasql() {
     local port="$1" log="$2"
+    shift 2
     if [ ! -x "$YASQL_BIN" ]; then
         echo "yasql binary not found: $YASQL_BIN (run cargo build --release)" >&2
         exit 1
     fi
-    "$YASQL_BIN" --host 127.0.0.1 --port "$port" --storage memory >"$log" 2>&1 &
+    "$YASQL_BIN" --host 127.0.0.1 --port "$port" --storage memory "$@" >"$log" 2>&1 &
     SRV_PID=$!
     local ready=0
     for _ in $(seq 1 100); do

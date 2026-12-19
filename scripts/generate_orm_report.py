@@ -17,7 +17,7 @@ OUT_JSON = ROOT / "reports" / "orm_compatibility.json"
 OUT_TSV = ROOT / "reports" / "orm_compatibility.tsv"
 OUT_MD = ROOT / "docs" / "orm_compatibility.md"
 
-ORDER = ["gorm", "xorm", "sqlalchemy", "prisma", "hibernate", "laravel"]
+ORDER = ["gorm", "xorm", "gomysql", "sqlalchemy", "prisma", "hibernate", "laravel"]
 META = {
     "gorm": {
         "name": "GORM",
@@ -30,6 +30,12 @@ META = {
         "language": "Go",
         "suite": "upstream go-xorm/xorm `go test -db=mysql ...`",
         "reproduce": "bash tests/orm/run_xorm.sh",
+    },
+    "gomysql": {
+        "name": "go-sql-driver/mysql",
+        "language": "Go",
+        "suite": "upstream go-sql-driver/mysql `go test -count=1 ./...`",
+        "reproduce": "bash tests/orm/run_gomysql_driver.sh",
     },
     "sqlalchemy": {
         "name": "SQLAlchemy",
@@ -219,6 +225,7 @@ def render_md(agg: dict) -> str:
         "cargo build --release",
         "bash tests/orm/run_gorm.sh",
         "bash tests/orm/run_xorm.sh",
+        "bash tests/orm/run_gomysql_driver.sh",
         "bash tests/orm/run_sqlalchemy.sh",
         "bash tests/orm/run_prisma.sh",
         "bash tests/orm/run_hibernate.sh",

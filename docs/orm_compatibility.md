@@ -7,15 +7,16 @@
 ## Summary
 
 - Overall status: **PASS**
-- ORM gates: **6**
-- Real-client cases: **15441** (passed **15425**, failed **0**, skipped **16**)
-- Total gate duration: **609577 ms**
+- ORM gates: **7**
+- Real-client cases: **16374** (passed **16352**, failed **0**, skipped **22**)
+- Total gate duration: **693789 ms**
 - Runtime: yasql MySQL protocol, `--storage memory` (runner-local temporary process; no persisted data).
 
 | ORM | Language | Language/ORM version | Driver | Total | Pass | Fail | Skip | Duration ms | Last run (UTC) | yasql commit |
 | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- | --- |
 | GORM | Go | ead4e04ba7c6 | gorm.io/driver/mysql v1.6.0 + go-sql-driver/mysql | 15134 | 15118 | 0 | 16 | 309647 | 2026-12-19T09:01:35Z | `12592fa5a52b1ca560f6700f1d16b69acb538f03` |
 | XORM | Go | f39e5d9bfdb7 | github.com/go-xorm/xorm + go-sql-driver/mysql v1.4.1 | 243 | 243 | 0 | 0 | 161839 | 2026-12-19T08:54:52Z | `12592fa5a52b1ca560f6700f1d16b69acb538f03` |
+| go-sql-driver/mysql | Go | 5c4921318b01 | go-sql-driver/mysql 5c4921318b01 | 933 | 927 | 0 | 6 | 84212 | 2026-12-19T10:50:22Z | `be697ec89c2751960c94ac040d693f1bb02e6431-dirty` |
 | SQLAlchemy | Python | 2.1.10 | SQLAlchemy 2.1.10 + mysql-connector-python 26.10.0 | 16 | 16 | 0 | 0 | 233 | 2026-12-19T08:51:13Z | `12592fa5a52b1ca560f6700f1d16b69acb538f03` |
 | Prisma | Node.js/TypeScript | 6.19.3 | Prisma CLI 6.19.3 + @prisma/client 6.19.3 + MySQL query engine | 17 | 17 | 0 | 0 | 6111 | 2026-12-19T08:52:07Z | `12592fa5a52b1ca560f6700f1d16b69acb538f03` |
 | Hibernate ORM | Java | 6.6.59.Final | Hibernate ORM 6.6.59.Final + mysql-connector-j 9.2.0 | 14 | 14 | 0 | 0 | 131554 | 2026-12-19T09:04:03Z | `12592fa5a52b1ca560f6700f1d16b69acb538f03` |
@@ -52,6 +53,21 @@
 - Environment: `linux/x86_64`, platform=`local`, runtime=`go version go1.27.4 linux/amd64`
 - yasql: `12592fa5a52b1ca560f6700f1d16b69acb538f03` (version `1.0.0`)
 - Reproduce: `bash tests/orm/run_xorm.sh`
+
+### go-sql-driver/mysql (Go)
+
+- Gate ID: `gomysql`
+- Suite: upstream go-sql-driver/mysql `go test -count=1 ./...`
+- Suite source/version: `https://github.com/go-sql-driver/mysql@5c4921318b01c71a9a7f940d0680b100484fc708` @ `5c4921318b01`
+- ORM version: `5c4921318b01`
+- Driver: `go-sql-driver/mysql 5c4921318b01`
+- Counts: **927/933 passed**, 0 failed, 6 skipped
+- Failure categories: none
+- Skip policy: upstream-conditional only: MariaDB PARSEC plugin env, external zstd server env, performance_schema connection-attrs env, and invalid-DSN fuzz seeds skip by design; no yasql-specific failures
+- Skip details: TestParsecAuthServer, TestServerCompression, TestConnectionAttributes, FuzzFormatDSN/seed#1, FuzzFormatDSN/seed#2, FuzzFormatDSN/seed#15
+- Environment: `linux/x86_64`, platform=`local`, runtime=`go version go1.27.4 linux/amd64`
+- yasql: `be697ec89c2751960c94ac040d693f1bb02e6431-dirty` (version `1.0.0`)
+- Reproduce: `bash tests/orm/run_gomysql_driver.sh`
 
 ### SQLAlchemy (Python)
 
@@ -126,6 +142,7 @@
 cargo build --release
 bash tests/orm/run_gorm.sh
 bash tests/orm/run_xorm.sh
+bash tests/orm/run_gomysql_driver.sh
 bash tests/orm/run_sqlalchemy.sh
 bash tests/orm/run_prisma.sh
 bash tests/orm/run_hibernate.sh

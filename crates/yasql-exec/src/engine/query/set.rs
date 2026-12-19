@@ -147,7 +147,13 @@ pub(crate) fn unify_set_rows(
     for j in 0..ncols {
         let ty = unify_set_type(branch_cols, branch_rows, j);
         if let Some(c) = out_cols.get_mut(j) {
-            c.ty = ty;
+            if c.ty != ty {
+                c.ty = ty;
+                // The set operation recomputes the result type; discard the
+                // first branch's declared spelling so wire metadata follows
+                // the unified type (e.g. INT UNION VARCHAR -> VARCHAR).
+                c.type_name = Arc::from("");
+            }
         }
         for rows in branch_rows.iter_mut() {
             for row in rows.iter_mut() {

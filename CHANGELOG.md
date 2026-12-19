@@ -1,4 +1,10 @@
 # Changelog
+## 新增 go-sql-driver/mysql 真实协议兼容门禁
+
+- 新增 `tests/orm/run_gomysql_driver.sh`：在临时目录按固定 commit 拉取上游 `go-sql-driver/mysql`，自签临时 TLS 证书启动 `--storage memory` 实例，运行全部真实服务器测试（927/933 通过，0 失败，6 条上游环境条件跳过逐条列明），写入 `reports/orm_runs/gomysql.json` 并接入 ORM/驱动兼容报告与每周 CI（Go 工具链升级至 1.27.x）。
+- 补齐驱动所需协议/执行能力：完整列类型元数据（TINYINT/SMALLINT/MEDIUMINT/INT/BIGINT 及 UNSIGNED、BOOLEAN/TINYINT(1)、YEAR、FLOAT/DOUBLE precision、DECIMAL 精度、CHAR/VARCHAR/BINARY/VARBINARY/TEXT/BLOB/ENUM/SET/BIT）、DATETIME/TIME 微秒精度与二进制编码、TLS 握手不吞并 ClientHello、连接 collation、只读会话/事务、SIGNAL 与存储过程多结果集、LOAD DATA LOCAL INFILE、prepared unsigned uint64、UPDATE changed-rows 与 CLIENT_FOUND_ROWS、集合运算类型元数据同步、BIT 文本协议字节编码。
+- 扩展 `orm_client_compatibility_regressions`、协议单测与 `gorm_orm_compat_over_the_wire` 真实协议回归；同步 README/README.en/docs/testing/docs/architecture/COMPATIBILITY 与生成报告。
+
 ## 新增 XORM 真实 MySQL 测试门禁
 
 - 新增 `tests/orm/run_xorm.sh`：在临时目录拉取上游 `go-xorm/xorm`，通过 `go test -db=mysql -conn_str=...` 运行全部 XORM 真实 MySQL 协议测试（243/243 通过，0 失败，0 跳过），并写入 `reports/orm_runs/xorm.json` 与 ORM 兼容报告/每周 CI。
