@@ -345,6 +345,7 @@ fn lua_to_json(v: &LuaValue, null: &Table) -> mlua::Result<serde_json::Value> {
         LuaValue::Number(n) => serde_json::Number::from_f64(*n)
             .map(serde_json::Value::Number)
             .ok_or_else(|| mlua::Error::RuntimeError("ERR Cannot serialise number: must not be NaN or Inf".into()))?,
+        LuaValue::Function(_) => return Err(mlua::Error::RuntimeError("ERR Cannot serialise function: type not supported".into())),
         LuaValue::String(s) => serde_json::Value::String(String::from_utf8_lossy(&s.as_bytes()).into_owned()),
         LuaValue::Table(t) if t.to_pointer() == null.to_pointer() => serde_json::Value::Null,
         LuaValue::Table(t) => {
@@ -656,9 +657,13 @@ fn script_error(e: &mlua::Error, ident: &str, is_function: bool) -> RespValue {
         .and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next())
         .filter(|s| !s.is_empty())
         .unwrap_or("1");
+    let located_lua = clean.starts_with("ERR Cannot serialise") || clean.starts_with("ERR bad argument");
     let already = ["ERR ", "WRONGTYPE ", "NOSCRIPT ", "NOTBUSY ", "NOPERM ", "NOAUTH ", "BUSY ", "OOM ", "CROSSSLOT "]
         .iter().any(|prefix| clean.starts_with(prefix));
-    let msg = if already || clean.starts_with("user_script:") || clean.starts_with("user_function:") {
+    let msg = if located_lua {
+        let rest = clean.strip_prefix("ERR ").unwrap_or(clean);
+        format!("{}:{}: {}", kind, line, rest)
+    } else if already || clean.starts_with("user_script:") || clean.starts_with("user_function:") {
         clean.to_string()
     } else {
         format!("{}:{}: {}", kind, line, clean)
@@ -885,8 +890,11 @@ fn eval_lua(
         if let Some(cjson) = cjson {
             let _ = cjson.set("null", null_tbl.clone());
             let null_enc = null_tbl.clone();
-            let enc = lua.create_function(move |lua, val: LuaValue| {
-                let _ = lua;
+            let enc = lua.create_function(move |lua, vals: MultiValue| {
+                let mut it = vals.into_iter();
+                let Some(val) = it.next() else {
+                    return Err(mlua::Error::RuntimeError("ERR bad argument #1 to 'encode' (expected 1 argument)".into()));
+                };
                 let j = lua_to_json(&val, &null_enc)?;
                 lua.create_string(serde_json::to_string(&j).unwrap_or_else(|_| "null".into()))
             });

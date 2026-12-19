@@ -107,7 +107,14 @@ pub(crate) fn save(store: &mut dyn KvStore, key: &[u8], value: &KvValue, exp: Op
     store.set_raw(key, encode_value(value), exp)
 }
 pub(crate) fn save_nonempty(store: &mut dyn KvStore, key: &[u8], value: &KvValue, exp: Option<i64>, empty: bool) -> SqlResult<()> {
-    if empty { store.del_raw(key)?; } else { save(store, key, value, exp)?; }
+    let is_empty = match value {
+        KvValue::Hash(h) => h.is_empty(),
+        KvValue::List(l) => l.is_empty(),
+        KvValue::Set(s) => s.is_empty(),
+        KvValue::ZSet(z) => z.is_empty(),
+        _ => false,
+    };
+    if empty || is_empty { store.del_raw(key)?; } else { save(store, key, value, exp)?; }
     Ok(())
 }
 pub(crate) fn type_name(v: &KvValue) -> &'static str {
@@ -637,8 +644,14 @@ fn cmd_object(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue>
                         if is_int { "int" } else if s.len() <= 44 { "embstr" } else { "raw" }
                     }
                     KvValue::Hash(_) => "listpack",
-                    KvValue::Set(_) => "listpack",
-                    KvValue::List(_) => "quicklist",
+                    KvValue::Set(s) => {
+                        let all_ints = !s.is_empty() && s.iter().all(|m| {
+                            let Ok(t) = std::str::from_utf8(m) else { return false; };
+                            t.parse::<i64>().ok().is_some_and(|n| t == n.to_string())
+                        });
+                        if all_ints { "intset" } else { "listpack" }
+                    }
+                    KvValue::List(l) => if l.len() <= 128 { "listpack" } else { "quicklist" },
                     KvValue::ZSet(_) => "listpack",
                     KvValue::Stream(_) => "stream",
                 })),
@@ -665,14 +678,17 @@ fn cmd_set(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
     let value = args[1].clone();
     let (mut nx, mut xx, mut get_old, mut keepttl) = (false, false, false, false);
     let mut expire_at: Option<i64> = None;
+    let mut expiry_seen = false;
     let mut i = 2;
     while i < args.len() {
         match upper(&args[i]).as_str() {
             "NX" => { nx = true; i += 1; }
             "XX" => { xx = true; i += 1; }
             "GET" => { get_old = true; i += 1; }
-            "KEEPTTL" => { keepttl = true; i += 1; }
+            "KEEPTTL" => { keepttl = true; expiry_seen = true; i += 1; }
             o @ ("EX" | "PX" | "EXAT" | "PXAT") => {
+                if expiry_seen { return Err(syntax()); }
+                expiry_seen = true;
                 if i + 1 >= args.len() { return Err(syntax()); }
                 let n = parse_i64(&args[i + 1])?;
                 if n <= 0 { return Err(error("ERR invalid expire time in 'set' command")); }
@@ -801,7 +817,8 @@ fn cmd_getrange(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValu
     let mut b = if end < 0 { len + end } else { end };
     if a < 0 { a = 0; }
     if b >= len { b = len - 1; }
-    if a > b || a >= len || b < 0 { return Ok(bulk("")); }
+    if b < 0 { b = 0; }
+    if a > b || a >= len || len == 0 { return Ok(bulk("")); }
     Ok(RespValue::Bulk(Some(s[a as usize..=b as usize].to_vec())))
 }
 fn cmd_setrange(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
@@ -943,9 +960,11 @@ fn cmd_bitcount(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValu
 fn cmd_bitpos(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
     let bit = parse_i64(&args[1])?;
     if bit != 0 && bit != 1 { return Err(error("ERR The bit argument must be 1 or 0.")); }
-    let s = get_string(store, &args[0])?.map(|(s, _)| s).unwrap_or_default();
+    let Some((s, _)) = get_string(store, &args[0])? else {
+        return Ok(RespValue::Integer(0));
+    };
     if s.is_empty() {
-        return Ok(RespValue::Integer(if bit == 0 { 0 } else { -1 }));
+        return Ok(RespValue::Integer(-1));
     }
     let bit_mode = args.len() >= 5 && eqi(&args[4], "BIT");
     if args.len() >= 5 && !bit_mode && !eqi(&args[4], "BYTE") { return Err(syntax()); }
@@ -1128,61 +1147,71 @@ fn cmd_lcs(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
             "MINMATCHLEN" => {
                 if i + 1 >= args.len() { return Err(syntax()); }
                 let n = parse_i64(&args[i + 1])?;
-                if n < 0 { min_match = 0; } else { min_match = n as usize; }
+                min_match = if n < 0 { 0 } else { n as usize };
                 i += 2;
             }
             _ => return Err(syntax()),
         }
     }
-    if want_idx && want_len {
+    if want_len && want_idx {
         return Err(error("ERR If you want both the length and indexes, please just use IDX."));
     }
-    if with_match_len && !want_idx { return Err(syntax()); }
     let a = get_string(store, &args[0])?.map(|(s, _)| s).unwrap_or_default();
     let b = get_string(store, &args[1])?.map(|(s, _)| s).unwrap_or_default();
-    let mut dp = vec![vec![0usize; b.len() + 1]; a.len() + 1];
-    for x in 0..a.len() {
-        for y in 0..b.len() {
-            dp[x + 1][y + 1] = if a[x] == b[y] { dp[x][y] + 1 } else { dp[x][y + 1].max(dp[x + 1][y]) };
+    let (alen, blen) = (a.len(), b.len());
+    let mut dp = vec![vec![0u32; blen + 1]; alen + 1];
+    for x in 1..=alen {
+        for y in 1..=blen {
+            dp[x][y] = if a[x - 1] == b[y - 1] { dp[x - 1][y - 1] + 1 }
+                else { let l1 = dp[x - 1][y]; let l2 = dp[x][y - 1]; if l1 > l2 { l1 } else { l2 } };
         }
     }
-    let len = dp[a.len()][b.len()];
+    let len = dp[alen][blen];
     if want_len { return Ok(RespValue::Integer(len as i64)); }
-    let mut pairs: Vec<(usize, usize)> = Vec::new();
-    let (mut x, mut y) = (a.len(), b.len());
-    while x > 0 && y > 0 {
-        if a[x - 1] == b[y - 1] { pairs.push((x - 1, y - 1)); x -= 1; y -= 1; }
-        else if dp[x - 1][y] >= dp[x][y - 1] { x -= 1; } else { y -= 1; }
-    }
-    pairs.reverse();
-    if !want_idx {
-        let out: Vec<u8> = pairs.iter().map(|(p, _)| a[*p]).collect();
-        return Ok(RespValue::Bulk(Some(out)));
-    }
-    let mut runs: Vec<(usize, usize, usize, usize)> = Vec::new();
-    for (pa, pb) in pairs {
-        if let Some(last) = runs.last_mut() {
-            if last.1 + 1 == pa && last.3 + 1 == pb {
-                last.1 = pa; last.3 = pb; continue;
-            }
-        }
-        runs.push((pa, pa, pb, pb));
-    }
+    let mut result = vec![0u8; len as usize];
+    let mut idx = len as usize;
+    let (mut arange_start, mut arange_end, mut brange_start, mut brange_end) = (alen, 0usize, 0usize, 0usize);
     let mut matches: Vec<RespValue> = Vec::new();
-    for (as_, ae, bs, be) in runs.into_iter().rev() {
-        let mlen = ae - as_ + 1;
-        if mlen < min_match { continue; }
-        let mut item = vec![
-            RespValue::Array(Some(vec![RespValue::Integer(as_ as i64), RespValue::Integer(ae as i64)])),
-            RespValue::Array(Some(vec![RespValue::Integer(bs as i64), RespValue::Integer(be as i64)])),
-        ];
-        if with_match_len { item.push(RespValue::Integer(mlen as i64)); }
-        matches.push(RespValue::Array(Some(item)));
+    let (mut x, mut y) = (alen, blen);
+    while x > 0 && y > 0 {
+        let mut emit = false;
+        if a[x - 1] == b[y - 1] {
+            idx -= 1; result[idx] = a[x - 1];
+            if arange_start == alen {
+                arange_start = x - 1; arange_end = x - 1;
+                brange_start = y - 1; brange_end = y - 1;
+            } else if arange_start == x && brange_start == y {
+                arange_start -= 1; brange_start -= 1;
+            } else {
+                emit = true;
+            }
+            if arange_start == 0 || brange_start == 0 { emit = true; }
+            x -= 1; y -= 1;
+        } else {
+            if dp[x - 1][y] > dp[x][y - 1] { x -= 1; } else { y -= 1; }
+            if arange_start != alen { emit = true; }
+        }
+        if emit {
+            let match_len = arange_end - arange_start + 1;
+            if (min_match == 0 || match_len >= min_match) && want_idx {
+                let mut item = vec![
+                    RespValue::Array(Some(vec![RespValue::Integer(arange_start as i64), RespValue::Integer(arange_end as i64)])),
+                    RespValue::Array(Some(vec![RespValue::Integer(brange_start as i64), RespValue::Integer(brange_end as i64)])),
+                ];
+                if with_match_len { item.push(RespValue::Integer(match_len as i64)); }
+                matches.push(RespValue::Array(Some(item)));
+            }
+            arange_start = alen;
+        }
     }
-    Ok(RespValue::Map(vec![
-        (bulk("matches"), RespValue::Array(Some(matches))),
-        (bulk("len"), RespValue::Integer(len as i64)),
-    ]))
+    if want_idx {
+        Ok(RespValue::Map(vec![
+            (bulk("matches"), RespValue::Array(Some(matches))),
+            (bulk("len"), RespValue::Integer(len as i64)),
+        ]))
+    } else {
+        Ok(RespValue::Bulk(Some(result)))
+    }
 }
 
 // -- hashes ----------------------------------------------------------------
@@ -1685,7 +1714,7 @@ fn cmd_lpos(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
     let mut i = 2;
     while i < args.len() {
         match upper(&args[i]).as_str() {
-            "RANK" => { if i + 1 >= args.len() { return Err(syntax()); } rank = parse_i64(&args[i + 1])?; if rank == 0 { return Err(error("ERR RANK can't be zero")); } i += 2; }
+            "RANK" => { if i + 1 >= args.len() { return Err(syntax()); } rank = parse_i64(&args[i + 1])?; if rank == 0 { return Err(error("ERR RANK can't be zero: use 1 to start from the first match, 2 from the second ... or use negative to start from the end of the list")); } i += 2; }
             "COUNT" => {
                 if i + 1 >= args.len() { return Err(syntax()); }
                 let c = parse_i64(&args[i + 1])?;

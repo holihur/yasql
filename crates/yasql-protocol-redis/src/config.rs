@@ -8,6 +8,7 @@ fn defaults() -> HashMap<String, String> {
         ("appendonly", "no"), ("dbfilename", "dump.rdb"), ("databases", "16"),
         ("dir", ""), ("loglevel", "notice"), ("lua-time-limit", "5000"),
         ("maxmemory", "0"), ("maxmemory-policy", "noeviction"),
+        ("maxmemory-samples", "5"), ("maxmemory-eviction-tenacity", "10"), ("maxmemory-clients", "0"),
         ("notify-keyspace-events", ""), ("protected-mode", "yes"),
         ("replica-read-only", "yes"), ("save", ""), ("tcp-keepalive", "300"),
         ("timeout", "0"),
@@ -41,10 +42,12 @@ pub fn parse_memory(s: &str) -> Result<u64, String> {
 pub fn set(name: &str, value: &str) -> Result<(), String> {
     let key = name.to_ascii_lowercase();
     let val = match key.as_str() {
-        "maxmemory" => parse_memory(value)?.to_string(),
+        "maxmemory" => parse_memory(value)
+            .map_err(|_| format!("ERR CONFIG SET failed (possibly related to argument '{}') - argument must be a memory value", name))?
+            .to_string(),
         "maxmemory-policy" => {
             if !matches!(value, "noeviction" | "allkeys-lru" | "allkeys-lfu" | "allkeys-random" | "volatile-lru" | "volatile-lfu" | "volatile-random" | "volatile-ttl") {
-                return Err(format!("ERR CONFIG SET failed (possibly related to argument '{}') - argument must be one of the following: noeviction, allkeys-lru, allkeys-lfu, allkeys-random, volatile-lru, volatile-lfu, volatile-random, volatile-ttl", name));
+                return Err(format!("ERR CONFIG SET failed (possibly related to argument '{}') - argument(s) must be one of the following: volatile-lru, volatile-lfu, volatile-random, volatile-ttl, allkeys-lru, allkeys-lfu, allkeys-random, noeviction", name));
             }
             value.to_string()
         }

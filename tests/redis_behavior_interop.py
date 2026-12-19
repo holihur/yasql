@@ -467,7 +467,7 @@ def sort_hll_scan_client_checks(r):
     assert 900 <= n <= 1100, n
     regs = arr(r, "PFDEBUG", "GETREG", "pfm")
     assert len(regs) == 16384 and all(x[0] == ":" for x in regs[:32])
-    assert r.cmd("PFDEBUG", "ENCODING", "pfm") == ("$", b"dense")
+    assert r.cmd("PFDEBUG", "ENCODING", "pfm") == ("+", "dense")
     assert integer(r, "PFDEBUG", "TODENSE", "pfm") == 0
     assert r.cmd("PFSELFTEST") == ("+", "OK")
     assert r.cmd("PFDEBUG", "GETREG", "missing_pf")[0] == "-"
@@ -1039,6 +1039,84 @@ def final_audit_checks(r, rp):
         ), ex
     finally:
         m.close()
+    # Latest independent audit: empty collection cleanup, stream history/FULL,
+    # RESP shapes, string/key boundaries, config metadata and cjson errors.
+    for setup, cmd, key, kind in (
+        (("HSET", "eh", "f", "v"), ("HDEL", "eh", "f"), "eh", "hash"),
+        (("SADD", "es", "a"), ("SREM", "es", "a"), "es", "set"),
+        (("RPUSH", "el", "a"), ("LPOP", "el"), "el", "list"),
+        (("ZADD", "ez", "1", "a"), ("ZREM", "ez", "a"), "ez", "zset"),
+        (("HSET", "eh2", "f", "v"), ("HGETDEL", "eh2", "FIELDS", "1", "f"), "eh2", "hash"),
+    ):
+        r.cmd("DEL", key)
+        r.cmd(*setup)
+        r.cmd(*cmd)
+        assert r.cmd("EXISTS", key) == (":", "0"), (key, kind)
+        assert r.cmd("TYPE", key) == ("+", "none")
+
+    assert r.cmd("SET", "vs", "v", "EX", "10", "PX", "20") == ("-", "ERR syntax error")
+    ok(r, "SET", "s", "Hello World")
+    assert r.cmd("GETRANGE", "s", "0", "-200") == ("$", b"H")
+    ok(r, "SET", "emptybit", "")
+    assert r.cmd("BITPOS", "emptybit", "0") == (":", "-1")
+    assert r.cmd("BITPOS", "missingbit", "0") == (":", "0")
+
+    # LCS tie-break and ranges match Redis 8.
+    ok(r, "MSET", "lcs_a", "ohmytext", "lcs_b", "mynewtext")
+    assert r.cmd("LCS", "lcs_a", "lcs_b") == ("$", b"mytext")
+    idx = _array_entry_map(r.cmd("LCS", "lcs_a", "lcs_b", "IDX"))
+    assert idx[b"len"] == (":", "6") and len(idx[b"matches"][1]) == 2, idx
+    wm = _array_entry_map(r.cmd("LCS", "lcs_a", "lcs_b", "IDX", "WITHMATCHLEN"))
+    assert wm[b"matches"][1][0][1][2] == (":", "4"), wm
+    assert r.cmd("ZDIFF", "2", "lz8", "lz9", "WEIGHTS", "1", "2") == ("-", "ERR syntax error")
+    assert r.cmd("ZDIFFSTORE", "lzd", "2", "lz8", "lz9", "AGGREGATE", "SUM") == ("-", "ERR syntax error")
+    assert r.cmd("ZRANK", "lz8", "missing", "WITHSCORE") == ("*", None)
+
+    assert integer(r, "SADD", "iset8", "1", "2", "3") == 3
+    assert integer(r, "RPUSH", "ilist8", "a", "b") == 2
+    assert r.cmd("OBJECT", "ENCODING", "iset8") == ("$", b"intset")
+    assert r.cmd("OBJECT", "ENCODING", "ilist8") == ("$", b"listpack")
+    assert r.cmd("LPOS", "ilist8", "a", "RANK", "0") == (
+        "-", "ERR RANK can't be zero: use 1 to start from the first match, 2 from the second ... or use negative to start from the end of the list"
+    )
+
+    # Streams: history pending-only, FULL shape and LIMIT syntax validation.
+    r.cmd("DEL", "s8")
+    assert r.cmd("XADD", "s8", "1-0", "f", "v") == ("$", b"1-0")
+    ok(r, "XGROUP", "CREATE", "s8", "g8", "0")
+    hist = r.cmd("XREADGROUP", "GROUP", "g8", "c8", "STREAMS", "s8", "0")
+    assert hist == ("*", [("*", [("$", b"s8"), ("*", [])])]), hist
+    assert r.cmd("XTRIM", "s8", "MAXLEN", "1", "garbage") == ("-", "ERR syntax error")
+    assert r.cmd("XTRIM", "s8", "MAXLEN", "1", "LIMIT", "1") == (
+        "-", "ERR syntax error, LIMIT cannot be used without the special ~ option"
+    )
+    assert r.cmd("XADD", "sx8", "MAXLEN", "2", "LIMIT", "1", "*", "f", "v") == (
+        "-", "ERR syntax error, LIMIT cannot be used without the special ~ option"
+    )
+    full = _array_entry_map(r.cmd("XINFO", "STREAM", "s8", "FULL", "COUNT", "1"))
+    assert b"entries" in full and b"groups" in full and len(full[b"entries"][1]) == 1, full
+
+    # PFDEBUG type/encoding and CONFIG metadata/error wording.
+    r.cmd("DEL", "pfsmall")
+    assert integer(r, "PFADD", "pfsmall", "a") == 1
+    assert r.cmd("PFDEBUG", "ENCODING", "pfsmall") == ("+", "sparse")
+    assert r.cmd("PFDEBUG", "BOGUS", "pfsmall") == ("-", "ERR Unknown PFDEBUG subcommand 'BOGUS'")
+    cfg = r.cmd("CONFIG", "GET", "maxmemory*")[1]
+    names = {cfg[i][1] for i in range(0, len(cfg), 2)}
+    assert {b"maxmemory", b"maxmemory-policy", b"maxmemory-samples", b"maxmemory-eviction-tenacity", b"maxmemory-clients"} <= names
+    assert r.cmd("CONFIG", "SET", "maxmemory", "abc") == (
+        "-", "ERR CONFIG SET failed (possibly related to argument 'maxmemory') - argument must be a memory value"
+    )
+    assert r.cmd("CONFIG", "SET", "maxmemory-policy", "bogus") == (
+        "-", "ERR CONFIG SET failed (possibly related to argument 'maxmemory-policy') - argument(s) must be one of the following: volatile-lru, volatile-lfu, volatile-random, volatile-ttl, allkeys-lru, allkeys-lfu, allkeys-random, noeviction"
+    )
+    for script, msg in (
+        ("return cjson.encode(function() end)", "ERR user_script:1: Cannot serialise function: type not supported"),
+        ("return cjson.encode(1/0)", "ERR user_script:1: Cannot serialise number: must not be NaN or Inf"),
+        ("return cjson.encode()", "ERR user_script:1: bad argument #1 to 'encode' (expected 1 argument)"),
+    ):
+        res = r.cmd("EVAL", script, "0")
+        assert res[0] == "-" and res[1].startswith(msg), (script, res)
     ok(r, "FLUSHALL")
 
 

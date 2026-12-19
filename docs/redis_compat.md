@@ -69,7 +69,12 @@
 
 ### 3. 核心数据类型与语义
 
-- 数据类型：String/Bitmap/Bitfield/LCS、Key/Expire/TTL 条件（NX/XX/GT/LT）、SCAN
+- 空集合键清理：Hash/List/Set/ZSet 的所有删除/弹出/裁剪命令在集合变空时删除键
+  （`EXISTS=0`、`TYPE=none`），与 Redis 8 一致；实测覆盖 `HDEL`/`HGETDEL`/`SREM`/`SPOP`/
+  `SMOVE`/`LPOP`/`LREM`/`LMOVE`/`LMPOP`/`BLPOP`/`ZREM`/`ZPOPMIN`/`ZREMRANGEBYRANK`/
+  `ZMPOP`/`BZPOPMIN` 等。
+- 数据类型：String/Bitmap/Bitfield/LCS（与 Redis 8 相同的 DP tie-break/IDX 合并区间）、
+  Key/Expire/TTL 条件（NX/XX/GT/LT）、SCAN
   MATCH/COUNT/TYPE、Hash（含字段级 TTL 与 Redis 8 `HGETEX`/`HSETEX`、
   `HEXPIRE`/`HTTL`/`HPERSIST`/`HGETDEL`；`HSETEX`/`HGETEX`/`HEXPIRE*` 支持
   `EX 0` 立即删除字段、`FIELDS numfields` 校验与互斥选项报错）、List（含 `LMOVE`/`LMPOP`/`LPOS`）、
@@ -77,8 +82,21 @@
   （52-bit geohash、`GEOPOS`/`GEOSEARCH`）、Stream（`XADD`/`XRANGE`/`XGROUP`/
   `XREADGROUP`/`XACK`/`XPENDING`/`XCLAIM`/`XAUTOCLAIM`/`XINFO`）、`SORT BY/GET/STORE`、
   `DUMP`/`RESTORE`。
-- HLL 使用 16384 寄存器 dense HyperLogLog 与独立 64-bit hash，`PFADD`/`PFCOUNT`/
-  `PFMERGE` 具备实际基数估计收敛性（非成员列表），`PFDEBUG GETREG` 返回完整寄存器数组。
+- HLL 使用 16384 寄存器 HyperLogLog 与独立 64-bit hash，`PFADD`/`PFCOUNT`/
+  `PFMERGE` 具备实际基数估计收敛性（非成员列表），`PFDEBUG GETREG` 返回完整寄存器数组，
+  `PFDEBUG ENCODING` 返回官方 simple-string（小基数 `sparse`/大基数 `dense`），未知子命令
+  使用官方错误文本。
+- Stream：`XREADGROUP` 历史 ID（如 `0`）只返回该消费者 pending 条目而不是全部 stream；
+  `XINFO STREAM FULL [COUNT n]` 输出 `entries`/`groups`/`pending`/`consumers` 官方结构；
+  `XTRIM`/`XADD` 校验 `LIMIT` 仅能与 `~` 同用并拒绝尾随垃圾参数。
+- RESP 类型细节：RESP3 `GEOSEARCH/GEORADIUS WITHCOORD` 坐标为 double（RESP2 为短精度
+  bulk）；`ZRANK/ZREVRANK ... WITHSCORE` 缺失成员返回 null array；`OBJECT ENCODING` 对小
+  整数集合返回 `intset`、小 list 返回 `listpack`。
+- 字符串/配置：`SET` 多个过期选项返回 syntax error；`GETRANGE` 负数 end 夹取到 0；
+  空字符串键 `BITPOS` 与不存在键区分；`ZDIFF/ZDIFFSTORE` 拒绝 `WEIGHTS/AGGREGATE`；
+  `CONFIG GET maxmemory*` 包含 `maxmemory-samples`/`maxmemory-eviction-tenacity`/
+  `maxmemory-clients`，`CONFIG SET` 错误参数名/策略枚举顺序与 Redis 8 一致；Lua `cjson`
+  序列化错误带 `user_script:N:` 前缀。
 - 过期：访问时惰性过期 + 100ms 后台主动 `kv_purge_expired`（后台清理与命令执行共用
   KV 串行锁，避免清理与读/写事务竞态返回事务冲突）；`maxmemory`：
   `noeviction` 超限时仅 `denyoom` 命令返回官方 OOM 错误（`DEL`/`UNLINK`/`EXPIRE`/

@@ -376,7 +376,9 @@ fn cmd_zrank(store: &mut dyn KvStore, args: &[Vec<u8>], rev: bool) -> SqlResult<
     let withscore = args.get(2).is_some_and(|a| eqi(a, "WITHSCORE"));
     if args.len() > 3 || (args.len() == 3 && !withscore) { return Err(syntax()); }
     let z = get_zset(store, &args[0])?.map(|(z, _)| z).unwrap_or_default();
-    let Some(idx) = z.iter().position(|(m, _)| m == &args[1]) else { return Ok(RespValue::Bulk(None)); };
+    let Some(idx) = z.iter().position(|(m, _)| m == &args[1]) else {
+        return Ok(if withscore { RespValue::Array(None) } else { RespValue::Bulk(None) });
+    };
     let rank = if rev { z.len() - 1 - idx } else { idx } as i64;
     if withscore { Ok(RespValue::Array(Some(vec![RespValue::Integer(rank), RespValue::Double(z[idx].1)]))) } else { Ok(RespValue::Integer(rank)) }
 }
@@ -477,11 +479,13 @@ fn zsetop(store: &mut dyn KvStore, args: &[Vec<u8>], op: ZSetOp, start: usize, c
     while i < args.len() {
         match upper(&args[i]).as_str() {
             "WEIGHTS" => {
+                if matches!(op, ZSetOp::Diff) { return Err(syntax()); }
                 if i + n >= args.len() { return Err(syntax()); }
                 for (j, w) in weights.iter_mut().enumerate() { *w = parse_score(&args[i + 1 + j])?; }
                 i += 1 + n;
             }
             "AGGREGATE" => {
+                if matches!(op, ZSetOp::Diff) { return Err(syntax()); }
                 if i + 1 >= args.len() { return Err(syntax()); }
                 aggregate = upper(&args[i + 1]);
                 if !matches!(aggregate.as_str(), "SUM" | "MIN" | "MAX") { return Err(syntax()); }
@@ -710,10 +714,13 @@ fn cmd_pfdebug(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue
     };
     match sub.as_str() {
         "GETREG" => Ok(RespValue::Array(Some(regs.into_iter().map(|r| RespValue::Integer(r as i64)).collect()))),
-        "ENCODING" => Ok(bulk("dense")),
+        "ENCODING" => {
+            let nonzero = regs.iter().filter(|r| **r > 0).count();
+            Ok(RespValue::Simple(if nonzero <= 128 { "sparse" } else { "dense" }.into()))
+        }
         "TODENSE" => Ok(RespValue::Integer(0)),
         "DECODE" => Err(error("ERR HLL encoding is not sparse")),
-        _ => Err(error("ERR Unknown PFDEBUG subcommand or wrong number of arguments for 'PFDEBUG'")),
+        _ => Err(error(format!("ERR Unknown PFDEBUG subcommand '{}'", sub))),
     }
 }
 
@@ -899,7 +906,7 @@ fn geo_reply(rows: Vec<(Vec<u8>, f64, f64)>, p: &GeoParams, storedist: bool) -> 
         if p.withhash { v.push(RespValue::Integer(score as i64)); }
         if p.withcoord {
             let (lo, la) = geo_decode(score);
-            v.push(RespValue::Array(Some(vec![bulk(format!("{:.17}", lo)), bulk(format!("{:.17}", la))])));
+            v.push(RespValue::Array(Some(vec![RespValue::Double(lo), RespValue::Double(la)])));
         }
         RespValue::Array(Some(v))
     }).collect()
@@ -1227,7 +1234,11 @@ fn cmd_xadd(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
             "MAXLEN" | "MINID" => {
                 let is_max = eqi(&args[i], "MAXLEN");
                 i += 1;
-                if i < args.len() && (args[i] == b"~" || args[i] == b"=") { i += 1; }
+                let mut approx = false;
+                if i < args.len() && (args[i] == b"~" || args[i] == b"=") {
+                    approx = args[i] == b"~";
+                    i += 1;
+                }
                 if i >= args.len() { return Err(syntax()); }
                 if is_max {
                     maxlen = Some(parse_u64(&args[i])? as usize);
@@ -1236,7 +1247,12 @@ fn cmd_xadd(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
                     minid = Some((a, b));
                 }
                 i += 1;
-                if i + 1 < args.len() && eqi(&args[i], "LIMIT") { i += 2; }
+                if i < args.len() && eqi(&args[i], "LIMIT") {
+                    if !approx { return Err(error("ERR syntax error, LIMIT cannot be used without the special ~ option")); }
+                    if i + 1 >= args.len() { return Err(syntax()); }
+                    let _ = parse_u64(&args[i + 1])?;
+                    i += 2;
+                }
             }
             _ => break,
         }
@@ -1322,23 +1338,41 @@ fn cmd_xtrim(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> 
     if args.len() < 3 { return Err(syntax()); }
     let mode = upper(&args[1]);
     let mut i = 2;
-    if i < args.len() && (args[i] == b"~" || args[i] == b"=") { i += 1; }
+    let mut approx = false;
+    if i < args.len() && (args[i] == b"~" || args[i] == b"=") {
+        approx = args[i] == b"~";
+        i += 1;
+    }
     if i >= args.len() { return Err(syntax()); }
+    let threshold = args[i].clone();
+    i += 1;
+    if i < args.len() {
+        if eqi(&args[i], "LIMIT") {
+            if !approx { return Err(error("ERR syntax error, LIMIT cannot be used without the special ~ option")); }
+            if i + 1 >= args.len() { return Err(syntax()); }
+            let _ = parse_u64(&args[i + 1])?;
+            i += 2;
+        } else {
+            return Err(syntax());
+        }
+    }
+    if i != args.len() { return Err(syntax()); }
     let Some((mut s, exp)) = get_stream(store, &args[0])? else { return Ok(RespValue::Integer(0)); };
     let before = s.entries.len();
     match mode.as_str() {
         "MAXLEN" => {
-            let n = parse_u64(&args[i])? as usize;
+            let n = parse_u64(&threshold)? as usize;
             if s.entries.len() > n { let drop = s.entries.len() - n; s.entries.drain(..drop); }
         }
         "MINID" => {
-            let (ms, seq, _) = parse_stream_id_part(&args[i], 0, false)?;
+            let (ms, seq, _) = parse_stream_id_part(&threshold, 0, false)?;
             s.entries.retain(|e| e.id >= (ms, seq));
         }
         _ => return Err(syntax()),
     }
     let n = (before - s.entries.len()) as i64;
-    save(store, &args[0], &KvValue::Stream(s), exp)?;
+    if s.entries.is_empty() && s.groups.is_empty() { store.del_raw(&args[0])?; }
+    else { save(store, &args[0], &KvValue::Stream(s), exp)?; }
     Ok(RespValue::Integer(n))
 }
 fn cmd_xsetid(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
@@ -1541,7 +1575,13 @@ fn cmd_xreadgroup(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespVa
         };
         let last = s.groups[gi].last_id;
         let start = if idb == b">" { last } else { parse_xrange_id(idb, false)?.0 };
-        let delivered: Vec<StreamEntry> = s.entries.iter().filter(|e| e.id > start).take(count.unwrap_or(usize::MAX)).cloned().collect();
+        let delivered: Vec<StreamEntry> = if idb == b">" {
+            s.entries.iter().filter(|e| e.id > start).take(count.unwrap_or(usize::MAX)).cloned().collect()
+        } else {
+            let pending = &s.groups[gi].pending;
+            s.entries.iter().filter(|e| e.id > start && pending.iter().any(|p| p.id == e.id && p.consumer == consumer))
+                .take(count.unwrap_or(usize::MAX)).cloned().collect()
+        };
         let now = now_ms().max(0) as u64;
         let entries_resp: Vec<RespValue> = delivered.iter().map(stream_entry_resp).collect();
         {
@@ -1573,7 +1613,7 @@ fn cmd_xreadgroup(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespVa
             }
         }
         save(store, k, &KvValue::Stream(s), exp)?;
-        if !delivered.is_empty() {
+        if idb != b">" || !delivered.is_empty() {
             out.push((bulk(k), RespValue::Array(Some(entries_resp))));
         }
     }
@@ -1770,18 +1810,82 @@ fn cmd_xinfo(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> 
     if args.len() < 2 { return Err(syntax()); }
     let Some((s, _)) = get_stream(store, &args[1])? else { return Err(error("ERR no such key")); };
     match sub.as_str() {
-        "STREAM" => Ok(RespValue::Map(vec![
-            (bulk("length"), RespValue::Integer(s.entries.len() as i64)),
-            (bulk("radix-tree-keys"), RespValue::Integer(s.entries.len() as i64)),
-            (bulk("radix-tree-nodes"), RespValue::Integer(s.entries.len() as i64)),
-            (bulk("last-generated-id"), bulk(format!("{}-{}", s.last_id.0, s.last_id.1))),
-            (bulk("max-deleted-entry-id"), bulk("0-0")),
-            (bulk("entries-added"), RespValue::Integer(s.entries_added as i64)),
-            (bulk("recorded-first-entry-id"), bulk(s.entries.first().map(|e| format!("{}-{}", e.id.0, e.id.1)).unwrap_or_else(|| "0-0".into()))),
-            (bulk("groups"), RespValue::Integer(s.groups.len() as i64)),
-            (bulk("first-entry"), s.entries.first().map(stream_entry_resp).unwrap_or(RespValue::Null)),
-            (bulk("last-entry"), s.entries.last().map(stream_entry_resp).unwrap_or(RespValue::Null)),
-        ])),
+        "STREAM" => {
+            let mut full = false;
+            let mut count_limit: Option<usize> = None;
+            let mut ai = 2usize;
+            while ai < args.len() {
+                if eqi(&args[ai], "FULL") {
+                    full = true;
+                    ai += 1;
+                    if ai < args.len() && eqi(&args[ai], "COUNT") {
+                        if ai + 1 >= args.len() { return Err(syntax()); }
+                        count_limit = Some(parse_i64(&args[ai + 1])?.max(1) as usize);
+                        ai += 2;
+                    }
+                } else { return Err(syntax()); }
+            }
+            if !full {
+                if args.len() > 2 { return Err(syntax()); }
+                return Ok(RespValue::Map(vec![
+                    (bulk("length"), RespValue::Integer(s.entries.len() as i64)),
+                    (bulk("radix-tree-keys"), RespValue::Integer(s.entries.len() as i64)),
+                    (bulk("radix-tree-nodes"), RespValue::Integer(s.entries.len() as i64)),
+                    (bulk("last-generated-id"), bulk(format!("{}-{}", s.last_id.0, s.last_id.1))),
+                    (bulk("max-deleted-entry-id"), bulk("0-0")),
+                    (bulk("entries-added"), RespValue::Integer(s.entries_added as i64)),
+                    (bulk("recorded-first-entry-id"), bulk(s.entries.first().map(|e| format!("{}-{}", e.id.0, e.id.1)).unwrap_or_else(|| "0-0".into()))),
+                    (bulk("groups"), RespValue::Integer(s.groups.len() as i64)),
+                    (bulk("first-entry"), s.entries.first().map(stream_entry_resp).unwrap_or(RespValue::Null)),
+                    (bulk("last-entry"), s.entries.last().map(stream_entry_resp).unwrap_or(RespValue::Null)),
+                ]));
+            }
+            let entries: Vec<RespValue> = s.entries.iter().take(count_limit.unwrap_or(usize::MAX)).map(stream_entry_resp).collect();
+            let groups: Vec<RespValue> = s.groups.iter().map(|g| {
+                let entries_read = match g.entries_read { Some(n) => RespValue::Integer(n as i64), None => RespValue::Null };
+                let lag = s.entries.iter().filter(|e| e.id > g.last_id).count() as i64;
+                let pending: Vec<RespValue> = g.pending.iter().map(|p| RespValue::Array(Some(vec![
+                    bulk(format!("{}-{}", p.id.0, p.id.1)),
+                    bulk(&p.consumer),
+                    RespValue::Integer(p.delivery_time_ms as i64),
+                    RespValue::Integer(p.delivery_count as i64),
+                ]))).collect();
+                let consumers: Vec<RespValue> = g.consumers.iter().map(|c| {
+                    let cp: Vec<RespValue> = g.pending.iter().filter(|p| p.consumer == c.name).map(|p| RespValue::Array(Some(vec![
+                        bulk(format!("{}-{}", p.id.0, p.id.1)),
+                        RespValue::Integer(p.delivery_time_ms as i64),
+                        RespValue::Integer(p.delivery_count as i64),
+                    ]))).collect();
+                    RespValue::Map(vec![
+                        (bulk("name"), bulk(&c.name)),
+                        (bulk("seen-time"), RespValue::Integer(c.seen_time_ms as i64)),
+                        (bulk("active-time"), RespValue::Integer(c.active_time_ms.map(|t| t as i64).unwrap_or(-1))),
+                        (bulk("pel-count"), RespValue::Integer(cp.len() as i64)),
+                        (bulk("pending"), RespValue::Array(Some(cp))),
+                    ])
+                }).collect();
+                RespValue::Map(vec![
+                    (bulk("name"), bulk(&g.name)),
+                    (bulk("last-delivered-id"), bulk(format!("{}-{}", g.last_id.0, g.last_id.1))),
+                    (bulk("entries-read"), entries_read),
+                    (bulk("lag"), RespValue::Integer(lag)),
+                    (bulk("pel-count"), RespValue::Integer(g.pending.len() as i64)),
+                    (bulk("pending"), RespValue::Array(Some(pending))),
+                    (bulk("consumers"), RespValue::Array(Some(consumers))),
+                ])
+            }).collect();
+            Ok(RespValue::Map(vec![
+                (bulk("length"), RespValue::Integer(s.entries.len() as i64)),
+                (bulk("radix-tree-keys"), RespValue::Integer(if s.entries.is_empty() { 0 } else { 1 })),
+                (bulk("radix-tree-nodes"), RespValue::Integer(if s.entries.is_empty() { 1 } else { 2 })),
+                (bulk("last-generated-id"), bulk(format!("{}-{}", s.last_id.0, s.last_id.1))),
+                (bulk("max-deleted-entry-id"), bulk("0-0")),
+                (bulk("entries-added"), RespValue::Integer(s.entries_added as i64)),
+                (bulk("recorded-first-entry-id"), bulk(s.entries.first().map(|e| format!("{}-{}", e.id.0, e.id.1)).unwrap_or_else(|| "0-0".into()))),
+                (bulk("entries"), RespValue::Array(Some(entries))),
+                (bulk("groups"), RespValue::Array(Some(groups))),
+            ]))
+        }
         "GROUPS" => {
             let now = now_ms().max(0) as u64;
             let _ = now;
