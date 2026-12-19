@@ -4,7 +4,9 @@
 use std::sync::Arc;
 
 use yasql_ir::{IrRuntime, KvCommand, RespValue};
+use yasql_protocol_redis::commands::{handle_framework, resolve_command, ConnState};
 use yasql_protocol_redis::script::execute_script_command;
+use yasql_protocol_redis::server::RedisConfig;
 use yasql_protocol_redis::server::StorageKvStore;
 use yasql_storage_api::{KvEntry, KvStorage, Storage};
 use yasql_storage_memory::MemoryStorage;
@@ -85,4 +87,47 @@ fn eval_type_conversion_and_pcall() {
         &[b"EVAL", b"local e = redis.pcall('nope'); return type(e) .. ':' .. e.err", b"0"],
     );
     assert_eq!(r, RespValue::Bulk(Some(b"table:ERR unknown command 'nope'".to_vec())));
+}
+
+#[test]
+fn framework_hello_client_command_and_resp3_types() {
+    let cfg = RedisConfig {
+        password: String::new(),
+        ir_runtime: Arc::new(IrRuntime::new()),
+    };
+    let storage: Arc<dyn Storage> = Arc::new(MemoryStorage::new());
+    let mut state = ConnState::new(7, "", "127.0.0.1:1".into(), "127.0.0.1:2".into());
+    let argv = |parts: &[&[u8]]| -> Vec<Vec<u8>> { parts.iter().map(|s| s.to_vec()).collect() };
+    let args = argv(&[b"HELLO", b"3", b"SETNAME", b"tester"]);
+    let resolved = resolve_command(&args).unwrap();
+    let reply = handle_framework(&args, &resolved, &mut state, &cfg, &storage).unwrap();
+    assert_eq!(state.proto, 3);
+    assert_eq!(state.name.as_deref(), Some(&b"tester"[..]));
+    assert!(matches!(reply, RespValue::Map(_)));
+    let args = argv(&[b"CLIENT", b"SETINFO", b"LIB-NAME", b"redis-py"]);
+    let resolved = resolve_command(&args).unwrap();
+    assert_eq!(
+        handle_framework(&args, &resolved, &mut state, &cfg, &storage),
+        Some(RespValue::Simple("OK".into()))
+    );
+    let args = argv(&[b"CLIENT", b"GETNAME"]);
+    let resolved = resolve_command(&args).unwrap();
+    assert_eq!(
+        handle_framework(&args, &resolved, &mut state, &cfg, &storage),
+        Some(RespValue::Bulk(Some(b"tester".to_vec())))
+    );
+    let mut out = Vec::new();
+    yasql_protocol_redis::resp::encode_reply_proto(
+        &RespValue::Map(vec![(RespValue::Bulk(Some(b"a".to_vec())), RespValue::Integer(1))]),
+        3,
+        &mut out,
+    );
+    assert_eq!(out, b"%1\r\n$1\r\na\r\n:1\r\n");
+    let mut out2 = Vec::new();
+    yasql_protocol_redis::resp::encode_reply_proto(
+        &RespValue::Map(vec![(RespValue::Bulk(Some(b"a".to_vec())), RespValue::Integer(1))]),
+        2,
+        &mut out2,
+    );
+    assert_eq!(out2, b"*2\r\n$1\r\na\r\n:1\r\n");
 }

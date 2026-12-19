@@ -64,6 +64,21 @@ class Resp:
         if t == b"*":
             n = int(rest)
             return ("*", [self.read() for _ in range(max(0, n))] if n >= 0 else None)
+        if t == b"%":
+            n = int(rest)
+            return ("%", [(self.read(), self.read()) for _ in range(n)])
+        if t == b"~":
+            n = int(rest)
+            return ("~", [self.read() for _ in range(n)])
+        if t == b">":
+            n = int(rest)
+            return (">", [self.read() for _ in range(n)])
+        if t == b"_":
+            return ("_", None)
+        if t == b"#":
+            return ("#", rest == b"t")
+        if t == b",":
+            return (",", rest.decode())
         raise RuntimeError(f"bad RESP {line!r}")
 
     def cmd(self, *args):
@@ -210,6 +225,59 @@ def redis_checks(rp):
         )
         assert r.cmd("SCRIPT", "FLUSH") == ("+", "OK")
         assert r.cmd("EVALSHA", sha, "0")[0] == "-"
+        # Command framework / RESP3 / CLIENT / COMMAND / INFO / SELECT / CONFIG.
+        assert r.cmd("GET") == ("-", "ERR wrong number of arguments for 'get' command")
+        assert r.cmd("CLIENT", "ID", "x") == ("-", "ERR wrong number of arguments for 'client|id' command")
+        assert r.cmd("CLIENT", "FOO")[0] == "-"
+        assert "unknown subcommand" in r.cmd("CLIENT", "FOO")[1]
+        assert r.cmd("CLIENT", "SETNAME", "pyclient") == ("+", "OK")
+        assert r.cmd("CLIENT", "GETNAME") == ("$", b"pyclient")
+        assert r.cmd("CLIENT", "SETINFO", "LIB-NAME", "redis-py") == ("+", "OK")
+        assert r.cmd("CLIENT", "SETINFO", "LIB-VER", "6.4.0") == ("+", "OK")
+        cid = r.cmd("CLIENT", "ID")
+        assert cid[0] == ":"
+        cinfo = r.cmd("CLIENT", "INFO")
+        assert cinfo[0] == "$" and b"name=pyclient" in cinfo[1]
+        assert r.cmd("COMMAND", "COUNT") == (":", "405")
+        ci = r.cmd("COMMAND", "INFO", "get")
+        assert ci[0] == "*" and len(ci[1]) == 1 and ci[1][0][1][0] == ("$", b"get")
+        assert ci[1][0][1][1] == (":", "2")
+        assert ci[1][0][1][2][1][0] == ("$", b"readonly")
+        cl = r.cmd("COMMAND", "LIST", "FILTERBY", "PATTERN", "get*")
+        assert cl[0] == "*" and ("$", b"get") in cl[1] and ("$", b"getrange") in cl[1]
+        assert r.cmd("INFO", "server")[0] == "$" and b"redis_version:8.0.0" in r.cmd("INFO", "server")[1]
+        assert r.cmd("CONFIG", "GET", "maxmemory") == (
+            "*", [("$", b"maxmemory"), ("$", b"0")]
+        )
+        assert r.cmd("MODULE", "LIST") == ("*", [])
+        tm = r.cmd("TIME")
+        assert tm[0] == "*" and len(tm[1]) == 2 and tm[1][0][1].isdigit()
+        # SELECT isolates Redis DB namespaces through the generic KV interface.
+        assert r.cmd("SELECT", "1") == ("+", "OK")
+        assert r.cmd("SET", "selkey", "one") == ("+", "OK")
+        assert r.cmd("SELECT", "0") == ("+", "OK")
+        assert r.cmd("GET", "selkey") == ("$", None)
+        assert r.cmd("SELECT", "1") == ("+", "OK")
+        assert r.cmd("GET", "selkey") == ("$", b"one")
+        assert r.cmd("SELECT", "16") == ("-", "ERR DB index is out of range")
+        assert r.cmd("SELECT", "0") == ("+", "OK")
+        # HELLO switches to RESP3 maps and back to RESP2 arrays.
+        hello2 = r.cmd("HELLO", "2")
+        assert hello2[0] == "*" and len(hello2[1]) == 14
+        assert ("$", b"proto") in hello2[1] and ("$", b"8.0.0") in hello2[1]
+        hello3 = r.cmd("HELLO", "3")
+        assert hello3[0] == "%"
+        hmap = {k[1]: v for k, v in hello3[1]}
+        assert hmap[b"server"] == ("$", b"redis")
+        assert hmap[b"version"] == ("$", b"8.0.0")
+        assert hmap[b"proto"] == (":", "3")
+        assert hmap[b"mode"] == ("$", b"standalone")
+        assert hmap[b"modules"] == ("*", [])
+        assert r.cmd("HELLO", "4") == ("-", "NOPROTO unsupported protocol version")
+        assert r.cmd("INFO", "server")[0] == "$"
+        assert r.cmd("CLIENT", "ID") == cid
+        assert r.cmd("RESET") == ("+", "RESET")
+        assert r.cmd("CLIENT", "GETNAME") == ("$", None)
         assert r.cmd("AUTH", "x")[0] in ("+", "-")
     finally:
         r.close()

@@ -16,9 +16,13 @@
 
 ## 当前已实现（持续迭代中）
 
-- 协议：RESP2 解析/编码，inline 命令，连接级 AUTH/QUIT；基础命令：
+- 协议/命令框架：RESP2 + RESP3 编解码（Map/Set/Bool/Double/Null/Push/BigNumber）、
+  `HELLO 2|3`、全 405 条 Redis 8.0 命令元数据注册表与 arity/未知命令/子命令错误、
+  `COMMAND`/`COUNT`/`INFO`/`DOCS`/`LIST`/`GETKEYS`、`CLIENT` 常用子命令、
+  `INFO` 分节、`CONFIG GET/SET`、`MODULE LIST`、`TIME`、`RESET`、多 DB `SELECT`
+  （0..15）与 `FLUSHDB/FLUSHALL` 选项校验；基础数据命令：
   `PING/ECHO/SET/GET/DEL/EXISTS/TTL/EXPIRE/INCR/DECR`、Hash/Set/List 基础操作、
-  `TYPE/KEYS/SCAN/DBSIZE/FLUSHDB`。
+  `TYPE/KEYS/SCAN/DBSIZE` 等。
 - Lua 脚本：`EVAL`/`EVAL_RO`/`EVALSHA`/`EVALSHA_RO`、
   `SCRIPT LOAD/EXISTS/FLUSH/KILL/DEBUG`；`redis.call`/`redis.pcall`/
   `error_reply`/`status_reply`/`sha1hex`/`log`、`KEYS`/`ARGV`；嵌套命令经

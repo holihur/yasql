@@ -10,7 +10,8 @@ use std::thread;
 use yasql_ir::{IrRuntime, KvCommand, KvEntry, KvStore, RespValue};
 use yasql_storage_api::{KvStorage, Storage};
 use yasql_core::types::SqlResult;
-use crate::resp::{encode_reply, read_command};
+use crate::commands::{handle_framework, resolve_command, validate_arity, ConnState};
+use crate::resp::{encode_reply_proto, read_command};
 
 pub struct StorageKvStore {
     storage: Arc<dyn Storage>,
@@ -103,10 +104,17 @@ fn handle_connection(
     cfg: Arc<RedisConfig>,
     conn_id: u32,
 ) -> std::io::Result<()> {
+    let addr = stream
+        .peer_addr()
+        .map(|a| a.to_string())
+        .unwrap_or_default();
+    let laddr = stream
+        .local_addr()
+        .map(|a| a.to_string())
+        .unwrap_or_default();
     let mut writer = stream.try_clone()?;
     let mut reader = BufReader::new(stream);
-    let mut authed = cfg.password.is_empty();
-    let mut namespace = 0u32;
+    let mut client = ConnState::new(conn_id as u64, &cfg.password, addr, laddr);
     loop {
         let args = match read_command(&mut reader)? {
             Some(a) => a,
@@ -115,40 +123,38 @@ fn handle_connection(
         if args.is_empty() {
             continue;
         }
+        let resolved = match resolve_command(&args) {
+            Ok(r) => r,
+            Err(reply) => {
+                write_reply(&mut writer, &reply, client.proto)?;
+                continue;
+            }
+        };
+        if let Err(reply) = validate_arity(resolved.spec, args.len()) {
+            write_reply(&mut writer, &reply, client.proto)?;
+            continue;
+        }
+        client.last_interaction = std::time::Instant::now();
+        client.last_cmd = resolved.display_lower.clone();
+        let allowed_pre_auth = matches!(resolved.top, "AUTH" | "HELLO" | "QUIT" | "RESET");
+        if !client.authenticated && !allowed_pre_auth {
+            write_reply(&mut writer, &RespValue::err("NOAUTH Authentication required."), client.proto)?;
+            continue;
+        }
+        if let Some(reply) = handle_framework(&args, &resolved, &mut client, &cfg, &storage) {
+            write_reply(&mut writer, &reply, client.proto)?;
+            continue;
+        }
         let cmd = match KvCommand::from_args(&args) {
             Ok(c) => c,
             Err(msg) => {
-                write_reply(&mut writer, &RespValue::Error(msg))?;
+                write_reply(&mut writer, &RespValue::Error(msg), client.proto)?;
                 continue;
             }
         };
         let is_quit = matches!(cmd, KvCommand::Quit);
-        if !authed {
-            match &cmd {
-                KvCommand::Auth(pass) => {
-                    let supplied = pass.as_deref().unwrap_or(b"");
-                    if supplied == cfg.password.as_bytes() {
-                        authed = true;
-                    } else {
-                        write_reply(&mut writer, &RespValue::err("WRONGPASS invalid username-password pair"))?;
-                        continue;
-                    }
-                }
-                KvCommand::Quit => {
-                    write_reply(&mut writer, &RespValue::ok())?;
-                    return Ok(());
-                }
-                _ => {
-                    write_reply(&mut writer, &RespValue::err("NOAUTH Authentication required."))?;
-                    continue;
-                }
-            }
-        }
         let reply = {
             let _guard = cfg.ir_runtime.kv_lock_handle().lock().unwrap_or_else(|e| e.into_inner());
-            if let KvCommand::Select(db) = &cmd {
-                namespace = (*db).min(u32::MAX as u64) as u32;
-            }
             match &cmd {
                 KvCommand::Eval { .. }
                 | KvCommand::EvalSha { .. }
@@ -157,9 +163,9 @@ fn handle_connection(
                 | KvCommand::ScriptFlush
                 | KvCommand::ScriptKill
                 | KvCommand::ScriptDebug(_) => {
-                    crate::script::execute_script_command(&cfg.ir_runtime, &storage, namespace, &cmd)
+                    crate::script::execute_script_command(&cfg.ir_runtime, &storage, client.db, &cmd)
                 }
-                _ => match StorageKvStore::new(storage.clone(), namespace) {
+                _ => match StorageKvStore::new(storage.clone(), client.db) {
                     Ok(mut store) => match cfg.ir_runtime.execute_kv(&mut store, cmd.clone()) {
                         Ok(v) => v,
                         Err(e) => {
@@ -175,17 +181,16 @@ fn handle_connection(
                 },
             }
         };
-        write_reply(&mut writer, &reply)?;
+        write_reply(&mut writer, &reply, client.proto)?;
         if is_quit {
-            let _ = conn_id;
             return Ok(());
         }
     }
 }
 
-fn write_reply(writer: &mut TcpStream, reply: &RespValue) -> std::io::Result<()> {
+fn write_reply(writer: &mut TcpStream, reply: &RespValue, proto: u8) -> std::io::Result<()> {
     let mut out = Vec::with_capacity(64);
-    encode_reply(reply, &mut out);
+    encode_reply_proto(reply, proto, &mut out);
     writer.write_all(&out)?;
     writer.flush()
 }

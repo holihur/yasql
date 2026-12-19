@@ -237,7 +237,7 @@ WAL 记录类型：`CreateTable`、`DropTable`、`Truncate`、`Insert`（显式 
   加载声明级 setup fixture；`runner.py` 使用真实 `mysql-connector-python` 连接
   release 内存实例，严格比较列名/列序、类型化行值（整数/浮点/十进制/字符串/字节/
   NULL/日期时间）、错误码、影响行数/InsertID，仅对文档化非确定性值归一化。
-- **当前覆盖统计**：`cargo test --workspace` 共 236 项（根 `yasql` lib 10、`yasql-core` 5、`yasql-exec` 80、`yasql-sql` 15、`yasql-ir` 5、`yasql-storage-api` 15、`yasql-storage-fast` 11、`yasql-storage-memory` 4、`yasql-storage-wal` 17、`yasql-protocol-mysql` 10、`yasql-protocol-redis` 1、main 6、concurrency 7、fuzz 17、wire 30、redis_storage_interface 3）；go-mysql-server 6201 条候选中启用 **3445 条全部通过、0 失败、
+- **当前覆盖统计**：`cargo test --workspace` 共 240 项（根 `yasql` lib 10、`yasql-core` 5、`yasql-exec` 80、`yasql-sql` 15、`yasql-ir` 5、`yasql-storage-api` 15、`yasql-storage-fast` 11、`yasql-storage-memory` 4、`yasql-storage-wal` 17、`yasql-protocol-mysql` 10、`yasql-protocol-redis` 4、main 6、concurrency 7、fuzz 17、wire 30、redis_storage_interface 4）；go-mysql-server 6201 条候选中启用 **3445 条全部通过、0 失败、
   0 unexpected error**，其余 **2756 条**逐条记录在 `tests/go_mysql_server/manifest.tsv`
   （`id<TAB>category<TAB>reason`）；主要边界类别为 result-mismatch 620、
   out-of-scope-feature 610、unsupported-warning-assertions 300、setup-error 191、

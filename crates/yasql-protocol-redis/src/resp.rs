@@ -7,6 +7,37 @@ pub use yasql_ir::RespValue;
 
 
 pub fn encode_reply(value: &RespValue, out: &mut Vec<u8>) {
+    encode_reply_proto(value, 2, out);
+}
+
+fn format_double(n: f64) -> String {
+    if n.is_nan() {
+        "nan".to_string()
+    } else if n == f64::INFINITY {
+        "inf".to_string()
+    } else if n == f64::NEG_INFINITY {
+        "-inf".to_string()
+    } else {
+        let s = format!("{}", n);
+        if s.contains('.') || s.contains('e') || s.contains('E') {
+            s
+        } else {
+            format!("{}.0", s)
+        }
+    }
+}
+
+fn encode_bulk(data: &[u8], out: &mut Vec<u8>) {
+    out.push(b'$');
+    out.extend_from_slice(data.len().to_string().as_bytes());
+    out.extend_from_slice(b"\r\n");
+    out.extend_from_slice(data);
+    out.extend_from_slice(b"\r\n");
+}
+
+/// Encode a value using RESP2 (`proto < 3`) or RESP3 wire types.
+pub fn encode_reply_proto(value: &RespValue, proto: u8, out: &mut Vec<u8>) {
+    let r3 = proto >= 3;
     match value {
         RespValue::Simple(s) => {
             let clean = s.replace(['\r', '\n'], " ");
@@ -25,23 +56,82 @@ pub fn encode_reply(value: &RespValue, out: &mut Vec<u8>) {
             out.extend_from_slice(n.to_string().as_bytes());
             out.extend_from_slice(b"\r\n");
         }
-        RespValue::Bulk(Some(data)) => {
-            out.push(b'$');
-            out.extend_from_slice(data.len().to_string().as_bytes());
-            out.extend_from_slice(b"\r\n");
-            out.extend_from_slice(data);
-            out.extend_from_slice(b"\r\n");
+        RespValue::Bulk(Some(data)) => encode_bulk(data, out),
+        RespValue::Bulk(None) | RespValue::Null => {
+            if r3 {
+                out.extend_from_slice(b"_\r\n");
+            } else {
+                out.extend_from_slice(b"$-1\r\n");
+            }
         }
-        RespValue::Bulk(None) => out.extend_from_slice(b"$-1\r\n"),
         RespValue::Array(Some(items)) => {
             out.push(b'*');
             out.extend_from_slice(items.len().to_string().as_bytes());
             out.extend_from_slice(b"\r\n");
             for item in items {
-                encode_reply(item, out);
+                encode_reply_proto(item, proto, out);
             }
         }
-        RespValue::Array(None) => out.extend_from_slice(b"*-1\r\n"),
+        RespValue::Array(None) => {
+            if r3 {
+                out.extend_from_slice(b"_\r\n");
+            } else {
+                out.extend_from_slice(b"*-1\r\n");
+            }
+        }
+        RespValue::Map(pairs) => {
+            if r3 {
+                out.push(b'%');
+                out.extend_from_slice(pairs.len().to_string().as_bytes());
+                out.extend_from_slice(b"\r\n");
+                for (k, v) in pairs {
+                    encode_reply_proto(k, proto, out);
+                    encode_reply_proto(v, proto, out);
+                }
+            } else {
+                out.push(b'*');
+                out.extend_from_slice((pairs.len() * 2).to_string().as_bytes());
+                out.extend_from_slice(b"\r\n");
+                for (k, v) in pairs {
+                    encode_reply_proto(k, proto, out);
+                    encode_reply_proto(v, proto, out);
+                }
+            }
+        }
+        RespValue::Set(items) | RespValue::Push(items) => {
+            out.push(if r3 && matches!(value, RespValue::Set(_)) { b'~' } else if r3 { b'>' } else { b'*' });
+            out.extend_from_slice(items.len().to_string().as_bytes());
+            out.extend_from_slice(b"\r\n");
+            for item in items {
+                encode_reply_proto(item, proto, out);
+            }
+        }
+        RespValue::Bool(b) => {
+            if r3 {
+                out.extend_from_slice(if *b { b"#t\r\n" } else { b"#f\r\n" });
+            } else {
+                out.extend_from_slice(if *b { b":1\r\n" } else { b":0\r\n" });
+            }
+        }
+        RespValue::Double(n) => {
+            let s = format_double(*n);
+            if r3 {
+                out.push(b',');
+                out.extend_from_slice(s.as_bytes());
+                out.extend_from_slice(b"\r\n");
+            } else {
+                encode_bulk(s.as_bytes(), out);
+            }
+        }
+        RespValue::BigNumber(s) => {
+            if r3 {
+                out.push(b'(');
+                out.extend_from_slice(s.as_bytes());
+                out.extend_from_slice(b"\r\n");
+            } else {
+                encode_bulk(s.as_bytes(), out);
+            }
+        }
     }
 }
 
@@ -85,7 +175,24 @@ fn read_resp_arg<R: BufRead>(reader: &mut R) -> io::Result<Vec<u8>> {
             reader.read_exact(&mut crlf)?;
             Ok(data)
         }
-        b'+' | b':' => Ok(line[1..].to_vec()),
+        b'+' | b':' | b',' | b'(' => Ok(line[1..].to_vec()),
+        b'_' => Ok(Vec::new()),
+        b'#' => Ok(if &line[1..] == b"t" { b"1".to_vec() } else { b"0".to_vec() }),
+        b'=' => {
+            let len = parse_i64(&line[1..])?;
+            if len < 0 {
+                return Ok(Vec::new());
+            }
+            let len = len as usize;
+            let mut data = vec![0u8; len];
+            reader.read_exact(&mut data)?;
+            let mut crlf = [0u8; 2];
+            reader.read_exact(&mut crlf)?;
+            if data.len() >= 4 && data[3] == b':' {
+                data.drain(..4);
+            }
+            Ok(data)
+        }
         _ => Err(io::Error::new(io::ErrorKind::InvalidData, "unsupported RESP argument type")),
     }
 }

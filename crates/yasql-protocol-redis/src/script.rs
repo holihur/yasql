@@ -110,14 +110,32 @@ fn resp_to_lua(lua: &Lua, reply: &RespValue) -> mlua::Result<LuaValue> {
         }
         RespValue::Integer(n) => LuaValue::Integer(*n),
         RespValue::Bulk(Some(b)) => LuaValue::String(lua.create_string(b)?),
-        RespValue::Bulk(None) | RespValue::Array(None) => LuaValue::Boolean(false),
-        RespValue::Array(Some(items)) => {
+        RespValue::Bulk(None) | RespValue::Array(None) | RespValue::Null => LuaValue::Boolean(false),
+        RespValue::Array(Some(items)) | RespValue::Set(items) | RespValue::Push(items) => {
             let t = lua.create_table_with_capacity(items.len(), 0)?;
             for (i, item) in items.iter().enumerate() {
                 t.set(i + 1, resp_to_lua(lua, item)?)?;
             }
             LuaValue::Table(t)
         }
+        RespValue::Map(pairs) => {
+            let t = lua.create_table_with_capacity(0, pairs.len())?;
+            for (k, v) in pairs {
+                match resp_to_lua(lua, k)? {
+                    LuaValue::String(s) => t.set(s, resp_to_lua(lua, v)?)?,
+                    LuaValue::Integer(i) => t.set(i, resp_to_lua(lua, v)?)?,
+                    _ => {
+                        return Err(mlua::Error::RuntimeError(
+                            "ERR unsupported RESP3 map key for Lua conversion".into(),
+                        ))
+                    }
+                }
+            }
+            LuaValue::Table(t)
+        }
+        RespValue::Bool(b) => LuaValue::Boolean(*b),
+        RespValue::Double(n) => LuaValue::Number(*n),
+        RespValue::BigNumber(s) => LuaValue::String(lua.create_string(s)?),
     })
 }
 

@@ -12,6 +12,13 @@ pub enum RespValue {
     Integer(i64),
     Bulk(Option<Vec<u8>>),
     Array(Option<Vec<RespValue>>),
+    Map(Vec<(RespValue, RespValue)>),
+    Set(Vec<RespValue>),
+    Bool(bool),
+    Double(f64),
+    Null,
+    Push(Vec<RespValue>),
+    BigNumber(String),
 }
 
 impl RespValue {

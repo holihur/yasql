@@ -130,7 +130,7 @@ behavior and durability/ACK semantics. See [docs/architecture.md](docs/architect
   fixtures. The real `mysql-connector-python` runner uses strict comparison of
   column names/order, typed row values, NULL/BLOB/temporal values, error codes,
   affected rows and insert IDs.
-- Current coverage: **236** Rust tests (`cargo test --workspace`, including protocol, fuzz and
+- Current coverage: **240** Rust tests (`cargo test --workspace`, including protocol, fuzz and
   concurrency suites), and **3445 enabled / 0 failing** of **6201** upstream
   candidates with **2756** individually classified skip/xfail entries and a
   cumulative **3445-ID historical-pass regression gate**.

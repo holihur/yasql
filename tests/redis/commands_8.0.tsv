@@ -1,0 +1,407 @@
+# Redis 8.0.0 command metadata checklist generated from redis/redis tag 8.0.0 (commit e91a340e241cf0abe3c6a0c254214fbe4aa1d95f); facts only.
+# columns: name\tarity\tflags\tgroup\tacl\tfirst_key\tlast_key\tstep\tsummary\tsince\tcomplexity
+ACL	-2	sentinel	server		0	0	0	A container for Access List Control commands.	6.0.0	Depends on subcommand.
+ACL|CAT	-2	noscript,loading,stale,sentinel	server		0	0	0	Lists the ACL categories, or the commands inside a category.	6.0.0	O(1) since the categories and commands are a fixed set.
+ACL|DELUSER	-3	admin,noscript,loading,stale,sentinel	server		0	0	0	Deletes ACL users, and terminates their connections.	6.0.0	O(1) amortized time considering the typical user.
+ACL|DRYRUN	-4	admin,noscript,loading,stale,sentinel	server		0	0	0	Simulates the execution of a command by a user, without executing the command.	7.0.0	O(1).
+ACL|GENPASS	-2	noscript,loading,stale,sentinel	server		0	0	0	Generates a pseudorandom, secure password that can be used to identify ACL users.	6.0.0	O(1)
+ACL|GETUSER	3	admin,noscript,loading,stale,sentinel	server		0	0	0	Lists the ACL rules of a user.	6.0.0	O(N). Where N is the number of password, command and pattern rules that the user has.
+ACL|HELP	2	loading,stale,sentinel	server		0	0	0	Returns helpful text about the different subcommands.	6.0.0	O(1)
+ACL|LIST	2	admin,noscript,loading,stale,sentinel	server		0	0	0	Dumps the effective rules in ACL file format.	6.0.0	O(N). Where N is the number of configured users.
+ACL|LOAD	2	admin,noscript,loading,stale,sentinel	server		0	0	0	Reloads the rules from the configured ACL file.	6.0.0	O(N). Where N is the number of configured users.
+ACL|LOG	-2	admin,noscript,loading,stale,sentinel	server		0	0	0	Lists recent security events generated due to ACL rules.	6.0.0	O(N) with N being the number of entries shown.
+ACL|SAVE	2	admin,noscript,loading,stale,sentinel	server		0	0	0	Saves the effective ACL rules in the configured ACL file.	6.0.0	O(N). Where N is the number of configured users.
+ACL|SETUSER	-3	admin,noscript,loading,stale,sentinel	server		0	0	0	Creates and modifies an ACL user and its rules.	6.0.0	O(N). Where N is the number of rules provided.
+ACL|USERS	2	admin,noscript,loading,stale,sentinel	server		0	0	0	Lists all ACL users.	6.0.0	O(N). Where N is the number of configured users.
+ACL|WHOAMI	2	noscript,loading,stale,sentinel	server		0	0	0	Returns the authenticated username of the current connection.	6.0.0	O(1)
+APPEND	3	write,denyoom,fast	string	@string,@write,@fast	1	1	1	Appends a string to the value of a key. Creates the key if it doesn't exist.	2.0.0	O(1). The amortized time complexity is O(1) assuming the appended value is small and the already present value is of any size, since the dynamic string library used by Redis will double the free space available on every reallocation.
+ASKING	1	fast	cluster	@connection,@fast	0	0	0	Signals that a cluster client is following an -ASK redirect.	3.0.0	O(1)
+AUTH	-2	noscript,loading,stale,fast,no_auth,sentinel,allow_busy	connection	@connection,@fast	0	0	0	Authenticates the connection.	1.0.0	O(N) where N is the number of passwords defined for the user
+BGREWRITEAOF	1	no_async_loading,admin,noscript	server		0	0	0	Asynchronously rewrites the append-only file to disk.	1.0.0	O(1)
+BGSAVE	-1	no_async_loading,admin,noscript	server		0	0	0	Asynchronously saves the database(s) to disk.	1.0.0	O(1)
+BITCOUNT	-2	readonly	bitmap	@bitmap,@read	1	1	1	Counts the number of set bits (population counting) in a string.	2.6.0	O(N)
+BITFIELD	-2	write,denyoom	bitmap	@bitmap,@write	1	1	1	Performs arbitrary bitfield integer operations on strings.	3.2.0	O(1) for each subcommand specified
+BITFIELD_RO	-2	readonly,fast	bitmap	@bitmap,@read,@fast	1	1	1	Performs arbitrary read-only bitfield integer operations on strings.	6.0.0	O(1) for each subcommand specified
+BITOP	-4	write,denyoom	bitmap	@bitmap,@write	2	2	1	Performs bitwise operations on multiple strings, and stores the result.	2.6.0	O(N)
+BITPOS	-3	readonly	bitmap	@bitmap,@read	1	1	1	Finds the first set (1) or clear (0) bit in a string.	2.8.7	O(N)
+BLMOVE	6	write,denyoom,blocking	list	@list,@write	1	2	1	Pops an element from a list, pushes it to another list and returns it. Blocks until an element is available otherwise. Deletes the list if the last element was moved.	6.2.0	O(1)
+BLMPOP	-5	write,blocking	list	@list,@write	2	-1	1	Pops the first element from one of multiple lists. Blocks until an element is available otherwise. Deletes the list if the last element was popped.	7.0.0	O(N+M) where N is the number of provided keys and M is the number of elements returned.
+BLPOP	-3	write,blocking	list	@list,@write	1	-1	1	Removes and returns the first element in a list. Blocks until an element is available otherwise. Deletes the list if the last element was popped.	2.0.0	O(N) where N is the number of provided keys.
+BRPOP	-3	write,blocking	list	@list,@write	1	-1	1	Removes and returns the last element in a list. Blocks until an element is available otherwise. Deletes the list if the last element was popped.	2.0.0	O(N) where N is the number of provided keys.
+BRPOPLPUSH	4	write,denyoom,blocking	list	@list,@write	1	2	1	Pops an element from a list, pushes it to another list and returns it. Block until an element is available otherwise. Deletes the list if the last element was popped.	2.2.0	O(1)
+BZMPOP	-5	write,blocking	sorted_set	@sortedset,@write	2	-1	1	Removes and returns a member by score from one or more sorted sets. Blocks until a member is available otherwise. Deletes the sorted set if the last element was popped.	7.0.0	O(K) + O(M*log(N)) where K is the number of provided keys, N being the number of elements in the sorted set, and M being the number of elements popped.
+BZPOPMAX	-3	write,fast,blocking	sorted_set	@sortedset,@write,@fast	1	-1	1	Removes and returns the member with the highest score from one or more sorted sets. Blocks until a member available otherwise. Deletes the sorted set if the last element was popped.	5.0.0	O(log(N)) with N being the number of elements in the sorted set.
+BZPOPMIN	-3	write,fast,blocking	sorted_set	@sortedset,@write,@fast	1	-1	1	Removes and returns the member with the lowest score from one or more sorted sets. Blocks until a member is available otherwise. Deletes the sorted set if the last element was popped.	5.0.0	O(log(N)) with N being the number of elements in the sorted set.
+CLIENT	-2	sentinel	connection		0	0	0	A container for client connection commands.	2.4.0	Depends on subcommand.
+CLIENT|CACHING	3	noscript,loading,stale,sentinel	connection	@connection	0	0	0	Instructs the server whether to track the keys in the next request.	6.0.0	O(1)
+CLIENT|GETNAME	2	noscript,loading,stale,sentinel	connection	@connection	0	0	0	Returns the name of the connection.	2.6.9	O(1)
+CLIENT|GETREDIR	2	noscript,loading,stale,sentinel	connection	@connection	0	0	0	Returns the client ID to which the connection's tracking notifications are redirected.	6.0.0	O(1)
+CLIENT|HELP	2	loading,stale,sentinel	connection	@connection	0	0	0	Returns helpful text about the different subcommands.	5.0.0	O(1)
+CLIENT|ID	2	noscript,loading,stale,sentinel	connection	@connection	0	0	0	Returns the unique client ID of the connection.	5.0.0	O(1)
+CLIENT|INFO	2	noscript,loading,stale,sentinel	connection	@connection	0	0	0	Returns information about the connection.	6.2.0	O(1)
+CLIENT|KILL	-3	admin,noscript,loading,stale,sentinel	connection	@connection	0	0	0	Terminates open connections.	2.4.0	O(N) where N is the number of client connections
+CLIENT|LIST	-2	admin,noscript,loading,stale,sentinel	connection	@connection	0	0	0	Lists open connections.	2.4.0	O(N) where N is the number of client connections
+CLIENT|NO-EVICT	3	admin,noscript,loading,stale,sentinel	connection	@connection	0	0	0	Sets the client eviction mode of the connection.	7.0.0	O(1)
+CLIENT|NO-TOUCH	3	noscript,loading,stale	connection	@connection	0	0	0	Controls whether commands sent by the client affect the LRU/LFU of accessed keys.	7.2.0	O(1)
+CLIENT|PAUSE	-3	admin,noscript,loading,stale,sentinel	connection	@connection	0	0	0	Suspends commands processing.	3.0.0	O(1)
+CLIENT|REPLY	3	noscript,loading,stale,sentinel	connection	@connection	0	0	0	Instructs the server whether to reply to commands.	3.2.0	O(1)
+CLIENT|SETINFO	4	noscript,loading,stale,sentinel	connection	@connection	0	0	0	Sets information specific to the client or connection.	7.2.0	O(1)
+CLIENT|SETNAME	3	noscript,loading,stale,sentinel	connection	@connection	0	0	0	Sets the connection name.	2.6.9	O(1)
+CLIENT|TRACKING	-3	noscript,loading,stale,sentinel	connection	@connection	0	0	0	Controls server-assisted client-side caching for the connection.	6.0.0	O(1). Some options may introduce additional complexity.
+CLIENT|TRACKINGINFO	2	noscript,loading,stale,sentinel	connection	@connection	0	0	0	Returns information about server-assisted client-side caching for the connection.	6.2.0	O(1)
+CLIENT|UNBLOCK	-3	admin,noscript,loading,stale,sentinel	connection	@connection	0	0	0	Unblocks a client blocked by a blocking command from a different connection.	5.0.0	O(log N) where N is the number of client connections
+CLIENT|UNPAUSE	2	admin,noscript,loading,stale,sentinel	connection	@connection	0	0	0	Resumes processing commands from paused clients.	6.2.0	O(N) Where N is the number of paused clients
+CLUSTER	-2		cluster		0	0	0	A container for Redis Cluster commands.	3.0.0	Depends on subcommand.
+CLUSTER|ADDSLOTS	-3	no_async_loading,admin,stale	cluster		0	0	0	Assigns new hash slots to a node.	3.0.0	O(N) where N is the total number of hash slot arguments
+CLUSTER|ADDSLOTSRANGE	-4	no_async_loading,admin,stale	cluster		0	0	0	Assigns new hash slot ranges to a node.	7.0.0	O(N) where N is the total number of the slots between the start slot and end slot arguments.
+CLUSTER|BUMPEPOCH	2	no_async_loading,admin,stale	cluster		0	0	0	Advances the cluster config epoch.	3.0.0	O(1)
+CLUSTER|COUNT-FAILURE-REPORTS	3	admin,stale	cluster		0	0	0	Returns the number of active failure reports active for a node.	3.0.0	O(N) where N is the number of failure reports
+CLUSTER|COUNTKEYSINSLOT	3	stale	cluster		0	0	0	Returns the number of keys in a hash slot.	3.0.0	O(1)
+CLUSTER|DELSLOTS	-3	no_async_loading,admin,stale	cluster		0	0	0	Sets hash slots as unbound for a node.	3.0.0	O(N) where N is the total number of hash slot arguments
+CLUSTER|DELSLOTSRANGE	-4	no_async_loading,admin,stale	cluster		0	0	0	Sets hash slot ranges as unbound for a node.	7.0.0	O(N) where N is the total number of the slots between the start slot and end slot arguments.
+CLUSTER|FAILOVER	-2	no_async_loading,admin,stale	cluster		0	0	0	Forces a replica to perform a manual failover of its master.	3.0.0	O(1)
+CLUSTER|FLUSHSLOTS	2	no_async_loading,admin,stale	cluster		0	0	0	Deletes all slots information from a node.	3.0.0	O(1)
+CLUSTER|FORGET	3	no_async_loading,admin,stale	cluster		0	0	0	Removes a node from the nodes table.	3.0.0	O(1)
+CLUSTER|GETKEYSINSLOT	4	stale	cluster		0	0	0	Returns the key names in a hash slot.	3.0.0	O(N) where N is the number of requested keys
+CLUSTER|HELP	2	loading,stale	cluster		0	0	0	Returns helpful text about the different subcommands.	5.0.0	O(1)
+CLUSTER|INFO	2	stale	cluster		0	0	0	Returns information about the state of a node.	3.0.0	O(1)
+CLUSTER|KEYSLOT	3	stale	cluster		0	0	0	Returns the hash slot for a key.	3.0.0	O(N) where N is the number of bytes in the key
+CLUSTER|LINKS	2	stale	cluster		0	0	0	Returns a list of all TCP links to and from peer nodes.	7.0.0	O(N) where N is the total number of Cluster nodes
+CLUSTER|MEET	-4	no_async_loading,admin,stale	cluster		0	0	0	Forces a node to handshake with another node.	3.0.0	O(1)
+CLUSTER|MYID	2	stale	cluster		0	0	0	Returns the ID of a node.	3.0.0	O(1)
+CLUSTER|MYSHARDID	2	stale	cluster		0	0	0	Returns the shard ID of a node.	7.2.0	O(1)
+CLUSTER|NODES	2	stale	cluster		0	0	0	Returns the cluster configuration for a node.	3.0.0	O(N) where N is the total number of Cluster nodes
+CLUSTER|REPLICAS	3	admin,stale	cluster		0	0	0	Lists the replica nodes of a master node.	5.0.0	O(N) where N is the number of replicas.
+CLUSTER|REPLICATE	3	no_async_loading,admin,stale	cluster		0	0	0	Configure a node as replica of a master node.	3.0.0	O(1)
+CLUSTER|RESET	-2	admin,stale,noscript	cluster		0	0	0	Resets a node.	3.0.0	O(N) where N is the number of known nodes. The command may execute a FLUSHALL as a side effect.
+CLUSTER|SAVECONFIG	2	no_async_loading,admin,stale	cluster		0	0	0	Forces a node to save the cluster configuration to disk.	3.0.0	O(1)
+CLUSTER|SET-CONFIG-EPOCH	3	no_async_loading,admin,stale	cluster		0	0	0	Sets the configuration epoch for a new node.	3.0.0	O(1)
+CLUSTER|SETSLOT	-4	no_async_loading,admin,stale	cluster		0	0	0	Binds a hash slot to a node.	3.0.0	O(1)
+CLUSTER|SHARDS	2	loading,stale	cluster		0	0	0	Returns the mapping of cluster slots to shards.	7.0.0	O(N) where N is the total number of cluster nodes
+CLUSTER|SLAVES	3	admin,stale	cluster		0	0	0	Lists the replica nodes of a master node.	3.0.0	O(N) where N is the number of replicas.
+CLUSTER|SLOTS	2	loading,stale	cluster		0	0	0	Returns the mapping of cluster slots to nodes.	3.0.0	O(N) where N is the total number of Cluster nodes
+COMMAND	-1	loading,stale,sentinel	server	@connection	0	0	0	Returns detailed information about all commands.	2.8.13	O(N) where N is the total number of Redis commands
+COMMAND|COUNT	2	loading,stale,sentinel	server	@connection	0	0	0	Returns a count of commands.	2.8.13	O(1)
+COMMAND|DOCS	-2	loading,stale,sentinel	server	@connection	0	0	0	Returns documentary information about one, multiple or all commands.	7.0.0	O(N) where N is the number of commands to look up
+COMMAND|GETKEYS	-3	loading,stale,sentinel	server	@connection	0	0	0	Extracts the key names from an arbitrary command.	2.8.13	O(N) where N is the number of arguments to the command
+COMMAND|GETKEYSANDFLAGS	-3	loading,stale,sentinel	server	@connection	0	0	0	Extracts the key names and access flags for an arbitrary command.	7.0.0	O(N) where N is the number of arguments to the command
+COMMAND|HELP	2	loading,stale,sentinel	server	@connection	0	0	0	Returns helpful text about the different subcommands.	5.0.0	O(1)
+COMMAND|INFO	-2	loading,stale,sentinel	server	@connection	0	0	0	Returns information about one, multiple or all commands.	2.8.13	O(N) where N is the number of commands to look up
+COMMAND|LIST	-2	loading,stale,sentinel	server	@connection	0	0	0	Returns a list of command names.	7.0.0	O(N) where N is the total number of Redis commands
+CONFIG	-2		server		0	0	0	A container for server configuration commands.	2.0.0	Depends on subcommand.
+CONFIG|GET	-3	admin,noscript,loading,stale	server		0	0	0	Returns the effective values of configuration parameters.	2.0.0	O(N) when N is the number of configuration parameters provided
+CONFIG|HELP	2	loading,stale	server		0	0	0	Returns helpful text about the different subcommands.	5.0.0	O(1)
+CONFIG|RESETSTAT	2	admin,noscript,loading,stale	server		0	0	0	Resets the server's statistics.	2.0.0	O(1)
+CONFIG|REWRITE	2	admin,noscript,loading,stale	server		0	0	0	Persists the effective configuration to file.	2.8.0	O(1)
+CONFIG|SET	-4	admin,noscript,loading,stale	server		0	0	0	Sets configuration parameters in-flight.	2.0.0	O(N) when N is the number of configuration parameters provided
+COPY	-3	write,denyoom	generic	@keyspace,@write	1	2	1	Copies the value of a key to a new key.	6.2.0	O(N) worst case for collections, where N is the number of nested items. O(1) for string values.
+DBSIZE	1	readonly,fast	server	@keyspace,@read,@fast	0	0	0	Returns the number of keys in the database.	1.0.0	O(1)
+DEBUG	-2	admin,noscript,loading,stale,protected	server		0	0	0	A container for debugging commands.	1.0.0	Depends on subcommand.
+DECR	2	write,denyoom,fast	string	@string,@write,@fast	1	1	1	Decrements the integer value of a key by one. Uses 0 as initial value if the key doesn't exist.	1.0.0	O(1)
+DECRBY	3	write,denyoom,fast	string	@string,@write,@fast	1	1	1	Decrements a number from the integer value of a key. Uses 0 as initial value if the key doesn't exist.	1.0.0	O(1)
+DEL	-2	write	generic	@keyspace,@write	1	0	1	Deletes one or more keys.	1.0.0	O(N) where N is the number of keys that will be removed. When a key to remove holds a value other than a string, the individual complexity for this key is O(M) where M is the number of elements in the list, set, sorted set or hash. Removing a single key that holds a string value is O(1).
+DISCARD	1	noscript,loading,stale,fast,allow_busy	transactions	@transaction,@fast	0	0	0	Discards a transaction.	2.0.0	O(N), when N is the number of queued commands
+DUMP	2	readonly	generic	@keyspace,@read	1	1	1	Returns a serialized representation of the value stored at a key.	2.6.0	O(1) to access the key and additional O(N*M) to serialize it, where N is the number of Redis objects composing the value and M their average size. For small string values the time complexity is thus O(1)+O(1*M) where M is small, so simply O(1).
+ECHO	2	loading,stale,fast	connection	@connection,@fast	0	0	0	Returns the given string.	1.0.0	O(1)
+EVAL	-3	noscript,skip_monitor,may_replicate,no_mandatory_keys,stale	scripting	@scripting	2	-1	1	Executes a server-side Lua script.	2.6.0	Depends on the script that is executed.
+EVALSHA	-3	noscript,skip_monitor,may_replicate,no_mandatory_keys,stale	scripting	@scripting	2	-1	1	Executes a server-side Lua script by SHA1 digest.	2.6.0	Depends on the script that is executed.
+EVALSHA_RO	-3	noscript,skip_monitor,no_mandatory_keys,stale,readonly	scripting	@scripting,@read	2	-1	1	Executes a read-only server-side Lua script by SHA1 digest.	7.0.0	Depends on the script that is executed.
+EVAL_RO	-3	noscript,skip_monitor,no_mandatory_keys,stale,readonly	scripting	@scripting,@read	2	-1	1	Executes a read-only server-side Lua script.	7.0.0	Depends on the script that is executed.
+EXEC	1	noscript,loading,stale,skip_slowlog	transactions	@transaction	0	0	0	Executes all commands in a transaction.	1.2.0	Depends on commands in the transaction
+EXISTS	-2	readonly,fast	generic	@keyspace,@read,@fast	1	0	1	Determines whether one or more keys exist.	1.0.0	O(N) where N is the number of keys to check.
+EXPIRE	-3	write,fast	generic	@keyspace,@write,@fast	1	1	1	Sets the expiration time of a key in seconds.	1.0.0	O(1)
+EXPIREAT	-3	write,fast	generic	@keyspace,@write,@fast	1	1	1	Sets the expiration time of a key to a Unix timestamp.	1.2.0	O(1)
+EXPIRETIME	2	readonly,fast	generic	@keyspace,@read,@fast	1	1	1	Returns the expiration time of a key as a Unix timestamp.	7.0.0	O(1)
+FAILOVER	-1	admin,noscript,stale	server		0	0	0	Starts a coordinated failover from a server to one of its replicas.	6.2.0	O(1)
+FCALL	-3	noscript,skip_monitor,may_replicate,no_mandatory_keys,stale	scripting	@scripting	2	-1	1	Invokes a function.	7.0.0	Depends on the function that is executed.
+FCALL_RO	-3	noscript,skip_monitor,no_mandatory_keys,stale,readonly	scripting	@scripting,@read	2	-1	1	Invokes a read-only function.	7.0.0	Depends on the function that is executed.
+FLUSHALL	-1	write	server	@keyspace,@dangerous,@write	0	0	0	Removes all keys from all databases.	1.0.0	O(N) where N is the total number of keys in all databases
+FLUSHDB	-1	write	server	@keyspace,@dangerous,@write	0	0	0	Remove all keys from the current database.	1.0.0	O(N) where N is the number of keys in the selected database
+FUNCTION	-2		scripting		0	0	0	A container for function commands.	7.0.0	Depends on subcommand.
+FUNCTION|DELETE	3	noscript,write	scripting	@scripting,@write	0	0	0	Deletes a library and its functions.	7.0.0	O(1)
+FUNCTION|DUMP	2	noscript	scripting	@scripting	0	0	0	Dumps all libraries into a serialized binary payload.	7.0.0	O(N) where N is the number of functions
+FUNCTION|FLUSH	-2	noscript,write	scripting	@scripting,@write	0	0	0	Deletes all libraries and functions.	7.0.0	O(N) where N is the number of functions deleted
+FUNCTION|HELP	2	loading,stale	scripting	@scripting	0	0	0	Returns helpful text about the different subcommands.	7.0.0	O(1)
+FUNCTION|KILL	2	noscript,allow_busy	scripting	@scripting	0	0	0	Terminates a function during execution.	7.0.0	O(1)
+FUNCTION|LIST	-2	noscript	scripting	@scripting	0	0	0	Returns information about all libraries.	7.0.0	O(N) where N is the number of functions
+FUNCTION|LOAD	-3	noscript,write,denyoom	scripting	@scripting,@write	0	0	0	Creates a library.	7.0.0	O(1) (considering compilation time is redundant)
+FUNCTION|RESTORE	-3	noscript,write,denyoom	scripting	@scripting,@write	0	0	0	Restores all libraries from a payload.	7.0.0	O(N) where N is the number of functions on the payload
+FUNCTION|STATS	2	noscript,allow_busy	scripting	@scripting	0	0	0	Returns information about a function during execution.	7.0.0	O(1)
+GEOADD	-5	write,denyoom	geo	@geo,@write	1	1	1	Adds one or more members to a geospatial index. The key is created if it doesn't exist.	3.2.0	O(log(N)) for each item added, where N is the number of elements in the sorted set.
+GEODIST	-4	readonly	geo	@geo,@read	1	1	1	Returns the distance between two members of a geospatial index.	3.2.0	O(1)
+GEOHASH	-2	readonly	geo	@geo,@read	1	1	1	Returns members from a geospatial index as geohash strings.	3.2.0	O(1) for each member requested.
+GEOPOS	-2	readonly	geo	@geo,@read	1	1	1	Returns the longitude and latitude of members from a geospatial index.	3.2.0	O(1) for each member requested.
+GEORADIUS	-6	write,denyoom	geo	@geo,@write	1	1	1	Queries a geospatial index for members within a distance from a coordinate, optionally stores the result.	3.2.0	O(N+log(M)) where N is the number of elements inside the bounding box of the circular area delimited by center and radius and M is the number of items inside the index.
+GEORADIUSBYMEMBER	-5	write,denyoom	geo	@geo,@write	1	1	1	Queries a geospatial index for members within a distance from a member, optionally stores the result.	3.2.0	O(N+log(M)) where N is the number of elements inside the bounding box of the circular area delimited by center and radius and M is the number of items inside the index.
+GEORADIUSBYMEMBER_RO	-5	readonly	geo	@geo,@read	1	1	1	Returns members from a geospatial index that are within a distance from a member.	3.2.10	O(N+log(M)) where N is the number of elements inside the bounding box of the circular area delimited by center and radius and M is the number of items inside the index.
+GEORADIUS_RO	-6	readonly	geo	@geo,@read	1	1	1	Returns members from a geospatial index that are within a distance from a coordinate.	3.2.10	O(N+log(M)) where N is the number of elements inside the bounding box of the circular area delimited by center and radius and M is the number of items inside the index.
+GEOSEARCH	-7	readonly	geo	@geo,@read	1	1	1	Queries a geospatial index for members inside an area of a box or a circle.	6.2.0	O(N+log(M)) where N is the number of elements in the grid-aligned bounding box area around the shape provided as the filter and M is the number of items inside the shape
+GEOSEARCHSTORE	-8	write,denyoom	geo	@geo,@write	1	2	1	Queries a geospatial index for members inside an area of a box or a circle, optionally stores the result.	6.2.0	O(N+log(M)) where N is the number of elements in the grid-aligned bounding box area around the shape provided as the filter and M is the number of items inside the shape
+GET	2	readonly,fast	string	@string,@read,@fast	1	1	1	Returns the string value of a key.	1.0.0	O(1)
+GETBIT	3	readonly,fast	bitmap	@bitmap,@read,@fast	1	1	1	Returns a bit value by offset.	2.2.0	O(1)
+GETDEL	2	write,fast	string	@string,@write,@fast	1	1	1	Returns the string value of a key after deleting the key.	6.2.0	O(1)
+GETEX	-2	write,fast	string	@string,@write,@fast	1	1	1	Returns the string value of a key after setting its expiration time.	6.2.0	O(1)
+GETRANGE	4	readonly	string	@string,@read	1	1	1	Returns a substring of the string stored at a key.	2.4.0	O(N) where N is the length of the returned string. The complexity is ultimately determined by the returned length, but because creating a substring from an existing string is very cheap, it can be considered O(1) for small strings.
+GETSET	3	write,denyoom,fast	string	@string,@write,@fast	1	1	1	Returns the previous string value of a key after setting it to a new value.	1.0.0	O(1)
+HDEL	-3	write,fast	hash	@hash,@write,@fast	1	1	1	Deletes one or more fields and their values from a hash. Deletes the hash if no fields remain.	2.0.0	O(N) where N is the number of fields to be removed.
+HELLO	-1	noscript,loading,stale,fast,no_auth,sentinel,allow_busy	connection	@connection,@fast	0	0	0	Handshakes with the Redis server.	6.0.0	O(1)
+HEXISTS	3	readonly,fast	hash	@hash,@read,@fast	1	1	1	Determines whether a field exists in a hash.	2.0.0	O(1)
+HEXPIRE	-6	write,fast	hash	@hash,@write,@fast	1	1	1	Set expiry for hash field using relative time to expire (seconds)	7.4.0	O(N) where N is the number of specified fields
+HEXPIREAT	-6	write,fast	hash	@hash,@write,@fast	1	1	1	Set expiry for hash field using an absolute Unix timestamp (seconds)	7.4.0	O(N) where N is the number of specified fields
+HEXPIRETIME	-5	readonly,fast	hash	@hash,@read,@fast	1	1	1	Returns the expiration time of a hash field as a Unix timestamp, in seconds.	7.4.0	O(N) where N is the number of specified fields
+HGET	3	readonly,fast	hash	@hash,@read,@fast	1	1	1	Returns the value of a field in a hash.	2.0.0	O(1)
+HGETALL	2	readonly	hash	@hash,@read	1	1	1	Returns all fields and values in a hash.	2.0.0	O(N) where N is the size of the hash.
+HGETDEL	-5	write,fast	hash	@hash,@write,@fast	1	1	1	Returns the value of a field and deletes it from the hash.	8.0.0	O(N) where N is the number of specified fields
+HGETEX	-5	write,fast	hash	@hash,@write,@fast	1	1	1	Get the value of one or more fields of a given hash key, and optionally set their expiration.	8.0.0	O(N) where N is the number of specified fields
+HINCRBY	4	write,denyoom,fast	hash	@hash,@write,@fast	1	1	1	Increments the integer value of a field in a hash by a number. Uses 0 as initial value if the field doesn't exist.	2.0.0	O(1)
+HINCRBYFLOAT	4	write,denyoom,fast	hash	@hash,@write,@fast	1	1	1	Increments the floating point value of a field by a number. Uses 0 as initial value if the field doesn't exist.	2.6.0	O(1)
+HKEYS	2	readonly	hash	@hash,@read	1	1	1	Returns all fields in a hash.	2.0.0	O(N) where N is the size of the hash.
+HLEN	2	readonly,fast	hash	@hash,@read,@fast	1	1	1	Returns the number of fields in a hash.	2.0.0	O(1)
+HMGET	-3	readonly,fast	hash	@hash,@read,@fast	1	1	1	Returns the values of all fields in a hash.	2.0.0	O(N) where N is the number of fields being requested.
+HMSET	-4	write,denyoom,fast	hash	@hash,@write,@fast	1	1	1	Sets the values of multiple fields.	2.0.0	O(N) where N is the number of fields being set.
+HPERSIST	-5	write,fast	hash	@hash,@write,@fast	1	1	1	Removes the expiration time for each specified field	7.4.0	O(N) where N is the number of specified fields
+HPEXPIRE	-6	write,fast	hash	@hash,@write,@fast	1	1	1	Set expiry for hash field using relative time to expire (milliseconds)	7.4.0	O(N) where N is the number of specified fields
+HPEXPIREAT	-6	write,fast	hash	@hash,@write,@fast	1	1	1	Set expiry for hash field using an absolute Unix timestamp (milliseconds)	7.4.0	O(N) where N is the number of specified fields
+HPEXPIRETIME	-5	readonly,fast	hash	@hash,@read,@fast	1	1	1	Returns the expiration time of a hash field as a Unix timestamp, in msec.	7.4.0	O(N) where N is the number of specified fields
+HPTTL	-5	readonly,fast	hash	@hash,@read,@fast	1	1	1	Returns the TTL in milliseconds of a hash field.	7.4.0	O(N) where N is the number of specified fields
+HRANDFIELD	-2	readonly	hash	@hash,@read	1	1	1	Returns one or more random fields from a hash.	6.2.0	O(N) where N is the number of fields returned
+HSCAN	-3	readonly	hash	@hash,@read	1	1	1	Iterates over fields and values of a hash.	2.8.0	O(1) for every call. O(N) for a complete iteration, including enough command calls for the cursor to return back to 0. N is the number of elements inside the collection.
+HSET	-4	write,denyoom,fast	hash	@hash,@write,@fast	1	1	1	Creates or modifies the value of a field in a hash.	2.0.0	O(1) for each field/value pair added, so O(N) to add N field/value pairs when the command is called with multiple field/value pairs.
+HSETEX	-6	write,denyoom,fast	hash	@hash,@write,@fast	1	1	1	Set the value of one or more fields of a given hash key, and optionally set their expiration.	8.0.0	O(N) where N is the number of fields being set.
+HSETNX	4	write,denyoom,fast	hash	@hash,@write,@fast	1	1	1	Sets the value of a field in a hash only when the field doesn't exist.	2.0.0	O(1)
+HSTRLEN	3	readonly,fast	hash	@hash,@read,@fast	1	1	1	Returns the length of the value of a field.	3.2.0	O(1)
+HTTL	-5	readonly,fast	hash	@hash,@read,@fast	1	1	1	Returns the TTL in seconds of a hash field.	7.4.0	O(N) where N is the number of specified fields
+HVALS	2	readonly	hash	@hash,@read	1	1	1	Returns all values in a hash.	2.0.0	O(N) where N is the size of the hash.
+INCR	2	write,denyoom,fast	string	@string,@write,@fast	1	1	1	Increments the integer value of a key by one. Uses 0 as initial value if the key doesn't exist.	1.0.0	O(1)
+INCRBY	3	write,denyoom,fast	string	@string,@write,@fast	1	1	1	Increments the integer value of a key by a number. Uses 0 as initial value if the key doesn't exist.	1.0.0	O(1)
+INCRBYFLOAT	3	write,denyoom,fast	string	@string,@write,@fast	1	1	1	Increment the floating point value of a key by a number. Uses 0 as initial value if the key doesn't exist.	2.6.0	O(1)
+INFO	-1	loading,stale,sentinel	server	@dangerous	0	0	0	Returns information and statistics about the server.	1.0.0	O(1)
+KEYS	2	readonly	generic	@keyspace,@dangerous,@read	0	0	0	Returns all key names that match a pattern.	1.0.0	O(N) with N being the number of keys in the database, under the assumption that the key names in the database and the given pattern have limited length.
+LASTSAVE	1	loading,stale,fast	server	@admin,@dangerous,@fast	0	0	0	Returns the Unix timestamp of the last successful save to disk.	1.0.0	O(1)
+LATENCY	-2		server		0	0	0	A container for latency diagnostics commands.	2.8.13	Depends on subcommand.
+LATENCY|DOCTOR	2	admin,noscript,loading,stale	server		0	0	0	Returns a human-readable latency analysis report.	2.8.13	O(1)
+LATENCY|GRAPH	3	admin,noscript,loading,stale	server		0	0	0	Returns a latency graph for an event.	2.8.13	O(1)
+LATENCY|HELP	2	loading,stale	server		0	0	0	Returns helpful text about the different subcommands.	2.8.13	O(1)
+LATENCY|HISTOGRAM	-2	admin,noscript,loading,stale	server		0	0	0	Returns the cumulative distribution of latencies of a subset or all commands.	7.0.0	O(N) where N is the number of commands with latency information being retrieved.
+LATENCY|HISTORY	3	admin,noscript,loading,stale	server		0	0	0	Returns timestamp-latency samples for an event.	2.8.13	O(1)
+LATENCY|LATEST	2	admin,noscript,loading,stale	server		0	0	0	Returns the latest latency samples for all events.	2.8.13	O(1)
+LATENCY|RESET	-2	admin,noscript,loading,stale	server		0	0	0	Resets the latency data for one or more events.	2.8.13	O(1)
+LCS	-3	readonly	string	@string,@read	1	2	1	Finds the longest common substring.	7.0.0	O(N*M) where N and M are the lengths of s1 and s2, respectively
+LINDEX	3	readonly	list	@list,@read	1	1	1	Returns an element from a list by its index.	1.0.0	O(N) where N is the number of elements to traverse to get to the element at index. This makes asking for the first or the last element of the list O(1).
+LINSERT	5	write,denyoom	list	@list,@write	1	1	1	Inserts an element before or after another element in a list.	2.2.0	O(N) where N is the number of elements to traverse before seeing the value pivot. This means that inserting somewhere on the left end on the list (head) can be considered O(1) and inserting somewhere on the right end (tail) is O(N).
+LLEN	2	readonly,fast	list	@list,@read,@fast	1	1	1	Returns the length of a list.	1.0.0	O(1)
+LMOVE	5	write,denyoom	list	@list,@write	1	2	1	Returns an element after popping it from one list and pushing it to another. Deletes the list if the last element was moved.	6.2.0	O(1)
+LMPOP	-4	write	list	@list,@write	1	-1	1	Returns multiple elements from a list after removing them. Deletes the list if the last element was popped.	7.0.0	O(N+M) where N is the number of provided keys and M is the number of elements returned.
+LOLWUT	-1	readonly,fast	server	@read,@fast	0	0	0	Displays computer art and the Redis version	5.0.0
+LPOP	-2	write,fast	list	@list,@write,@fast	1	1	1	Returns the first elements in a list after removing it. Deletes the list if the last element was popped.	1.0.0	O(N) where N is the number of elements returned
+LPOS	-3	readonly	list	@list,@read	1	1	1	Returns the index of matching elements in a list.	6.0.6	O(N) where N is the number of elements in the list, for the average case. When searching for elements near the head or the tail of the list, or when the MAXLEN option is provided, the command may run in constant time.
+LPUSH	-3	write,denyoom,fast	list	@list,@write,@fast	1	1	1	Prepends one or more elements to a list. Creates the key if it doesn't exist.	1.0.0	O(1) for each element added, so O(N) to add N elements when the command is called with multiple arguments.
+LPUSHX	-3	write,denyoom,fast	list	@list,@write,@fast	1	1	1	Prepends one or more elements to a list only when the list exists.	2.2.0	O(1) for each element added, so O(N) to add N elements when the command is called with multiple arguments.
+LRANGE	4	readonly	list	@list,@read	1	1	1	Returns a range of elements from a list.	1.0.0	O(S+N) where S is the distance of start offset from HEAD for small lists, from nearest end (HEAD or TAIL) for large lists; and N is the number of elements in the specified range.
+LREM	4	write	list	@list,@write	1	1	1	Removes elements from a list. Deletes the list if the last element was removed.	1.0.0	O(N+M) where N is the length of the list and M is the number of elements removed.
+LSET	4	write,denyoom	list	@list,@write	1	1	1	Sets the value of an element in a list by its index.	1.0.0	O(N) where N is the length of the list. Setting either the first or the last element of the list is O(1).
+LTRIM	4	write	list	@list,@write	1	1	1	Removes elements from both ends a list. Deletes the list if all elements were trimmed.	1.0.0	O(N) where N is the number of elements to be removed by the operation.
+MEMORY	-2		server		0	0	0	A container for memory diagnostics commands.	4.0.0	Depends on subcommand.
+MEMORY|DOCTOR	2		server		0	0	0	Outputs a memory problems report.	4.0.0	O(1)
+MEMORY|HELP	2	loading,stale	server		0	0	0	Returns helpful text about the different subcommands.	4.0.0	O(1)
+MEMORY|MALLOC-STATS	2		server		0	0	0	Returns the allocator statistics.	4.0.0	Depends on how much memory is allocated, could be slow
+MEMORY|PURGE	2		server		0	0	0	Asks the allocator to release memory.	4.0.0	Depends on how much memory is allocated, could be slow
+MEMORY|STATS	2		server		0	0	0	Returns details about memory usage.	4.0.0	O(1)
+MEMORY|USAGE	-3	readonly	server	@read	2	2	1	Estimates the memory usage of a key.	4.0.0	O(N) where N is the number of samples.
+MGET	-2	readonly,fast	string	@string,@read,@fast	1	0	1	Atomically returns the string values of one or more keys.	1.0.0	O(N) where N is the number of keys to retrieve.
+MIGRATE	-6	write	generic	@keyspace,@dangerous,@write	3	3	1	Atomically transfers a key from one Redis instance to another.	2.6.0	This command actually executes a DUMP+DEL in the source instance, and a RESTORE in the target instance. See the pages of these commands for time complexity. Also an O(N) data transfer between the two instances is performed.
+MODULE	-2		server		0	0	0	A container for module commands.	4.0.0	Depends on subcommand.
+MODULE|HELP	2	loading,stale	server		0	0	0	Returns helpful text about the different subcommands.	5.0.0	O(1)
+MODULE|LIST	2	admin,noscript	server		0	0	0	Returns all loaded modules.	4.0.0	O(N) where N is the number of loaded modules.
+MODULE|LOAD	-3	no_async_loading,admin,noscript,protected	server		0	0	0	Loads a module.	4.0.0	O(1)
+MODULE|LOADEX	-3	no_async_loading,admin,noscript,protected	server		0	0	0	Loads a module using extended parameters.	7.0.0	O(1)
+MODULE|UNLOAD	3	no_async_loading,admin,noscript,protected	server		0	0	0	Unloads a module.	4.0.0	O(1)
+MONITOR	1	admin,noscript,loading,stale	server		0	0	0	Listens for all requests received by the server in real-time.	1.0.0
+MOVE	3	write,fast	generic	@keyspace,@write,@fast	1	1	1	Moves a key to another database.	1.0.0	O(1)
+MSET	-3	write,denyoom	string	@string,@write	1	0	2	Atomically creates or modifies the string values of one or more keys.	1.0.1	O(N) where N is the number of keys to set.
+MSETNX	-3	write,denyoom	string	@string,@write	1	0	2	Atomically modifies the string values of one or more keys only when all keys don't exist.	1.0.1	O(N) where N is the number of keys to set.
+MULTI	1	noscript,loading,stale,fast,allow_busy	transactions	@transaction,@fast	0	0	0	Starts a transaction.	1.2.0	O(1)
+OBJECT	-2		generic		0	0	0	A container for object introspection commands.	2.2.3	Depends on subcommand.
+OBJECT|ENCODING	3	readonly	generic	@keyspace,@read	2	2	1	Returns the internal encoding of a Redis object.	2.2.3	O(1)
+OBJECT|FREQ	3	readonly	generic	@keyspace,@read	2	2	1	Returns the logarithmic access frequency counter of a Redis object.	4.0.0	O(1)
+OBJECT|HELP	2	loading,stale	generic	@keyspace	0	0	0	Returns helpful text about the different subcommands.	6.2.0	O(1)
+OBJECT|IDLETIME	3	readonly	generic	@keyspace,@read	2	2	1	Returns the time since the last access to a Redis object.	2.2.3	O(1)
+OBJECT|REFCOUNT	3	readonly	generic	@keyspace,@read	2	2	1	Returns the reference count of a value of a key.	2.2.3	O(1)
+PERSIST	2	write,fast	generic	@keyspace,@write,@fast	1	1	1	Removes the expiration time of a key.	2.2.0	O(1)
+PEXPIRE	-3	write,fast	generic	@keyspace,@write,@fast	1	1	1	Sets the expiration time of a key in milliseconds.	2.6.0	O(1)
+PEXPIREAT	-3	write,fast	generic	@keyspace,@write,@fast	1	1	1	Sets the expiration time of a key to a Unix milliseconds timestamp.	2.6.0	O(1)
+PEXPIRETIME	2	readonly,fast	generic	@keyspace,@read,@fast	1	1	1	Returns the expiration time of a key as a Unix milliseconds timestamp.	7.0.0	O(1)
+PFADD	-2	write,denyoom,fast	hyperloglog	@hyperloglog,@write,@fast	1	1	1	Adds elements to a HyperLogLog key. Creates the key if it doesn't exist.	2.8.9	O(1) to add every element.
+PFCOUNT	-2	readonly,may_replicate	hyperloglog	@hyperloglog,@read	1	0	1	Returns the approximated cardinality of the set(s) observed by the HyperLogLog key(s).	2.8.9	O(1) with a very small average constant time when called with a single key. O(N) with N being the number of keys, and much bigger constant times, when called with multiple keys.
+PFDEBUG	3	write,denyoom,admin	hyperloglog	@hyperloglog,@write	2	2	1	Internal commands for debugging HyperLogLog values.	2.8.9	N/A
+PFMERGE	-2	write,denyoom	hyperloglog	@hyperloglog,@write	1	1	1	Merges one or more HyperLogLog values into a single key.	2.8.9	O(N) to merge N HyperLogLogs, but with high constant times.
+PFSELFTEST	1	admin	hyperloglog	@hyperloglog	0	0	0	An internal command for testing HyperLogLog values.	2.8.9	N/A
+PING	-1	fast,sentinel	connection	@connection,@fast	0	0	0	Returns the server's liveliness response.	1.0.0	O(1)
+PSETEX	4	write,denyoom	string	@string,@write	1	1	1	Sets both string value and expiration time in milliseconds of a key. The key is created if it doesn't exist.	2.6.0	O(1)
+PSUBSCRIBE	-2	pubsub,noscript,loading,stale,sentinel	pubsub		0	0	0	Listens for messages published to channels that match one or more patterns.	2.0.0	O(N) where N is the number of patterns to subscribe to.
+PSYNC	-3	no_async_loading,admin,no_multi,noscript	server		0	0	0	An internal command used in replication.	2.8.0
+PTTL	2	readonly,fast	generic	@keyspace,@read,@fast	1	1	1	Returns the expiration time in milliseconds of a key.	2.6.0	O(1)
+PUBLISH	3	pubsub,loading,stale,fast,may_replicate,sentinel	pubsub	@fast	0	0	0	Posts a message to a channel.	2.0.0	O(N+M) where N is the number of clients subscribed to the receiving channel and M is the total number of subscribed patterns (by any client).
+PUBSUB	-2		pubsub		0	0	0	A container for Pub/Sub commands.	2.8.0	Depends on subcommand.
+PUBSUB|CHANNELS	-2	pubsub,loading,stale	pubsub		0	0	0	Returns the active channels.	2.8.0	O(N) where N is the number of active channels, and assuming constant time pattern matching (relatively short channels and patterns)
+PUBSUB|HELP	2	loading,stale	pubsub		0	0	0	Returns helpful text about the different subcommands.	6.2.0	O(1)
+PUBSUB|NUMPAT	2	pubsub,loading,stale	pubsub		0	0	0	Returns a count of unique pattern subscriptions.	2.8.0	O(1)
+PUBSUB|NUMSUB	-2	pubsub,loading,stale	pubsub		0	0	0	Returns a count of subscribers to channels.	2.8.0	O(N) for the NUMSUB subcommand, where N is the number of requested channels
+PUBSUB|SHARDCHANNELS	-2	pubsub,loading,stale	pubsub		0	0	0	Returns the active shard channels.	7.0.0	O(N) where N is the number of active shard channels, and assuming constant time pattern matching (relatively short shard channels).
+PUBSUB|SHARDNUMSUB	-2	pubsub,loading,stale	pubsub		0	0	0	Returns the count of subscribers of shard channels.	7.0.0	O(N) for the SHARDNUMSUB subcommand, where N is the number of requested shard channels
+PUNSUBSCRIBE	-1	pubsub,noscript,loading,stale,sentinel	pubsub		0	0	0	Stops listening to messages published to channels that match one or more patterns.	2.0.0	O(N) where N is the number of patterns to unsubscribe.
+QUIT	-1	allow_busy,noscript,loading,stale,fast,no_auth	connection	@connection,@fast	0	0	0	Closes the connection.	1.0.0	O(1)
+RANDOMKEY	1	readonly,touches_arbitrary_keys	generic	@keyspace,@read	0	0	0	Returns a random key name from the database.	1.0.0	O(1)
+READONLY	1	fast,loading,stale	cluster	@connection,@fast	0	0	0	Enables read-only queries for a connection to a Redis Cluster replica node.	3.0.0	O(1)
+READWRITE	1	fast,loading,stale	cluster	@connection,@fast	0	0	0	Enables read-write queries for a connection to a Reids Cluster replica node.	3.0.0	O(1)
+RENAME	3	write	generic	@keyspace,@write	1	2	1	Renames a key and overwrites the destination.	1.0.0	O(1)
+RENAMENX	3	write,fast	generic	@keyspace,@write,@fast	1	2	1	Renames a key only when the target key name doesn't exist.	1.0.0	O(1)
+REPLCONF	-1	admin,noscript,loading,stale,allow_busy	server		0	0	0	An internal command for configuring the replication stream.	3.0.0	O(1)
+REPLICAOF	3	no_async_loading,admin,noscript,stale	server		0	0	0	Configures a server as replica of another, or promotes it to a master.	5.0.0	O(1)
+RESET	1	noscript,loading,stale,fast,no_auth,allow_busy	connection	@connection,@fast	0	0	0	Resets the connection.	6.2.0	O(1)
+RESTORE	-4	write,denyoom	generic	@keyspace,@dangerous,@write	1	1	1	Creates a key from the serialized representation of a value.	2.6.0	O(1) to create the new key and additional O(N*M) to reconstruct the serialized value, where N is the number of Redis objects composing the value and M their average size. For small string values the time complexity is thus O(1)+O(1*M) where M is small, so simply O(1). However for sorted set values the complexity is O(N*M*log(N)) because inserting values into sorted sets is O(log(N)).
+RESTORE-ASKING	-4	write,denyoom,asking	server	@keyspace,@dangerous,@write	1	1	1	An internal command for migrating keys in a cluster.	3.0.0	O(1) to create the new key and additional O(N*M) to reconstruct the serialized value, where N is the number of Redis objects composing the value and M their average size. For small string values the time complexity is thus O(1)+O(1*M) where M is small, so simply O(1). However for sorted set values the complexity is O(N*M*log(N)) because inserting values into sorted sets is O(log(N)).
+ROLE	1	noscript,loading,stale,fast,sentinel	server	@admin,@dangerous,@fast	0	0	0	Returns the replication role.	2.8.12	O(1)
+RPOP	-2	write,fast	list	@list,@write,@fast	1	1	1	Returns and removes the last elements of a list. Deletes the list if the last element was popped.	1.0.0	O(N) where N is the number of elements returned
+RPOPLPUSH	3	write,denyoom	list	@list,@write	1	2	1	Returns the last element of a list after removing and pushing it to another list. Deletes the list if the last element was popped.	1.2.0	O(1)
+RPUSH	-3	write,denyoom,fast	list	@list,@write,@fast	1	1	1	Appends one or more elements to a list. Creates the key if it doesn't exist.	1.0.0	O(1) for each element added, so O(N) to add N elements when the command is called with multiple arguments.
+RPUSHX	-3	write,denyoom,fast	list	@list,@write,@fast	1	1	1	Appends an element to a list only when the list exists.	2.2.0	O(1) for each element added, so O(N) to add N elements when the command is called with multiple arguments.
+SADD	-3	write,denyoom,fast	set	@set,@write,@fast	1	1	1	Adds one or more members to a set. Creates the key if it doesn't exist.	1.0.0	O(1) for each element added, so O(N) to add N elements when the command is called with multiple arguments.
+SAVE	1	no_async_loading,admin,noscript,no_multi	server		0	0	0	Synchronously saves the database(s) to disk.	1.0.0	O(N) where N is the total number of keys in all databases
+SCAN	-2	readonly,touches_arbitrary_keys	generic	@keyspace,@read	0	0	0	Iterates over the key names in the database.	2.8.0	O(1) for every call. O(N) for a complete iteration, including enough command calls for the cursor to return back to 0. N is the number of elements inside the collection.
+SCARD	2	readonly,fast	set	@set,@read,@fast	1	1	1	Returns the number of members in a set.	1.0.0	O(1)
+SCRIPT	-2		scripting		0	0	0	A container for Lua scripts management commands.	2.6.0	Depends on subcommand.
+SCRIPT|DEBUG	3	noscript	scripting	@scripting	0	0	0	Sets the debug mode of server-side Lua scripts.	3.2.0	O(1)
+SCRIPT|EXISTS	-3	noscript	scripting	@scripting	0	0	0	Determines whether server-side Lua scripts exist in the script cache.	2.6.0	O(N) with N being the number of scripts to check (so checking a single script is an O(1) operation).
+SCRIPT|FLUSH	-2	noscript	scripting	@scripting	0	0	0	Removes all server-side Lua scripts from the script cache.	2.6.0	O(N) with N being the number of scripts in cache
+SCRIPT|HELP	2	loading,stale	scripting	@scripting	0	0	0	Returns helpful text about the different subcommands.	5.0.0	O(1)
+SCRIPT|KILL	2	noscript,allow_busy	scripting	@scripting	0	0	0	Terminates a server-side Lua script during execution.	2.6.0	O(1)
+SCRIPT|LOAD	3	noscript,stale	scripting	@scripting	0	0	0	Loads a server-side Lua script to the script cache.	2.6.0	O(N) with N being the length in bytes of the script body.
+SDIFF	-2	readonly	set	@set,@read	1	0	1	Returns the difference of multiple sets.	1.0.0	O(N) where N is the total number of elements in all given sets.
+SDIFFSTORE	-3	write,denyoom	set	@set,@write	1	1	1	Stores the difference of multiple sets in a key.	1.0.0	O(N) where N is the total number of elements in all given sets.
+SELECT	2	loading,stale,fast	connection	@connection,@fast	0	0	0	Changes the selected database.	1.0.0	O(1)
+SENTINEL	-2	admin,sentinel,only_sentinel	sentinel		0	0	0	A container for Redis Sentinel commands.	2.8.4	Depends on subcommand.
+SENTINEL|CKQUORUM	3	admin,sentinel,only_sentinel	sentinel		0	0	0	Checks for a Redis Sentinel quorum.	2.8.4
+SENTINEL|CONFIG	-4	admin,sentinel,only_sentinel	sentinel		0	0	0	Configures Redis Sentinel.	6.2.0	O(N) when N is the number of configuration parameters provided
+SENTINEL|DEBUG	-2	admin,sentinel,only_sentinel	sentinel		0	0	0	Lists or updates the current configurable parameters of Redis Sentinel.	7.0.0	O(N) where N is the number of configurable parameters
+SENTINEL|FAILOVER	3	admin,sentinel,only_sentinel	sentinel		0	0	0	Forces a Redis Sentinel failover.	2.8.4
+SENTINEL|FLUSHCONFIG	2	admin,sentinel,only_sentinel	sentinel		0	0	0	Rewrites the Redis Sentinel configuration file.	2.8.4	O(1)
+SENTINEL|GET-MASTER-ADDR-BY-NAME	3	admin,sentinel,only_sentinel	sentinel		0	0	0	Returns the port and address of a master Redis instance.	2.8.4	O(1)
+SENTINEL|HELP	2	loading,stale,sentinel,only_sentinel	sentinel		0	0	0	Returns helpful text about the different subcommands.	6.2.0	O(1)
+SENTINEL|INFO-CACHE	-3	admin,sentinel,only_sentinel	sentinel		0	0	0	Returns the cached `INFO` replies from the deployment's instances.	3.2.0	O(N) where N is the number of instances
+SENTINEL|IS-MASTER-DOWN-BY-ADDR	6	admin,sentinel,only_sentinel	sentinel		0	0	0	Determines whether a master Redis instance is down.	2.8.4	O(1)
+SENTINEL|MASTER	3	admin,sentinel,only_sentinel	sentinel		0	0	0	Returns the state of a master Redis instance.	2.8.4	O(1)
+SENTINEL|MASTERS	2	admin,sentinel,only_sentinel	sentinel		0	0	0	Returns a list of monitored Redis masters.	2.8.4	O(N) where N is the number of masters
+SENTINEL|MONITOR	6	admin,sentinel,only_sentinel	sentinel		0	0	0	Starts monitoring.	2.8.4	O(1)
+SENTINEL|MYID	2	admin,sentinel,only_sentinel	sentinel		0	0	0	Returns the Redis Sentinel instance ID.	6.2.0	O(1)
+SENTINEL|PENDING-SCRIPTS	2	admin,sentinel,only_sentinel	sentinel		0	0	0	Returns information about pending scripts for Redis Sentinel.	2.8.4
+SENTINEL|REMOVE	3	admin,sentinel,only_sentinel	sentinel		0	0	0	Stops monitoring.	2.8.4	O(1)
+SENTINEL|REPLICAS	3	admin,sentinel,only_sentinel	sentinel		0	0	0	Returns a list of the monitored Redis replicas.	5.0.0	O(N) where N is the number of replicas
+SENTINEL|RESET	3	admin,sentinel,only_sentinel	sentinel		0	0	0	Resets Redis masters by name matching a pattern.	2.8.4	O(N) where N is the number of monitored masters
+SENTINEL|SENTINELS	3	admin,sentinel,only_sentinel	sentinel		0	0	0	Returns a list of Sentinel instances.	2.8.4	O(N) where N is the number of Sentinels
+SENTINEL|SET	-5	admin,sentinel,only_sentinel	sentinel		0	0	0	Changes the configuration of a monitored Redis master.	2.8.4	O(1)
+SENTINEL|SIMULATE-FAILURE	-3	admin,sentinel,only_sentinel	sentinel		0	0	0	Simulates failover scenarios.	3.2.0
+SENTINEL|SLAVES	3	admin,sentinel,only_sentinel	sentinel		0	0	0	Returns a list of the monitored replicas.	2.8.0	O(N) where N is the number of replicas.
+SET	-3	write,denyoom	string	@string,@write	1	1	1	Sets the string value of a key, ignoring its type. The key is created if it doesn't exist.	1.0.0	O(1)
+SETBIT	4	write,denyoom	bitmap	@bitmap,@write	1	1	1	Sets or clears the bit at offset of the string value. Creates the key if it doesn't exist.	2.2.0	O(1)
+SETEX	4	write,denyoom	string	@string,@write	1	1	1	Sets the string value and expiration time of a key. Creates the key if it doesn't exist.	2.0.0	O(1)
+SETNX	3	write,denyoom,fast	string	@string,@write,@fast	1	1	1	Set the string value of a key only when the key doesn't exist.	1.0.0	O(1)
+SETRANGE	4	write,denyoom	string	@string,@write	1	1	1	Overwrites a part of a string value with another by an offset. Creates the key if it doesn't exist.	2.2.0	O(1), not counting the time taken to copy the new string in place. Usually, this string is very small so the amortized complexity is O(1). Otherwise, complexity is O(M) with M being the length of the value argument.
+SFLUSH	-3	write,experimental	server	@keyspace,@dangerous,@write	0	0	0	Remove all keys from selected range of slots.	8.0.0	O(N)+O(k) where N is the number of keys and k is the number of slots.
+SHUTDOWN	-1	admin,noscript,loading,stale,no_multi,sentinel,allow_busy	server		0	0	0	Synchronously saves the database(s) to disk and shuts down the Redis server.	1.0.0	O(N) when saving, where N is the total number of keys in all databases when saving data, otherwise O(1)
+SINTER	-2	readonly	set	@set,@read	1	0	1	Returns the intersect of multiple sets.	1.0.0	O(N*M) worst case where N is the cardinality of the smallest set and M is the number of sets.
+SINTERCARD	-3	readonly	set	@set,@read	1	-1	1	Returns the number of members of the intersect of multiple sets.	7.0.0	O(N*M) worst case where N is the cardinality of the smallest set and M is the number of sets.
+SINTERSTORE	-3	write,denyoom	set	@set,@write	1	1	1	Stores the intersect of multiple sets in a key.	1.0.0	O(N*M) worst case where N is the cardinality of the smallest set and M is the number of sets.
+SISMEMBER	3	readonly,fast	set	@set,@read,@fast	1	1	1	Determines whether a member belongs to a set.	1.0.0	O(1)
+SLAVEOF	3	no_async_loading,admin,noscript,stale	server		0	0	0	Sets a Redis server as a replica of another, or promotes it to being a master.	1.0.0	O(1)
+SLOWLOG	-2		server		0	0	0	A container for slow log commands.	2.2.12	Depends on subcommand.
+SLOWLOG|GET	-2	admin,loading,stale	server		0	0	0	Returns the slow log's entries.	2.2.12	O(N) where N is the number of entries returned
+SLOWLOG|HELP	2	loading,stale	server		0	0	0	Show helpful text about the different subcommands	6.2.0	O(1)
+SLOWLOG|LEN	2	admin,loading,stale	server		0	0	0	Returns the number of entries in the slow log.	2.2.12	O(1)
+SLOWLOG|RESET	2	admin,loading,stale	server		0	0	0	Clears all entries from the slow log.	2.2.12	O(N) where N is the number of entries in the slowlog
+SMEMBERS	2	readonly	set	@set,@read	1	1	1	Returns all members of a set.	1.0.0	O(N) where N is the set cardinality.
+SMISMEMBER	-3	readonly,fast	set	@set,@read,@fast	1	1	1	Determines whether multiple members belong to a set.	6.2.0	O(N) where N is the number of elements being checked for membership
+SMOVE	4	write,fast	set	@set,@write,@fast	1	2	1	Moves a member from one set to another.	1.0.0	O(1)
+SORT	-2	write,denyoom	generic	@set,@sortedset,@list,@dangerous,@write	1	1	1	Sorts the elements in a list, a set, or a sorted set, optionally storing the result.	1.0.0	O(N+M*log(M)) where N is the number of elements in the list or set to sort, and M the number of returned elements. When the elements are not sorted, complexity is O(N).
+SORT_RO	-2	readonly	generic	@set,@sortedset,@list,@dangerous,@read	1	1	1	Returns the sorted elements of a list, a set, or a sorted set.	7.0.0	O(N+M*log(M)) where N is the number of elements in the list or set to sort, and M the number of returned elements. When the elements are not sorted, complexity is O(N).
+SPOP	-2	write,fast	set	@set,@write,@fast	1	1	1	Returns one or more random members from a set after removing them. Deletes the set if the last member was popped.	1.0.0	Without the count argument O(1), otherwise O(N) where N is the value of the passed count.
+SPUBLISH	3	pubsub,loading,stale,fast,may_replicate	pubsub	@fast	1	1	1	Post a message to a shard channel	7.0.0	O(N) where N is the number of clients subscribed to the receiving shard channel.
+SRANDMEMBER	-2	readonly	set	@set,@read	1	1	1	Get one or multiple random members from a set	1.0.0	Without the count argument O(1), otherwise O(N) where N is the absolute value of the passed count.
+SREM	-3	write,fast	set	@set,@write,@fast	1	1	1	Removes one or more members from a set. Deletes the set if the last member was removed.	1.0.0	O(N) where N is the number of members to be removed.
+SSCAN	-3	readonly	set	@set,@read	1	1	1	Iterates over members of a set.	2.8.0	O(1) for every call. O(N) for a complete iteration, including enough command calls for the cursor to return back to 0. N is the number of elements inside the collection.
+SSUBSCRIBE	-2	pubsub,noscript,loading,stale	pubsub		1	0	1	Listens for messages published to shard channels.	7.0.0	O(N) where N is the number of shard channels to subscribe to.
+STRLEN	2	readonly,fast	string	@string,@read,@fast	1	1	1	Returns the length of a string value.	2.2.0	O(1)
+SUBSCRIBE	-2	pubsub,noscript,loading,stale,sentinel	pubsub		0	0	0	Listens for messages published to channels.	2.0.0	O(N) where N is the number of channels to subscribe to.
+SUBSTR	4	readonly	string	@string,@read	1	1	1	Returns a substring from a string value.	1.0.0	O(N) where N is the length of the returned string. The complexity is ultimately determined by the returned length, but because creating a substring from an existing string is very cheap, it can be considered O(1) for small strings.
+SUNION	-2	readonly	set	@set,@read	1	0	1	Returns the union of multiple sets.	1.0.0	O(N) where N is the total number of elements in all given sets.
+SUNIONSTORE	-3	write,denyoom	set	@set,@write	1	1	1	Stores the union of multiple sets in a key.	1.0.0	O(N) where N is the total number of elements in all given sets.
+SUNSUBSCRIBE	-1	pubsub,noscript,loading,stale	pubsub		1	0	1	Stops listening to messages posted to shard channels.	7.0.0	O(N) where N is the number of shard channels to unsubscribe.
+SWAPDB	3	write,fast	server	@keyspace,@dangerous,@write,@fast	0	0	0	Swaps two Redis databases.	4.0.0	O(N) where N is the count of clients watching or blocking on keys from both databases.
+SYNC	1	no_async_loading,admin,no_multi,noscript	server		0	0	0	An internal command used in replication.	1.0.0
+TIME	1	loading,stale,fast	server	@fast	0	0	0	Returns the server time.	2.6.0	O(1)
+TOUCH	-2	readonly,fast	generic	@keyspace,@read,@fast	1	0	1	Returns the number of existing keys out of those specified after updating the time they were last accessed.	3.2.1	O(N) where N is the number of keys that will be touched.
+TTL	2	readonly,fast	generic	@keyspace,@read,@fast	1	1	1	Returns the expiration time in seconds of a key.	1.0.0	O(1)
+TYPE	2	readonly,fast	generic	@keyspace,@read,@fast	1	1	1	Determines the type of value stored at a key.	1.0.0	O(1)
+UNLINK	-2	write,fast	generic	@keyspace,@write,@fast	1	0	1	Asynchronously deletes one or more keys.	4.0.0	O(1) for each key removed regardless of its size. Then the command does O(N) work in a different thread in order to reclaim memory, where N is the number of allocations the deleted objects where composed of.
+UNSUBSCRIBE	-1	pubsub,noscript,loading,stale,sentinel	pubsub		0	0	0	Stops listening to messages posted to channels.	2.0.0	O(N) where N is the number of channels to unsubscribe.
+UNWATCH	1	noscript,loading,stale,fast,allow_busy	transactions	@transaction,@fast	0	0	0	Forgets about watched keys of a transaction.	2.2.0	O(1)
+WAIT	3	blocking	generic	@connection	0	0	0	Blocks until the asynchronous replication of all preceding write commands sent by the connection is completed.	3.0.0	O(1)
+WAITAOF	4	blocking	generic	@connection	0	0	0	Blocks until all of the preceding write commands sent by the connection are written to the append-only file of the master and/or replicas.	7.2.0	O(1)
+WATCH	-2	noscript,loading,stale,fast,allow_busy	transactions	@transaction,@fast	1	0	1	Monitors changes to keys to determine the execution of a transaction.	2.2.0	O(1) for every key.
+XACK	-4	write,fast	stream	@stream,@write,@fast	1	1	1	Returns the number of messages that were successfully acknowledged by the consumer group member of a stream.	5.0.0	O(1) for each message ID processed.
+XADD	-5	write,denyoom,fast	stream	@stream,@write,@fast	1	1	1	Appends a new message to a stream. Creates the key if it doesn't exist.	5.0.0	O(1) when adding a new entry, O(N) when trimming where N being the number of entries evicted.
+XAUTOCLAIM	-6	write,fast	stream	@stream,@write,@fast	1	1	1	Changes, or acquires, ownership of messages in a consumer group, as if the messages were delivered to as consumer group member.	6.2.0	O(1) if COUNT is small.
+XCLAIM	-6	write,fast	stream	@stream,@write,@fast	1	1	1	Changes, or acquires, ownership of a message in a consumer group, as if the message was delivered a consumer group member.	5.0.0	O(log N) with N being the number of messages in the PEL of the consumer group.
+XDEL	-3	write,fast	stream	@stream,@write,@fast	1	1	1	Returns the number of messages after removing them from a stream.	5.0.0	O(1) for each single item to delete in the stream, regardless of the stream size.
+XGROUP	-2		stream		0	0	0	A container for consumer groups commands.	5.0.0	Depends on subcommand.
+XGROUP|CREATE	-5	write,denyoom	stream	@stream,@write	2	2	1	Creates a consumer group.	5.0.0	O(1)
+XGROUP|CREATECONSUMER	5	write,denyoom	stream	@stream,@write	2	2	1	Creates a consumer in a consumer group.	6.2.0	O(1)
+XGROUP|DELCONSUMER	5	write	stream	@stream,@write	2	2	1	Deletes a consumer from a consumer group.	5.0.0	O(1)
+XGROUP|DESTROY	4	write	stream	@stream,@write	2	2	1	Destroys a consumer group.	5.0.0	O(N) where N is the number of entries in the group's pending entries list (PEL).
+XGROUP|HELP	2	loading,stale	stream	@stream	0	0	0	Returns helpful text about the different subcommands.	5.0.0	O(1)
+XGROUP|SETID	-5	write	stream	@stream,@write	2	2	1	Sets the last-delivered ID of a consumer group.	5.0.0	O(1)
+XINFO	-2		stream		0	0	0	A container for stream introspection commands.	5.0.0	Depends on subcommand.
+XINFO|CONSUMERS	4	readonly	stream	@stream,@read	2	2	1	Returns a list of the consumers in a consumer group.	5.0.0	O(1)
+XINFO|GROUPS	3	readonly	stream	@stream,@read	2	2	1	Returns a list of the consumer groups of a stream.	5.0.0	O(1)
+XINFO|HELP	2	loading,stale	stream	@stream	0	0	0	Returns helpful text about the different subcommands.	5.0.0	O(1)
+XINFO|STREAM	-3	readonly	stream	@stream,@read	2	2	1	Returns information about a stream.	5.0.0	O(1)
+XLEN	2	readonly,fast	stream	@stream,@read,@fast	1	1	1	Return the number of messages in a stream.	5.0.0	O(1)
+XPENDING	-3	readonly	stream	@stream,@read	1	1	1	Returns the information and entries from a stream consumer group's pending entries list.	5.0.0	O(N) with N being the number of elements returned, so asking for a small fixed number of entries per call is O(1). O(M), where M is the total number of entries scanned when used with the IDLE filter. When the command returns just the summary and the list of consumers is small, it runs in O(1) time; otherwise, an additional O(N) time for iterating every consumer.
+XRANGE	-4	readonly	stream	@stream,@read	1	1	1	Returns the messages from a stream within a range of IDs.	5.0.0	O(N) with N being the number of elements being returned. If N is constant (e.g. always asking for the first 10 elements with COUNT), you can consider it O(1).
+XREAD	-4	blocking,readonly	stream	@stream,@read	0	0	0	Returns messages from multiple streams with IDs greater than the ones requested. Blocks until a message is available otherwise.	5.0.0
+XREADGROUP	-7	blocking,write	stream	@stream,@write	0	0	0	Returns new or historical messages from a stream for a consumer in a group. Blocks until a message is available otherwise.	5.0.0	For each stream mentioned: O(M) with M being the number of elements returned. If M is constant (e.g. always asking for the first 10 elements with COUNT), you can consider it O(1). On the other side when XREADGROUP blocks, XADD will pay the O(N) time in order to serve the N clients blocked on the stream getting new data.
+XREVRANGE	-4	readonly	stream	@stream,@read	1	1	1	Returns the messages from a stream within a range of IDs in reverse order.	5.0.0	O(N) with N being the number of elements returned. If N is constant (e.g. always asking for the first 10 elements with COUNT), you can consider it O(1).
+XSETID	-3	write,denyoom,fast	stream	@stream,@write,@fast	1	1	1	An internal command for replicating stream values.	5.0.0	O(1)
+XTRIM	-4	write	stream	@stream,@write	1	1	1	Deletes messages from the beginning of a stream.	5.0.0	O(N), with N being the number of evicted entries. Constant times are very small however, since entries are organized in macro nodes containing multiple entries that can be released with a single deallocation.
+ZADD	-4	write,denyoom,fast	sorted_set	@sortedset,@write,@fast	1	1	1	Adds one or more members to a sorted set, or updates their scores. Creates the key if it doesn't exist.	1.2.0	O(log(N)) for each item added, where N is the number of elements in the sorted set.
+ZCARD	2	readonly,fast	sorted_set	@sortedset,@read,@fast	1	1	1	Returns the number of members in a sorted set.	1.2.0	O(1)
+ZCOUNT	4	readonly,fast	sorted_set	@sortedset,@read,@fast	1	1	1	Returns the count of members in a sorted set that have scores within a range.	2.0.0	O(log(N)) with N being the number of elements in the sorted set.
+ZDIFF	-3	readonly	sorted_set	@sortedset,@read	1	-1	1	Returns the difference between multiple sorted sets.	6.2.0	O(L + (N-K)log(N)) worst case where L is the total number of elements in all the sets, N is the size of the first set, and K is the size of the result set.
+ZDIFFSTORE	-4	write,denyoom	sorted_set	@sortedset,@write	1	1	1	Stores the difference of multiple sorted sets in a key.	6.2.0	O(L + (N-K)log(N)) worst case where L is the total number of elements in all the sets, N is the size of the first set, and K is the size of the result set.
+ZINCRBY	4	write,denyoom,fast	sorted_set	@sortedset,@write,@fast	1	1	1	Increments the score of a member in a sorted set.	1.2.0	O(log(N)) where N is the number of elements in the sorted set.
+ZINTER	-3	readonly	sorted_set	@sortedset,@read	1	-1	1	Returns the intersect of multiple sorted sets.	6.2.0	O(N*K)+O(M*log(M)) worst case with N being the smallest input sorted set, K being the number of input sorted sets and M being the number of elements in the resulting sorted set.
+ZINTERCARD	-3	readonly	sorted_set	@sortedset,@read	1	-1	1	Returns the number of members of the intersect of multiple sorted sets.	7.0.0	O(N*K) worst case with N being the smallest input sorted set, K being the number of input sorted sets.
+ZINTERSTORE	-4	write,denyoom	sorted_set	@sortedset,@write	1	1	1	Stores the intersect of multiple sorted sets in a key.	2.0.0	O(N*K)+O(M*log(M)) worst case with N being the smallest input sorted set, K being the number of input sorted sets and M being the number of elements in the resulting sorted set.
+ZLEXCOUNT	4	readonly,fast	sorted_set	@sortedset,@read,@fast	1	1	1	Returns the number of members in a sorted set within a lexicographical range.	2.8.9	O(log(N)) with N being the number of elements in the sorted set.
+ZMPOP	-4	write	sorted_set	@sortedset,@write	1	-1	1	Returns the highest- or lowest-scoring members from one or more sorted sets after removing them. Deletes the sorted set if the last member was popped.	7.0.0	O(K) + O(M*log(N)) where K is the number of provided keys, N being the number of elements in the sorted set, and M being the number of elements popped.
+ZMSCORE	-3	readonly,fast	sorted_set	@sortedset,@read,@fast	1	1	1	Returns the score of one or more members in a sorted set.	6.2.0	O(N) where N is the number of members being requested.
+ZPOPMAX	-2	write,fast	sorted_set	@sortedset,@write,@fast	1	1	1	Returns the highest-scoring members from a sorted set after removing them. Deletes the sorted set if the last member was popped.	5.0.0	O(log(N)*M) with N being the number of elements in the sorted set, and M being the number of elements popped.
+ZPOPMIN	-2	write,fast	sorted_set	@sortedset,@write,@fast	1	1	1	Returns the lowest-scoring members from a sorted set after removing them. Deletes the sorted set if the last member was popped.	5.0.0	O(log(N)*M) with N being the number of elements in the sorted set, and M being the number of elements popped.
+ZRANDMEMBER	-2	readonly	sorted_set	@sortedset,@read	1	1	1	Returns one or more random members from a sorted set.	6.2.0	O(N) where N is the number of members returned
+ZRANGE	-4	readonly	sorted_set	@sortedset,@read	1	1	1	Returns members in a sorted set within a range of indexes.	1.2.0	O(log(N)+M) with N being the number of elements in the sorted set and M the number of elements returned.
+ZRANGEBYLEX	-4	readonly	sorted_set	@sortedset,@read	1	1	1	Returns members in a sorted set within a lexicographical range.	2.8.9	O(log(N)+M) with N being the number of elements in the sorted set and M the number of elements being returned. If M is constant (e.g. always asking for the first 10 elements with LIMIT), you can consider it O(log(N)).
+ZRANGEBYSCORE	-4	readonly	sorted_set	@sortedset,@read	1	1	1	Returns members in a sorted set within a range of scores.	1.0.5	O(log(N)+M) with N being the number of elements in the sorted set and M the number of elements being returned. If M is constant (e.g. always asking for the first 10 elements with LIMIT), you can consider it O(log(N)).
+ZRANGESTORE	-5	write,denyoom	sorted_set	@sortedset,@write	1	2	1	Stores a range of members from sorted set in a key.	6.2.0	O(log(N)+M) with N being the number of elements in the sorted set and M the number of elements stored into the destination key.
+ZRANK	-3	readonly,fast	sorted_set	@sortedset,@read,@fast	1	1	1	Returns the index of a member in a sorted set ordered by ascending scores.	2.0.0	O(log(N))
+ZREM	-3	write,fast	sorted_set	@sortedset,@write,@fast	1	1	1	Removes one or more members from a sorted set. Deletes the sorted set if all members were removed.	1.2.0	O(M*log(N)) with N being the number of elements in the sorted set and M the number of elements to be removed.
+ZREMRANGEBYLEX	4	write	sorted_set	@sortedset,@write	1	1	1	Removes members in a sorted set within a lexicographical range. Deletes the sorted set if all members were removed.	2.8.9	O(log(N)+M) with N being the number of elements in the sorted set and M the number of elements removed by the operation.
+ZREMRANGEBYRANK	4	write	sorted_set	@sortedset,@write	1	1	1	Removes members in a sorted set within a range of indexes. Deletes the sorted set if all members were removed.	2.0.0	O(log(N)+M) with N being the number of elements in the sorted set and M the number of elements removed by the operation.
+ZREMRANGEBYSCORE	4	write	sorted_set	@sortedset,@write	1	1	1	Removes members in a sorted set within a range of scores. Deletes the sorted set if all members were removed.	1.2.0	O(log(N)+M) with N being the number of elements in the sorted set and M the number of elements removed by the operation.
+ZREVRANGE	-4	readonly	sorted_set	@sortedset,@read	1	1	1	Returns members in a sorted set within a range of indexes in reverse order.	1.2.0	O(log(N)+M) with N being the number of elements in the sorted set and M the number of elements returned.
+ZREVRANGEBYLEX	-4	readonly	sorted_set	@sortedset,@read	1	1	1	Returns members in a sorted set within a lexicographical range in reverse order.	2.8.9	O(log(N)+M) with N being the number of elements in the sorted set and M the number of elements being returned. If M is constant (e.g. always asking for the first 10 elements with LIMIT), you can consider it O(log(N)).
+ZREVRANGEBYSCORE	-4	readonly	sorted_set	@sortedset,@read	1	1	1	Returns members in a sorted set within a range of scores in reverse order.	2.2.0	O(log(N)+M) with N being the number of elements in the sorted set and M the number of elements being returned. If M is constant (e.g. always asking for the first 10 elements with LIMIT), you can consider it O(log(N)).
+ZREVRANK	-3	readonly,fast	sorted_set	@sortedset,@read,@fast	1	1	1	Returns the index of a member in a sorted set ordered by descending scores.	2.0.0	O(log(N))
+ZSCAN	-3	readonly	sorted_set	@sortedset,@read	1	1	1	Iterates over members and scores of a sorted set.	2.8.0	O(1) for every call. O(N) for a complete iteration, including enough command calls for the cursor to return back to 0. N is the number of elements inside the collection.
+ZSCORE	3	readonly,fast	sorted_set	@sortedset,@read,@fast	1	1	1	Returns the score of a member in a sorted set.	1.2.0	O(1)
+ZUNION	-3	readonly	sorted_set	@sortedset,@read	1	-1	1	Returns the union of multiple sorted sets.	6.2.0	O(N)+O(M*log(M)) with N being the sum of the sizes of the input sorted sets, and M being the number of elements in the resulting sorted set.
+ZUNIONSTORE	-4	write,denyoom	sorted_set	@sortedset,@write	1	1	1	Stores the union of multiple sorted sets in a key.	2.0.0	O(N)+O(M log(M)) with N being the sum of the sizes of the input sorted sets, and M being the number of elements in the resulting sorted set.
