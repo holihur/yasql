@@ -1,9 +1,11 @@
 //! Redis 8.0 command metadata registry, arity/error handling and
 //! connection/framework commands (HELLO, CLIENT, COMMAND, INFO, ...).
 
-use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, OnceLock};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::collections::{HashMap, VecDeque};
+use std::io::{Read, Write};
+use std::net::{Shutdown, TcpStream, ToSocketAddrs};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use yasql_ir::RespValue;
 use yasql_storage_api::{KvStorage, Storage};
@@ -578,18 +580,50 @@ pub(crate) fn glob_match(pattern: &[u8], text: &[u8]) -> bool {
     go(pattern, text)
 }
 
-fn active_clients() -> &'static std::sync::Mutex<HashSet<u64>> {
-    static CLIENTS: OnceLock<std::sync::Mutex<HashSet<u64>>> = OnceLock::new();
-    CLIENTS.get_or_init(|| std::sync::Mutex::new(HashSet::new()))
+struct ClientReg {
+    line: String,
+    stream: Option<TcpStream>,
 }
-pub fn client_opened(id: u64) {
-    active_clients().lock().unwrap_or_else(|e| e.into_inner()).insert(id);
+fn clients() -> &'static Mutex<HashMap<u64, ClientReg>> {
+    static CLIENTS: OnceLock<Mutex<HashMap<u64, ClientReg>>> = OnceLock::new();
+    CLIENTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+pub fn client_opened(state: &ConnState, stream: Option<TcpStream>) {
+    clients().lock().unwrap_or_else(|e| e.into_inner())
+        .insert(state.id, ClientReg { line: client_line(state), stream });
+}
+pub fn client_sync(state: &ConnState) {
+    if let Some(e) = clients().lock().unwrap_or_else(|e| e.into_inner()).get_mut(&state.id) {
+        e.line = client_line(state);
+    }
 }
 pub fn client_closed(id: u64) {
-    active_clients().lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+    clients().lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
 }
 fn client_exists(id: u64) -> bool {
-    active_clients().lock().unwrap_or_else(|e| e.into_inner()).contains(&id)
+    clients().lock().unwrap_or_else(|e| e.into_inner()).contains_key(&id)
+}
+fn client_kill(id: u64) -> bool {
+    let Some(reg) = clients().lock().unwrap_or_else(|e| e.into_inner()).remove(&id) else { return false; };
+    if let Some(stream) = reg.stream { let _ = stream.shutdown(Shutdown::Both); }
+    true
+}
+
+struct SlowEntry { id: u64, ts: i64, dur: i64, argv: Vec<Vec<u8>>, addr: String, name: Vec<u8> }
+fn slowlog_state() -> &'static Mutex<(u64, VecDeque<SlowEntry>)> {
+    static LOG: OnceLock<Mutex<(u64, VecDeque<SlowEntry>)>> = OnceLock::new();
+    LOG.get_or_init(|| Mutex::new((0, VecDeque::new())))
+}
+pub fn slowlog_record(dur: i64, argv: &[Vec<u8>], addr: &str, name: Option<&[u8]>) {
+    let threshold = crate::config::get("slowlog-log-slower-than").and_then(|s| s.parse::<i64>().ok()).unwrap_or(10_000);
+    if threshold < 0 || dur < threshold { return; }
+    let maxlen = crate::config::get("slowlog-max-len").and_then(|s| s.parse::<usize>().ok()).unwrap_or(128).max(1);
+    let mut st = slowlog_state().lock().unwrap_or_else(|e| e.into_inner());
+    st.0 += 1;
+    let id = st.0;
+    let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+    st.1.push_front(SlowEntry { id, ts, dur, argv: argv.to_vec(), addr: addr.to_string(), name: name.unwrap_or(b"").to_vec() });
+    while st.1.len() > maxlen { st.1.pop_back(); }
 }
 
 fn client_line(state: &ConnState) -> String {
@@ -647,7 +681,15 @@ fn handle_client(args: &[Vec<u8>], state: &mut ConnState, resolved: &Resolved) -
                     return err(format!("ERR Unknown argument '{}'", opt));
                 }
             }
-            RespValue::Verbatim(format!("{}\n", client_line(state)).into_bytes())
+            let mut reg = clients().lock().unwrap_or_else(|e| e.into_inner());
+            if let std::collections::hash_map::Entry::Vacant(e) = reg.entry(state.id) {
+                e.insert(ClientReg { line: client_line(state), stream: None });
+            } else if let Some(e) = reg.get_mut(&state.id) { e.line = client_line(state); }
+            let mut lines: Vec<(u64, String)> = reg.iter().map(|(id, e)| (*id, e.line.clone())).collect();
+            drop(reg);
+            lines.sort_by_key(|x| x.0);
+            let joined = lines.into_iter().map(|x| x.1).collect::<Vec<_>>().join("\n");
+            RespValue::Verbatim(format!("{}\n", joined).into_bytes())
         }
         "GETREDIR" => RespValue::Integer(if state.tracking { state.tracking_redirect } else { -1 }),
         "KILL" => {
@@ -660,7 +702,8 @@ fn handle_client(args: &[Vec<u8>], state: &mut ConnState, resolved: &Resolved) -
                     Ok(v) if v > 0 && v.to_string() == raw => v,
                     _ => return err("ERR client-id should be greater than 0"),
                 };
-                return RespValue::Integer(if client_exists(id) { 1 } else { 0 });
+                if id == state.id { return RespValue::Integer(1); }
+                return RespValue::Integer(if client_kill(id) { 1 } else { 0 });
             }
             if args.len() == 3 { return err("ERR No such client"); }
             if !matches!(first.as_str(), "LADDR" | "ADDR" | "TYPE" | "USER" | "SKIPME" | "MAXAGE") {
@@ -1401,11 +1444,31 @@ fn handle_memory(args: &[Vec<u8>], resolved: &Resolved, storage: &Arc<dyn Storag
         _ => err("ERR Unknown subcommand for MEMORY"),
     }
 }
-fn handle_slowlog(_args: &[Vec<u8>], resolved: &Resolved) -> RespValue {
+fn handle_slowlog(args: &[Vec<u8>], resolved: &Resolved) -> RespValue {
     match resolved.sub.unwrap_or("") {
-        "GET" => RespValue::Array(Some(vec![])),
-        "LEN" => RespValue::Integer(0),
-        "RESET" => simple("OK"),
+        "GET" => {
+            let count = args.get(2).and_then(|a| std::str::from_utf8(a).ok()).and_then(|s| s.parse::<i64>().ok()).unwrap_or(10);
+            let st = slowlog_state().lock().unwrap_or_else(|e| e.into_inner());
+            let lim = if count < 0 { st.1.len() } else { count as usize };
+            let entries: Vec<RespValue> = st.1.iter().take(lim).map(|e| RespValue::Array(Some(vec![
+                RespValue::Integer(e.id as i64),
+                RespValue::Integer(e.ts),
+                RespValue::Integer(e.dur),
+                RespValue::Array(Some(e.argv.iter().map(bulk_str).collect())),
+                bulk_str(&e.addr),
+                bulk_str(&e.name),
+            ]))).collect();
+            RespValue::Array(Some(entries))
+        }
+        "LEN" => {
+            let st = slowlog_state().lock().unwrap_or_else(|e| e.into_inner());
+            RespValue::Integer(st.1.len() as i64)
+        }
+        "RESET" => {
+            let mut st = slowlog_state().lock().unwrap_or_else(|e| e.into_inner());
+            st.1.clear();
+            simple("OK")
+        }
         "HELP" => help_reply("slowlog|help"),
         _ => err("ERR Unknown subcommand for SLOWLOG"),
     }
@@ -1517,6 +1580,137 @@ pub fn acl_check(state: &ConnState, resolved: &Resolved, args: &[Vec<u8>]) -> Op
     None
 }
 
+fn resp_write_cmd(stream: &mut TcpStream, args: &[Vec<u8>]) -> std::io::Result<()> {
+    let mut out = format!("*{}\r\n", args.len()).into_bytes();
+    for a in args {
+        out.extend_from_slice(format!("${}\r\n", a.len()).as_bytes());
+        out.extend_from_slice(a);
+        out.extend_from_slice(b"\r\n");
+    }
+    stream.write_all(&out)?;
+    stream.flush()
+}
+fn resp_read_line(stream: &mut TcpStream) -> std::io::Result<Vec<u8>> {
+    let mut line = Vec::new();
+    let mut b = [0u8; 1];
+    loop {
+        stream.read_exact(&mut b)?;
+        line.push(b[0]);
+        if line.ends_with(b"\r\n") { line.truncate(line.len() - 2); return Ok(line); }
+        if line.len() > 1024 * 1024 { return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "line too long")); }
+    }
+}
+fn resp_read_reply(stream: &mut TcpStream) -> std::io::Result<(u8, Vec<u8>)> {
+    let line = resp_read_line(stream)?;
+    let kind = line.first().copied().unwrap_or(b'-');
+    let body = line.get(1..).unwrap_or(&[]).to_vec();
+    if kind == b'$' {
+        let n = String::from_utf8_lossy(&body).parse::<i64>().unwrap_or(-1);
+        if n >= 0 {
+            let mut d = vec![0u8; n as usize + 2];
+            stream.read_exact(&mut d)?;
+            d.truncate(n as usize);
+            return Ok((kind, d));
+        }
+    }
+    Ok((kind, body))
+}
+fn migrate_cmd(stream: &mut TcpStream, args: &[Vec<u8>]) -> Result<(), String> {
+    resp_write_cmd(stream, args).map_err(|e| format!("IOERR error or timeout reading from target instance: {}", e))?;
+    let (kind, body) = resp_read_reply(stream).map_err(|e| format!("IOERR error or timeout reading from target instance: {}", e))?;
+    if kind == b'-' {
+        let msg = String::from_utf8_lossy(&body).into_owned();
+        if msg.starts_with("BUSYKEY") { return Err(msg); }
+        return Err(format!("TARGETERR {}", msg));
+    }
+    Ok(())
+}
+fn handle_migrate(args: &[Vec<u8>], state: &ConnState, storage: &Arc<dyn Storage>) -> RespValue {
+    if args.len() < 6 { return err("ERR wrong number of arguments for 'migrate' command"); }
+    let host = String::from_utf8_lossy(&args[1]).into_owned();
+    let port: u16 = match String::from_utf8_lossy(&args[2]).parse() { Ok(p) => p, Err(_) => return err("ERR Invalid TCP port specified") };
+    let mut keys: Vec<Vec<u8>> = Vec::new();
+    if !args[3].is_empty() { keys.push(args[3].clone()); }
+    let db: u32 = match String::from_utf8_lossy(&args[4]).parse() { Ok(v) => v, Err(_) => return err("ERR DB index is out of range") };
+    let timeout: u64 = String::from_utf8_lossy(&args[5]).parse().unwrap_or(1000);
+    let mut copy = false;
+    let mut replace = false;
+    let mut auth: Option<(Option<Vec<u8>>, Vec<u8>)> = None;
+    let mut i = 6usize;
+    while i < args.len() {
+        match String::from_utf8_lossy(&args[i]).to_ascii_uppercase().as_str() {
+            "COPY" => { copy = true; i += 1; }
+            "REPLACE" => { replace = true; i += 1; }
+            "AUTH" => {
+                if i + 1 >= args.len() { return err("ERR syntax error"); }
+                auth = Some((None, args[i + 1].clone())); i += 2;
+            }
+            "AUTH2" => {
+                if i + 2 >= args.len() { return err("ERR syntax error"); }
+                auth = Some((Some(args[i + 1].clone()), args[i + 2].clone())); i += 3;
+            }
+            "KEYS" => {
+                keys.extend(args[i + 1..].iter().cloned());
+                i = args.len();
+            }
+            _ => return err("ERR syntax error"),
+        }
+    }
+    if keys.is_empty() { return err("ERR syntax error"); }
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as i64;
+    let mut entries: Vec<(Vec<u8>, Vec<u8>, Option<i64>)> = Vec::new();
+    for k in &keys {
+        if let Ok(Some(e)) = storage.kv_get(state.db, k) {
+            if e.expire_at_ms.is_none_or(|t| t > now) {
+                let mut dump = b"YASQLDUMP1".to_vec();
+                dump.extend_from_slice(&(e.value.len() as u64).to_le_bytes());
+                dump.extend_from_slice(&e.value);
+                let ttl = e.expire_at_ms.map(|t| (t - now).max(0)).unwrap_or(0);
+                entries.push((k.clone(), dump, Some(ttl)));
+            }
+        }
+    }
+    if entries.is_empty() { return err("NOKEY No keys to migrate"); }
+    let target = match (host.as_str(), port).to_socket_addrs().ok().and_then(|mut it| it.next()) {
+        Some(a) => a,
+        None => return err("IOERR error or timeout connecting to the client"),
+    };
+    let dur = Duration::from_millis(timeout.max(1));
+    let mut stream = match TcpStream::connect_timeout(&target, dur) {
+        Ok(s) => s,
+        Err(_) => return err("IOERR error or timeout connecting to the client"),
+    };
+    let _ = stream.set_read_timeout(Some(dur));
+    let _ = stream.set_write_timeout(Some(dur));
+    if let Some((user, pass)) = auth {
+        let mut cmd = vec![b"AUTH".to_vec()];
+        if let Some(u) = user { cmd.push(u); }
+        cmd.push(pass);
+        if let Err(e) = migrate_cmd(&mut stream, &cmd) { return err(e); }
+    }
+    if let Err(e) = migrate_cmd(&mut stream, &[b"SELECT".to_vec(), db.to_string().into_bytes()]) { return err(e); }
+    let timeout_arg = timeout.to_string().into_bytes();
+    for (key, dump, _) in &entries {
+        let ttl = {
+            let e = storage.kv_get(state.db, key).ok().flatten();
+            e.and_then(|x| x.expire_at_ms).map(|t| (t - now).max(0)).unwrap_or(0)
+        };
+        let mut cmd = vec![
+            b"RESTORE".to_vec(), key.clone(), ttl.to_string().into_bytes(), dump.clone(),
+        ];
+        if replace { cmd.push(b"REPLACE".to_vec()); }
+        if let Err(e) = migrate_cmd(&mut stream, &cmd) { return err(e); }
+    }
+    let _ = &timeout_arg;
+    if !copy {
+        for key in &keys {
+            let _ = storage.kv_delete(state.db, key);
+            crate::watch::bump(state.db, key);
+        }
+    }
+    simple("OK")
+}
+
 /// Handle connection/command-framework commands. Returns `None` for data
 /// commands that continue into the `yasql-ir` KV VM.
 pub fn handle_framework(
@@ -1564,15 +1758,7 @@ pub fn handle_framework(
         "MODULE" => Some(handle_module(args, resolved)),
         "LOLWUT" => Some(RespValue::Verbatim(b"Redis ver. 8.0.0\n".to_vec())),
         "LASTSAVE" => Some(RespValue::Integer(SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64)),
-        "MIGRATE" => {
-            let key = args.get(3).map(|a| a.as_slice()).unwrap_or(b"");
-            if key.is_empty() { Some(err("ERR MIGRATE requires a key or KEYS option")) }
-            else {
-                let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as i64;
-                let exists = (0..16u32).any(|db| storage.kv_get(db, key).ok().flatten().is_some_and(|e| e.expire_at_ms.is_none_or(|t| t > now)));
-                if exists { Some(err("IOERR error or timeout connecting to the client")) } else { Some(err("NOKEY No keys to migrate")) }
-            }
-        }
+        "MIGRATE" => Some(handle_migrate(args, state, storage)),
         "FUNCTION" => Some(crate::script::handle_function(&cfg.ir_runtime, storage, state.db, args, resolved)),
         "FCALL" | "FCALL_RO" => Some(crate::script::handle_fcall(&cfg.ir_runtime, storage, state.db, args)),
         "ASKING" | "READONLY" | "READWRITE" | "RESTORE-ASKING" | "SFLUSH" => {

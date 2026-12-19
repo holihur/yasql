@@ -15,8 +15,9 @@
 
 - `tests/redis_compat_test.sh`：总门禁
   - `tests/redis_command_probe.py`：对快照中 368 条安全命令/子命令逐条真实调用，发现
-    任何 `not implemented`/`unknown command` 即失败（其余排除的模块/危险/阻塞/流式/
-    状态类命令由行为、事务、PubSub 与阻塞套件覆盖）。
+    任何 `not implemented`/`unknown command` 即失败（其余排除的 12 个内置 Vector Set
+    模块 `V*` 命令、危险/阻塞/流式/状态类命令由行为、事务、PubSub 与阻塞套件覆盖；
+    `V*` 按 Boundaries 明确不纳入行为范围但保留真实 8.0 元数据）。
   - `tests/redis_official_subset.py`：适配自官方 Redis 8.0.0 测试组
     （`type/string|hash|list|set|zset|bitops|stream.tcl`、`expire.tcl`、`script.tcl`、
     `multi.tcl`、`protocol.tcl`）的客户端可观察子集。

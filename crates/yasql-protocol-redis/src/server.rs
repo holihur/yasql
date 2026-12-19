@@ -549,6 +549,7 @@ fn handle_connection(
     let addr = stream.peer_addr().map(|a| a.to_string()).unwrap_or_default();
     let laddr = stream.local_addr().map(|a| a.to_string()).unwrap_or_default();
     let writer = Arc::new(Mutex::new(stream.try_clone()?));
+    let reg_stream = writer.lock().unwrap_or_else(|e| e.into_inner()).try_clone().ok();
     let mut reader = BufReader::new(stream);
     crate::stats::connection_open();
     struct StatsGuard;
@@ -558,10 +559,16 @@ fn handle_connection(
     let _stats_guard = StatsGuard;
     let mut client = ConnState::new(conn_id as u64, &cfg.password, addr, laddr);
     let _client_id_guard = ClientIdGuard(client.id);
-    crate::commands::client_opened(client.id);
+    crate::commands::client_opened(&client, reg_stream);
     let _pubsub_guard = PubSubGuard::new(client.id);
     let mut monitor_guard: Option<MonitorGuard> = None;
+    let mut pending_slow: Option<(Vec<Vec<u8>>, Instant)> = None;
     loop {
+        if let Some((prev, t0)) = pending_slow.take() {
+            let dur = t0.elapsed().as_micros() as i64;
+            crate::commands::slowlog_record(dur, &prev, &client.addr, client.name.as_deref());
+        }
+        crate::commands::client_sync(&client);
         let args = match read_command(&mut reader)? {
             Some(a) => a,
             None => return Ok(()),
@@ -569,6 +576,7 @@ fn handle_connection(
         if args.is_empty() {
             continue;
         }
+        pending_slow = Some((args.clone(), Instant::now()));
         let resolved = match resolve_command(&args) {
             Ok(r) => r,
             Err(reply) => {

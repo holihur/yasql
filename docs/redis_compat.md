@@ -11,7 +11,7 @@
   运行期另使用真实 Redis 8.0.0 采集的 `tests/redis/help_8.0.json` 对齐各命令容器
   `HELP` 的官方 RESP 简单字符串输出；`INFO`/`CLIENT INFO`/`CLIENT LIST`/`LOLWUT` 在
   RESP3 使用 verbatim string（`=len\r\ntxt:...`）。
-- 不纳入：Redis 8.0 内置模块命令（JSON/Query/TimeSeries/概率结构等）、动态
+- 不纳入：Redis 8.0 内置模块命令（JSON/Query/TimeSeries/概率结构/Vector Set `V*` 等）、动态
   `MODULE LOAD`、Cluster/Sentinel/主从复制数据同步协议；客户端连接 standalone 时，
   相关命令返回未启用/不支持错误。
 - 依赖：经用户批准引入纯 Rust 侧白名单依赖 `mlua`（vendored Lua 5.1）；仓库自有代码
@@ -97,6 +97,16 @@
   `CONFIG GET maxmemory*` 包含 `maxmemory-samples`/`maxmemory-eviction-tenacity`/
   `maxmemory-clients`，`CONFIG SET` 错误参数名/策略枚举顺序与 Redis 8 一致；Lua `cjson`
   序列化错误带 `user_script:N:` 前缀。
+- Key/Expire 条件组合：`EXPIRE/PEXPIRE/EXPIREAT/PEXPIREAT` 同时满足 `XX` 与
+  `GT`/`LT`（不再被 `XX` 短路），保留 `NX/XX/GT/LT` 冲突校验与无 TTL 视为无限语义。
+- 扫描/字符串/流边界：`HSCAN ... NOVALUES` 只返回字段名，`SSCAN/ZSCAN NOVALUES`
+  报 `ERR NOVALUES option can only be used in HSCAN`；`XREAD/XREADGROUP COUNT 0`
+  （及负数）视为不限制，`XRANGE/XREVRANGE COUNT <= 0` 返回 null array；
+  `INCRBYFLOAT` 使用 80-bit 风格十进制舍入格式并区分 NaN 与 Infinity 错误；
+  Lua `cjson.decode` 报官方字符位置错误。
+- 管理命令：`MIGRATE` 实际建连目标实例，按 `SELECT/AUTH/AUTH2/RESTORE` 迁移键（支持
+  `COPY/REPLACE/KEYS` 与 TTL），成功后删除源键；`SLOWLOG` 与多连接 `CLIENT LIST/KILL`
+  真实生效。
 - 过期：访问时惰性过期 + 100ms 后台主动 `kv_purge_expired`（后台清理与命令执行共用
   KV 串行锁，避免清理与读/写事务竞态返回事务冲突）；`maxmemory`：
   `noeviction` 超限时仅 `denyoom` 命令返回官方 OOM 错误（`DEL`/`UNLINK`/`EXPIRE`/
@@ -144,8 +154,10 @@
 - `tests/redis_compat_test.sh` 总门禁：
   1. `tests/redis_compat_gate.py`：逐项对照 `commands_8.0_full.json` 验证 `COMMAND COUNT=265`、
      `COMMAND` 嵌套子命令/arity/flags、`COMMAND LIST=394`、`COMMAND INFO/DOCS`、`ACL CAT` 21 类别；
-     `tests/redis_command_probe.py` 对 368 条安全命令名逐条真实调用（排除模块/危险/阻塞/流式/状态命令），
-     断言没有任何 `not implemented`/`unknown command` 回退。
+     `tests/redis_command_probe.py` 对 368 条安全核心命令名逐条真实调用（排除显式声明的
+     12 个 Redis 8 内置 Vector Set 模块 `V*` 命令及危险/阻塞/流式/状态命令），
+     断言没有任何 `not implemented`/`unknown command` 回退；`V*` 元数据保留用于与真实
+     Redis 8 `COMMAND` 快照逐项一致，但行为属于 Boundaries 排除的内置模块。
   2. `tests/redis_official_subset.py`：适配自 Redis 8.0.0 官方
      `tests/unit/type/*.tcl`、`expire.tcl`、`script.tcl`、`multi.tcl`、`protocol.tcl` 的
      客户端可观察子集。
@@ -187,13 +199,16 @@
 - `ACL` 提供用户/密码（SHA-256）/元数据/`AUTH` 认证，并对命令规则（`+/-` 与 `@category`）、
   key 模式（`~pattern`）与 channel 模式（`&pattern`）执行 `NOPERM` 过滤；选择器（selectors）
   仅解析并在 `GETUSER` 中以空列表暴露，不执行嵌套 selector 优先级。
-- `FUNCTION` 库/函数注册表为进程内状态，不跨进程重启持久化；数据键、事务与脚本缓存
-  不依赖该注册表。`FUNCTION LOAD` 校验 shebang/元数据与 `no-writes`/`allow-oom`/
+- `FUNCTION` 库/函数注册表以通用 KV 接口隐藏命名空间 `u32::MAX` 持久化到引擎存储，
+  随 `memory`/`wal`/`wal-fast` 及 `kill -9` 恢复（`FUNCTION LOAD/DELETE/FLUSH/RESTORE`
+  同步写删）；`SCRIPT` 缓存仍在进程内 `IrRuntime`。`FUNCTION LOAD` 校验 shebang/元数据与 `no-writes`/`allow-oom`/
   `allow-stale`/`no-cluster` flags，重名函数/库按官方错误拒绝，`no-writes` 在普通
   `FCALL` 与 `FCALL_RO` 下均阻止写命令。
-- `SLOWLOG`/`LATENCY` 提供空历史/重置/查询接口，尚未记录完整慢日志或延迟事件分布；
-  `INFO`/`CLIENT LIST` 的部分进程内存/连接字段为近似或当前连接视图；`CLIENT REPLY OFF/SKIP`
-  在连接层抑制回复，`CLIENT KILL` 仅支持按当前活动连接 ID 查询/统计，不强制中断其他连接。
+- `SLOWLOG` 真实记录命令（`slowlog-log-slower-than`/`slowlog-max-len` 可配置），
+  `SLOWLOG GET/LEN/RESET` 返回客户端地址/名称与参数；`LATENCY` 仍提供空历史/重置/
+  查询接口，尚未记录完整延迟事件分布；`INFO` 部分进程内存字段为近似；`CLIENT LIST`
+  列出所有活动连接，`CLIENT KILL ID` 会实际关闭目标连接套接字；`CLIENT REPLY OFF/SKIP`
+  在连接层抑制回复。
 - 集合/哈希/流等复合值当前以整值编码写入通用 KV 接口（非 Redis 内部 listpack/quicklist/
   skiplist 增量结构）；大集合单键反复改写会重写整值，`asynq` 内部 `internal/rdb`
   的超大 `TestArchiveTrim` 种子测试因此耗时较长，默认门禁运行 asynq 根包全量 123/123（含子测试）与

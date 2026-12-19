@@ -417,6 +417,9 @@ def main():
             # Persistence across kill -9 for WAL engines.
             if storage != "memory":
                 r = Resp(rp)
+                r.cmd("FUNCTION", "FLUSH")
+                fcode = "#!lua name=persistlib\nredis.register_function{function_name='pf', callback=function(keys,args) return 'ok' end, flags={'no-writes'}}"
+                assert r.cmd("FUNCTION", "LOAD", fcode) == ("$", b"persistlib")
                 assert r.cmd("SET", "persist", "yes") == ("+", "OK")
                 assert r.cmd("MULTI") == ("+", "OK")
                 assert r.cmd("SET", "tx_persist", "atomic") == ("+", "QUEUED")
@@ -432,6 +435,7 @@ def main():
                 assert r.cmd("GET", "persist") == ("$", b"yes"), f"{storage} lost KV data"
                 assert r.cmd("GET", "tx_persist") == ("$", b"atomic"), f"{storage} lost MULTI/EXEC transaction"
                 assert r.cmd("HGET", "tx_hash", "field") == ("$", b"value"), f"{storage} lost MULTI/EXEC hash"
+                assert r.cmd("FCALL", "pf", "0") == ("$", b"ok"), f"{storage} lost FUNCTION registry"
                 r.close()
                 p = Pg(pgp)
                 assert pg_rows(p.query("SELECT id, v FROM pg_t WHERE id = 1")) == [["1", "hello"]]

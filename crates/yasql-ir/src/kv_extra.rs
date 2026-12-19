@@ -611,6 +611,7 @@ fn cmd_zscan(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> 
         match upper(&args[i]).as_str() {
             "MATCH" => { if i + 1 >= args.len() { return Err(syntax()); } pattern = Some(args[i + 1].clone()); i += 2; }
             "COUNT" => { if i + 1 >= args.len() { return Err(syntax()); } count = parse_i64(&args[i + 1])?.max(1) as usize; i += 2; }
+            "NOVALUES" => return Err(error("ERR NOVALUES option can only be used in HSCAN")),
             _ => return Err(syntax()),
         }
     }
@@ -1313,7 +1314,9 @@ fn cmd_xrange(store: &mut dyn KvStore, args: &[Vec<u8>], rev: bool) -> SqlResult
     let mut count = usize::MAX;
     if args.len() >= 5 {
         if !eqi(&args[3], "COUNT") || args.len() != 5 { return Err(syntax()); }
-        count = parse_i64(&args[4])?.max(0) as usize;
+        let n = parse_i64(&args[4])?;
+        if n <= 0 { return Ok(RespValue::Array(None)); }
+        count = n as usize;
     } else if args.len() != 3 { return Err(syntax()); }
     let Some((s, _)) = get_stream(store, &args[0])? else { return Ok(RespValue::Array(Some(vec![]))); };
     let mut entries: Vec<&StreamEntry> = s.entries.iter().filter(|e| {
@@ -1399,7 +1402,7 @@ fn cmd_xread(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> 
     let (mut count, mut i) = (None::<usize>, 0usize);
     while i < args.len() {
         match upper(&args[i]).as_str() {
-            "COUNT" => { if i + 1 >= args.len() { return Err(syntax()); } count = Some(parse_i64(&args[i + 1])?.max(1) as usize); i += 2; }
+            "COUNT" => { if i + 1 >= args.len() { return Err(syntax()); } let n = parse_i64(&args[i + 1])?; count = if n > 0 { Some(n as usize) } else { None }; i += 2; }
             "BLOCK" => {
                 if i + 1 >= args.len() { return Err(syntax()); }
                 let ms = parse_i64(&args[i + 1])?;
@@ -1541,7 +1544,7 @@ fn cmd_xreadgroup(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespVa
                 consumer = Some(args[i + 2].clone());
                 i += 3;
             }
-            "COUNT" => { if i + 1 >= args.len() { return Err(syntax()); } count = Some(parse_i64(&args[i + 1])?.max(1) as usize); i += 2; }
+            "COUNT" => { if i + 1 >= args.len() { return Err(syntax()); } let n = parse_i64(&args[i + 1])?; count = if n > 0 { Some(n as usize) } else { None }; i += 2; }
             "NOACK" => { noack = true; i += 1; }
             "BLOCK" => {
                 if i + 1 >= args.len() { return Err(syntax()); }

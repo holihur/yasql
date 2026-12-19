@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use mlua::{Lua, LuaOptions, MultiValue, StdLib, Table, Value as LuaValue};
 use yasql_ir::{IrRuntime, KvCommand, RespValue};
-use yasql_storage_api::Storage;
+use yasql_storage_api::{KvStorage, Storage};
 
 use crate::server::StorageKvStore;
 
@@ -657,7 +657,7 @@ fn script_error(e: &mlua::Error, ident: &str, is_function: bool) -> RespValue {
         .and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next())
         .filter(|s| !s.is_empty())
         .unwrap_or("1");
-    let located_lua = clean.starts_with("ERR Cannot serialise") || clean.starts_with("ERR bad argument");
+    let located_lua = clean.starts_with("ERR Cannot serialise") || clean.starts_with("ERR bad argument") || clean.starts_with("ERR Expected ");
     let already = ["ERR ", "WRONGTYPE ", "NOSCRIPT ", "NOTBUSY ", "NOPERM ", "NOAUTH ", "BUSY ", "OOM ", "CROSSSLOT "]
         .iter().any(|prefix| clean.starts_with(prefix));
     let msg = if located_lua {
@@ -900,8 +900,19 @@ fn eval_lua(
             });
             let null_dec = null_tbl.clone();
             let dec = lua.create_function(move |lua, s: mlua::String| {
-                let j: serde_json::Value = serde_json::from_slice(&s.as_bytes())
-                    .map_err(|_| mlua::Error::RuntimeError("ERR Expected value but found invalid token".into()))?;
+                let j: serde_json::Value = serde_json::from_slice(&s.as_bytes()).map_err(|e| {
+                    let raw = e.to_string();
+                    let mut col = e.column().max(1);
+                    if raw.contains("EOF while parsing an object") { col += 1; }
+                    let msg = if raw.contains("key must be a string") || raw.contains("EOF while parsing an object") {
+                        format!("Expected object key string but found T_END at character {}", col)
+                    } else if raw.contains("trailing comma") {
+                        format!("Expected value but found T_ARR_END at character {}", e.column().max(1))
+                    } else {
+                        format!("Expected value but found invalid token at character {}", col)
+                    };
+                    mlua::Error::RuntimeError(format!("ERR {}", msg))
+                })?;
                 json_to_lua(lua, &j, &null_dec)
             });
             if let Ok(f) = enc { let _ = cjson.set("encode", f); }
@@ -1300,14 +1311,32 @@ fn load_library_into_store(
     Ok(())
 }
 
+const FUNCTION_NS: u32 = u32::MAX;
+fn hydrate_functions(storage: &Arc<dyn Storage>) {
+    let Ok(rows) = storage.kv_all(FUNCTION_NS) else { return; };
+    let mut st = function_store().lock().unwrap_or_else(|e| e.into_inner());
+    for r in rows {
+        let lib = String::from_utf8_lossy(&r.key).into_owned();
+        if st.libs.contains_key(&lib) { continue; }
+        let _ = load_library_into_store(&mut st, &lib, &r.entry.value, false);
+    }
+}
+fn persist_library(storage: &Arc<dyn Storage>, lib: &str, code: &[u8]) {
+    let _ = storage.kv_set(FUNCTION_NS, lib.as_bytes(), code, None);
+}
+fn remove_library(storage: &Arc<dyn Storage>, lib: &str) {
+    let _ = storage.kv_delete(FUNCTION_NS, lib.as_bytes());
+}
+
 pub fn handle_function(
     _runtime: &Arc<IrRuntime>,
-    _storage: &Arc<dyn Storage>,
+    storage: &Arc<dyn Storage>,
     _namespace: u32,
     args: &[Vec<u8>],
     resolved: &crate::commands::Resolved,
 ) -> RespValue {
     use crate::commands::glob_match;
+    hydrate_functions(storage);
     let sub = resolved.sub.unwrap_or("");
     match sub {
         "LOAD" => {
@@ -1331,9 +1360,12 @@ pub fn handle_function(
                 Ok(l) => l,
                 Err(e) => return RespValue::Error(format!("ERR {}", e)),
             };
-            let mut st = function_store().lock().unwrap_or_else(|e| e.into_inner());
-            match load_library_into_store(&mut st, &lib, code, replace) {
-                Ok(()) => RespValue::Bulk(Some(lib.into_bytes())),
+            let res = {
+                let mut st = function_store().lock().unwrap_or_else(|e| e.into_inner());
+                load_library_into_store(&mut st, &lib, code, replace)
+            };
+            match res {
+                Ok(()) => { persist_library(storage, &lib, code); RespValue::Bulk(Some(lib.into_bytes())) }
                 Err(e) => RespValue::Error(e),
             }
         }
@@ -1378,20 +1410,27 @@ pub fn handle_function(
         "DELETE" => {
             if args.len() != 3 { return RespValue::Error("ERR wrong number of arguments for 'function|delete' command".into()); }
             let lib = String::from_utf8_lossy(&args[2]).into_owned();
-            let mut st = function_store().lock().unwrap_or_else(|e| e.into_inner());
-            let Some((_, defs)) = st.libs.remove(&lib) else {
-                return RespValue::Error("ERR Library not found".into());
+            let removed = {
+                let mut st = function_store().lock().unwrap_or_else(|e| e.into_inner());
+                if let Some((_, defs)) = st.libs.remove(&lib) {
+                    for d in defs { st.funcs.remove(&d.name); }
+                    true
+                } else { false }
             };
-            for d in defs { st.funcs.remove(&d.name); }
+            if !removed { return RespValue::Error("ERR Library not found".into()); }
+            remove_library(storage, &lib);
             crate::resp::RespValue::ok()
         }
         "FLUSH" => {
             if args.len() > 3 || (args.len() == 3 && !matches!(String::from_utf8_lossy(&args[2]).to_ascii_uppercase().as_str(), "SYNC" | "ASYNC")) {
                 return RespValue::Error("ERR FUNCTION FLUSH only supports SYNC|ASYNC option".into());
             }
-            let mut st = function_store().lock().unwrap_or_else(|e| e.into_inner());
-            st.libs.clear();
-            st.funcs.clear();
+            {
+                let mut st = function_store().lock().unwrap_or_else(|e| e.into_inner());
+                st.libs.clear();
+                st.funcs.clear();
+            }
+            let _ = storage.kv_flush(FUNCTION_NS);
             crate::resp::RespValue::ok()
         }
         "STATS" => {
@@ -1441,12 +1480,17 @@ pub fn handle_function(
                 pos += len;
                 loaded.push((lib, code));
             }
-            let mut st = function_store().lock().unwrap_or_else(|e| e.into_inner());
-            for (lib, code) in loaded {
-                if let Err(e) = load_library_into_store(&mut st, &lib, &code, false) {
-                    return RespValue::Error(e);
+            let mut restored = Vec::new();
+            {
+                let mut st = function_store().lock().unwrap_or_else(|e| e.into_inner());
+                for (lib, code) in loaded {
+                    if let Err(e) = load_library_into_store(&mut st, &lib, &code, false) {
+                        return RespValue::Error(e);
+                    }
+                    restored.push((lib, code));
                 }
             }
+            for (lib, code) in &restored { persist_library(storage, lib, code); }
             crate::resp::RespValue::ok()
         }
         "KILL" => RespValue::Error("NOTBUSY No scripts in execution right now.".into()),
@@ -1461,6 +1505,7 @@ pub fn handle_fcall(
     namespace: u32,
     args: &[Vec<u8>],
 ) -> RespValue {
+    hydrate_functions(storage);
     let name = args.get(1).map(|a| String::from_utf8_lossy(a).into_owned()).unwrap_or_default();
     let (code, flags) = {
         let st = function_store().lock().unwrap_or_else(|e| e.into_inner());

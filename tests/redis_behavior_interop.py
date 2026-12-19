@@ -518,8 +518,7 @@ def admin_command_checks(r):
     assert r.cmd("LASTSAVE")[0] == ":"
     assert r.cmd("TIME")[0] == "*" and len(r.cmd("TIME")[1]) == 2
     assert arr(r, "ROLE")[0] == ("$", b"master")
-    assert r.cmd("SLOWLOG", "LEN") == (":", "0")
-    assert r.cmd("SLOWLOG", "GET") == ("*", [])
+    assert r.cmd("SLOWLOG", "LEN")[0] == ":"
     ok(r, "SLOWLOG", "RESET")
     assert r.cmd("SLOWLOG", "HELP")[0] == "*"
     assert r.cmd("LATENCY", "LATEST") == ("*", [])
@@ -1117,6 +1116,75 @@ def final_audit_checks(r, rp):
     ):
         res = r.cmd("EVAL", script, "0")
         assert res[0] == "-" and res[1].startswith(msg), (script, res)
+    # Admin: SLOWLOG records real commands, CLIENT LIST/KILL operate on all connections.
+    ok(r, "CONFIG", "SET", "slowlog-log-slower-than", "0")
+    ok(r, "SLOWLOG", "RESET")
+    assert r.cmd("PING") == ("+", "PONG")
+    sl = r.cmd("SLOWLOG", "GET", "10")
+    assert sl[0] == "*" and len(sl[1]) >= 1, sl
+    found_ping = False
+    for item in sl[1]:
+        ent = item[1]
+        assert len(ent) == 6 and ent[3][0] == "*", ent
+        argv = [a[1] for a in ent[3][1]]
+        if argv and argv[0] == b"PING":
+            found_ping = True
+    assert found_ping, sl
+    assert int(r.cmd("SLOWLOG", "LEN")[1]) >= 1
+    ok(r, "SLOWLOG", "RESET")
+    ok(r, "CONFIG", "SET", "slowlog-log-slower-than", "10000")
+    assert r.cmd("CONFIG", "GET", "hz") == ("*", [("$", b"hz"), ("$", b"10")])
+
+    c1 = Resp(rp); c2 = Resp(rp)
+    try:
+        ok(c1, "CLIENT", "SETNAME", "list-one")
+        ok(c2, "CLIENT", "SETNAME", "list-two")
+        lid = int(c2.cmd("CLIENT", "ID")[1])
+        ll = bulk(c1, "CLIENT", "LIST")
+        assert ll.count(b"id=") >= 2 and b"name=list-one" in ll and b"name=list-two" in ll, ll
+        assert c1.cmd("CLIENT", "KILL", "ID", str(lid)) == (":", "1")
+        time.sleep(0.05)
+        dead = False
+        try:
+            c2.cmd("PING")
+        except Exception:
+            dead = True
+        assert dead, "killed client connection still answers"
+    finally:
+        c1.close()
+        try: c2.close()
+        except Exception: pass
+    # Latest audit: conditional expiry composition, Stream COUNT 0, scan NOVALUES,
+    # INCRBYFLOAT large/Inf and cjson.decode error locations.
+    ok(r, "SET", "xk", "v")
+    assert r.cmd("EXPIRE", "xk", "100") == (":", "1")
+    assert r.cmd("EXPIRE", "xk", "150", "XX", "LT") == (":", "0")
+    assert r.cmd("TTL", "xk") == (":", "100")
+    assert r.cmd("EXPIRE", "xk", "50", "XX", "GT") == (":", "0")
+    assert r.cmd("TTL", "xk") == (":", "100")
+
+    r.cmd("DEL", "sc8")
+    assert r.cmd("XADD", "sc8", "1-0", "f", "v") == ("$", b"1-0")
+    assert r.cmd("XADD", "sc8", "2-0", "f", "v") == ("$", b"2-0")
+    assert r.cmd("XRANGE", "sc8", "-", "+", "COUNT", "0") == ("*", None)
+    assert r.cmd("XRANGE", "sc8", "-", "+", "COUNT", "-1") == ("*", None)
+    rd = r.cmd("XREAD", "COUNT", "0", "STREAMS", "sc8", "0")
+    assert rd[0] == "*" and len(rd[1][0][1][1][1]) == 2, rd
+
+    assert integer(r, "HSET", "hs8", "a", "1", "b", "2") == 2
+    hv = r.cmd("HSCAN", "hs8", "0", "NOVALUES")
+    assert hv[0] == "*" and all(x[0] == "$" for x in hv[1][1][1]) and len(hv[1][1][1]) == 2, hv
+    assert r.cmd("SSCAN", "hs8", "0", "NOVALUES") == ("-", "ERR NOVALUES option can only be used in HSCAN")
+    assert r.cmd("ZSCAN", "hs8", "0", "NOVALUES") == ("-", "ERR NOVALUES option can only be used in HSCAN")
+
+    ok(r, "SET", "float8", "1")
+    big = r.cmd("INCRBYFLOAT", "float8", "1e100")
+    assert big == ("$", b"9999999999999999999669353532207342619498699019828496079271391541752018669482644324418977840117055488"), big
+    ok(r, "SET", "flinf8", "inf")
+    assert r.cmd("INCRBYFLOAT", "flinf8", "1") == ("-", "ERR increment would produce NaN or Infinity")
+    assert r.cmd("EVAL", "return cjson.decode('{')", "0") == (
+        "-", "ERR user_script:1: Expected object key string but found T_END at character 2 script: 6c60bbb22c4b71b0415e4e539d6dc66cc27df21d, on @user_script:1."
+    )
     ok(r, "FLUSHALL")
 
 

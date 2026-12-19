@@ -11,7 +11,8 @@ fn defaults() -> HashMap<String, String> {
         ("maxmemory-samples", "5"), ("maxmemory-eviction-tenacity", "10"), ("maxmemory-clients", "0"),
         ("notify-keyspace-events", ""), ("protected-mode", "yes"),
         ("replica-read-only", "yes"), ("save", ""), ("tcp-keepalive", "300"),
-        ("timeout", "0"),
+        ("timeout", "0"), ("hz", "10"), ("slowlog-log-slower-than", "10000"),
+        ("slowlog-max-len", "128"),
     ] { m.insert(k.to_string(), v.to_string()); }
     m
 }
@@ -51,8 +52,8 @@ pub fn set(name: &str, value: &str) -> Result<(), String> {
             }
             value.to_string()
         }
-        "timeout" | "tcp-keepalive" | "databases" | "lua-time-limit" => {
-            value.parse::<u64>().map_err(|_| format!("ERR CONFIG SET failed (possibly related to argument '{}') - argument couldn't be parsed into an integer", name))?;
+        "timeout" | "tcp-keepalive" | "databases" | "lua-time-limit" | "hz" | "slowlog-max-len" | "slowlog-log-slower-than" => {
+            value.parse::<i64>().map_err(|_| format!("ERR CONFIG SET failed (possibly related to argument '{}') - argument couldn't be parsed into an integer", name))?;
             value.to_string()
         }
         _ => value.to_string(),

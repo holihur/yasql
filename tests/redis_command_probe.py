@@ -28,7 +28,10 @@ def load_metadata_rows():
 
 # dangerous/blocking/out-of-scope skip
 SKIP={'SHUTDOWN','QUIT','MONITOR','SUBSCRIBE','UNSUBSCRIBE','PSUBSCRIBE','PUNSUBSCRIBE','SSUBSCRIBE','SUNSUBSCRIBE','MULTI','EXEC','DISCARD','WATCH','UNWATCH'}
-SKIP_TOP={'VADD','VCARD','VDIM','VEMB','VGETATTR','VINFO','VISMEMBER','VLINKS','VRANDMEMBER','VREM','VSETATTR','VSIM'}
+# Redis 8 built-in vector-set module commands are present in the real 8.0 metadata
+# snapshot but are explicitly out of scope per Boundaries (built-in modules).
+OUT_OF_SCOPE_MODULE_COMMANDS={'VADD','VCARD','VDIM','VEMB','VGETATTR','VINFO','VISMEMBER','VLINKS','VRANDMEMBER','VREM','VSETATTR','VSIM'}
+SKIP_TOP=set(OUT_OF_SCOPE_MODULE_COMMANDS)
 # special arg patterns
 def args_for(name, arity):
     parts=name.split('|')
