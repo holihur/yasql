@@ -1,6 +1,6 @@
 {
   "driver": "illuminate/database 11.51.0 + PDO MySQL",
-  "duration_ms": 193,
+  "duration_ms": 188,
   "environment": {
     "arch": "x86_64",
     "os": "linux",
@@ -11,7 +11,7 @@
   "failure_categories": {},
   "id": "laravel",
   "language": "PHP",
-  "last_run_utc": "2026-12-19T08:51:23Z",
+  "last_run_utc": "2026-12-19T11:02:17Z",
   "name": "Laravel Eloquent",
   "orm_version": "11.51.0",
   "passed": 17,
@@ -25,7 +25,7 @@
   "suite_source": "tests/orm/laravel_suite.php",
   "suite_version": "fbcb0c186a60",
   "total": 17,
-  "yasql_commit": "12592fa5a52b1ca560f6700f1d16b69acb538f03",
+  "yasql_commit": "1cbcc77ec3d0262128e8875946cc3183af79d376",
   "yasql_dirty": false,
   "yasql_version": "1.0.0"
 }

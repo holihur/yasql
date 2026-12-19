@@ -1,6 +1,6 @@
 {
   "driver": "SQLAlchemy 2.1.10 + mysql-connector-python 26.10.0",
-  "duration_ms": 233,
+  "duration_ms": 308,
   "environment": {
     "arch": "x86_64",
     "os": "linux",
@@ -11,7 +11,7 @@
   "failure_categories": {},
   "id": "sqlalchemy",
   "language": "Python",
-  "last_run_utc": "2026-12-19T08:51:13Z",
+  "last_run_utc": "2026-12-19T11:02:05Z",
   "name": "SQLAlchemy",
   "orm_version": "2.1.10",
   "passed": 16,
@@ -25,7 +25,7 @@
   "suite_source": "tests/orm/sqlalchemy_suite.py",
   "suite_version": "b70dd701a85d",
   "total": 16,
-  "yasql_commit": "12592fa5a52b1ca560f6700f1d16b69acb538f03",
+  "yasql_commit": "1cbcc77ec3d0262128e8875946cc3183af79d376",
   "yasql_dirty": false,
   "yasql_version": "1.0.0"
 }

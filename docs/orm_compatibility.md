@@ -9,18 +9,18 @@
 - Overall status: **PASS**
 - ORM gates: **7**
 - Real-client cases: **16374** (passed **16352**, failed **0**, skipped **22**)
-- Total gate duration: **693789 ms**
+- Total gate duration: **589107 ms**
 - Runtime: yasql MySQL protocol, `--storage memory` (runner-local temporary process; no persisted data).
 
 | ORM | Language | Language/ORM version | Driver | Total | Pass | Fail | Skip | Duration ms | Last run (UTC) | yasql commit |
 | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- | --- |
 | GORM | Go | ead4e04ba7c6 | gorm.io/driver/mysql v1.6.0 + go-sql-driver/mysql | 15134 | 15118 | 0 | 16 | 309647 | 2026-12-19T09:01:35Z | `12592fa5a52b1ca560f6700f1d16b69acb538f03` |
-| XORM | Go | f39e5d9bfdb7 | github.com/go-xorm/xorm + go-sql-driver/mysql v1.4.1 | 243 | 243 | 0 | 0 | 161839 | 2026-12-19T08:54:52Z | `12592fa5a52b1ca560f6700f1d16b69acb538f03` |
-| go-sql-driver/mysql | Go | 5c4921318b01 | go-sql-driver/mysql 5c4921318b01 | 933 | 927 | 0 | 6 | 84212 | 2026-12-19T10:50:22Z | `be697ec89c2751960c94ac040d693f1bb02e6431-dirty` |
-| SQLAlchemy | Python | 2.1.10 | SQLAlchemy 2.1.10 + mysql-connector-python 26.10.0 | 16 | 16 | 0 | 0 | 233 | 2026-12-19T08:51:13Z | `12592fa5a52b1ca560f6700f1d16b69acb538f03` |
-| Prisma | Node.js/TypeScript | 6.19.3 | Prisma CLI 6.19.3 + @prisma/client 6.19.3 + MySQL query engine | 17 | 17 | 0 | 0 | 6111 | 2026-12-19T08:52:07Z | `12592fa5a52b1ca560f6700f1d16b69acb538f03` |
-| Hibernate ORM | Java | 6.6.59.Final | Hibernate ORM 6.6.59.Final + mysql-connector-j 9.2.0 | 14 | 14 | 0 | 0 | 131554 | 2026-12-19T09:04:03Z | `12592fa5a52b1ca560f6700f1d16b69acb538f03` |
-| Laravel Eloquent | PHP | 11.51.0 | illuminate/database 11.51.0 + PDO MySQL | 17 | 17 | 0 | 0 | 193 | 2026-12-19T08:51:23Z | `12592fa5a52b1ca560f6700f1d16b69acb538f03` |
+| XORM | Go | f39e5d9bfdb7 | github.com/go-xorm/xorm + go-sql-driver/mysql v1.4.1 | 243 | 243 | 0 | 0 | 102666 | 2026-12-19T11:07:20Z | `1cbcc77ec3d0262128e8875946cc3183af79d376` |
+| go-sql-driver/mysql | Go | 5c4921318b01 | go-sql-driver/mysql 5c4921318b01 | 933 | 927 | 0 | 6 | 40875 | 2026-12-19T11:10:43Z | `1cbcc77ec3d0262128e8875946cc3183af79d376` |
+| SQLAlchemy | Python | 2.1.10 | SQLAlchemy 2.1.10 + mysql-connector-python 26.10.0 | 16 | 16 | 0 | 0 | 308 | 2026-12-19T11:02:05Z | `1cbcc77ec3d0262128e8875946cc3183af79d376` |
+| Prisma | Node.js/TypeScript | 6.19.3 | Prisma CLI 6.19.3 + @prisma/client 6.19.3 + MySQL query engine | 17 | 17 | 0 | 0 | 6251 | 2026-12-19T11:02:59Z | `1cbcc77ec3d0262128e8875946cc3183af79d376` |
+| Hibernate ORM | Java | 6.6.59.Final | Hibernate ORM 6.6.59.Final + mysql-connector-j 9.2.0 | 14 | 14 | 0 | 0 | 129172 | 2026-12-19T11:16:14Z | `1cbcc77ec3d0262128e8875946cc3183af79d376` |
+| Laravel Eloquent | PHP | 11.51.0 | illuminate/database 11.51.0 + PDO MySQL | 17 | 17 | 0 | 0 | 188 | 2026-12-19T11:02:17Z | `1cbcc77ec3d0262128e8875946cc3183af79d376` |
 
 ## Gate details
 
@@ -51,7 +51,7 @@
 - Skip policy: none: upstream xorm tests run with -db=mysql (Go vet disabled only because legacy upstream test code fails modern vet)
 - Skip details: none
 - Environment: `linux/x86_64`, platform=`local`, runtime=`go version go1.27.4 linux/amd64`
-- yasql: `12592fa5a52b1ca560f6700f1d16b69acb538f03` (version `1.0.0`)
+- yasql: `1cbcc77ec3d0262128e8875946cc3183af79d376` (version `1.0.0`)
 - Reproduce: `bash tests/orm/run_xorm.sh`
 
 ### go-sql-driver/mysql (Go)
@@ -64,9 +64,9 @@
 - Counts: **927/933 passed**, 0 failed, 6 skipped
 - Failure categories: none
 - Skip policy: upstream-conditional only: MariaDB PARSEC plugin env, external zstd server env, performance_schema connection-attrs env, and invalid-DSN fuzz seeds skip by design; no yasql-specific failures
-- Skip details: TestParsecAuthServer, TestServerCompression, TestConnectionAttributes, FuzzFormatDSN/seed#1, FuzzFormatDSN/seed#2, FuzzFormatDSN/seed#15
+- Skip details: TestServerCompression, TestParsecAuthServer, TestConnectionAttributes, FuzzFormatDSN/seed#1, FuzzFormatDSN/seed#2, FuzzFormatDSN/seed#15
 - Environment: `linux/x86_64`, platform=`local`, runtime=`go version go1.27.4 linux/amd64`
-- yasql: `be697ec89c2751960c94ac040d693f1bb02e6431-dirty` (version `1.0.0`)
+- yasql: `1cbcc77ec3d0262128e8875946cc3183af79d376` (version `1.0.0`)
 - Reproduce: `bash tests/orm/run_gomysql_driver.sh`
 
 ### SQLAlchemy (Python)
@@ -81,7 +81,7 @@
 - Skip policy: none: all checks execute against real MySQL protocol with --storage memory
 - Skip details: none
 - Environment: `linux/x86_64`, platform=`local`, runtime=`python3.12.3 on linux/x86_64`
-- yasql: `12592fa5a52b1ca560f6700f1d16b69acb538f03` (version `1.0.0`)
+- yasql: `1cbcc77ec3d0262128e8875946cc3183af79d376` (version `1.0.0`)
 - Reproduce: `bash tests/orm/run_sqlalchemy.sh`
 
 ### Prisma (Node.js/TypeScript)
@@ -96,7 +96,7 @@
 - Skip policy: none: all checks execute against real MySQL protocol with --storage memory
 - Skip details: none
 - Environment: `linux/x86_64`, platform=`local`, runtime=`node v26.12.1`
-- yasql: `12592fa5a52b1ca560f6700f1d16b69acb538f03` (version `1.0.0`)
+- yasql: `1cbcc77ec3d0262128e8875946cc3183af79d376` (version `1.0.0`)
 - Reproduce: `bash tests/orm/run_prisma.sh`
 
 ### Hibernate ORM (Java)
@@ -111,7 +111,7 @@
 - Skip policy: none: all checks execute against real MySQL protocol with --storage memory
 - Skip details: none
 - Environment: `linux/x86_64`, platform=`local`, runtime=`openjdk openjdk version "21.0.2" 2024-01-16`
-- yasql: `12592fa5a52b1ca560f6700f1d16b69acb538f03` (version `1.0.0`)
+- yasql: `1cbcc77ec3d0262128e8875946cc3183af79d376` (version `1.0.0`)
 - Reproduce: `bash tests/orm/run_hibernate.sh`
 
 ### Laravel Eloquent (PHP)
@@ -126,7 +126,7 @@
 - Skip policy: none: all checks execute against real MySQL protocol with --storage memory
 - Skip details: none
 - Environment: `linux/x86_64`, platform=`local`, runtime=`php 8.3.6`
-- yasql: `12592fa5a52b1ca560f6700f1d16b69acb538f03` (version `1.0.0`)
+- yasql: `1cbcc77ec3d0262128e8875946cc3183af79d376` (version `1.0.0`)
 - Reproduce: `bash tests/orm/run_laravel.sh`
 
 ## CI policy
