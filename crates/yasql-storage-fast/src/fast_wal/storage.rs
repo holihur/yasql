@@ -188,7 +188,7 @@ impl FastWalStorage {
         } else {
             match std::env::var("YASQL_ACK_CPUS") {
                 Ok(v) => parse_cpu_list(&v),
-                Err(_) if available_cpus >= 2 => vec![0, 1],
+                Err(_) if available_cpus >= 2 => vec![1],
                 Err(_) => Vec::new(),
             }
         };
