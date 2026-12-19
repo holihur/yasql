@@ -1,6 +1,6 @@
 {
   "driver": "github.com/go-xorm/xorm + go-sql-driver/mysql v1.4.1",
-  "duration_ms": 162310,
+  "duration_ms": 161839,
   "environment": {
     "arch": "x86_64",
     "os": "linux",
@@ -11,7 +11,7 @@
   "failure_categories": {},
   "id": "xorm",
   "language": "Go",
-  "last_run_utc": "2026-12-19T08:40:38Z",
+  "last_run_utc": "2026-12-19T08:54:52Z",
   "name": "XORM",
   "orm_version": "f39e5d9bfdb7",
   "passed": 243,
@@ -25,7 +25,7 @@
   "suite_source": "https://github.com/go-xorm/xorm@f39e5d9bfdb70c435f8649555f224c0fa4f51e54",
   "suite_version": "f39e5d9bfdb7",
   "total": 243,
-  "yasql_commit": "2af9fe9b7504f14507808e5da6d06deacb99de89",
-  "yasql_dirty": true,
+  "yasql_commit": "12592fa5a52b1ca560f6700f1d16b69acb538f03",
+  "yasql_dirty": false,
   "yasql_version": "1.0.0"
 }

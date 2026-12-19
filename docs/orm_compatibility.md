@@ -9,17 +9,17 @@
 - Overall status: **PASS**
 - ORM gates: **6**
 - Real-client cases: **15441** (passed **15425**, failed **0**, skipped **16**)
-- Total gate duration: **718999 ms**
+- Total gate duration: **609577 ms**
 - Runtime: yasql MySQL protocol, `--storage memory` (runner-local temporary process; no persisted data).
 
 | ORM | Language | Language/ORM version | Driver | Total | Pass | Fail | Skip | Duration ms | Last run (UTC) | yasql commit |
 | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- | --- |
-| GORM | Go | ead4e04ba7c6 | gorm.io/driver/mysql v1.6.0 + go-sql-driver/mysql | 15134 | 15118 | 0 | 16 | 316754 | 2026-12-19T06:48:52Z | `a910d26054f4f54e411c9dc0c9182e7a97634bc9` |
-| XORM | Go | f39e5d9bfdb7 | github.com/go-xorm/xorm + go-sql-driver/mysql v1.4.1 | 243 | 243 | 0 | 0 | 162310 | 2026-12-19T08:40:38Z | `2af9fe9b7504f14507808e5da6d06deacb99de89-dirty` |
-| SQLAlchemy | Python | 2.1.10 | SQLAlchemy 2.1.10 + mysql-connector-python 26.10.0 | 16 | 16 | 0 | 0 | 202 | 2026-12-19T06:41:05Z | `a910d26054f4f54e411c9dc0c9182e7a97634bc9` |
-| Prisma | Node.js/TypeScript | 6.19.3 | Prisma CLI 6.19.3 + @prisma/client 6.19.3 + MySQL query engine | 17 | 17 | 0 | 0 | 7026 | 2026-12-19T06:42:05Z | `a910d26054f4f54e411c9dc0c9182e7a97634bc9` |
-| Hibernate ORM | Java | 6.6.59.Final | Hibernate ORM 6.6.59.Final + mysql-connector-j 9.2.0 | 14 | 14 | 0 | 0 | 232482 | 2026-12-19T06:52:58Z | `a910d26054f4f54e411c9dc0c9182e7a97634bc9` |
-| Laravel Eloquent | PHP | 11.51.0 | illuminate/database 11.51.0 + PDO MySQL | 17 | 17 | 0 | 0 | 225 | 2026-12-19T06:41:19Z | `a910d26054f4f54e411c9dc0c9182e7a97634bc9` |
+| GORM | Go | ead4e04ba7c6 | gorm.io/driver/mysql v1.6.0 + go-sql-driver/mysql | 15134 | 15118 | 0 | 16 | 309647 | 2026-12-19T09:01:35Z | `12592fa5a52b1ca560f6700f1d16b69acb538f03` |
+| XORM | Go | f39e5d9bfdb7 | github.com/go-xorm/xorm + go-sql-driver/mysql v1.4.1 | 243 | 243 | 0 | 0 | 161839 | 2026-12-19T08:54:52Z | `12592fa5a52b1ca560f6700f1d16b69acb538f03` |
+| SQLAlchemy | Python | 2.1.10 | SQLAlchemy 2.1.10 + mysql-connector-python 26.10.0 | 16 | 16 | 0 | 0 | 233 | 2026-12-19T08:51:13Z | `12592fa5a52b1ca560f6700f1d16b69acb538f03` |
+| Prisma | Node.js/TypeScript | 6.19.3 | Prisma CLI 6.19.3 + @prisma/client 6.19.3 + MySQL query engine | 17 | 17 | 0 | 0 | 6111 | 2026-12-19T08:52:07Z | `12592fa5a52b1ca560f6700f1d16b69acb538f03` |
+| Hibernate ORM | Java | 6.6.59.Final | Hibernate ORM 6.6.59.Final + mysql-connector-j 9.2.0 | 14 | 14 | 0 | 0 | 131554 | 2026-12-19T09:04:03Z | `12592fa5a52b1ca560f6700f1d16b69acb538f03` |
+| Laravel Eloquent | PHP | 11.51.0 | illuminate/database 11.51.0 + PDO MySQL | 17 | 17 | 0 | 0 | 193 | 2026-12-19T08:51:23Z | `12592fa5a52b1ca560f6700f1d16b69acb538f03` |
 
 ## Gate details
 
@@ -35,7 +35,7 @@
 - Skip policy: Upstream GORM dialect/test guards only (non-MySQL backend tests plus upstream MySQL-specific skips for unique-key matching semantics in TestManyToManyWithCustomizedForeignKeys2 and TestManyToManyPreloadWithMultiPrimaryKeys); all remaining MySQL-targeted tests execute without yasql skips.
 - Skip details: TestCreateInBatchesWithReturning, TestGaussDBReturningIDWhichHasStringType, TestGaussDB, TestGaussDBMany2ManyWithDefaultValueUUID, TestGaussDBOnConstraint, TestGaussDBAlterColumnDataType, TestTiDBMigrateColumns, TestPrimarykeyIDGaussDB, TestInvalidCachedPlanSimpleProtocolGaussDB, TestMigrateDontOverrideAlterColumnByDefaultValue, TestManyToManyWithCustomizedForeignKeys2, TestPostgresReturningIDWhichHasStringType, TestPostgres, TestMany2ManyWithDefaultValueUUID, TestPostgresOnConstraint, TestManyToManyPreloadWithMultiPrimaryKeys
 - Environment: `linux/x86_64`, platform=`local`, runtime=`go version go1.27.4 linux/amd64`
-- yasql: `a910d26054f4f54e411c9dc0c9182e7a97634bc9` (version `1.0.0`)
+- yasql: `12592fa5a52b1ca560f6700f1d16b69acb538f03` (version `1.0.0`)
 - Reproduce: `bash tests/orm/run_gorm.sh`
 
 ### XORM (Go)
@@ -50,7 +50,7 @@
 - Skip policy: none: upstream xorm tests run with -db=mysql (Go vet disabled only because legacy upstream test code fails modern vet)
 - Skip details: none
 - Environment: `linux/x86_64`, platform=`local`, runtime=`go version go1.27.4 linux/amd64`
-- yasql: `2af9fe9b7504f14507808e5da6d06deacb99de89-dirty` (version `1.0.0`)
+- yasql: `12592fa5a52b1ca560f6700f1d16b69acb538f03` (version `1.0.0`)
 - Reproduce: `bash tests/orm/run_xorm.sh`
 
 ### SQLAlchemy (Python)
@@ -65,7 +65,7 @@
 - Skip policy: none: all checks execute against real MySQL protocol with --storage memory
 - Skip details: none
 - Environment: `linux/x86_64`, platform=`local`, runtime=`python3.12.3 on linux/x86_64`
-- yasql: `a910d26054f4f54e411c9dc0c9182e7a97634bc9` (version `1.0.0`)
+- yasql: `12592fa5a52b1ca560f6700f1d16b69acb538f03` (version `1.0.0`)
 - Reproduce: `bash tests/orm/run_sqlalchemy.sh`
 
 ### Prisma (Node.js/TypeScript)
@@ -80,7 +80,7 @@
 - Skip policy: none: all checks execute against real MySQL protocol with --storage memory
 - Skip details: none
 - Environment: `linux/x86_64`, platform=`local`, runtime=`node v26.12.1`
-- yasql: `a910d26054f4f54e411c9dc0c9182e7a97634bc9` (version `1.0.0`)
+- yasql: `12592fa5a52b1ca560f6700f1d16b69acb538f03` (version `1.0.0`)
 - Reproduce: `bash tests/orm/run_prisma.sh`
 
 ### Hibernate ORM (Java)
@@ -95,7 +95,7 @@
 - Skip policy: none: all checks execute against real MySQL protocol with --storage memory
 - Skip details: none
 - Environment: `linux/x86_64`, platform=`local`, runtime=`openjdk openjdk version "21.0.2" 2024-01-16`
-- yasql: `a910d26054f4f54e411c9dc0c9182e7a97634bc9` (version `1.0.0`)
+- yasql: `12592fa5a52b1ca560f6700f1d16b69acb538f03` (version `1.0.0`)
 - Reproduce: `bash tests/orm/run_hibernate.sh`
 
 ### Laravel Eloquent (PHP)
@@ -110,7 +110,7 @@
 - Skip policy: none: all checks execute against real MySQL protocol with --storage memory
 - Skip details: none
 - Environment: `linux/x86_64`, platform=`local`, runtime=`php 8.3.6`
-- yasql: `a910d26054f4f54e411c9dc0c9182e7a97634bc9` (version `1.0.0`)
+- yasql: `12592fa5a52b1ca560f6700f1d16b69acb538f03` (version `1.0.0`)
 - Reproduce: `bash tests/orm/run_laravel.sh`
 
 ## CI policy

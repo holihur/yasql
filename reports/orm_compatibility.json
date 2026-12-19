@@ -2,7 +2,7 @@
   "orms": [
     {
       "driver": "gorm.io/driver/mysql v1.6.0 + go-sql-driver/mysql",
-      "duration_ms": 316754,
+      "duration_ms": 309647,
       "environment": {
         "arch": "x86_64",
         "os": "linux",
@@ -13,7 +13,7 @@
       "failure_categories": {},
       "id": "gorm",
       "language": "Go",
-      "last_run_utc": "2026-12-19T06:48:52Z",
+      "last_run_utc": "2026-12-19T09:01:35Z",
       "name": "GORM",
       "orm_version": "ead4e04ba7c6",
       "passed": 15118,
@@ -45,13 +45,13 @@
       "suite_source": "https://github.com/go-gorm/gorm@ead4e04ba7c6a49654649131e587133b1d9f3eca",
       "suite_version": "ead4e04ba7c6",
       "total": 15134,
-      "yasql_commit": "a910d26054f4f54e411c9dc0c9182e7a97634bc9",
+      "yasql_commit": "12592fa5a52b1ca560f6700f1d16b69acb538f03",
       "yasql_dirty": false,
       "yasql_version": "1.0.0"
     },
     {
       "driver": "github.com/go-xorm/xorm + go-sql-driver/mysql v1.4.1",
-      "duration_ms": 162310,
+      "duration_ms": 161839,
       "environment": {
         "arch": "x86_64",
         "os": "linux",
@@ -62,7 +62,7 @@
       "failure_categories": {},
       "id": "xorm",
       "language": "Go",
-      "last_run_utc": "2026-12-19T08:40:38Z",
+      "last_run_utc": "2026-12-19T08:54:52Z",
       "name": "XORM",
       "orm_version": "f39e5d9bfdb7",
       "passed": 243,
@@ -77,13 +77,13 @@
       "suite_source": "https://github.com/go-xorm/xorm@f39e5d9bfdb70c435f8649555f224c0fa4f51e54",
       "suite_version": "f39e5d9bfdb7",
       "total": 243,
-      "yasql_commit": "2af9fe9b7504f14507808e5da6d06deacb99de89",
-      "yasql_dirty": true,
+      "yasql_commit": "12592fa5a52b1ca560f6700f1d16b69acb538f03",
+      "yasql_dirty": false,
       "yasql_version": "1.0.0"
     },
     {
       "driver": "SQLAlchemy 2.1.10 + mysql-connector-python 26.10.0",
-      "duration_ms": 202,
+      "duration_ms": 233,
       "environment": {
         "arch": "x86_64",
         "os": "linux",
@@ -94,7 +94,7 @@
       "failure_categories": {},
       "id": "sqlalchemy",
       "language": "Python",
-      "last_run_utc": "2026-12-19T06:41:05Z",
+      "last_run_utc": "2026-12-19T08:51:13Z",
       "name": "SQLAlchemy",
       "orm_version": "2.1.10",
       "passed": 16,
@@ -109,13 +109,13 @@
       "suite_source": "tests/orm/sqlalchemy_suite.py",
       "suite_version": "b70dd701a85d",
       "total": 16,
-      "yasql_commit": "a910d26054f4f54e411c9dc0c9182e7a97634bc9",
+      "yasql_commit": "12592fa5a52b1ca560f6700f1d16b69acb538f03",
       "yasql_dirty": false,
       "yasql_version": "1.0.0"
     },
     {
       "driver": "Prisma CLI 6.19.3 + @prisma/client 6.19.3 + MySQL query engine",
-      "duration_ms": 7026,
+      "duration_ms": 6111,
       "environment": {
         "arch": "x86_64",
         "os": "linux",
@@ -126,7 +126,7 @@
       "failure_categories": {},
       "id": "prisma",
       "language": "Node.js/TypeScript",
-      "last_run_utc": "2026-12-19T06:42:05Z",
+      "last_run_utc": "2026-12-19T08:52:07Z",
       "name": "Prisma",
       "orm_version": "6.19.3",
       "passed": 17,
@@ -141,13 +141,13 @@
       "suite_source": "tests/orm/prisma/schema.prisma + tests/orm/prisma_suite.cjs",
       "suite_version": "2bd2347bd253",
       "total": 17,
-      "yasql_commit": "a910d26054f4f54e411c9dc0c9182e7a97634bc9",
+      "yasql_commit": "12592fa5a52b1ca560f6700f1d16b69acb538f03",
       "yasql_dirty": false,
       "yasql_version": "1.0.0"
     },
     {
       "driver": "Hibernate ORM 6.6.59.Final + mysql-connector-j 9.2.0",
-      "duration_ms": 232482,
+      "duration_ms": 131554,
       "environment": {
         "arch": "x86_64",
         "os": "linux",
@@ -158,7 +158,7 @@
       "failure_categories": {},
       "id": "hibernate",
       "language": "Java",
-      "last_run_utc": "2026-12-19T06:52:58Z",
+      "last_run_utc": "2026-12-19T09:04:03Z",
       "name": "Hibernate ORM",
       "orm_version": "6.6.59.Final",
       "passed": 14,
@@ -173,13 +173,13 @@
       "suite_source": "tests/orm/hibernate (pom.xml + OrmHibernateSuite.java)",
       "suite_version": "2e0dd83daf63",
       "total": 14,
-      "yasql_commit": "a910d26054f4f54e411c9dc0c9182e7a97634bc9",
+      "yasql_commit": "12592fa5a52b1ca560f6700f1d16b69acb538f03",
       "yasql_dirty": false,
       "yasql_version": "1.0.0"
     },
     {
       "driver": "illuminate/database 11.51.0 + PDO MySQL",
-      "duration_ms": 225,
+      "duration_ms": 193,
       "environment": {
         "arch": "x86_64",
         "os": "linux",
@@ -190,7 +190,7 @@
       "failure_categories": {},
       "id": "laravel",
       "language": "PHP",
-      "last_run_utc": "2026-12-19T06:41:19Z",
+      "last_run_utc": "2026-12-19T08:51:23Z",
       "name": "Laravel Eloquent",
       "orm_version": "11.51.0",
       "passed": 17,
@@ -205,14 +205,14 @@
       "suite_source": "tests/orm/laravel_suite.php",
       "suite_version": "fbcb0c186a60",
       "total": 17,
-      "yasql_commit": "a910d26054f4f54e411c9dc0c9182e7a97634bc9",
+      "yasql_commit": "12592fa5a52b1ca560f6700f1d16b69acb538f03",
       "yasql_dirty": false,
       "yasql_version": "1.0.0"
     }
   ],
   "schema": 1,
   "summary": {
-    "duration_ms": 718999,
+    "duration_ms": 609577,
     "failed": 0,
     "orm_count": 6,
     "passed": 15425,
