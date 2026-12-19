@@ -17,16 +17,25 @@ pub(crate) fn not_int() -> MysqlError {
     error("ERR value is not an integer or out of range")
 }
 pub(crate) fn parse_i64(b: &[u8]) -> SqlResult<i64> {
-    std::str::from_utf8(b)
-        .ok()
-        .and_then(|s| s.parse::<i64>().ok())
-        .ok_or_else(not_int)
+    let s = std::str::from_utf8(b).map_err(|_| not_int())?;
+    let bytes = s.as_bytes();
+    if bytes.is_empty() { return Err(not_int()); }
+    let (neg, digits) = if bytes[0] == b'-' { (true, &bytes[1..]) } else { (false, bytes) };
+    if digits.is_empty() || !digits.iter().all(|c| c.is_ascii_digit()) {
+        return Err(not_int());
+    }
+    if digits.len() > 1 && digits[0] == b'0' { return Err(not_int()); }
+    if neg && digits == b"0" { return Err(not_int()); }
+    s.parse::<i64>().map_err(|_| not_int())
 }
 pub(crate) fn parse_u64(b: &[u8]) -> SqlResult<u64> {
-    std::str::from_utf8(b)
-        .ok()
-        .and_then(|s| s.parse::<u64>().ok())
-        .ok_or_else(not_int)
+    let s = std::str::from_utf8(b).map_err(|_| not_int())?;
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || !bytes.iter().all(|c| c.is_ascii_digit()) {
+        return Err(not_int());
+    }
+    if bytes.len() > 1 && bytes[0] == b'0' { return Err(not_int()); }
+    s.parse::<u64>().map_err(|_| not_int())
 }
 pub(crate) fn parse_cursor(b: &[u8]) -> SqlResult<u64> {
     let raw = std::str::from_utf8(b).map_err(|_| error("ERR invalid cursor"))?;
@@ -59,8 +68,11 @@ pub(crate) fn parse_cursor(b: &[u8]) -> SqlResult<u64> {
 pub(crate) fn parse_f64(b: &[u8]) -> SqlResult<f64> {
     let s = std::str::from_utf8(b).map_err(|_| error("ERR value is not a valid float"))?;
     let v = s.parse::<f64>().map_err(|_| error("ERR value is not a valid float"))?;
-    if v.is_nan() || v.is_infinite() {
-        return Err(error("ERR increment would produce NaN or Infinity"));
+    if v.is_nan() {
+        return Err(error("ERR value is not a valid float"));
+    }
+    if v.is_infinite() {
+        return Err(error("ERR value is NaN or Infinity"));
     }
     Ok(v)
 }
@@ -454,7 +466,7 @@ fn cmd_expire(store: &mut dyn KvStore, args: &[Vec<u8>], ms_unit: bool, absolute
 fn cmd_expiretime(store: &mut dyn KvStore, args: &[Vec<u8>], ms: bool) -> SqlResult<RespValue> {
     let Some(e) = live_entry(store, &args[0])? else { return Ok(RespValue::Integer(-2)) };
     let Some(exp) = e.expire_at_ms else { return Ok(RespValue::Integer(-1)) };
-    Ok(RespValue::Integer(if ms { exp } else { exp / 1000 }))
+    Ok(RespValue::Integer(if ms { exp } else { (exp + 999) / 1000 }))
 }
 fn cmd_persist(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
     let Some(e) = live_entry(store, &args[0])? else { return Ok(RespValue::Integer(0)) };
@@ -571,10 +583,11 @@ fn cmd_move(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
     Ok(RespValue::Integer(1))
 }
 fn cmd_swapdb(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
-    let a = parse_i64(&args[0])?;
-    let b = parse_i64(&args[1])?;
-    if !(0..16).contains(&a) { return Err(error("ERR invalid first DB index")); }
-    if !(0..16).contains(&b) { return Err(error("ERR invalid second DB index")); }
+    let a = parse_i64(&args[0]).map_err(|_| error("ERR invalid first DB index"))?;
+    let b = parse_i64(&args[1]).map_err(|_| error("ERR invalid second DB index"))?;
+    if !(0..16).contains(&a) || !(0..16).contains(&b) {
+        return Err(error("ERR DB index is out of range"));
+    }
     store.swap_db(a as u32, b as u32)?;
     Ok(simple("OK"))
 }
@@ -1108,23 +1121,74 @@ fn cmd_bitfield(store: &mut dyn KvStore, args: &[Vec<u8>], read_only: bool) -> S
 }
 
 fn cmd_lcs(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    let mut want_idx = false;
+    let mut want_len = false;
+    let mut with_match_len = false;
+    let mut min_match = 0usize;
+    let mut i = 2usize;
+    while i < args.len() {
+        match upper(&args[i]).as_str() {
+            "IDX" => { want_idx = true; i += 1; }
+            "LEN" => { want_len = true; i += 1; }
+            "WITHMATCHLEN" => { with_match_len = true; i += 1; }
+            "MINMATCHLEN" => {
+                if i + 1 >= args.len() { return Err(syntax()); }
+                let n = parse_i64(&args[i + 1])?;
+                if n < 0 { min_match = 0; } else { min_match = n as usize; }
+                i += 2;
+            }
+            _ => return Err(syntax()),
+        }
+    }
+    if want_idx && want_len {
+        return Err(error("ERR If you want both the length and indexes, please just use IDX."));
+    }
+    if with_match_len && !want_idx { return Err(syntax()); }
     let a = get_string(store, &args[0])?.map(|(s, _)| s).unwrap_or_default();
     let b = get_string(store, &args[1])?.map(|(s, _)| s).unwrap_or_default();
     let mut dp = vec![vec![0usize; b.len() + 1]; a.len() + 1];
-    for i in 0..a.len() {
-        for j in 0..b.len() {
-            dp[i + 1][j + 1] = if a[i] == b[j] { dp[i][j] + 1 } else { dp[i][j + 1].max(dp[i + 1][j]) };
+    for x in 0..a.len() {
+        for y in 0..b.len() {
+            dp[x + 1][y + 1] = if a[x] == b[y] { dp[x][y] + 1 } else { dp[x][y + 1].max(dp[x + 1][y]) };
         }
     }
-    if args.iter().skip(2).any(|x| eqi(x, "LEN")) { return Ok(RespValue::Integer(dp[a.len()][b.len()] as i64)); }
-    let mut out = Vec::with_capacity(dp[a.len()][b.len()]);
-    let (mut i, mut j) = (a.len(), b.len());
-    while i > 0 && j > 0 {
-        if a[i - 1] == b[j - 1] { out.push(a[i - 1]); i -= 1; j -= 1; }
-        else if dp[i - 1][j] >= dp[i][j - 1] { i -= 1; } else { j -= 1; }
+    let len = dp[a.len()][b.len()];
+    if want_len { return Ok(RespValue::Integer(len as i64)); }
+    let mut pairs: Vec<(usize, usize)> = Vec::new();
+    let (mut x, mut y) = (a.len(), b.len());
+    while x > 0 && y > 0 {
+        if a[x - 1] == b[y - 1] { pairs.push((x - 1, y - 1)); x -= 1; y -= 1; }
+        else if dp[x - 1][y] >= dp[x][y - 1] { x -= 1; } else { y -= 1; }
     }
-    out.reverse();
-    Ok(RespValue::Bulk(Some(out)))
+    pairs.reverse();
+    if !want_idx {
+        let out: Vec<u8> = pairs.iter().map(|(p, _)| a[*p]).collect();
+        return Ok(RespValue::Bulk(Some(out)));
+    }
+    let mut runs: Vec<(usize, usize, usize, usize)> = Vec::new();
+    for (pa, pb) in pairs {
+        if let Some(last) = runs.last_mut() {
+            if last.1 + 1 == pa && last.3 + 1 == pb {
+                last.1 = pa; last.3 = pb; continue;
+            }
+        }
+        runs.push((pa, pa, pb, pb));
+    }
+    let mut matches: Vec<RespValue> = Vec::new();
+    for (as_, ae, bs, be) in runs.into_iter().rev() {
+        let mlen = ae - as_ + 1;
+        if mlen < min_match { continue; }
+        let mut item = vec![
+            RespValue::Array(Some(vec![RespValue::Integer(as_ as i64), RespValue::Integer(ae as i64)])),
+            RespValue::Array(Some(vec![RespValue::Integer(bs as i64), RespValue::Integer(be as i64)])),
+        ];
+        if with_match_len { item.push(RespValue::Integer(mlen as i64)); }
+        matches.push(RespValue::Array(Some(item)));
+    }
+    Ok(RespValue::Map(vec![
+        (bulk("matches"), RespValue::Array(Some(matches))),
+        (bulk("len"), RespValue::Integer(len as i64)),
+    ]))
 }
 
 // -- hashes ----------------------------------------------------------------
@@ -1497,7 +1561,7 @@ fn cmd_push(store: &mut dyn KvStore, args: &[Vec<u8>], left: bool, only_exists: 
     Ok(RespValue::Integer(len))
 }
 fn cmd_pop(store: &mut dyn KvStore, args: &[Vec<u8>], left: bool) -> SqlResult<RespValue> {
-    let count = args.get(1).map(|a| parse_i64(a)).transpose()?;
+    let count = args.get(1).map(|a| parse_i64(a).map_err(|_| error("ERR value is out of range, must be positive"))).transpose()?;
     if let Some(c) = count { if c < 0 { return Err(error("ERR value is out of range, must be positive")); } }
     let has_count = args.get(1).is_some();
     let Some((mut l, exp)) = get_list(store, &args[0])? else {
@@ -1785,7 +1849,7 @@ fn cmd_scard(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> 
     Ok(RespValue::Integer(get_set(store, &args[0])?.map(|(s, _)| s.len() as i64).unwrap_or(0)))
 }
 fn cmd_spop(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
-    let count = args.get(1).map(|a| parse_i64(a)).transpose()?;
+    let count = args.get(1).map(|a| parse_i64(a).map_err(|_| error("ERR value is out of range, must be positive"))).transpose()?;
     if let Some(c) = count { if c < 0 { return Err(error("ERR value is out of range, must be positive")); } }
     let Some((mut s, exp)) = get_set(store, &args[0])? else {
         return Ok(if count.is_some() { RespValue::Set(Vec::new()) } else { RespValue::Bulk(None) });

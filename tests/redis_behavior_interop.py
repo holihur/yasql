@@ -732,13 +732,205 @@ def audit_followup_checks(r, rp):
     assert [ _text(x) for x in sflags[1][0][1][1][1] ] == ["OW", "update"], sflags
     docs = r.cmd("COMMAND", "DOCS", "get")
     dmap = _array_entry_map(docs[1][1])
-    assert b"arguments" in dmap and len(dmap[b"arguments"][1]) >= 1 and b"history" in dmap, dmap
+    assert b"arguments" in dmap and len(dmap[b"arguments"][1]) >= 1, dmap
+    sdocs = r.cmd("COMMAND", "DOCS", "set")
+    smap = _array_entry_map(sdocs[1][1])
+    assert b"arguments" in smap and b"history" in smap, smap
     assert len(r.cmd("ACL", "CAT")[1]) == 21
     bitmap = r.cmd("ACL", "CAT", "bitmap")
     assert b"bitcount" in [x[1] for x in bitmap[1]] and all(x[1] == x[1].lower() for x in bitmap[1])
     assert r.cmd("ACL", "CAT", "nosuch") == ("-", "ERR Unknown category 'nosuch'")
     gu = _array_entry_map(r.cmd("ACL", "GETUSER", "default"))
     assert b"selectors" in gu and gu[b"selectors"] == ("*", []), gu
+    ok(r, "FLUSHALL")
+
+
+def latest_audit_checks(r, rp):
+    # ACL command/key enforcement against a real authenticated user.
+    ok(r, "FLUSHALL")
+    ok(r, "SET", "other", "secret")
+    ok(r, "SET", "allowed", "yes")
+    assert r.cmd("ACL", "SETUSER", "limited", "on", ">pw", "+get", "~allowed") == ("+", "OK")
+    lr = Resp(rp)
+    try:
+        assert lr.cmd("AUTH", "limited", "pw") == ("+", "OK")
+        assert lr.cmd("GET", "other") == ("-", "NOPERM No permissions to access a key")
+        assert lr.cmd("GET", "allowed") == ("$", b"yes")
+        assert lr.cmd("SET", "allowed", "x") == (
+            "-", "NOPERM User limited has no permissions to run the 'set' command"
+        )
+        assert lr.cmd("PING") == (
+            "-", "NOPERM User limited has no permissions to run the 'ping' command"
+        )
+        assert lr.cmd("INFO")[0] == "-" and "no permissions to run the 'info' command" in lr.cmd("INFO")[1]
+    finally:
+        lr.close()
+        assert r.cmd("ACL", "DELUSER", "limited") == (":", "1")
+    gu = _array_entry_map(r.cmd("ACL", "GETUSER", "default"))
+    assert b"sanitize-payload" in [x[1] for x in gu[b"flags"][1]], gu
+    assert any(b"sanitize-payload" in x[1] for x in r.cmd("ACL", "LIST")[1] if x[0] == "$")
+
+    # OOM only blocks DENYOOM commands; cleanup/expiry/key management remain usable.
+    ok(r, "FLUSHALL")
+    ok(r, "CONFIG", "SET", "maxmemory", "200", "maxmemory-policy", "noeviction")
+    ok(r, "SET", "big", "x" * 200)
+    oom = r.cmd("SET", "blocked", "y" * 200)
+    assert oom[0] == "-" and "OOM command not allowed" in oom[1], oom
+    for cmd in (("EXPIRE", "big", "100"), ("PERSIST", "big"), ("RENAME", "big", "big2"),
+                ("DEL", "big2")):
+        res = r.cmd(*cmd)
+        assert res[0] != "-" or "OOM" not in res[1], (cmd, res)
+    ok(r, "SET", "big", "x" * 200)
+    assert r.cmd("UNLINK", "big") == (":", "1")
+    assert r.cmd("FLUSHDB") == ("+", "OK")
+    ok(r, "CONFIG", "SET", "maxmemory", "0", "maxmemory-policy", "noeviction")
+
+    # Lua/FUNCTION audit semantics: no-writes under FCALL, flag/metadata errors,
+    # compile-time SCRIPT LOAD validation, error_reply and RESP3 map value access.
+    ok(r, "FUNCTION", "FLUSH")
+    ro_load = r.cmd(
+        "FUNCTION", "LOAD",
+        "#!lua name=roaudit2\n"
+        "redis.register_function{function_name='w', callback=function(keys,args) "
+        "return redis.call('set', keys[1], 'v') end, flags={'no-writes'}}",
+    )
+    assert ro_load == ("$", b"roaudit2"), ro_load
+    fw = r.cmd("FCALL", "w", "1", "fk")
+    assert fw[0] == "-" and "Write commands are not allowed from read-only scripts" in fw[1], fw
+    assert r.cmd("GET", "fk") == ("$", None)
+    assert r.cmd("FCALL_RO", "w", "1", "fk")[0] == "-"
+    for bad_flags in ('{"write"}', '{"bogus"}', '{"no-writes","write"}'):
+        res = r.cmd(
+            "FUNCTION", "LOAD",
+            f"#!lua name=badflags\nredis.register_function{{function_name='x', "
+            f"callback=function() return 1 end, flags={bad_flags}}}",
+        )
+        assert res == ("-", "ERR Error registering functions: ERR unknown flag given"), (bad_flags, res)
+    assert r.cmd("FUNCTION", "LOAD", "no") == ("-", "ERR Missing library metadata")
+    assert r.cmd("FUNCTION", "LOAD", "#!lua bad") == ("-", "ERR Invalid library metadata")
+    assert r.cmd("FUNCTION", "LOAD", "#!lua name=bad lib\nredis.register_function('f', function() end)") == (
+        "-", "ERR Invalid metadata value given: lib"
+    )
+    assert r.cmd("FUNCTION", "LIST", "BAD") == ("-", "ERR Unknown argument BAD")
+    assert r.cmd("FUNCTION", "DELETE", "missing") == ("-", "ERR Library not found")
+    assert r.cmd("FCALL", "missing", "bad") == ("-", "ERR Function not found")
+    bad_script = r.cmd("SCRIPT", "LOAD", "bad lua")
+    assert bad_script[0] == "-" and bad_script[1].startswith(
+        "ERR Error compiling script (new function): user_script:1:"
+    ), bad_script
+    assert r.cmd("SCRIPT", "DEBUG", "BAD") == ("-", "ERR Use SCRIPT DEBUG YES/SYNC/NO")
+    assert r.cmd("EVAL", "return redis.error_reply('custom')", "0") == ("-", "ERR custom")
+    assert r.cmd("EVAL", "return redis.error_reply('custom bad')", "0") == ("-", "custom bad")
+    assert integer(r, "HSET", "lh2", "a", "1", "b", "2") == 2
+    sm = r.cmd("EVAL", "redis.setresp(3); local r=redis.call('HGETALL', KEYS[1]); return tostring(r.map.a)..':'..tostring(r['a'])", "1", "lh2")
+    assert sm == ("$", b"1:nil"), sm
+    ok(r, "FUNCTION", "FLUSH")
+
+    # Strict integer parsing and official error formats.
+    assert integer(r, "RPUSH", "sl", "a", "b") == 2
+    for cmd in (("LPOP", "sl", "02"), ("LPOP", "sl", "+2")):
+        assert r.cmd(*cmd) == ("-", "ERR value is out of range, must be positive"), cmd
+    assert integer(r, "SADD", "sset", "m") == 1
+    assert r.cmd("SPOP", "sset", "01") == ("-", "ERR value is out of range, must be positive")
+    ok(r, "SET", "ik", "v")
+    assert r.cmd("EXPIRE", "ik", "+100") == ("-", "ERR value is not an integer or out of range")
+    assert r.cmd("EXPIRE", "ik", "0100") == ("-", "ERR value is not an integer or out of range")
+    assert r.cmd("INCRBY", "ic", "02") == ("-", "ERR value is not an integer or out of range")
+    assert r.cmd("SETRANGE", "ik", "+1", "x") == ("-", "ERR value is not an integer or out of range")
+    assert r.cmd("GETRANGE", "ik", "00", "1") == ("-", "ERR value is not an integer or out of range")
+    assert r.cmd("SETBIT", "ik", "+7", "1") == ("-", "ERR bit offset is not an integer or out of range")
+    assert r.cmd("GETBIT", "ik", "07") == ("-", "ERR bit offset is not an integer or out of range")
+    assert r.cmd("SELECT", "+0") == ("-", "ERR value is not an integer or out of range")
+    assert r.cmd("SELECT", "00") == ("-", "ERR value is not an integer or out of range")
+    assert r.cmd("SET", "ik", "v", "EX", "+10") == ("-", "ERR value is not an integer or out of range")
+    assert r.cmd("SET", "ik", "v", "EX", "010") == ("-", "ERR value is not an integer or out of range")
+    assert integer(r, "HSET", "ih", "f", "1") == 1
+    assert r.cmd("HINCRBY", "ih", "f", "01") == ("-", "ERR value is not an integer or out of range")
+    assert integer(r, "ZADD", "iz", "1", "m") == 1
+    assert r.cmd("ZRANGE", "iz", "+0", "-1") == ("-", "ERR value is not an integer or out of range")
+
+    assert r.cmd("SWAPDB", "0", "bad") == ("-", "ERR invalid second DB index")
+    assert r.cmd("SWAPDB", "0", "16") == ("-", "ERR DB index is out of range")
+    assert r.cmd("XADD", "sx", "0-0", "f", "v") == (
+        "-", "ERR The ID specified in XADD must be greater than 0-0"
+    )
+    assert r.cmd("ZADD", "iz", "NX", "XX", "1", "d") == (
+        "-", "ERR XX and NX options at the same time are not compatible"
+    )
+    assert r.cmd("ZADD", "iz", "NaN", "m") == ("-", "ERR value is not a valid float")
+    assert r.cmd("HINCRBYFLOAT", "ih", "f", "nan") == ("-", "ERR value is not a valid float")
+    ok(r, "SET", "ek", "v", "PXAT", "9999999999999")
+    assert r.cmd("EXPIRETIME", "ek") == (":", "10000000000")
+    assert r.cmd("PEXPIRETIME", "ek") == (":", "9999999999999")
+    r.cmd("DEL", "sx")
+    assert r.cmd("XADD", "sx", "1-0", "f", "v") == ("$", b"1-0")
+    ok(r, "XGROUP", "CREATE", "sx", "g", "$")
+    xg = _array_entry_map(r.cmd("XINFO", "GROUPS", "sx")[1][0])
+    assert xg[b"entries-read"] == ("$", None) and xg[b"lag"] == (":", "0"), xg
+
+    # LCS IDX / WITHMATCHLEN / MINMATCHLEN.
+    ok(r, "MSET", "lcs1", "ohmytext", "lcs2", "mynewtext")
+    idx = _array_entry_map(r.cmd("LCS", "lcs1", "lcs2", "IDX"))
+    assert idx[b"len"] == (":", "6"), idx
+    matches = idx[b"matches"][1]
+    assert len(matches) == 2, matches
+    wm = _array_entry_map(r.cmd("LCS", "lcs1", "lcs2", "IDX", "WITHMATCHLEN"))
+    first_match = wm[b"matches"][1][0][1]
+    assert len(first_match) == 3 and first_match[2] == (":", "4"), first_match
+    mm = _array_entry_map(r.cmd("LCS", "lcs1", "lcs2", "IDX", "MINMATCHLEN", "4"))
+    assert len(mm[b"matches"][1]) == 1, mm
+    assert r.cmd("LCS", "lcs1", "lcs2", "IDX", "BAD") == ("-", "ERR syntax error")
+    assert r.cmd("LCS", "lcs1", "lcs2", "IDX", "LEN") == (
+        "-", "ERR If you want both the length and indexes, please just use IDX."
+    )
+
+    # CLIENT KILL / TRACKING / REPLY suppression semantics.
+    assert r.cmd("CLIENT", "KILL", "ID", "99999") == (":", "0")
+    assert r.cmd("CLIENT", "KILL", "BAD") == ("-", "ERR No such client")
+    assert r.cmd("CLIENT", "KILL", "ID", "abc") == ("-", "ERR client-id should be greater than 0")
+    assert r.cmd("CLIENT", "NO-EVICT", "bad") == ("-", "ERR syntax error")
+    assert r.cmd("CLIENT", "TRACKING", "ON", "REDIRECT", "999") == (
+        "-", "ERR The client ID you want redirect to does not exist"
+    )
+    ti0 = _array_entry_map(r.cmd("CLIENT", "TRACKINGINFO"))
+    assert ti0[b"redirect"] == (":", "-1"), ti0
+    ok(r, "CLIENT", "TRACKING", "ON")
+    ti1 = _array_entry_map(r.cmd("CLIENT", "TRACKINGINFO"))
+    assert ti1[b"redirect"] == (":", "0"), ti1
+    ok(r, "CLIENT", "TRACKING", "OFF")
+
+    def no_reply(conn):
+        conn.s.settimeout(0.12)
+        try:
+            data = conn.s.recv(1024)
+            assert data == b"", data
+        except TimeoutError:
+            pass
+        finally:
+            conn.s.settimeout(5)
+    off = Resp(rp)
+    try:
+        off.send("CLIENT", "REPLY", "OFF")
+        no_reply(off)
+        off.send("PING")
+        no_reply(off)
+        off.send("SET", "replyoff", "v")
+        no_reply(off)
+        off.send("CLIENT", "REPLY", "ON")
+        assert off.read() == ("+", "OK")
+        assert off.cmd("PING") == ("+", "PONG")
+    finally:
+        off.close()
+    skip = Resp(rp)
+    try:
+        skip.send("CLIENT", "REPLY", "SKIP")
+        no_reply(skip)
+        skip.send("PING")
+        no_reply(skip)
+        skip.send("SET", "replyskip", "v")
+        assert skip.read() == ("+", "OK")
+    finally:
+        skip.close()
     ok(r, "FLUSHALL")
 
 
@@ -754,5 +946,6 @@ def redis_behavior_checks(rp):
         pubsub_monitor_quit_checks(r, rp)
         admin_command_checks(r)
         audit_followup_checks(r, rp)
+        latest_audit_checks(r, rp)
     finally:
         r.close()

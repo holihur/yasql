@@ -1,29 +1,28 @@
 # Redis 8.0 兼容元数据、行为与真实客户端门禁
 
-- `commands_8.0.tsv` 是从 `redis/redis` tag `8.0.0`（commit
-  `e91a340e241cf0abe3c6a0c254214fbe4aa1d95f`）的 `src/commands/*.json`
-  提取的命令事实清单（405 行：名称、arity、flags、group、ACL 分类、key 范围、摘要等）；
-  不复制上游实现源码。
-- 重新生成：
-  ```bash
-  python3 scripts/extract_redis_commands.py /path/to/redis-8.0.0 > tests/redis/commands_8.0.tsv
-  ```
-- 运行时/单测通过 `yasql-protocol-redis` 的 `commands` 模块读取该清单，覆盖
-  `COMMAND COUNT/LIST/INFO/DOCS/GETKEYS/GETKEYSANDFLAGS`、arity 校验、未知命令/子命令
-  错误与 RESP2/RESP3 编码。
+- `commands_8.0_full.json` 是从真实 `redis-server` 8.0.0（`redis/redis` tag `8.0.0`，
+  commit `e91a340e241cf0abe3c6a0c254214fbe4aa1d95f`）采集的 RESP3 类型化元数据快照：
+  `COMMAND`（265 顶层命令 + 嵌套子命令）、`COMMAND DOCS`、`COMMAND LIST`（394 命令名）、
+  `ACL CAT` 与各 ACL 类别映射；不复制上游实现源码。
+- `commands_8.0.tsv` 是该快照的紧凑投影（394 行，供 `yasql-ir` 校验 arity/容器）；
+  `scripts/extract_redis_commands.py` 仍可从 Redis 源码 `src/commands/*.json` 生成源码事实清单。
+- 运行时/单测通过 `yasql-protocol-redis` 的 `commands` 模块读取完整 JSON 快照，覆盖
+  `COMMAND COUNT/LIST/INFO/DOCS/GETKEYS/GETKEYSANDFLAGS`、嵌套子命令/key_specs/flags、
+  ACL 类别、arity 校验、未知命令/子命令错误与 RESP2/RESP3 编码。
 
 ## 验证脚本
 
 - `tests/redis_compat_test.sh`：总门禁
-  - `tests/redis_command_probe.py`：对 405 行中 391 条安全命令/子命令逐条真实调用，发现
-    任何 `not implemented`/`unknown command` 即失败（其余危险/阻塞/流式/状态类命令由
-    行为、事务、PubSub 与阻塞套件覆盖）。
+  - `tests/redis_command_probe.py`：对快照中 368 条安全命令/子命令逐条真实调用，发现
+    任何 `not implemented`/`unknown command` 即失败（其余排除的模块/危险/阻塞/流式/
+    状态类命令由行为、事务、PubSub 与阻塞套件覆盖）。
   - `tests/redis_official_subset.py`：适配自官方 Redis 8.0.0 测试组
     （`type/string|hash|list|set|zset|bitops|stream.tcl`、`expire.tcl`、`script.tcl`、
     `multi.tcl`、`protocol.tcl`）的客户端可观察子集。
-  - `tests/redis_differential.py`：临时启动真实 `redis-server`，对同一组命令在 RESP2 与
-    RESP3 下比较返回类型与值（含 Map/Set/Double/PairMap、Lua `setresp`、事务、排序、
-    Stream 等）。
+  - `tests/redis_differential.py`：临时启动真实 `redis-server`（优先 Redis 8.0，回退 7.x），
+    对同一组命令在 RESP2 与 RESP3 下比较返回类型与值（含 Map/Set/Double/PairMap、Lua
+    `setresp`、事务、排序、Stream、ACL 鉴权、FUNCTION/Lua 错误、严格整数解析、LCS IDX、
+    CLIENT 校验与 XINFO/过期语义等）。
   - 真实客户端：`redis-cli`（RESP2/RESP3/`--pipe`）、`redis-benchmark`。
   - `tests/pg_redis_interop.py`：三引擎（`memory`/`wal`/`wal-fast`）协议、行为与
     `kill -9` 恢复回归。

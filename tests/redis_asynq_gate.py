@@ -70,13 +70,21 @@ def main():
     proc = None
     try:
         clone = tmp / "asynq"
-        subprocess.run(
-            ["git", "-c", "advice.detachedHead=false", "clone", "--quiet", "--depth", "1", "--branch", ASYNQ_TAG, ASYNQ_REPO, str(clone)],
-            check=True, timeout=120,
-        )
-        head = subprocess.run(["git", "-C", str(clone), "rev-parse", "HEAD"], check=True, text=True, capture_output=True).stdout.strip()
-        if head != ASYNQ_COMMIT:
-            raise AssertionError(f"asynq {ASYNQ_TAG} commit mismatch: {head} != {ASYNQ_COMMIT}")
+        offline_src = os.environ.get("ASYNQ_SRC")
+        if offline_src:
+            src = pathlib.Path(offline_src)
+            if not (src / "go.mod").is_file():
+                raise SystemExit(f"ASYNQ_SRC does not contain go.mod: {src}")
+            shutil.copytree(src, clone)
+            print(f"  note using pre-fetched asynq {ASYNQ_TAG} source from {src}")
+        else:
+            subprocess.run(
+                ["git", "-c", "advice.detachedHead=false", "clone", "--quiet", "--depth", "1", "--branch", ASYNQ_TAG, ASYNQ_REPO, str(clone)],
+                check=True, timeout=120,
+            )
+            head = subprocess.run(["git", "-C", str(clone), "rev-parse", "HEAD"], check=True, text=True, capture_output=True).stdout.strip()
+            if head != ASYNQ_COMMIT:
+                raise AssertionError(f"asynq {ASYNQ_TAG} commit mismatch: {head} != {ASYNQ_COMMIT}")
         proc, _mp, _pgp, rp = mk_server("memory", None)
         run_go_tests(clone, rp, 280, "asynq root package")
         rate_dir = clone / "x" / "rate"

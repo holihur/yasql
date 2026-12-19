@@ -3,7 +3,7 @@
 ## 验收基线
 
 - 上游版本：`redis/redis` tag **8.0.0**（commit `e91a340e241cf0abe3c6a0c254214fbe4aa1d95f`），
-  命令事实清单取自其 `src/commands/*.json`（`tests/redis/commands_8.0.tsv`，405 行，含顶层命令与子命令）。
+  运行期元数据基准为从真实 Redis 8.0.0 实例采集的完整快照 `tests/redis/commands_8.0_full.json`（`COMMAND`/`COMMAND DOCS`/`COMMAND LIST`/`ACL CAT`）：`COMMAND COUNT=265` 个顶层命令、`COMMAND LIST=394` 个命令名（含子命令）、21 个 ACL 类别；`tests/redis/commands_8.0.tsv` 是该快照的紧凑投影（供 IR VM 校验 arity/容器）。
 - 纳入：Redis 8.0 standalone 核心 server 命令、RESP2/RESP3、Lua 5.1
   `EVAL`/`EVALSHA`/`SCRIPT`/`FUNCTION`、事务 `MULTI/EXEC/WATCH`、Pub/Sub、阻塞命令、
   核心数据类型（String/Bitmap/HLL、Key/Expire、Hash、List、Set、ZSet、Geo、Stream）、
@@ -36,8 +36,8 @@
   形状、`XREAD`/`XREADGROUP`（RESP2 数组对 / RESP3 map）等客户端可观察类型。
 - `HELLO 2|3`、inline/管道命令、多 DB `SELECT 0..15`、`RESET`、`SHUTDOWN`（进程退出 0）、
   `MONITOR`（跨连接实时命令流）。
-- 405 条官方命令元数据：`COMMAND`/`COUNT`/`INFO`/`DOCS`/`LIST`/`GETKEYS`/
-  `GETKEYSANDFLAGS` 与完整 arity/flags/未知命令/未知子命令错误。
+- 真实 8.0 元数据快照：`COMMAND`/`COUNT`/`INFO`/`DOCS`/`LIST`/`GETKEYS`/
+  `GETKEYSANDFLAGS` 与嵌套子命令、key_specs、flags、文档、ACL 类别、完整 arity/未知命令/未知子命令错误。
 - 客户端/运维命令：`CLIENT`（ID/GETNAME/SETNAME/SETINFO/INFO/LIST/GETREDIR/
   TRACKINGINFO/KILL/REPLY/TRACKING/CACHING 等，含 OPTIN/OPTOUT 与非法参数校验）、
   `CONFIG GET/SET/RESETSTAT`（真实可变 `maxmemory`/`maxmemory-policy` 等）、`INFO` 实时
@@ -74,9 +74,11 @@
   `DUMP`/`RESTORE`。
 - HLL 使用 16384 寄存器 dense HyperLogLog 与独立 64-bit hash，`PFADD`/`PFCOUNT`/
   `PFMERGE` 具备实际基数估计收敛性（非成员列表），`PFDEBUG GETREG` 返回完整寄存器数组。
-- 过期：访问时惰性过期 + 100ms 后台主动 `kv_purge_expired`；`maxmemory`：
-  `noeviction` 超限写命令返回官方 OOM 错误，`allkeys-*`/`volatile-*` 策略执行近似内存
-  统计下的回收，`CONFIG GET/SET` 可观察真实配置值。
+- 过期：访问时惰性过期 + 100ms 后台主动 `kv_purge_expired`（后台清理与命令执行共用
+  KV 串行锁，避免清理与读/写事务竞态返回事务冲突）；`maxmemory`：
+  `noeviction` 超限时仅 `denyoom` 命令返回官方 OOM 错误（`DEL`/`UNLINK`/`EXPIRE`/
+  `PERSIST`/`RENAME`/`FLUSHDB` 等清理与管理命令仍可用），`allkeys-*`/`volatile-*`
+  策略执行近似内存统计下的回收，`CONFIG GET/SET` 可观察真实配置值。
 
 ### 4. 事务、Pub/Sub、阻塞、过期淘汰与 Lua
 
@@ -97,8 +99,10 @@
   （允许脚本内 `TIME`/`PUBLISH`/`SELECT`/`INFO`/`COMMAND`/`SLOWLOG` 等服务命令，
   `EVAL_RO`/`FCALL_RO` 拒绝全部写命令；`FUNCTION` 记录并强制 `no-writes` flag，
   `redis.register_function` 支持描述/flag 表形式；`FUNCTION` 重名与 `FLUSH` 选项按官方校验）；
-  `redis.setresp(3)` 按协议返回 map/嵌套 pair 并在 Lua 中以 map 表访问；Lua `pcall`
-  捕获的错误为字符串错误对象。
+  `redis.setresp(3)` 按 Redis 语义暴露 `map` 字段（`x.map.foo`；`x["foo"]` 为 nil），
+  直接返回时按协议编码为 map/嵌套 pair；`redis.error_reply` 对无空格消息补 `ERR ` 前缀；
+  脚本编译/运行错误采用 `ERR ... script: <sha|name>, on @user_script:N.` 官方形状；
+  Lua `pcall` 捕获的错误为字符串错误对象。
 - 脚本缓存与 SHA-1 由 `IrRuntime` 管理；脚本/函数嵌套命令仍经 `yasql-ir` KV VM。
 
 ### 5. 持久化与恢复
@@ -112,21 +116,31 @@
 ### 6. 兼容门禁与真实客户端
 
 - `tests/redis_compat_test.sh` 总门禁：
-  1. `tests/redis_command_probe.py`：对 405 条元数据中 391 条安全命令/子命令逐条真实调用，
-     断言没有任何 `not implemented`/`unknown command` 回退（其余 14 条危险、阻塞、
-     流式或状态类命令由行为/事务/PubSub/阻塞套件覆盖）；`COMMAND` 系列元数据 100% 对比 TSV。
+  1. `tests/redis_compat_gate.py`：逐项对照 `commands_8.0_full.json` 验证 `COMMAND COUNT=265`、
+     `COMMAND` 嵌套子命令/arity/flags、`COMMAND LIST=394`、`COMMAND INFO/DOCS`、`ACL CAT` 21 类别；
+     `tests/redis_command_probe.py` 对 368 条安全命令名逐条真实调用（排除模块/危险/阻塞/流式/状态命令），
+     断言没有任何 `not implemented`/`unknown command` 回退。
   2. `tests/redis_official_subset.py`：适配自 Redis 8.0.0 官方
      `tests/unit/type/*.tcl`、`expire.tcl`、`script.tcl`、`multi.tcl`、`protocol.tcl` 的
      客户端可观察子集。
-  3. `tests/redis_differential.py`：启动真实本地 `redis-server`，在 RESP2 与 RESP3 下
-     逐命令比较值、错误与聚合类型（Map/Set/Double/PairMap/Lua setresp 等）。
+  3. `tests/redis_differential.py`：启动真实本地 `redis-server`（优先 Redis 8.0；系统仅装 7.x 时退回 7.x 并跳过版本差异元数据项），
+     在 RESP2 与 RESP3 下逐命令比较值、错误与聚合类型（Map/Set/Double/PairMap/Lua setresp、
+     ACL 命令/key 鉴权、FUNCTION flags/no-writes、`CLIENT` 校验、严格整数解析、`LCS IDX`、
+     `XINFO`/过期舍入、脚本编译与官方错误格式等）。
   4. 边界回归：`tests/redis_behavior_interop.py` 覆盖 `BITCOUNT BIT`/`BITFIELD`
      OVERFLOW、只读 `BITFIELD_RO`/`SORT_RO`（含 `EVAL_RO`/`FCALL_RO no-writes` 不写入）、
      `MULTI SELECT`/`WATCH` 语义、过期选项/`GETEX` 校验、`BITPOS`/`LPOS`/`ZRANGESTORE`/
      `XPENDING`/`OBJECT ENCODING`/`SCAN` 游标/`CLIENT REPLY/TRACKING/CACHING`/`PSETEX`/
      `GETBIT`/`GEOADD`/`ZUNIONSTORE`、Stream `BUSYGROUP`/`NOGROUP`/`XSETID`/`XINFO`
      lag 与 idle/inactive、`COMMAND INFO` 子命令/key_specs、`GETKEYSANDFLAGS`、
-     `COMMAND DOCS arguments`、`ACL CAT 21 类别`/未知类别/`GETUSER selectors`、Pub/Sub
+     `COMMAND DOCS arguments/history`、`ACL CAT 21 类别`/未知类别/`GETUSER selectors`、
+     `ACL SETUSER`+`AUTH` 后的 key/command/channel `NOPERM` 鉴权、OOM 仅阻断 `denyoom`
+     命令（`DEL`/`UNLINK`/`EXPIRE`/`PERSIST`/`RENAME`/`FLUSHDB` 仍可用）、`LCS IDX`
+     /`WITHMATCHLEN`/`MINMATCHLEN`、严格整数解析（拒绝 `+`/前导零）与官方错误文本、
+     `CLIENT KILL/NO-EVICT/TRACKING REDIRECT` 校验与 `CLIENT REPLY OFF/SKIP` 回复抑制、
+     `EXPIRETIME` 向上取整与 `XINFO GROUPS entries-read=nil`、`FUNCTION` 未知 flag/
+     `no-writes`（含普通 `FCALL`）/元数据错误/`SCRIPT LOAD` 编译校验/`error_reply`
+     /`setresp(3)` map 访问；Pub/Sub
      RESP2 限制与 PING、`MONITOR`/`QUIT`/`RESET`、Lua 只读/沙箱/`pcall` 与 `FUNCTION`
      flag/重名/FLUSH 语义；专用门禁另以独立进程验证 `SHUTDOWN NOSAVE` 以退出码 0 终止。
   5. 真实客户端：`redis-cli`（RESP2/RESP3/`--pipe`）、`redis-benchmark`。
@@ -144,12 +158,16 @@
 
 - 不包含 Redis 内置模块命令（JSON/Query/TimeSeries/概率结构等）和动态 `MODULE LOAD`；
   Cluster/Sentinel/主从复制同步协议不实现，相关命令返回明确未启用/不支持错误。
-- `ACL` 提供用户/密码/元数据（`SETUSER`/`GETUSER`/`LIST`/`USERS`/`DELUSER`/`DRYRUN`
-  等）与 `AUTH` 认证，但尚未对每条命令执行完整的 key/channel/command ACL 过滤。
+- `ACL` 提供用户/密码（SHA-256）/元数据/`AUTH` 认证，并对命令规则（`+/-` 与 `@category`）、
+  key 模式（`~pattern`）与 channel 模式（`&pattern`）执行 `NOPERM` 过滤；选择器（selectors）
+  仅解析并在 `GETUSER` 中以空列表暴露，不执行嵌套 selector 优先级。
 - `FUNCTION` 库/函数注册表为进程内状态，不跨进程重启持久化；数据键、事务与脚本缓存
-  不依赖该注册表。
+  不依赖该注册表。`FUNCTION LOAD` 校验 shebang/元数据与 `no-writes`/`allow-oom`/
+  `allow-stale`/`no-cluster` flags，重名函数/库按官方错误拒绝，`no-writes` 在普通
+  `FCALL` 与 `FCALL_RO` 下均阻止写命令。
 - `SLOWLOG`/`LATENCY` 提供空历史/重置/查询接口，尚未记录完整慢日志或延迟事件分布；
-  `INFO`/`CLIENT LIST` 的部分进程内存/连接字段为近似或当前连接视图。
+  `INFO`/`CLIENT LIST` 的部分进程内存/连接字段为近似或当前连接视图；`CLIENT REPLY OFF/SKIP`
+  在连接层抑制回复，`CLIENT KILL` 仅支持按当前活动连接 ID 查询/统计，不强制中断其他连接。
 - 集合/哈希/流等复合值当前以整值编码写入通用 KV 接口（非 Redis 内部 listpack/quicklist/
   skiplist 增量结构）；大集合单键反复改写会重写整值，`asynq` 内部 `internal/rdb`
   的超大 `TestArchiveTrim` 种子测试因此耗时较长，默认门禁运行 asynq 根包全量 123/123（含子测试）与

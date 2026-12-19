@@ -1,7 +1,7 @@
 //! Redis 8.0 command metadata registry, arity/error handling and
 //! connection/framework commands (HELLO, CLIENT, COMMAND, INFO, ...).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -10,7 +10,7 @@ use yasql_storage_api::{KvStorage, Storage};
 
 use crate::server::RedisConfig;
 
-const COMMANDS_TSV: &str = include_str!("../../../tests/redis/commands_8.0.tsv");
+const COMMANDS_JSON: &str = include_str!("../../../tests/redis/commands_8.0_full.json");
 
 #[derive(Debug, Clone, Copy)]
 pub struct CommandSpec {
@@ -46,8 +46,17 @@ fn split_list(s: &'static str) -> Vec<&'static str> {
 
 pub struct Registry {
     pub specs: Vec<CommandSpec>,
-    by_name: HashMap<&'static str, usize>,
-    subcommands: HashMap<&'static str, Vec<&'static str>>,
+    by_name: HashMap<String, usize>,
+    subcommands: HashMap<String, Vec<String>>,
+    pub top_indices: Vec<usize>,
+    pub command_reply: RespValue,
+    pub docs_all: RespValue,
+    pub docs_map: HashMap<String, RespValue>,
+    pub list_reply: RespValue,
+    pub list_names: Vec<String>,
+    pub info_map: HashMap<String, RespValue>,
+    pub acl_cats_reply: RespValue,
+    pub acl_cat_map: HashMap<String, RespValue>,
 }
 
 impl Registry {
@@ -66,43 +75,140 @@ pub fn registry() -> &'static Registry {
     REGISTRY.get_or_init(build_registry)
 }
 
-fn build_registry() -> Registry {
-    let mut specs = Vec::new();
-    for line in COMMANDS_TSV.lines() {
-        if line.is_empty() || line.starts_with('#') {
-            continue;
+fn json_to_resp(v: &serde_json::Value) -> RespValue {
+    let Some(arr) = v.as_array() else { return RespValue::Null };
+    let tag = arr.first().and_then(|x| x.as_str()).unwrap_or("");
+    let val = arr.get(1).unwrap_or(&serde_json::Value::Null);
+    match tag {
+        "+" => RespValue::Simple(val.as_str().unwrap_or("").to_string()),
+        "-" => RespValue::Error(val.as_str().unwrap_or("").to_string()),
+        ":" => RespValue::Integer(val.as_i64().unwrap_or(0)),
+        "$" => {
+            if val.is_null() { RespValue::Bulk(None) } else {
+                RespValue::Bulk(Some(val.as_str().unwrap_or("").as_bytes().to_vec()))
+            }
         }
-        let cols: Vec<&'static str> = line.split('\t').collect();
-        if cols.len() < 8 {
-            continue;
+        "*" => {
+            if val.is_null() { RespValue::Array(None) } else {
+                RespValue::Array(Some(val.as_array().map(|a| a.iter().map(json_to_resp).collect()).unwrap_or_default()))
+            }
         }
-        let Ok(arity) = cols[1].parse::<i32>() else { continue };
-        let Ok(first_key) = cols[5].parse::<i32>() else { continue };
-        let Ok(last_key) = cols[6].parse::<i32>() else { continue };
-        let Ok(step) = cols[7].parse::<i32>() else { continue };
-        specs.push(CommandSpec {
-            name: cols[0],
-            arity,
-            flags: cols[2],
-            group: cols[3],
-            acl: cols[4],
-            first_key,
-            last_key,
-            step,
-            summary: cols.get(8).copied().unwrap_or(""),
-            since: cols.get(9).copied().unwrap_or(""),
-            complexity: cols.get(10).copied().unwrap_or(""),
+        "~" => RespValue::Set(val.as_array().map(|a| a.iter().map(json_to_resp).collect()).unwrap_or_default()),
+        "%" => {
+            let mut pairs = Vec::new();
+            if let Some(list) = val.as_array() {
+                for p in list {
+                    if let Some(pair) = p.as_array() {
+                        if pair.len() >= 2 { pairs.push((json_to_resp(&pair[0]), json_to_resp(&pair[1]))); }
+                    }
+                }
+            }
+            RespValue::Map(pairs)
+        }
+        "," => RespValue::Double(val.as_f64().unwrap_or(0.0)),
+        "#" => RespValue::Bool(val.as_bool().unwrap_or(false)),
+        "_" => RespValue::Null,
+        _ => RespValue::Null,
+    }
+}
+
+fn resp_text(v: &RespValue) -> String {
+    match v {
+        RespValue::Bulk(Some(b)) => String::from_utf8_lossy(b).into_owned(),
+        RespValue::Simple(s) => s.clone(),
+        RespValue::Integer(i) => i.to_string(),
+        _ => String::new(),
+    }
+}
+
+fn resp_int(v: &RespValue) -> i64 {
+    match v { RespValue::Integer(i) => *i, _ => 0 }
+}
+
+fn resp_simple_list(v: &RespValue) -> Vec<String> {
+    let items: &[RespValue] = match v {
+        RespValue::Set(items) | RespValue::Array(Some(items)) => items.as_slice(),
+        _ => &[],
+    };
+    items.iter().filter_map(|x| match x {
+        RespValue::Simple(s) => Some(s.clone()),
+        RespValue::Bulk(Some(b)) => Some(String::from_utf8_lossy(b).into_owned()),
+        _ => None,
+    }).collect()
+}
+
+fn meta_map_get<'a>(m: &'a RespValue, key: &str) -> Option<&'a RespValue> {
+    if let RespValue::Map(pairs) = m {
+        pairs.iter().find(|(k, _)| resp_text(k).eq_ignore_ascii_case(key)).map(|(_, v)| v)
+    } else { None }
+}
+
+fn collect_specs(reg: &mut Registry, entries: &[RespValue]) {
+    for entry in entries {
+        let RespValue::Array(Some(f)) = entry else { continue };
+        let Some(name_b) = f.first() else { continue };
+        let name_lower = resp_text(name_b).to_ascii_lowercase();
+        let name_upper = name_lower.to_ascii_uppercase();
+        let flags = resp_simple_list(f.get(2).unwrap_or(&RespValue::Null)).join(",");
+        let acl = resp_simple_list(f.get(6).unwrap_or(&RespValue::Null)).join(",");
+        let idx = reg.specs.len();
+        let name_static: &'static str = Box::leak(name_upper.into_boxed_str());
+        let flags_static: &'static str = Box::leak(flags.into_boxed_str());
+        let acl_static: &'static str = Box::leak(acl.into_boxed_str());
+        reg.specs.push(CommandSpec {
+            name: name_static,
+            arity: resp_int(f.get(1).unwrap_or(&RespValue::Null)) as i32,
+            flags: flags_static,
+            group: "",
+            acl: acl_static,
+            first_key: resp_int(f.get(3).unwrap_or(&RespValue::Null)) as i32,
+            last_key: resp_int(f.get(4).unwrap_or(&RespValue::Null)) as i32,
+            step: resp_int(f.get(5).unwrap_or(&RespValue::Null)) as i32,
+            summary: "",
+            since: "",
+            complexity: "",
         });
-    }
-    let mut by_name = HashMap::new();
-    let mut subcommands: HashMap<&'static str, Vec<&'static str>> = HashMap::new();
-    for (i, spec) in specs.iter().enumerate() {
-        by_name.insert(spec.name, i);
-        if let Some((top, sub)) = spec.name.split_once('|') {
-            subcommands.entry(top).or_default().push(sub);
+        reg.by_name.insert(name_static.to_string(), idx);
+        reg.info_map.insert(name_lower, entry.clone());
+        if !name_static.contains('|') { reg.top_indices.push(idx); }
+        if let Some(RespValue::Set(items) | RespValue::Array(Some(items))) = f.get(9) {
+            collect_specs(reg, items);
         }
     }
-    Registry { specs, by_name, subcommands }
+}
+
+fn build_registry() -> Registry {
+    let meta: serde_json::Value = serde_json::from_str(COMMANDS_JSON).expect("embedded Redis 8 metadata JSON");
+    let command_reply = json_to_resp(&meta["command"]);
+    let docs_all = json_to_resp(&meta["command_docs_all"]);
+    let list_reply = json_to_resp(&meta["command_list"]);
+    let acl_cats_reply = json_to_resp(&meta["acl_cats"]);
+    let mut docs_map = HashMap::new();
+    if let Some(obj) = meta["command_docs"].as_object() {
+        for (k, v) in obj { docs_map.insert(k.to_ascii_lowercase(), json_to_resp(v)); }
+    }
+    let mut acl_cat_map = HashMap::new();
+    if let Some(obj) = meta["acl_cat_map"].as_object() {
+        for (k, v) in obj { acl_cat_map.insert(k.to_ascii_lowercase(), json_to_resp(v)); }
+    }
+    let mut reg = Registry {
+        specs: Vec::new(), by_name: HashMap::new(), subcommands: HashMap::new(),
+        top_indices: Vec::new(), command_reply: command_reply.clone(), docs_all: docs_all.clone(),
+        docs_map, list_reply: list_reply.clone(), list_names: Vec::new(), info_map: HashMap::new(),
+        acl_cats_reply, acl_cat_map,
+    };
+    if let RespValue::Array(Some(entries)) = &command_reply { collect_specs(&mut reg, entries); }
+    if let RespValue::Array(Some(items)) = &list_reply {
+        for item in items {
+            if let RespValue::Bulk(Some(b)) = item { reg.list_names.push(String::from_utf8_lossy(b).to_ascii_lowercase()); }
+        }
+    }
+    for spec in &reg.specs {
+        if let Some((top, sub)) = spec.name.split_once('|') {
+            reg.subcommands.entry(top.to_string()).or_default().push(sub.to_string());
+        }
+    }
+    reg
 }
 
 #[derive(Debug, Clone)]
@@ -195,6 +301,13 @@ pub struct ConnState {
     pub user: String,
     pub tracking: bool,
     pub tracking_mode: u8,
+    pub tracking_redirect: i64,
+    pub tracking_prefixes: Vec<Vec<u8>>,
+    pub reply_mode: u8,
+    pub suppress_current_reply: bool,
+    pub skip_next_reply: bool,
+    pub no_evict: bool,
+    pub no_touch: bool,
     pub created: Instant,
     pub last_cmd: String,
     pub last_interaction: Instant,
@@ -219,6 +332,13 @@ impl ConnState {
             user: "default".to_string(),
             tracking: false,
             tracking_mode: 0,
+            tracking_redirect: -1,
+            tracking_prefixes: Vec::new(),
+            reply_mode: 0,
+            suppress_current_reply: false,
+            skip_next_reply: false,
+            no_evict: false,
+            no_touch: false,
             created: now,
             last_cmd: String::new(),
             last_interaction: now,
@@ -243,15 +363,25 @@ fn err(s: impl Into<String>) -> RespValue {
 
 fn parse_i64_arg(bytes: &[u8]) -> Result<i64, RespValue> {
     let s = std::str::from_utf8(bytes).map_err(|_| err("ERR value is not an integer or out of range"))?;
-    s.trim()
-        .parse::<i64>()
-        .map_err(|_| err("ERR value is not an integer or out of range"))
+    let b = s.as_bytes();
+    if b.is_empty() { return Err(err("ERR value is not an integer or out of range")); }
+    let (neg, digits) = if b[0] == b'-' { (true, &b[1..]) } else { (false, b) };
+    if digits.is_empty() || !digits.iter().all(|c| c.is_ascii_digit()) {
+        return Err(err("ERR value is not an integer or out of range"));
+    }
+    if digits.len() > 1 && digits[0] == b'0' {
+        return Err(err("ERR value is not an integer or out of range"));
+    }
+    let v: i64 = s.parse().map_err(|_| err("ERR value is not an integer or out of range"))?;
+    if neg && v == 0 { return Err(err("ERR value is not an integer or out of range")); }
+    Ok(v)
 }
 
 #[derive(Debug, Clone)]
 struct AclUser {
     enabled: bool,
     nopass: bool,
+    sanitize_payload: bool,
     passwords: Vec<String>,
     commands: String,
     keys: String,
@@ -263,6 +393,7 @@ impl AclUser {
         AclUser {
             enabled: false,
             nopass: false,
+            sanitize_payload: true,
             passwords: Vec::new(),
             commands: "-@all".to_string(),
             keys: String::new(),
@@ -281,6 +412,7 @@ fn acl_get_user(name: &str) -> Option<AclUser> {
         return Some(AclUser {
             enabled: true,
             nopass: true,
+            sanitize_payload: true,
             passwords: Vec::new(),
             commands: "+@all".to_string(),
             keys: "~*".to_string(),
@@ -305,8 +437,8 @@ fn authenticate(state: &mut ConnState, config_pass: &str, username: Option<&[u8]
         if !user.enabled {
             return Err(err("WRONGPASS invalid username-password pair or user is disabled."));
         }
-        let ok = user.nopass
-            || user.passwords.iter().any(|p| p.as_bytes() == pass);
+        let hash = yasql_ir::sha256_hex(pass);
+        let ok = user.nopass || user.passwords.iter().any(|p| p.eq_ignore_ascii_case(&hash));
         if ok {
             state.authenticated = true;
             state.user = user_name;
@@ -414,6 +546,20 @@ pub(crate) fn glob_match(pattern: &[u8], text: &[u8]) -> bool {
     go(pattern, text)
 }
 
+fn active_clients() -> &'static std::sync::Mutex<HashSet<u64>> {
+    static CLIENTS: OnceLock<std::sync::Mutex<HashSet<u64>>> = OnceLock::new();
+    CLIENTS.get_or_init(|| std::sync::Mutex::new(HashSet::new()))
+}
+pub fn client_opened(id: u64) {
+    active_clients().lock().unwrap_or_else(|e| e.into_inner()).insert(id);
+}
+pub fn client_closed(id: u64) {
+    active_clients().lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+}
+fn client_exists(id: u64) -> bool {
+    active_clients().lock().unwrap_or_else(|e| e.into_inner()).contains(&id)
+}
+
 fn client_line(state: &ConnState) -> String {
     let name = state.name.as_ref().map(|n| String::from_utf8_lossy(n).into_owned()).unwrap_or_default();
     format!(
@@ -471,14 +617,37 @@ fn handle_client(args: &[Vec<u8>], state: &mut ConnState, resolved: &Resolved) -
             }
             bulk_str(format!("{}\n", client_line(state)))
         }
-        "GETREDIR" => RespValue::Integer(-1),
-        "KILL" => RespValue::Integer(1),
+        "GETREDIR" => RespValue::Integer(if state.tracking { state.tracking_redirect } else { -1 }),
+        "KILL" => {
+            if args.len() < 3 { return err("ERR wrong number of arguments for 'client|kill' command"); }
+            let first = String::from_utf8_lossy(&args[2]).to_ascii_uppercase();
+            if first == "ID" {
+                if args.len() != 4 { return err("ERR syntax error"); }
+                let raw = String::from_utf8_lossy(&args[3]);
+                let id = match raw.parse::<u64>() {
+                    Ok(v) if v > 0 && v.to_string() == raw => v,
+                    _ => return err("ERR client-id should be greater than 0"),
+                };
+                return RespValue::Integer(if client_exists(id) { 1 } else { 0 });
+            }
+            if args.len() == 3 { return err("ERR No such client"); }
+            if !matches!(first.as_str(), "LADDR" | "ADDR" | "TYPE" | "USER" | "SKIPME" | "MAXAGE") {
+                return err("ERR syntax error");
+            }
+            RespValue::Integer(0)
+        }
         "REPLY" => {
             if args.len() != 3 {
                 return err("ERR syntax error");
             }
             match String::from_utf8_lossy(&args[2]).to_ascii_uppercase().as_str() {
-                "ON" | "OFF" | "SKIP" => simple("OK"),
+                "ON" => { state.reply_mode = 0; simple("OK") }
+                "OFF" => { state.reply_mode = 1; state.suppress_current_reply = false; simple("OK") }
+                "SKIP" => {
+                    state.suppress_current_reply = true;
+                    state.skip_next_reply = true;
+                    simple("OK")
+                }
                 _ => err("ERR syntax error"),
             }
         }
@@ -486,30 +655,54 @@ fn handle_client(args: &[Vec<u8>], state: &mut ConnState, resolved: &Resolved) -
             if args.len() < 3 {
                 return err("ERR syntax error");
             }
+            let on = String::from_utf8_lossy(&args[2]).to_ascii_uppercase();
+            if !matches!(on.as_str(), "ON" | "OFF") { return err("ERR syntax error"); }
             let mut mode = 0u8;
+            let mut redirect: Option<u64> = None;
+            let mut prefixes: Vec<Vec<u8>> = Vec::new();
             let mut i = 3usize;
             while i < args.len() {
                 match String::from_utf8_lossy(&args[i]).to_ascii_uppercase().as_str() {
                     "OPTIN" => { mode = 1; i += 1; }
                     "OPTOUT" => { mode = 2; i += 1; }
                     "BCAST" | "NOLOOP" => { i += 1; }
-                    "REDIRECT" | "PREFIX" => {
+                    "REDIRECT" => {
                         if i + 1 >= args.len() { return err("ERR syntax error"); }
+                        let raw = String::from_utf8_lossy(&args[i + 1]);
+                        let id = raw.parse::<u64>().ok().filter(|v| *v > 0);
+                        redirect = Some(id.unwrap_or(0));
+                        i += 2;
+                    }
+                    "PREFIX" => {
+                        if i + 1 >= args.len() { return err("ERR syntax error"); }
+                        prefixes.push(args[i + 1].clone());
                         i += 2;
                     }
                     _ => return err("ERR syntax error"),
                 }
             }
-            match String::from_utf8_lossy(&args[2]).to_ascii_uppercase().as_str() {
+            match on.as_str() {
                 "ON" => {
+                    if let Some(id) = redirect {
+                        if id == 0 || !client_exists(id) {
+                            return err("ERR The client ID you want redirect to does not exist");
+                        }
+                        state.tracking_redirect = id as i64;
+                    } else {
+                        state.tracking_redirect = 0;
+                    }
                     state.tracking = true;
                     state.tracking_mode = mode;
+                    state.tracking_prefixes = prefixes;
                 }
                 "OFF" => {
+                    if !args[3..].is_empty() { return err("ERR syntax error"); }
                     state.tracking = false;
                     state.tracking_mode = 0;
+                    state.tracking_redirect = -1;
+                    state.tracking_prefixes.clear();
                 }
-                _ => return err("ERR syntax error"),
+                _ => unreachable!(),
             }
             simple("OK")
         }
@@ -541,7 +734,23 @@ fn handle_client(args: &[Vec<u8>], state: &mut ConnState, resolved: &Resolved) -
             }
             simple("OK")
         }
-        "PAUSE" | "UNPAUSE" | "NO-EVICT" | "NO-TOUCH" => simple("OK"),
+        "NO-EVICT" => {
+            if args.len() != 3 { return err("ERR syntax error"); }
+            match String::from_utf8_lossy(&args[2]).to_ascii_uppercase().as_str() {
+                "ON" => { state.no_evict = true; simple("OK") }
+                "OFF" => { state.no_evict = false; simple("OK") }
+                _ => err("ERR syntax error"),
+            }
+        }
+        "NO-TOUCH" => {
+            if args.len() != 3 { return err("ERR syntax error"); }
+            match String::from_utf8_lossy(&args[2]).to_ascii_uppercase().as_str() {
+                "ON" => { state.no_touch = true; simple("OK") }
+                "OFF" => { state.no_touch = false; simple("OK") }
+                _ => err("ERR syntax error"),
+            }
+        }
+        "PAUSE" | "UNPAUSE" => simple("OK"),
         "TRACKINGINFO" => {
             let flags = if !state.tracking {
                 vec![bulk_str("off")]
@@ -551,10 +760,11 @@ fn handle_client(args: &[Vec<u8>], state: &mut ConnState, resolved: &Resolved) -
                 if state.tracking_mode == 2 { f.push(bulk_str("optout")); }
                 f
             };
+            let prefixes = state.tracking_prefixes.iter().map(bulk_str).collect();
             RespValue::Map(vec![
                 (bulk_str("flags"), RespValue::Set(flags)),
-                (bulk_str("redirect"), RespValue::Integer(-1)),
-                (bulk_str("prefixes"), RespValue::Array(Some(Vec::new()))),
+                (bulk_str("redirect"), RespValue::Integer(state.tracking_redirect)),
+                (bulk_str("prefixes"), RespValue::Array(Some(prefixes))),
             ])
         }
         "UNBLOCK" => RespValue::Integer(0),
@@ -572,284 +782,208 @@ fn handle_client(args: &[Vec<u8>], state: &mut ConnState, resolved: &Resolved) -
     }
 }
 
-fn key_arg_flags(spec: CommandSpec) -> Vec<&'static str> {
-    let name = spec.name.to_ascii_uppercase();
-    let flags = spec.flag_list();
-    if flags.contains(&"readonly") {
-        return vec!["RO", "access"];
-    }
-    match name.as_str() {
-        "DEL" | "UNLINK" => vec!["RM", "delete"],
-        "SET" | "MSET" | "MSETNX" | "SETEX" | "PSETEX" | "SETNX" | "GETSET"
-        | "SETRANGE" | "SETBIT" | "RESTORE" | "BITFIELD" | "SORT" => vec!["OW", "update"],
-        _ if flags.contains(&"write") => vec!["RW", "access", "update"],
-        _ => vec!["RO", "access"],
-    }
+struct KeySpecWire {
+    flags: Vec<String>,
+    bs_type: String,
+    bs_index: usize,
+    bs_keyword: String,
+    bs_startfrom: i64,
+    fk_type: String,
+    lastkey: i64,
+    keystep: i64,
+    limit: i64,
+    keynumidx: i64,
+    firstkey: i64,
 }
 
-fn key_spec_value(spec: CommandSpec) -> RespValue {
-    let flags: Vec<RespValue> = key_arg_flags(spec)
-        .into_iter()
-        .map(|f| RespValue::Simple(f.to_string()))
-        .collect();
-    let lastkey = if spec.last_key > 0 {
-        spec.last_key - 1
-    } else if spec.last_key == 0 {
-        -1
-    } else {
-        spec.last_key
+fn parse_key_spec(v: &RespValue) -> Option<KeySpecWire> {
+    if !matches!(v, RespValue::Map(_)) { return None; }
+    let flags = resp_simple_list(meta_map_get(v, "flags").unwrap_or(&RespValue::Null));
+    let bs = meta_map_get(v, "begin_search")?;
+    let bs_type = resp_text(meta_map_get(bs, "type")?);
+    let bs_spec = meta_map_get(bs, "spec")?;
+    let fk = meta_map_get(v, "find_keys")?;
+    let fk_type = resp_text(meta_map_get(fk, "type")?);
+    let fk_spec = meta_map_get(fk, "spec")?;
+    Some(KeySpecWire {
+        flags,
+        bs_type,
+        bs_index: resp_int(meta_map_get(bs_spec, "index").unwrap_or(&RespValue::Null)) as usize,
+        bs_keyword: resp_text(meta_map_get(bs_spec, "keyword").unwrap_or(&RespValue::Null)),
+        bs_startfrom: resp_int(meta_map_get(bs_spec, "startfrom").unwrap_or(&RespValue::Null)),
+        fk_type,
+        lastkey: resp_int(meta_map_get(fk_spec, "lastkey").unwrap_or(&RespValue::Null)),
+        keystep: resp_int(meta_map_get(fk_spec, "keystep").unwrap_or(&RespValue::Null)),
+        limit: resp_int(meta_map_get(fk_spec, "limit").unwrap_or(&RespValue::Null)),
+        keynumidx: resp_int(meta_map_get(fk_spec, "keynumidx").unwrap_or(&RespValue::Null)),
+        firstkey: resp_int(meta_map_get(fk_spec, "firstkey").unwrap_or(&RespValue::Null)),
+    })
+}
+
+fn command_get_keys(args: &[Vec<u8>], with_flags: bool) -> RespValue {
+    if args.len() < 3 { return err("ERR Invalid command specified"); }
+    let inner_args = args[2..].to_vec();
+    let Ok(inner) = resolve_command(&inner_args) else { return err("ERR Invalid command specified"); };
+    if let Err(e) = validate_arity(inner.spec, inner_args.len()) { return e; }
+    let reg = registry();
+    let Some(info) = reg.info_map.get(&inner.display_lower) else { return err("ERR Invalid command specified"); };
+    let RespValue::Array(Some(f)) = info else { return err("ERR Invalid command specified"); };
+    let specs: Vec<KeySpecWire> = match f.get(8) {
+        Some(RespValue::Set(items)) | Some(RespValue::Array(Some(items))) =>
+            items.iter().filter_map(parse_key_spec).collect(),
+        _ => Vec::new(),
     };
-    RespValue::Map(vec![
-        (bulk_str("flags"), RespValue::Set(flags)),
-        (
-            bulk_str("begin_search"),
-            RespValue::Map(vec![
-                (bulk_str("type"), bulk_str("index")),
-                (
-                    bulk_str("spec"),
-                    RespValue::Map(vec![(bulk_str("index"), RespValue::Integer(spec.first_key as i64))]),
-                ),
-            ]),
-        ),
-        (
-            bulk_str("find_keys"),
-            RespValue::Map(vec![
-                (bulk_str("type"), bulk_str("range")),
-                (
-                    bulk_str("spec"),
-                    RespValue::Map(vec![
-                        (bulk_str("lastkey"), RespValue::Integer(lastkey as i64)),
-                        (bulk_str("keystep"), RespValue::Integer(spec.step as i64)),
-                        (bulk_str("limit"), RespValue::Integer(0)),
-                    ]),
-                ),
-            ]),
-        ),
-    ])
-}
-
-fn spec_info(reg: &Registry, spec: CommandSpec) -> RespValue {
-    let flags: Vec<RespValue> = spec
-        .flag_list()
-        .into_iter()
-        .map(|f| RespValue::Simple(f.to_string()))
-        .collect();
-    let acls: Vec<RespValue> = spec
-        .acl_list()
-        .into_iter()
-        .map(|a| RespValue::Simple(a.to_string()))
-        .collect();
-    let prefix = format!("{}|", spec.name);
-    let subcommands: Vec<RespValue> = reg
-        .specs
-        .iter()
-        .copied()
-        .filter(|s| s.name.starts_with(&prefix))
-        .map(|s| spec_info(reg, s))
-        .collect();
-    let key_specs = if spec.first_key > 0 {
-        vec![key_spec_value(spec)]
-    } else {
-        Vec::new()
-    };
-    RespValue::Array(Some(vec![
-        bulk_str(spec.name.to_ascii_lowercase()),
-        RespValue::Integer(spec.arity as i64),
-        RespValue::Set(flags),
-        RespValue::Integer(spec.first_key as i64),
-        RespValue::Integer(spec.last_key as i64),
-        RespValue::Integer(spec.step as i64),
-        RespValue::Set(acls),
-        RespValue::Set(Vec::new()),
-        RespValue::Set(key_specs),
-        RespValue::Set(subcommands),
-    ]))
-}
-
-fn spec_docs(spec: CommandSpec) -> RespValue {
-    let mut arguments = Vec::new();
-    if spec.first_key > 0 {
-        arguments.push(RespValue::Map(vec![
-            (bulk_str("name"), bulk_str("key")),
-            (bulk_str("type"), bulk_str("key")),
-            (bulk_str("key_spec_index"), RespValue::Integer(0)),
-        ]));
+    let argc = inner_args.len() as i64;
+    let mut out: Vec<(Vec<u8>, Vec<String>)> = Vec::new();
+    for spec in specs {
+        if spec.flags.iter().any(|x| x.eq_ignore_ascii_case("not_key")) { continue; }
+        let first: i64 = if spec.bs_type == "index" {
+            spec.bs_index as i64
+        } else if spec.bs_type == "keyword" {
+            let start = if spec.bs_startfrom > 0 { spec.bs_startfrom } else { argc + spec.bs_startfrom };
+            let end = if spec.bs_startfrom > 0 { argc - 1 } else { 1 };
+            let mut found = 0i64;
+            if start <= end {
+                let mut i = start;
+                while i <= end && i < argc {
+                    if i >= 1 && inner_args[i as usize].eq_ignore_ascii_case(spec.bs_keyword.as_bytes()) { found = i + 1; break; }
+                    i += 1;
+                }
+            } else {
+                let mut i = start;
+                while i >= end && i >= 1 {
+                    if i < argc && inner_args[i as usize].eq_ignore_ascii_case(spec.bs_keyword.as_bytes()) { found = i + 1; break; }
+                    if i == i64::MIN { break; }
+                    i -= 1;
+                }
+            }
+            if found == 0 { continue; }
+            found
+        } else { continue; };
+        let last: i64;
+        let step: i64;
+        if spec.fk_type == "range" {
+            step = spec.keystep.max(1);
+            if spec.lastkey >= 0 { last = first + spec.lastkey; }
+            else if spec.limit == 0 { last = argc + spec.lastkey; }
+            else { last = first + ((argc - first) / spec.limit + spec.lastkey); }
+        } else if spec.fk_type == "keynum" {
+            step = spec.keystep.max(1);
+            let ki = first + spec.keynumidx;
+            if ki < 0 || ki >= argc { return err("ERR Invalid arguments specified for command"); }
+            let Some(n) = std::str::from_utf8(&inner_args[ki as usize]).ok().and_then(|x| x.parse::<i64>().ok()) else {
+                return err("ERR Invalid arguments specified for command");
+            };
+            if n < 0 || n.to_string() != String::from_utf8_lossy(&inner_args[ki as usize]) {
+                return err("ERR Invalid arguments specified for command");
+            }
+            let f0 = first + spec.firstkey;
+            last = f0 + n - 1;
+            if last >= argc || last < f0 || f0 >= argc { return err("ERR Invalid arguments specified for command"); }
+            let mut flags: Vec<String> = spec.flags.iter().filter(|x| !matches!(x.to_ascii_lowercase().as_str(), "variable_flags"|"incomplete"|"not_key")).cloned().collect();
+            let _ = &mut flags;
+            for i in (f0..=last).step_by(step as usize) {
+                if i >= argc || i < f0 { continue; }
+                out.push((inner_args[i as usize].clone(), flags.clone()));
+            }
+            if spec.flags.iter().any(|x| x.eq_ignore_ascii_case("incomplete")) { return err("ERR Invalid arguments specified for command"); }
+            continue;
+        } else { continue; }
+        if last >= argc || last < first || first >= argc { return err("ERR Invalid arguments specified for command"); }
+        let mut flags: Vec<String> = spec.flags.iter().filter(|x| !matches!(x.to_ascii_lowercase().as_str(), "variable_flags"|"incomplete"|"not_key")).cloned().collect();
+        if spec.flags.iter().any(|x| x.eq_ignore_ascii_case("variable_flags")) && inner.spec.name.eq_ignore_ascii_case("SET") {
+            let has_get = inner_args.iter().skip(2).any(|a| a.eq_ignore_ascii_case(b"GET"));
+            flags = if has_get { vec!["RW".into(), "access".into(), "update".into()] } else { vec!["OW".into(), "update".into()] };
+        }
+        for i in (first..=last).step_by(step as usize) {
+            if i >= argc || i < first { continue; }
+            out.push((inner_args[i as usize].clone(), flags.clone()));
+        }
+        if spec.flags.iter().any(|x| x.eq_ignore_ascii_case("incomplete")) { return err("ERR Invalid arguments specified for command"); }
     }
-    RespValue::Map(vec![
-        (bulk_str("summary"), bulk_str(spec.summary)),
-        (bulk_str("since"), bulk_str(spec.since)),
-        (bulk_str("group"), bulk_str(spec.group)),
-        (bulk_str("complexity"), bulk_str(spec.complexity)),
-        (bulk_str("arguments"), RespValue::Array(Some(arguments))),
-        (bulk_str("history"), RespValue::Array(Some(Vec::new()))),
-    ])
-}
-fn lookup_arg_name(arg: &[u8]) -> String {
-    String::from_utf8_lossy(arg).to_ascii_uppercase()
+    if out.is_empty() { return err("ERR Invalid arguments specified for command"); }
+    if with_flags {
+        RespValue::Array(Some(out.into_iter().map(|(k, flags)| RespValue::Array(Some(vec![
+            bulk_str(&k), RespValue::Set(flags.into_iter().map(RespValue::Simple).collect()),
+        ]))).collect()))
+    } else {
+        RespValue::Array(Some(out.into_iter().map(|(k, _)| bulk_str(&k)).collect()))
+    }
 }
 
 fn handle_command(args: &[Vec<u8>], resolved: &Resolved) -> RespValue {
     let reg = registry();
-    let Some(sub) = resolved.sub else {
-        let items = reg.specs.iter().copied().map(|s| spec_info(reg, s)).collect();
-        return RespValue::Array(Some(items));
-    };
+    let Some(sub) = resolved.sub else { return reg.command_reply.clone(); };
     match sub {
-        "COUNT" => RespValue::Integer(reg.specs.len() as i64),
+        "COUNT" => RespValue::Integer(reg.top_indices.len() as i64),
         "INFO" => {
             let mut out = Vec::new();
             for raw in args.iter().skip(2) {
-                let name = lookup_arg_name(raw);
-                match reg.by_name.get(name.as_str()) {
-                    Some(&i) => out.push(spec_info(reg, reg.specs[i])),
+                let name = String::from_utf8_lossy(raw).to_ascii_lowercase();
+                match reg.info_map.get(&name) {
+                    Some(info) => out.push(info.clone()),
                     None => out.push(RespValue::Null),
                 }
             }
             RespValue::Array(Some(out))
         }
         "DOCS" => {
+            if args.len() == 2 { return reg.docs_all.clone(); }
             let mut out = Vec::new();
-            if args.len() == 2 {
-                for spec in reg.specs.iter().copied() {
-                    out.push((bulk_str(spec.name.to_ascii_lowercase()), spec_docs(spec)));
-                }
-            } else {
-                for raw in args.iter().skip(2) {
-                    let name = lookup_arg_name(raw);
-                    if let Some(&i) = reg.by_name.get(name.as_str()) {
-                        let spec = reg.specs[i];
-                        out.push((bulk_str(spec.name.to_ascii_lowercase()), spec_docs(spec)));
-                    }
-                }
+            for raw in args.iter().skip(2) {
+                let name = String::from_utf8_lossy(raw).to_ascii_lowercase();
+                if let Some(d) = reg.docs_map.get(&name) { out.push((bulk_str(&name), d.clone())); }
             }
             RespValue::Map(out)
         }
         "LIST" => {
             let mut pattern: Option<Vec<u8>> = None;
             let mut aclcat: Option<String> = None;
-            let mut module = false;
+            let mut module: Option<String> = None;
             let mut i = 2usize;
             while i < args.len() {
-                let opt = lookup_arg_name(&args[i]);
-                match opt.as_str() {
-                    "FILTERBY" => {
-                        i += 1;
-                        if i >= args.len() {
-                            return err("ERR syntax error");
-                        }
-                        let kind = lookup_arg_name(&args[i]);
-                        i += 1;
-                        if i >= args.len() {
-                            return err("ERR syntax error");
-                        }
-                        match kind.as_str() {
-                            "PATTERN" => pattern = Some(args[i].clone()),
-                            "ACLCAT" => aclcat = Some(String::from_utf8_lossy(&args[i]).to_ascii_lowercase()),
-                            "MODULE" => module = true,
-                            _ => return err(format!("ERR Unknown filterby '{}'", kind)),
-                        }
-                        i += 1;
-                    }
-                    _ => return err("ERR syntax error"),
+                if !String::from_utf8_lossy(&args[i]).eq_ignore_ascii_case("FILTERBY") { return err("ERR syntax error"); }
+                i += 1;
+                if i + 1 >= args.len() { return err("ERR syntax error"); }
+                let kind = String::from_utf8_lossy(&args[i]).to_ascii_uppercase();
+                let val = args[i + 1].clone();
+                i += 2;
+                match kind.as_str() {
+                    "PATTERN" => pattern = Some(val),
+                    "ACLCAT" => aclcat = Some(String::from_utf8_lossy(&val).to_ascii_lowercase()),
+                    "MODULE" => module = Some(String::from_utf8_lossy(&val).to_ascii_lowercase()),
+                    _ => return err(format!("ERR Unknown filterby '{}'", kind)),
                 }
             }
-            if module {
-                return RespValue::Array(Some(Vec::new()));
-            }
+            if pattern.is_none() && aclcat.is_none() && module.is_none() { return reg.list_reply.clone(); }
             let mut out = Vec::new();
-            for spec in &reg.specs {
-                if let Some(pat) = &pattern {
-                    if !glob_match(pat, spec.name.as_bytes()) {
-                        continue;
-                    }
-                }
+            for name in &reg.list_names {
+                if let Some(pat) = &pattern { if !glob_match(pat, name.as_bytes()) { continue; } }
                 if let Some(cat) = &aclcat {
                     let wanted = format!("@{}", cat);
-                    if !spec.acl_list().iter().any(|c| c.eq_ignore_ascii_case(&wanted)) {
-                        continue;
-                    }
+                    let fields = match reg.info_map.get(name) { Some(RespValue::Array(Some(f))) => f, _ => continue };
+                    let acls = resp_simple_list(fields.get(6).unwrap_or(&RespValue::Null));
+                    if !acls.iter().any(|a| a.eq_ignore_ascii_case(&wanted)) { continue; }
                 }
-                out.push(bulk_str(spec.name.to_ascii_lowercase()));
+                if let Some(m) = &module {
+                    let is_vec = name.starts_with('v') && matches!(m.as_str(), "vectorset" | "vector-sets" | "vset");
+                    if !is_vec { continue; }
+                }
+                out.push(bulk_str(name));
             }
             RespValue::Array(Some(out))
         }
-        "GETKEYS" => {
-            if args.len() < 3 {
-                return err("ERR Invalid command specified");
-            }
-            let inner_args = args[2..].to_vec();
-            let Ok(inner) = resolve_command(&inner_args) else {
-                return err("ERR Invalid command specified");
-            };
-            if let Err(e) = validate_arity(inner.spec, inner_args.len()) {
-                return e;
-            }
-            let spec = inner.spec;
-            if spec.first_key <= 0 || spec.step <= 0 {
-                return err("ERR The command has no key arguments");
-            }
-            let first = spec.first_key as usize;
-            let last = if spec.last_key < 0 {
-                inner_args.len().saturating_sub((-spec.last_key) as usize)
-            } else if spec.last_key == 0 {
-                inner_args.len().saturating_sub(1)
-            } else {
-                spec.last_key as usize
-            };
-            if first >= inner_args.len() || last >= inner_args.len() || first > last {
-                return err("ERR Invalid arguments specified for command");
-            }
-            let mut out = Vec::new();
-            let mut idx = first;
-            while idx <= last {
-                out.push(bulk_str(&inner_args[idx]));
-                idx += spec.step as usize;
-            }
-            RespValue::Array(Some(out))
-        }
-        "GETKEYSANDFLAGS" => {
-            if args.len() < 3 {
-                return err("ERR Invalid command specified");
-            }
-            let inner_args = args[2..].to_vec();
-            let Ok(inner) = resolve_command(&inner_args) else { return err("ERR Invalid command specified"); };
-            if let Err(e) = validate_arity(inner.spec, inner_args.len()) { return e; }
-            let spec = inner.spec;
-            if spec.first_key <= 0 || spec.step <= 0 { return err("ERR The command has no key arguments"); }
-            let first = spec.first_key as usize;
-            let last = if spec.last_key < 0 { inner_args.len().saturating_sub((-spec.last_key) as usize) } else if spec.last_key == 0 { inner_args.len().saturating_sub(1) } else { spec.last_key as usize };
-            if first >= inner_args.len() || last >= inner_args.len() || first > last {
-                return err("ERR Invalid arguments specified for command");
-            }
-            let mut out = Vec::new();
-            let flags: Vec<RespValue> = key_arg_flags(spec)
-                .into_iter()
-                .map(|f| RespValue::Simple(f.to_string()))
-                .collect();
-            let mut idx = first;
-            while idx <= last {
-                out.push(RespValue::Array(Some(vec![
-                    bulk_str(&inner_args[idx]),
-                    RespValue::Set(flags.clone()),
-                ])));
-                idx += spec.step as usize;
-            }
-            RespValue::Array(Some(out))
-        }
+        "GETKEYS" => command_get_keys(args, false),
+        "GETKEYSANDFLAGS" => command_get_keys(args, true),
         "HELP" => RespValue::Array(Some(vec![
             bulk_str("COMMAND <subcommand> [<arg> [value] [opt] ...]. Subcommands are:"),
-            bulk_str("COUNT"),
-            bulk_str("INFO [<command-name> ...]"),
-            bulk_str("DOCS [<command-name> ...]"),
-            bulk_str("LIST [FILTERBY <filter> <value>]"),
-            bulk_str("GETKEYS <command> [<arg> ...]"),
-            bulk_str("HELP"),
+            bulk_str("COUNT"), bulk_str("INFO [<command-name> ...]"), bulk_str("DOCS [<command-name> ...]"),
+            bulk_str("LIST [FILTERBY <filter> <value>]"), bulk_str("GETKEYS <command> [<arg> ...]"),
+            bulk_str("GETKEYSANDFLAGS <command> [<arg> ...]"), bulk_str("HELP"),
         ])),
         other => err(format!("ERR Unknown subcommand or wrong number of arguments for '{}'. Try COMMAND HELP.", other)),
     }
 }
-
-
 fn config_get(args: &[Vec<u8>]) -> RespValue {
     let patterns: Vec<&[u8]> = args[2..].iter().map(|a| a.as_slice()).collect();
     let mut out = Vec::new();
@@ -994,6 +1128,13 @@ fn handle_reset(state: &mut ConnState, cfg: &RedisConfig) -> RespValue {
     state.user = "default".to_string();
     state.tracking = false;
     state.tracking_mode = 0;
+    state.tracking_redirect = -1;
+    state.tracking_prefixes.clear();
+    state.reply_mode = 0;
+    state.suppress_current_reply = false;
+    state.skip_next_reply = false;
+    state.no_evict = false;
+    state.no_touch = false;
     simple("RESET")
 }
 
@@ -1012,15 +1153,32 @@ fn acl_hex(bits: usize) -> String {
 fn acl_user_map(user: &AclUser) -> RespValue {
     let mut flags = vec![bulk_str(if user.enabled { "on" } else { "off" })];
     if user.nopass { flags.push(bulk_str("nopass")); }
+    if user.sanitize_payload { flags.push(bulk_str("sanitize-payload")); }
     let passwords: Vec<RespValue> = user.passwords.iter().map(bulk_str).collect();
     RespValue::Map(vec![
         (bulk_str("flags"), RespValue::Set(flags)),
         (bulk_str("passwords"), RespValue::Array(Some(passwords))),
         (bulk_str("commands"), bulk_str(if user.commands.is_empty() { "-@all" } else { &user.commands })),
-        (bulk_str("keys"), bulk_str(if user.keys.is_empty() { "~*" } else { &user.keys })),
-        (bulk_str("channels"), bulk_str(if user.channels.is_empty() { "&*" } else { &user.channels })),
+        (bulk_str("keys"), bulk_str(&user.keys)),
+        (bulk_str("channels"), bulk_str(&user.channels)),
         (bulk_str("selectors"), RespValue::Array(Some(Vec::new()))),
     ])
+}
+fn acl_list_line(name: &str, u: &AclUser, is_default: bool) -> String {
+    let mut parts = vec![format!("user {}", name)];
+    parts.push(if u.enabled { "on".into() } else { "off".into() });
+    if u.nopass { parts.push("nopass".into()); }
+    if u.sanitize_payload { parts.push("sanitize-payload".into()); }
+    for p in &u.passwords { parts.push(format!("#{}", p)); }
+    if is_default {
+        parts.push(if u.keys.is_empty() { "~*".into() } else { u.keys.clone() });
+        parts.push(if u.channels.is_empty() { "&*".into() } else { u.channels.clone() });
+    } else {
+        parts.push(u.keys.clone());
+        parts.push(if u.channels.is_empty() { "resetchannels".into() } else { u.channels.clone() });
+    }
+    parts.push(if u.commands.is_empty() { "-@all".into() } else { u.commands.clone() });
+    parts.join(" ")
 }
 fn handle_acl(args: &[Vec<u8>], resolved: &Resolved, state: &ConnState) -> RespValue {
     match resolved.sub.unwrap_or("") {
@@ -1032,57 +1190,23 @@ fn handle_acl(args: &[Vec<u8>], resolved: &Resolved, state: &ConnState) -> RespV
             RespValue::Array(Some(names.into_iter().map(bulk_str).collect()))
         }
         "LIST" => {
-            let mut out = Vec::new();
             let default = acl_get_user("default").unwrap_or_else(AclUser::new);
-            out.push(bulk_str(format!(
-                "user default {} {} {} {} {}",
-                if default.enabled { "on" } else { "off" },
-                if default.nopass { "nopass" } else { "" },
-                if default.keys.is_empty() { "~*" } else { &default.keys },
-                if default.channels.is_empty() { "&*" } else { &default.channels },
-                default.commands,
-            )));
+            let mut out = vec![bulk_str(acl_list_line("default", &default, true))];
             let users = acl_users().lock().unwrap_or_else(|e| e.into_inner());
             let mut keys: Vec<&String> = users.keys().collect();
             keys.sort();
-            for k in keys {
-                let u = &users[k];
-                out.push(bulk_str(format!(
-                    "user {} {} {} {} {} {}",
-                    k,
-                    if u.enabled { "on" } else { "off" },
-                    if u.nopass { "nopass" } else { "" },
-                    u.keys,
-                    u.channels,
-                    u.commands,
-                )));
-            }
+            for k in keys { out.push(bulk_str(acl_list_line(k, &users[k], false))); }
             RespValue::Array(Some(out))
         }
         "CAT" => {
-            const CATEGORIES: &[&str] = &[
-                "keyspace", "read", "write", "set", "sortedset", "list", "hash",
-                "string", "bitmap", "hyperloglog", "geo", "stream", "pubsub",
-                "admin", "fast", "slow", "blocking", "dangerous", "connection",
-                "transaction", "scripting",
-            ];
             if let Some(raw_arg) = args.get(2) {
                 let raw = String::from_utf8_lossy(raw_arg).into_owned();
                 let cat = raw.to_ascii_lowercase();
-                if !CATEGORIES.contains(&cat.as_str()) {
-                    return err(format!("ERR Unknown category '{}'", raw));
+                match registry().acl_cat_map.get(&cat) {
+                    Some(v) => v.clone(),
+                    None => err(format!("ERR Unknown category '{}'", raw)),
                 }
-                let wanted = format!("@{}", cat);
-                let cmds: Vec<String> = registry()
-                    .specs
-                    .iter()
-                    .filter(|spec| spec.acl_list().iter().any(|a| a.eq_ignore_ascii_case(&wanted)))
-                    .map(|spec| spec.name.to_ascii_lowercase())
-                    .collect();
-                RespValue::Array(Some(cmds.into_iter().map(bulk_str).collect()))
-            } else {
-                RespValue::Array(Some(CATEGORIES.iter().map(bulk_str).collect()))
-            }
+            } else { registry().acl_cats_reply.clone() }
         }
         "GETUSER" => {
             let Some(name) = args.get(2).map(|u| String::from_utf8_lossy(u).into_owned()) else {
@@ -1094,29 +1218,25 @@ fn handle_acl(args: &[Vec<u8>], resolved: &Resolved, state: &ConnState) -> RespV
             }
         }
         "SETUSER" => {
-            let Some(name_b) = args.get(2) else {
-                return err("ERR wrong number of arguments for 'acl|setuser' command");
-            };
+            let Some(name_b) = args.get(2) else { return err("ERR wrong number of arguments for 'acl|setuser' command"); };
             let name = String::from_utf8_lossy(name_b).into_owned();
-            if name.is_empty() || name.eq_ignore_ascii_case("default") {
-                return simple("OK");
-            }
+            if name.is_empty() || name.eq_ignore_ascii_case("default") { return simple("OK"); }
             let mut users = acl_users().lock().unwrap_or_else(|e| e.into_inner());
             let user = users.entry(name).or_insert_with(AclUser::new);
             let mut i = 3;
             while i < args.len() {
                 let tok = String::from_utf8_lossy(&args[i]).into_owned();
-                match tok.to_ascii_lowercase().as_str() {
+                let lower = tok.to_ascii_lowercase();
+                match lower.as_str() {
                     "on" => user.enabled = true,
                     "off" => user.enabled = false,
                     "nopass" => { user.nopass = true; user.passwords.clear(); }
+                    "sanitize-payload" => user.sanitize_payload = true,
+                    "skip-sanitize-payload" => user.sanitize_payload = false,
                     "reset" => {
-                        user.enabled = false;
-                        user.nopass = false;
-                        user.passwords.clear();
-                        user.commands = "-@all".to_string();
-                        user.keys.clear();
-                        user.channels.clear();
+                        user.enabled = false; user.nopass = false; user.sanitize_payload = true;
+                        user.passwords.clear(); user.commands = "-@all".to_string();
+                        user.keys.clear(); user.channels.clear();
                     }
                     "allkeys" => user.keys = "~*".to_string(),
                     "allchannels" => user.channels = "&*".to_string(),
@@ -1125,16 +1245,27 @@ fn handle_acl(args: &[Vec<u8>], resolved: &Resolved, state: &ConnState) -> RespV
                     "allcommands" => user.commands = "+@all".to_string(),
                     "nocommands" => user.commands = "-@all".to_string(),
                     _ if tok.starts_with('>') && tok.len() > 1 => {
-                        let p = tok[1..].to_string();
+                        let p = yasql_ir::sha256_hex(&args[i][1..]);
                         if !user.passwords.contains(&p) { user.passwords.push(p); }
                         user.nopass = false;
                     }
                     _ if tok.starts_with('<') && tok.len() > 1 => {
-                        user.passwords.retain(|p| p != &tok[1..]);
+                        let p = yasql_ir::sha256_hex(&args[i][1..]);
+                        user.passwords.retain(|x| x != &p);
+                    }
+                    _ if tok.starts_with('#') && tok.len() > 1 => {
+                        let p: String = lower[1..].chars().take(64).collect();
+                        if !user.passwords.contains(&p) { user.passwords.push(p); }
+                        user.nopass = false;
+                    }
+                    _ if tok.starts_with('!') && tok.len() > 1 => {
+                        let p: String = lower[1..].chars().take(64).collect();
+                        user.passwords.retain(|x| x != &p);
                     }
                     _ if tok.starts_with('+') || tok.starts_with('-') => {
-                        if user.commands.is_empty() || user.commands == "-@all" { user.commands = tok.clone(); }
-                        else { user.commands.push(' '); user.commands.push_str(&tok); }
+                        if user.commands.is_empty() { user.commands = "-@all".to_string(); }
+                        user.commands.push(' ');
+                        user.commands.push_str(&tok);
                     }
                     _ if tok.starts_with('~') => {
                         if !user.keys.is_empty() { user.keys.push(' '); }
@@ -1252,6 +1383,79 @@ fn handle_module(_args: &[Vec<u8>], resolved: &Resolved) -> RespValue {
         "UNLOAD" => err("ERR Error unloading module: no such module with that name"),
         other => err(format!("ERR Unknown subcommand '{}' for MODULE", other)),
     }
+}
+
+fn acl_command_allowed(user: &AclUser, resolved: &Resolved) -> bool {
+    let full = resolved.display_lower.to_ascii_lowercase();
+    let top = resolved.top.to_ascii_lowercase();
+    let mut allowed = false;
+    for tok in user.commands.split_whitespace() {
+        let (add, name) = if let Some(t) = tok.strip_prefix('+') { (true, t) }
+            else if let Some(t) = tok.strip_prefix('-') { (false, t) }
+            else { continue };
+        let matched = if name.eq_ignore_ascii_case("@all") || name.eq_ignore_ascii_case("all") {
+            true
+        } else if let Some(cat) = name.strip_prefix('@') {
+            let wanted = format!("@{}", cat.to_ascii_lowercase());
+            resolved.spec.acl_list().iter().any(|c| c.eq_ignore_ascii_case(&wanted))
+        } else if name.contains('|') {
+            name.eq_ignore_ascii_case(&full)
+        } else {
+            name.eq_ignore_ascii_case(&full) || name.eq_ignore_ascii_case(&top)
+        };
+        if matched { allowed = add; }
+    }
+    allowed
+}
+
+fn acl_key_allowed(user: &AclUser, key: &[u8]) -> bool {
+    let patterns: Vec<&str> = user.keys.split_whitespace().filter_map(|t| t.strip_prefix('~')).collect();
+    if patterns.is_empty() { return false; }
+    patterns.iter().any(|p| glob_match(p.as_bytes(), key))
+}
+
+pub fn acl_check(state: &ConnState, resolved: &Resolved, args: &[Vec<u8>]) -> Option<RespValue> {
+    if state.user.eq_ignore_ascii_case("default") { return None; }
+    if matches!(resolved.top, "AUTH" | "HELLO" | "QUIT" | "RESET") { return None; }
+    let Some(user) = acl_get_user(&state.user) else {
+        return Some(err("NOPERM User not found"));
+    };
+    if !user.enabled {
+        return Some(err("NOPERM User is disabled"));
+    }
+    if !acl_command_allowed(&user, resolved) {
+        return Some(err(format!(
+            "NOPERM User {} has no permissions to run the '{}' command",
+            state.user, resolved.display_lower
+        )));
+    }
+    let mut wrapped = Vec::with_capacity(args.len() + 2);
+    wrapped.push(b"COMMAND".to_vec());
+    wrapped.push(b"GETKEYS".to_vec());
+    wrapped.extend_from_slice(args);
+    if let RespValue::Array(Some(items)) = command_get_keys(&wrapped, false) {
+        for item in items {
+            if let RespValue::Bulk(Some(key)) = item {
+                if !acl_key_allowed(&user, &key) {
+                    return Some(err("NOPERM No permissions to access a key"));
+                }
+            }
+        }
+    }
+    let channel_args: &[Vec<u8>] = match resolved.top {
+        "PUBLISH" | "SPUBLISH" => args.get(1..2).unwrap_or(&[]),
+        "SUBSCRIBE" | "PSUBSCRIBE" | "SSUBSCRIBE" => args.get(1..).unwrap_or(&[]),
+        _ => &[],
+    };
+    if !channel_args.is_empty() {
+        let patterns: Vec<&str> = user.channels.split_whitespace().filter_map(|t| t.strip_prefix('&')).collect();
+        for ch in channel_args {
+            if patterns.is_empty() || !patterns.iter().any(|p| glob_match(p.as_bytes(), ch)) {
+                return Some(err("NOPERM No permissions to access a channel"));
+            }
+        }
+    }
+    None
 }
 
 /// Handle connection/command-framework commands. Returns `None` for data
@@ -1375,12 +1579,11 @@ mod tests {
     #[test]
     fn registry_covers_redis_8_metadata_and_lookup() {
         let reg = registry();
-        let meta_lines = COMMANDS_TSV
-            .lines()
-            .filter(|l| !l.is_empty() && !l.starts_with('#'))
-            .count();
-        assert_eq!(reg.specs.len(), meta_lines);
-        assert!(reg.specs.len() >= 400, "Redis 8.0 command metadata snapshot");
+        let meta: serde_json::Value = serde_json::from_str(COMMANDS_JSON).unwrap();
+        assert_eq!(reg.top_indices.len(), meta["command_count"].as_i64().unwrap() as usize);
+        assert_eq!(reg.top_indices.len(), 265);
+        assert_eq!(reg.specs.len(), 394);
+        assert_eq!(reg.list_names.len(), 394);
         assert_eq!(reg.lookup("get").unwrap().arity, 2);
         assert_eq!(reg.lookup("client|id").unwrap().arity, 2);
         assert_eq!(reg.lookup("acl|cat").unwrap().arity, -2);

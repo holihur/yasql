@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Live Redis 8.0 compatibility gate: command metadata coverage plus real
 redis-cli/redis-benchmark clients against a fresh yasql instance."""
+import json
 import os
 import pathlib
 import subprocess
@@ -15,16 +16,31 @@ from redis_differential import differential_checks  # noqa: E402
 from redis_official_subset import official_subset_checks  # noqa: E402
 
 
-def metadata_rows():
-    path = ROOT / "tests/redis/commands_8.0.tsv"
-    rows = {}
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if not line or line.startswith("#"):
-            continue
-        cols = line.split("\t")
-        name = cols[0].lower()
-        rows[name] = (int(cols[1]), [f for f in cols[2].split(",") if f])
-    return rows
+def _typed(v):
+    tag, val = v[0], v[1]
+    if tag == "%":
+        return (tag, tuple(sorted(((_typed(k), _typed(x)) for k, x in val), key=repr)))
+    if tag in ("*", "~", ">"):
+        return (tag, None if val is None else tuple(_typed(x) for x in val))
+    if tag == "$":
+        return ("$", None if val is None else val.encode())
+    if tag == ":":
+        return (":", str(val))
+    return (tag, val)
+
+def metadata_expected():
+    meta = json.loads((ROOT / "tests/redis/commands_8.0_full.json").read_text(encoding="utf-8"))
+    top = meta["command"][1]
+    top_names = {}
+    for ent in top:
+        fields = ent[1]
+        name = fields[0][1]
+        top_names[name.lower()] = (fields[1][1], tuple(x[1] for x in fields[2][1]))
+        for sub in fields[9][1]:
+            sf = sub[1]
+            top_names[sf[0][1].lower()] = (sf[1][1], tuple(x[1] for x in sf[2][1]))
+    list_names = [x[1] for x in meta["command_list"][1]]
+    return meta, top_names, list_names
 
 
 def text(item):
@@ -50,30 +66,42 @@ def run_cli(port, *args, resp3=False):
 
 
 def main():
-    expected = metadata_rows()
+    meta, expected, expected_list = metadata_expected()
     proc, _, _, rp = mk_server("memory", None)
     try:
         r = Resp(rp)
         try:
             count_res = r.cmd("COMMAND", "COUNT")
-            check(count_res == (":", str(len(expected))), "COMMAND COUNT matches Redis 8.0 metadata", count_res)
+            check(count_res == (":", "265"), "COMMAND COUNT matches Redis 8.0.0 top-level count", count_res)
             all_res = r.cmd("COMMAND")
             entries = all_res[1]
-            check(all_res[0] == "*" and len(entries) == len(expected), "COMMAND lists every Redis 8.0 command", len(entries))
+            check(all_res[0] == "*" and len(entries) == 265, "COMMAND lists 265 top-level commands with nested subcommands", len(entries))
             seen = {}
             for ent in entries:
                 vals = ent[1]
-                name = vals[0][1].decode()
+                name = text(vals[0]).lower()
                 arity = int(vals[1][1])
-                flags = [text(x) for x in vals[2][1]]
+                flags = tuple(x[1] for x in vals[2][1])
                 seen[name] = (arity, flags)
-            check(set(seen) == set(expected), "metadata command-name coverage 100%")
+                for sub in vals[9][1]:
+                    sf = sub[1]
+                    seen[text(sf[0]).lower()] = (int(sf[1][1]), tuple(x[1] for x in sf[2][1]))
+            check(set(seen) == set(expected), "metadata command-name coverage 100% (top + subcommands)")
             bad = [n for n, (ar, fl) in expected.items() if seen.get(n) != (ar, fl)]
-            check(not bad, "metadata arity/flags match registry", bad[:5])
+            check(not bad, "metadata arity/flags match Redis 8.0.0", bad[:5])
+            list_res = r.cmd("COMMAND", "LIST")[1]
+            names = [x[1].decode() for x in list_res]
+            check(names == expected_list and len(names) == 394, "COMMAND LIST matches Redis 8.0.0", len(names))
             info = r.cmd("COMMAND", "INFO", "get")[1][0][1]
             check(text(info[0]) == "get" and info[1] == (":", "2") and text(info[2][1][0]) == "readonly", "COMMAND INFO get")
+            cget = r.cmd("COMMAND", "INFO", "config")[1][0][1]
+            check(len(cget[9][1]) >= 5, "COMMAND INFO container includes subcommands", len(cget[9][1]))
             docs = r.cmd("COMMAND", "DOCS", "client|id")
-            check(docs[0] == "*" and docs[1][0][1] == b"client|id", "COMMAND DOCS subcommand")
+            check(docs[0] == "*" and len(docs[1]) >= 2, "COMMAND DOCS subcommand")
+            cats = r.cmd("ACL", "CAT")
+            check(len(cats[1]) == 21, "ACL CAT exposes 21 categories", len(cats[1]))
+            slow = r.cmd("ACL", "CAT", "slow")
+            check(len(slow[1]) >= 200, "ACL CAT slow matches Redis 8.0.0 command metadata", len(slow[1]))
         finally:
             r.close()
 

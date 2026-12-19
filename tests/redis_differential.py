@@ -4,6 +4,8 @@ Starts a throwaway redis-server (the Docker/test image ships Redis 7.x, whose
 RESP2/RESP3 core reply shapes match Redis 8.0 for these commands) and compares
 the yasql RESP server's replies command-by-command for both RESP2 and RESP3.
 """
+import os
+import pathlib
 import shutil
 import subprocess
 import time
@@ -11,12 +13,29 @@ import time
 from pg_redis_interop import Resp, free_port, wait_ports
 
 
+def _redis_binary():
+    for cand in (os.environ.get("REDIS8_SERVER"), "/tmp/redis8-src/src/redis-server", shutil.which("redis-server")):
+        if cand and pathlib.Path(cand).exists():
+            return cand
+    raise RuntimeError("redis-server is required for the Redis protocol differential gate")
+
+
+def _redis_major(binary):
+    out = subprocess.run([binary, "--version"], text=True, capture_output=True).stdout
+    for tok in out.split():
+        if tok.startswith("v="):
+            try:
+                return int(tok[2:].split(".")[0])
+            except ValueError:
+                pass
+    return 0
+
+
 def _start_redis():
-    if shutil.which("redis-server") is None:
-        raise RuntimeError("redis-server is required for the Redis protocol differential gate")
+    binary = _redis_binary()
     port = free_port()
     proc = subprocess.Popen(
-        ["redis-server", "--port", str(port), "--save", "", "--appendonly", "no", "--daemonize", "no"],
+        [binary, "--port", str(port), "--save", "", "--appendonly", "no", "--daemonize", "no"],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
@@ -25,7 +44,7 @@ def _start_redis():
     except Exception:
         proc.kill()
         raise
-    return proc, port
+    return proc, port, _redis_major(binary)
 
 
 def _canon(v):
@@ -297,10 +316,92 @@ DIFF_SCRIPT = [
     ("ACL", "CAT"),
     ("ACL", "CAT", "nosuch"),
     ("ACL", "GETUSER", "default"),
+    # Latest audit cases: strict parsing, exact errors, LCS, XINFO/expiry,
+    # CLIENT validation and Lua/FUNCTION metadata/semantics.
+    ("MSET", "lc1", "ohmytext", "lc2", "mynewtext"),
+    ("LCS", "lc1", "lc2", "IDX"),
+    ("LCS", "lc1", "lc2", "IDX", "WITHMATCHLEN"),
+    ("LCS", "lc1", "lc2", "IDX", "MINMATCHLEN", "4"),
+    ("LCS", "lc1", "lc2", "IDX", "BAD"),
+    ("LCS", "lc1", "lc2", "IDX", "LEN"),
+    ("RPUSH", "d:ist", "a", "b"),
+    ("LPOP", "d:ist", "02"),
+    ("LPOP", "d:ist", "+2"),
+    ("SADD", "d:isset", "m"),
+    ("SPOP", "d:isset", "01"),
+    ("SET", "d:ik", "v"),
+    ("EXPIRE", "d:ik", "+100"),
+    ("EXPIRE", "d:ik", "0100"),
+    ("INCRBY", "d:ic", "02"),
+    ("SETRANGE", "d:ik", "+1", "x"),
+    ("GETRANGE", "d:ik", "00", "1"),
+    ("SETBIT", "d:ik", "+7", "1"),
+    ("GETBIT", "d:ik", "07"),
+    ("SELECT", "+0"),
+    ("SELECT", "00"),
+    ("SET", "d:ik", "v", "EX", "+10"),
+    ("SET", "d:ik", "v", "EX", "010"),
+    ("HSET", "d:ih", "f", "1"),
+    ("HINCRBY", "d:ih", "f", "01"),
+    ("ZADD", "d:iz", "1", "m"),
+    ("ZRANGE", "d:iz", "+0", "-1"),
+    ("SWAPDB", "0", "bad"),
+    ("SWAPDB", "0", "16"),
+    ("XADD", "d:sx0", "0-0", "f", "v"),
+    ("ZADD", "d:iz", "NX", "XX", "1", "d"),
+    ("ZADD", "d:iz", "NaN", "m"),
+    ("HINCRBYFLOAT", "d:ih", "f", "nan"),
+    ("SET", "d:ek", "v", "PXAT", "9999999999999"),
+    ("EXPIRETIME", "d:ek"),
+    ("PEXPIRETIME", "d:ek"),
+    ("DEL", "d:sxg"),
+    ("XADD", "d:sxg", "1-0", "f", "v"),
+    ("XGROUP", "CREATE", "d:sxg", "g", "$"),
+    ("XINFO", "GROUPS", "d:sxg"),
+    ("CLIENT", "KILL", "ID", "99999"),
+    ("CLIENT", "KILL", "BAD"),
+    ("CLIENT", "KILL", "ID", "abc"),
+    ("CLIENT", "NO-EVICT", "bad"),
+    ("CLIENT", "TRACKING", "ON", "REDIRECT", "999"),
+    ("CLIENT", "TRACKINGINFO"),
+    ("CLIENT", "TRACKING", "ON"),
+    ("CLIENT", "TRACKINGINFO"),
+    ("CLIENT", "TRACKING", "OFF"),
+    ("SCRIPT", "DEBUG", "BAD"),
+    ("SCRIPT", "LOAD", "bad lua"),
+    ("EVAL", "return redis.error_reply('custom')", "0"),
+    ("EVAL", "return redis.error_reply('custom bad')", "0"),
+    ("EVAL", "return redis.call('GET')", "0"),
+    ("EVAL", "return redis.pcall('GET')", "0"),
+    ("FUNCTION", "FLUSH"),
+    ("FUNCTION", "LOAD", "#!lua name=badflags\nredis.register_function{function_name='x', callback=function() return 1 end, flags={'bogus'}}"),
+    ("FUNCTION", "LOAD", "#!lua name=badfn\nredis.register_function{function_name='x', callback=function() return 1 end, flags={'no-writes','write'}}"),
+    ("FUNCTION", "LOAD", "no"),
+    ("FUNCTION", "LOAD", "#!lua bad"),
+    ("FUNCTION", "LOAD", "#!lua name=bad lib\nredis.register_function('f', function() end)"),
+    ("FUNCTION", "LIST", "BAD"),
+    ("FUNCTION", "DELETE", "missing"),
+    ("FCALL", "missing", "bad"),
+    ("FUNCTION", "LOAD", "#!lua name=roaud\nredis.register_function{function_name='w', callback=function(keys,args) return redis.call('set', keys[1], 'v') end, flags={'no-writes'}}"),
+    ("FCALL", "w", "1", "d:rokey"),
+    ("GET", "d:rokey"),
+    ("FCALL_RO", "w", "1", "d:rokey"),
+    ("HSET", "d:lh2", "a", "1", "b", "2"),
+    ("EVAL", "redis.setresp(3); local r=redis.call('HGETALL', KEYS[1]); return tostring(r.map.a)..':'..tostring(r['a'])", "1", "d:lh2"),
+    ("FUNCTION", "FLUSH"),
+    ("SET", "d:acl:other", "secret"),
+    ("SET", "d:acl:allowed", "yes"),
+    ("ACL", "SETUSER", "dlim", "reset", "on", ">pw", "+get", "~d:acl:allowed"),
+    ("AUTH", "dlim", "pw"),
+    ("GET", "d:acl:other"),
+    ("GET", "d:acl:allowed"),
+    ("SET", "d:acl:allowed", "x"),
+    ("PING",),
+    ("INFO",),
 ]
 
 
-def _run_sequence(r, proto):
+def _run_sequence(r, proto, seq=None):
     # Start from a clean DB and a clean name on each server.
     r.cmd("FLUSHALL")
     if proto == 3:
@@ -308,22 +409,30 @@ def _run_sequence(r, proto):
         assert hello[0] == "%", hello
     r.cmd("CLIENT", "SETNAME", "")
     out = []
-    for cmd in DIFF_SCRIPT:
+    for cmd in (DIFF_SCRIPT if seq is None else seq):
         res = r.cmd(*cmd)
         out.append((cmd, res))
     return out
 
 
 def differential_checks(yasql_port):
-    proc, real_port = _start_redis()
+    proc, real_port, real_major = _start_redis()
+    seq = DIFF_SCRIPT
+    if real_major and real_major < 8:
+        cut = next((i for i, c in enumerate(seq) if c[:3] == ("ACL", "SETUSER", "dlim")), len(seq))
+        seq = seq[:cut]
     try:
         for proto in (2, 3):
             ry = Resp(yasql_port)
             rr = Resp(real_port)
             try:
-                a = _run_sequence(ry, proto)
-                b = _run_sequence(rr, proto)
+                a = _run_sequence(ry, proto, seq)
+                b = _run_sequence(rr, proto, seq)
                 for (cmd, av), (_cmd2, bv) in zip(a, b):
+                    if real_major and real_major < 8 and tuple(c.upper() if i == 0 else c for i, c in enumerate(cmd[:2])) == ("ACL", "CAT"):
+                        continue
+                    if real_major and real_major < 8 and tuple(c.upper() if i == 0 else c for i, c in enumerate(cmd)) == ("ACL", "GETUSER", "default"):
+                        continue
                     if cmd[0].upper() in ("PFCOUNT",):
                         # HLL uses a different hash/estimator but must stay accurate.
                         assert abs(int(av[1]) - int(bv[1])) <= 2, (proto, cmd, av, bv)

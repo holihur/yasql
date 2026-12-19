@@ -66,7 +66,10 @@ fn lua_to_resp(v: &LuaValue) -> Result<RespValue, String> {
             if let Some(mt) = t.metatable() {
                 if mt.raw_get::<bool>("__yasql_map").unwrap_or(false) {
                     let mut pairs = Vec::new();
-                    for pair in t.pairs::<LuaValue, LuaValue>() {
+                    let inner: LuaValue = t.raw_get("map").unwrap_or(LuaValue::Nil);
+                    let table = match &inner { LuaValue::Table(x) => Some(x.clone()), _ => None };
+                    let src = table.as_ref().unwrap_or(t);
+                    for pair in src.pairs::<LuaValue, LuaValue>() {
                         let (k, v) = pair.map_err(|e| format!("ERR failed to convert map: {}", e))?;
                         pairs.push((lua_to_resp(&k)?, lua_to_resp(&v)?));
                     }
@@ -221,19 +224,21 @@ fn resp_to_lua(lua: &Lua, reply: &RespValue, mode: i64) -> mlua::Result<LuaValue
         }
         RespValue::Map(pairs) => {
             if mode >= 3 {
-                let t = lua.create_table_with_capacity(0, pairs.len())?;
+                let inner = lua.create_table_with_capacity(0, pairs.len())?;
                 for (k, v) in pairs {
                     let kv = resp_to_lua(lua, k, mode)?;
                     let vv = resp_to_lua(lua, v, mode)?;
                     match kv {
-                        LuaValue::String(s) => t.set(s, vv)?,
-                        LuaValue::Integer(i) => t.set(i, vv)?,
-                        LuaValue::Number(n) => t.set(n, vv)?,
+                        LuaValue::String(s) => inner.set(s, vv)?,
+                        LuaValue::Integer(i) => inner.set(i, vv)?,
+                        LuaValue::Number(n) => inner.set(n, vv)?,
                         _ => return Err(mlua::Error::RuntimeError(
                             "ERR unsupported RESP3 map key for Lua conversion".into(),
                         )),
                     }
                 }
+                let t = lua.create_table_with_capacity(0, 1)?;
+                t.set("map", inner)?;
                 let mt = lua.create_table()?;
                 mt.set("__yasql_map", true)?;
                 t.set_metatable(Some(mt))?;
@@ -271,8 +276,8 @@ fn call_redis(
     }
     let resolved = crate::commands::resolve_command(argv)
         .map_err(|_| "ERR Unknown Redis command called from script".to_string())?;
-    if let Err(e) = crate::commands::validate_arity(resolved.spec, argv.len()) {
-        return Err(error_msg(match e { RespValue::Error(m) => m, _ => "ERR syntax error".to_string() }));
+    if crate::commands::validate_arity(resolved.spec, argv.len()).is_err() {
+        return Err("ERR Wrong number of args calling Redis command from script".into());
     }
     let flags = resolved.spec.flag_list();
     if flags.contains(&"noscript") {
@@ -293,7 +298,7 @@ fn call_redis(
     }
     if matches!(top, "PUBLISH" | "SPUBLISH") {
         if argv.len() != 3 {
-            return Err(format!("ERR wrong number of arguments for '{}' command", top.to_ascii_lowercase()));
+            return Err("ERR Wrong number of args calling Redis command from script".into());
         }
         let n = crate::pubsub::global().publish(&argv[1], &argv[2], top == "SPUBLISH");
         return Ok(RespValue::Integer(n));
@@ -622,6 +627,33 @@ fn struct_unpack(lua: &Lua, fmt: &str, data: &[u8]) -> Result<Vec<LuaValue>, Str
     Ok(out)
 }
 
+fn script_error(e: &mlua::Error, ident: &str, is_function: bool) -> RespValue {
+    let raw = e.to_string();
+    let clean = raw.strip_prefix("runtime error: ").unwrap_or(&raw);
+    let clean = clean.split("\nstack traceback:").next().unwrap_or(clean).trim();
+    let kind = if is_function { "user_function" } else { "user_script" };
+    let line = raw
+        .split("user_script:").nth(1)
+        .or_else(|| raw.split("user_function:").nth(1))
+        .and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("1");
+    let already = ["ERR ", "WRONGTYPE ", "NOSCRIPT ", "NOTBUSY ", "NOPERM ", "NOAUTH ", "BUSY ", "OOM ", "CROSSSLOT "]
+        .iter().any(|prefix| clean.starts_with(prefix));
+    let msg = if already || clean.starts_with("user_script:") || clean.starts_with("user_function:") {
+        clean.to_string()
+    } else {
+        format!("{}:{}: {}", kind, line, clean)
+    };
+    let msg = if msg.starts_with("ERR ") || msg.starts_with("WRONGTYPE ") || msg.starts_with("NOSCRIPT ")
+        || msg.starts_with("NOTBUSY ") || msg.starts_with("NOPERM ") || msg.starts_with("NOAUTH ")
+        || msg.starts_with("BUSY ") || msg.starts_with("OOM ") || msg.starts_with("CROSSSLOT ")
+    {
+        msg
+    } else { format!("ERR {}", msg) };
+    RespValue::Error(format!("{} script: {}, on @{}:{}.", msg, ident, kind, line))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn eval_lua(
     runtime: &Arc<IrRuntime>,
@@ -733,7 +765,9 @@ fn eval_lua(
     let error_reply = lua.create_function(|lua, val: MultiValue| {
         let first = val.into_iter().next().unwrap_or(LuaValue::Nil);
         let bytes = lua_arg_bytes(&first).map_err(mlua::Error::RuntimeError)?;
-        error_table(lua, &String::from_utf8_lossy(&bytes))
+        let raw = String::from_utf8_lossy(&bytes).into_owned();
+        let msg = if raw.contains(' ') { raw } else { format!("ERR {}", raw) };
+        error_table(lua, &msg)
     });
     let status_reply = lua.create_function(|lua, val: MultiValue| {
         let first = val.into_iter().next().unwrap_or(LuaValue::Nil);
@@ -951,13 +985,14 @@ fn eval_lua(
             let _ = globals.set_metatable(Some(mt));
         }
     }
-    let source = String::from_utf8_lossy(script);
-    let source = if let Some(rest) = source.strip_prefix("#!") {
-        match rest.find('\n') { Some(pos) => &source[source.len() - (rest.len() - pos - 1)..], None => "" }
-    } else { source.as_ref() };
+    let source_raw = String::from_utf8_lossy(script);
+    let source = if source_raw.starts_with("#!") {
+        match source_raw.find('\n') { Some(pos) => format!("\n{}", &source_raw[pos + 1..]), None => String::new() }
+    } else { source_raw.into_owned() };
+    let source = source.as_str();
     if let Some(fname) = function_name {
         if let Err(e) = lua.load(source).set_name("@user_function").exec() {
-            return RespValue::Error(error_msg(format!("ERR Error compiling function: {}", e)));
+            return script_error(&e, fname, true);
         }
         let Some(reg) = registered else { return RespValue::Error("ERR Function not found".into()); };
         let cb: LuaValue = reg.raw_get(fname).unwrap_or(LuaValue::Nil);
@@ -971,25 +1006,37 @@ fn eval_lua(
                 Ok(reply) => reply,
                 Err(msg) => RespValue::Error(error_msg(msg)),
             },
-            Err(e) => {
-                let msg = e.to_string();
-                let msg = msg.strip_prefix("runtime error: ").unwrap_or(&msg).to_string();
-                RespValue::Error(error_msg(msg))
-            }
+            Err(e) => script_error(&e, fname, true),
         };
     }
-    let result = lua.load(source).set_name("@user_script").eval::<LuaValue>();
-    match result {
+    let chunk = match lua.load(source).set_name("@user_script").into_function() {
+        Ok(f) => f,
+        Err(e) => {
+            let raw = e.to_string();
+            let clean = raw.strip_prefix("syntax error: ").unwrap_or(&raw);
+            return RespValue::Error(format!("ERR Error compiling script (new function): {}", clean));
+        }
+    };
+    match chunk.call::<LuaValue>(()) {
         Ok(value) => match lua_to_resp(&value) {
             Ok(reply) => reply,
             Err(msg) => RespValue::Error(error_msg(msg)),
         },
-        Err(e) => {
-            let msg = e.to_string();
-            let msg = msg.strip_prefix("runtime error: ").unwrap_or(&msg).to_string();
-            RespValue::Error(error_msg(format!("{} script: {}", msg, yasql_ir::sha1_hex(script))))
-        }
+        Err(e) => script_error(&e, &yasql_ir::sha1_hex(script), false),
     }
+}
+
+fn compile_check(script: &[u8]) -> Result<(), String> {
+    let lua = Lua::new_with(StdLib::ALL_SAFE, LuaOptions::default()).map_err(|e| e.to_string())?;
+    let src = String::from_utf8_lossy(script);
+    lua.load(src.as_ref())
+        .set_name("@user_script")
+        .into_function()
+        .map(|_| ())
+        .map_err(|e| {
+            let s = e.to_string();
+            s.strip_prefix("syntax error: ").unwrap_or(&s).to_string()
+        })
 }
 
 pub fn execute_script_command(
@@ -1000,6 +1047,9 @@ pub fn execute_script_command(
 ) -> RespValue {
     match cmd {
         KvCommand::ScriptLoad(script) => {
+            if let Err(e) = compile_check(script) {
+                return RespValue::Error(format!("ERR Error compiling script (new function): {}", e));
+            }
             let sha = runtime.script_load(script);
             RespValue::Bulk(Some(sha.into_bytes()))
         }
@@ -1049,23 +1099,36 @@ fn function_store() -> &'static Mutex<FunctionStore> {
     static S: OnceLock<Mutex<FunctionStore>> = OnceLock::new();
     S.get_or_init(|| Mutex::new(FunctionStore::default()))
 }
-fn library_name(code: &[u8]) -> Option<String> {
+fn parse_library_metadata(code: &[u8]) -> Result<String, String> {
     let text = String::from_utf8_lossy(code);
     let first = text.lines().next().unwrap_or("");
-    let rest = first.strip_prefix("#!")?;
-    for tok in rest.split_whitespace() {
-        if let Some(name) = tok.strip_prefix("name=") {
-            if !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-                return Some(name.to_string());
+    let Some(rest) = first.strip_prefix("#!") else { return Err("Missing library metadata".into()); };
+    let mut toks = rest.split_whitespace();
+    let engine = toks.next().unwrap_or("");
+    if !engine.eq_ignore_ascii_case("lua") {
+        return Err("Invalid library metadata".into());
+    }
+    let mut name = None;
+    for tok in toks {
+        if let Some(n) = tok.strip_prefix("name=") {
+            if !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                name = Some(n.to_string());
+            } else {
+                return Err(format!("Invalid metadata value given: {}", tok));
             }
+        } else if name.is_some() {
+            return Err(format!("Invalid metadata value given: {}", tok));
+        } else {
+            return Err("Invalid library metadata".into());
         }
     }
-    None
+    name.ok_or_else(|| "Missing library metadata".into())
 }
+
 fn strip_shebang(code: &[u8]) -> String {
     let text = String::from_utf8_lossy(code);
-    if let Some(rest) = text.strip_prefix("#!") {
-        if let Some(pos) = rest.find('\n') { return rest[pos + 1..].to_string(); }
+    if text.starts_with("#!") {
+        if let Some(pos) = text.find('\n') { return format!("\n{}", &text[pos + 1..]); }
         return String::new();
     }
     text.into_owned()
@@ -1104,7 +1167,11 @@ fn discover_functions(code: &[u8]) -> Result<Vec<FunctionDef>, String> {
                 if let Ok(LuaValue::Table(ft)) = t.raw_get::<LuaValue>("flags") {
                     for i in 1..=ft.raw_len() {
                         if let Ok(LuaValue::String(s)) = ft.raw_get::<LuaValue>(i) {
-                            flags.push(String::from_utf8_lossy(&s.as_bytes()).into_owned());
+                            let f = String::from_utf8_lossy(&s.as_bytes()).to_ascii_lowercase();
+                            if !matches!(f.as_str(), "no-writes" | "allow-oom" | "allow-stale" | "no-cluster") {
+                                return Err(mlua::Error::RuntimeError("REG:ERR unknown flag given".into()));
+                            }
+                            flags.push(f);
                         }
                     }
                 }
@@ -1118,7 +1185,14 @@ fn discover_functions(code: &[u8]) -> Result<Vec<FunctionDef>, String> {
     let _ = redis.set("register_function", reg_fn);
     let _ = globals.set("redis", redis);
     let src = strip_shebang(code);
-    lua.load(src.as_str()).set_name("@user_function").exec().map_err(|e| e.to_string())?;
+    lua.load(src.as_str()).set_name("@user_function").exec().map_err(|e| {
+        let raw = e.to_string();
+        if raw.starts_with("syntax error:") {
+            format!("SYNTAX:{}", raw.strip_prefix("syntax error: ").unwrap_or(&raw))
+        } else {
+            raw
+        }
+    })?;
     let out = defs.borrow().clone();
     if out.is_empty() { return Err("ERR No functions registered".into()); }
     Ok(out)
@@ -1130,7 +1204,21 @@ fn load_library_into_store(
     code: &[u8],
     replace: bool,
 ) -> Result<(), String> {
-    let defs = discover_functions(code).map_err(|e| format!("ERR Error compiling function: {}", e))?;
+    let defs = discover_functions(code).map_err(|e| {
+        if let Some(pos) = e.find("REG:") {
+            let rest = &e[pos + 4..];
+            let rest = rest.lines().next().unwrap_or(rest).trim();
+            format!("ERR Error registering functions: {}", rest)
+        } else if let Some(pos) = e.find("SYNTAX:") {
+            let rest = &e[pos + 7..];
+            let rest = rest.lines().next().unwrap_or(rest).trim();
+            format!("ERR Error compiling function: {}", rest)
+        } else {
+            let clean = e.strip_prefix("runtime error: ").unwrap_or(&e);
+            let clean = clean.split("\nstack traceback:").next().unwrap_or(clean).trim();
+            format!("ERR Error compiling function: {}", clean)
+        }
+    })?;
     if st.libs.contains_key(lib) && !replace {
         return Err(format!("ERR Library '{}' already exists", lib));
     }
@@ -1166,13 +1254,23 @@ pub fn handle_function(
         "LOAD" => {
             let (replace, code) = if args.len() == 3 {
                 (false, &args[2])
-            } else if args.len() == 4 && args[2].eq_ignore_ascii_case(b"REPLACE") {
+            } else if args.len() >= 4 {
+                if !args[2].eq_ignore_ascii_case(b"REPLACE") {
+                    return RespValue::Error(format!(
+                        "ERR Unknown option given: {}",
+                        String::from_utf8_lossy(&args[2])
+                    ));
+                }
+                if args.len() != 4 {
+                    return RespValue::Error("ERR wrong number of arguments for 'function|load' command".into());
+                }
                 (true, &args[3])
             } else {
                 return RespValue::Error("ERR wrong number of arguments for 'function|load' command".into());
             };
-            let Some(lib) = library_name(code) else {
-                return RespValue::Error("ERR Missing library metadata".into());
+            let lib = match parse_library_metadata(code) {
+                Ok(l) => l,
+                Err(e) => return RespValue::Error(format!("ERR {}", e)),
             };
             let mut st = function_store().lock().unwrap_or_else(|e| e.into_inner());
             match load_library_into_store(&mut st, &lib, code, replace) {
@@ -1192,7 +1290,7 @@ pub fn handle_function(
                         i += 2;
                     }
                     "WITHCODE" => { withcode = true; i += 1; }
-                    _ => return RespValue::Error("ERR syntax error".into()),
+                    _ => return RespValue::Error(format!("ERR Unknown argument {}", String::from_utf8_lossy(&args[i]))),
                 }
             }
             let st = function_store().lock().unwrap_or_else(|e| e.into_inner());
@@ -1223,7 +1321,7 @@ pub fn handle_function(
             let lib = String::from_utf8_lossy(&args[2]).into_owned();
             let mut st = function_store().lock().unwrap_or_else(|e| e.into_inner());
             let Some((_, defs)) = st.libs.remove(&lib) else {
-                return RespValue::Error(format!("ERR Library '{}' not found", lib));
+                return RespValue::Error("ERR Library not found".into());
             };
             for d in defs { st.funcs.remove(&d.name); }
             crate::resp::RespValue::ok()
@@ -1314,16 +1412,7 @@ pub fn handle_fcall(
     namespace: u32,
     args: &[Vec<u8>],
 ) -> RespValue {
-    if args.len() < 3 { return RespValue::Error("ERR wrong number of arguments for 'fcall' command".into()); }
-    let name = String::from_utf8_lossy(&args[1]).into_owned();
-    let numkeys = match std::str::from_utf8(&args[2]).ok().and_then(|s| s.parse::<i64>().ok()) {
-        Some(n) if n >= 0 => n as usize,
-        _ => return RespValue::Error("ERR value is not an integer or out of range".into()),
-    };
-    if args.len() < 3 + numkeys { return RespValue::Error("ERR Number of keys can't be greater than number of args".into()); }
-    let keys = args[3..3 + numkeys].to_vec();
-    let fargs = args[3 + numkeys..].to_vec();
-    let read_only = args[0].eq_ignore_ascii_case(b"FCALL_RO");
+    let name = args.get(1).map(|a| String::from_utf8_lossy(a).into_owned()).unwrap_or_default();
     let (code, flags) = {
         let st = function_store().lock().unwrap_or_else(|e| e.into_inner());
         let Some(lib) = st.funcs.get(&name).cloned() else {
@@ -1337,8 +1426,23 @@ pub fn handle_fcall(
         };
         (code.clone(), def.flags.clone())
     };
-    if read_only && !flags.iter().any(|f| f == "no-writes") {
+    if args.len() < 3 { return RespValue::Error("ERR wrong number of arguments for 'fcall' command".into()); }
+    let is_ro = args[0].eq_ignore_ascii_case(b"FCALL_RO");
+    let has_no_writes = flags.iter().any(|f| f.eq_ignore_ascii_case("no-writes"));
+    if is_ro && !has_no_writes {
         return RespValue::Error("ERR Can not execute a script with write flag using *_ro command.".into());
     }
+    let read_only = is_ro || has_no_writes;
+    let numkeys = match std::str::from_utf8(&args[2]).ok().and_then(|s| {
+        if s.is_empty() || s.starts_with('+') || (s.len() > 1 && s.starts_with('0')) || s.starts_with("-0") || s == "-" {
+            None
+        } else { s.parse::<i64>().ok() }
+    }) {
+        Some(n) if n >= 0 => n as usize,
+        _ => return RespValue::Error("ERR value is not an integer or out of range".into()),
+    };
+    if args.len() < 3 + numkeys { return RespValue::Error("ERR Number of keys can't be greater than number of args".into()); }
+    let keys = args[3..3 + numkeys].to_vec();
+    let fargs = args[3 + numkeys..].to_vec();
     eval_lua(runtime, storage, namespace, &code, &keys, &fargs, read_only, Some(&name))
 }

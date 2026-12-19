@@ -241,7 +241,7 @@ def redis_checks(rp):
         assert cid[0] == ":"
         cinfo = r.cmd("CLIENT", "INFO")
         assert cinfo[0] == "$" and b"name=pyclient" in cinfo[1]
-        assert r.cmd("COMMAND", "COUNT") == (":", "405")
+        assert r.cmd("COMMAND", "COUNT") == (":", "265")
         ci = r.cmd("COMMAND", "INFO", "get")
         assert ci[0] == "*" and len(ci[1]) == 1 and ci[1][0][1][0] == ("$", b"get")
         assert ci[1][0][1][1] == (":", "2")

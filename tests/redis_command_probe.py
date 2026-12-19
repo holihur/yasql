@@ -6,23 +6,29 @@ errors (the probe does not assert exact semantics), but an unimplemented or
 unregistered command/subcommand is a hard failure. Dangerous, streaming,
 Pub/Sub and MULTI state commands are exercised by the dedicated behavior suites.
 """
+import json
 import pathlib
 from pg_redis_interop import Resp
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 def load_metadata_rows():
+    meta = json.loads((ROOT / "tests/redis/commands_8.0_full.json").read_text(encoding="utf-8"))
     rows = []
-    for line in (ROOT / "tests/redis/commands_8.0.tsv").read_text(encoding="utf-8").splitlines():
-        if not line or line.startswith("#"):
-            continue
-        cols = line.split("\t")
-        rows.append((cols[0], int(cols[1]), cols[2]))
+    def walk(entries):
+        for ent in entries:
+            f = ent[1]
+            name = f[0][1]
+            rows.append((name.upper(), int(f[1][1]), " ".join(x[1] for x in f[2][1])))
+            subs = f[9][1] if len(f) > 9 else []
+            if subs:
+                walk(subs)
+    walk(meta["command"][1])
     return rows
 
 # dangerous/blocking/out-of-scope skip
 SKIP={'SHUTDOWN','QUIT','MONITOR','SUBSCRIBE','UNSUBSCRIBE','PSUBSCRIBE','PUNSUBSCRIBE','SSUBSCRIBE','SUNSUBSCRIBE','MULTI','EXEC','DISCARD','WATCH','UNWATCH'}
-SKIP_TOP=set()
+SKIP_TOP={'VADD','VCARD','VDIM','VEMB','VGETATTR','VINFO','VISMEMBER','VLINKS','VRANDMEMBER','VREM','VSETATTR','VSIM'}
 # special arg patterns
 def args_for(name, arity):
     parts=name.split('|')

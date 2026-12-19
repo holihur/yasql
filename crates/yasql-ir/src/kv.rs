@@ -318,7 +318,7 @@ fn parse_script_args(args: &[Vec<u8>]) -> Result<KvCommand, String> {
         "DEBUG" => {
             let mode = utf8(&args[2]).to_ascii_uppercase();
             if !matches!(mode.as_str(), "YES" | "NO" | "SYNC") {
-                return Err("ERR SCRIPT DEBUG must be YES, NO or SYNC".to_string());
+                return Err("ERR Use SCRIPT DEBUG YES/SYNC/NO".to_string());
             }
             Ok(KvCommand::ScriptDebug(args[2].clone()))
         }

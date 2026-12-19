@@ -169,9 +169,13 @@ pub fn accept_loop(
         let st = storage.clone();
         let sd = shutdown.clone();
         let sig = signal.clone();
+        let cfg = cfg.clone();
         thread::spawn(move || {
             while !sd.load(Ordering::SeqCst) && !sig() {
-                let _ = st.kv_purge_expired(now_ms());
+                {
+                    let _guard = cfg.ir_runtime.kv_lock_handle().lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = st.kv_purge_expired(now_ms());
+                }
                 thread::sleep(Duration::from_millis(100));
             }
         });
@@ -199,6 +203,13 @@ pub fn accept_loop(
             Err(_) => thread::sleep(Duration::from_millis(50)),
         }
     }
+}
+
+fn write_reply_ctl(writer: &Arc<Mutex<TcpStream>>, reply: &RespValue, client: &mut ConnState) -> std::io::Result<()> {
+    if client.reply_mode == 1 { return Ok(()); }
+    if client.suppress_current_reply { client.suppress_current_reply = false; return Ok(()); }
+    if client.skip_next_reply { client.skip_next_reply = false; return Ok(()); }
+    write_reply(writer, reply, client.proto)
 }
 
 fn write_reply(writer: &Arc<Mutex<TcpStream>>, reply: &RespValue, proto: u8) -> std::io::Result<()> {
@@ -517,8 +528,12 @@ fn handle_connection(
     crate::stats::connection_open();
     struct StatsGuard;
     impl Drop for StatsGuard { fn drop(&mut self) { crate::stats::connection_close(); } }
+    struct ClientIdGuard(u64);
+    impl Drop for ClientIdGuard { fn drop(&mut self) { crate::commands::client_closed(self.0); } }
     let _stats_guard = StatsGuard;
     let mut client = ConnState::new(conn_id as u64, &cfg.password, addr, laddr);
+    let _client_id_guard = ClientIdGuard(client.id);
+    crate::commands::client_opened(client.id);
     let _pubsub_guard = PubSubGuard::new(client.id);
     let mut monitor_guard: Option<MonitorGuard> = None;
     loop {
@@ -535,7 +550,7 @@ fn handle_connection(
                 if client.multi.is_some() {
                     client.multi_error = true;
                 }
-                write_reply(&writer, &reply, client.proto)?;
+                write_reply_ctl(&writer, &reply, &mut client)?;
                 continue;
             }
         };
@@ -543,7 +558,7 @@ fn handle_connection(
             if client.multi.is_some() {
                 client.multi_error = true;
             }
-            write_reply(&writer, &reply, client.proto)?;
+            write_reply_ctl(&writer, &reply, &mut client)?;
             continue;
         }
         client.last_interaction = Instant::now();
@@ -551,7 +566,11 @@ fn handle_connection(
         crate::stats::command();
         let top = resolved.top;
         if !client.authenticated && !matches!(top, "AUTH" | "HELLO" | "QUIT" | "RESET") {
-            write_reply(&writer, &RespValue::Error("NOAUTH Authentication required.".into()), client.proto)?;
+            write_reply_ctl(&writer, &RespValue::Error("NOAUTH Authentication required.".into()), &mut client)?;
+            continue;
+        }
+        if let Some(reply) = crate::commands::acl_check(&client, &resolved, &args) {
+            write_reply_ctl(&writer, &reply, &mut client)?;
             continue;
         }
         if top == "SHUTDOWN" {
@@ -565,11 +584,11 @@ fn handle_connection(
                 }
             }
             if bad {
-                write_reply(&writer, &RespValue::Error("ERR syntax error".into()), client.proto)?;
+                write_reply_ctl(&writer, &RespValue::Error("ERR syntax error".into()), &mut client)?;
                 continue;
             }
             if abort {
-                write_reply(&writer, &RespValue::Error("ERR No shutdown in progress.".into()), client.proto)?;
+                write_reply_ctl(&writer, &RespValue::Error("ERR No shutdown in progress.".into()), &mut client)?;
                 continue;
             }
             let _ = writer.lock().unwrap_or_else(|e| e.into_inner()).flush();
@@ -578,7 +597,7 @@ fn handle_connection(
         if top == "MONITOR" {
             crate::monitor::global().add(client.id, writer.clone());
             monitor_guard = Some(MonitorGuard::new(client.id));
-            write_reply(&writer, &RespValue::Simple("OK".into()), client.proto)?;
+            write_reply_ctl(&writer, &RespValue::Simple("OK".into()), &mut client)?;
             continue;
         }
         if client.proto == 2
@@ -593,7 +612,7 @@ fn handle_connection(
                 "ERR Can't execute '{}': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context",
                 resolved.display_lower
             );
-            write_reply(&writer, &RespValue::Error(msg), client.proto)?;
+            write_reply_ctl(&writer, &RespValue::Error(msg), &mut client)?;
             continue;
         }
         if monitor_guard.is_none() {
@@ -629,7 +648,7 @@ fn handle_connection(
                     client.multi_error = false;
                     RespValue::Simple("OK".into())
                 };
-                write_reply(&writer, &reply, client.proto)?;
+                write_reply_ctl(&writer, &reply, &mut client)?;
                 continue;
             }
             "DISCARD" => {
@@ -640,12 +659,12 @@ fn handle_connection(
                     client.watch.clear();
                     RespValue::Simple("OK".into())
                 };
-                write_reply(&writer, &reply, client.proto)?;
+                write_reply_ctl(&writer, &reply, &mut client)?;
                 continue;
             }
             "WATCH" => {
                 if client.multi.is_some() {
-                    write_reply(&writer, &RespValue::Error("ERR WATCH inside MULTI is not allowed".into()), client.proto)?;
+                    write_reply_ctl(&writer, &RespValue::Error("ERR WATCH inside MULTI is not allowed".into()), &mut client)?;
                     continue;
                 }
                 for key in &args[1..] {
@@ -653,47 +672,47 @@ fn handle_connection(
                     let version = crate::watch::snapshot(client.db, key);
                     client.watch.push(WatchEntry { db: client.db, key: key.clone(), snapshot, version });
                 }
-                write_reply(&writer, &RespValue::Simple("OK".into()), client.proto)?;
+                write_reply_ctl(&writer, &RespValue::Simple("OK".into()), &mut client)?;
                 continue;
             }
             "UNWATCH" => {
                 if let Some(q) = client.multi.as_mut() {
                     q.push(args.clone());
-                    write_reply(&writer, &RespValue::Simple("QUEUED".into()), client.proto)?;
+                    write_reply_ctl(&writer, &RespValue::Simple("QUEUED".into()), &mut client)?;
                 } else {
                     client.watch.clear();
-                    write_reply(&writer, &RespValue::Simple("OK".into()), client.proto)?;
+                    write_reply_ctl(&writer, &RespValue::Simple("OK".into()), &mut client)?;
                 }
                 continue;
             }
             "EXEC" => {
                 let reply = run_exec(&mut client, &cfg, &storage);
-                write_reply(&writer, &reply, client.proto)?;
+                write_reply_ctl(&writer, &reply, &mut client)?;
                 continue;
             }
             _ => {}
         }
         if let Some(q) = client.multi.as_mut() {
             q.push(args.clone());
-            write_reply(&writer, &RespValue::Simple("QUEUED".into()), client.proto)?;
+            write_reply_ctl(&writer, &RespValue::Simple("QUEUED".into()), &mut client)?;
             continue;
         }
         if let Some(reply) = handle_pubsub_top(&args, top, &mut client, &writer) {
             if let Some(reply) = reply {
-                write_reply(&writer, &reply, client.proto)?;
+                write_reply_ctl(&writer, &reply, &mut client)?;
             }
             continue;
         }
         if let Some(reply) = handle_blocking(&args, top, &mut client, &cfg, &storage) {
-            write_reply(&writer, &reply, client.proto)?;
+            write_reply_ctl(&writer, &reply, &mut client)?;
             continue;
         }
         if crate::config::maxmemory() > 0
             && crate::config::policy() == "noeviction"
-            && resolved.spec.flag_list().contains(&"write")
+            && resolved.spec.flag_list().iter().any(|f| f.eq_ignore_ascii_case("denyoom"))
             && collect_usage(&storage, now_ms()).0 > crate::config::maxmemory() as usize
         {
-            write_reply(&writer, &RespValue::Error("OOM command not allowed when used memory > 'maxmemory'.".into()), client.proto)?;
+            write_reply_ctl(&writer, &RespValue::Error("OOM command not allowed when used memory > 'maxmemory'.".into()), &mut client)?;
             continue;
         }
         let reply = {
@@ -702,7 +721,7 @@ fn handle_connection(
             evict_if_needed(&storage);
             r
         };
-        write_reply(&writer, &reply, client.proto)?;
+        write_reply_ctl(&writer, &reply, &mut client)?;
         if top == "QUIT" {
             return Ok(());
         }

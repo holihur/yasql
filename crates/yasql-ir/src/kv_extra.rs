@@ -12,7 +12,7 @@ use crate::kv_data::{
 fn parse_score(b: &[u8]) -> SqlResult<f64> {
     let s = std::str::from_utf8(b).map_err(|_| error("ERR value is not a valid float"))?;
     let v = s.parse::<f64>().map_err(|_| error("ERR value is not a valid float"))?;
-    if v.is_nan() { return Err(error("ERR resulting score is not a number (NaN)")); }
+    if v.is_nan() { return Err(error("ERR value is not a valid float")); }
     Ok(v)
 }
 fn zsort(z: &mut [(Vec<u8>, f64)]) {
@@ -108,8 +108,14 @@ fn cmd_zadd(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
         }
         i += 1;
     }
-    if (nx && (xx || gt || lt)) || (gt && lt) {
+    if nx && xx {
+        return Err(error("ERR XX and NX options at the same time are not compatible"));
+    }
+    if nx && (gt || lt) {
         return Err(error("ERR GT, LT, and/or NX options at the same time are not compatible"));
+    }
+    if gt && lt {
+        return Err(error("ERR GT and LT options at the same time are not compatible"));
     }
     if args.len() <= i || !(args.len() - i).is_multiple_of(2) { return Err(syntax()); }
     if incr && args.len() - i != 2 { return Err(error("ERR INCR option supports a single increment-element pair")); }
@@ -1262,7 +1268,10 @@ fn cmd_xadd(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
             return Err(error("ERR The ID specified in XADD is equal or smaller than the target stream top item"));
         }
     } else {
-        if (raw_ms, raw_seq) == (0, 0) || (raw_ms, raw_seq) <= stream.last_id {
+        if (raw_ms, raw_seq) == (0, 0) {
+            return Err(error("ERR The ID specified in XADD must be greater than 0-0"));
+        }
+        if (raw_ms, raw_seq) <= stream.last_id {
             return Err(error("ERR The ID specified in XADD is equal or smaller than the target stream top item"));
         }
         (raw_ms, raw_seq)
@@ -1781,8 +1790,7 @@ fn cmd_xinfo(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> 
                 let lag = s.entries.iter().filter(|e| e.id > g.last_id).count() as i64;
                 let entries_read = match g.entries_read {
                     Some(n) => RespValue::Integer(n as i64),
-                    None if g.last_id == (0, 0) => RespValue::Null,
-                    None => RespValue::Integer(s.entries.iter().filter(|e| e.id <= g.last_id).count() as i64),
+                    None => RespValue::Null,
                 };
                 RespValue::Map(vec![
                     (bulk("name"), bulk(&g.name)),
