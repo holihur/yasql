@@ -79,12 +79,19 @@ pub(crate) fn lock_row_for(
 }
 
 pub(crate) fn close_txn_read_view(storage: &dyn Storage, txn: &Txn) {
-    let view = txn.read_view_id();
-    if view != 0 {
-        storage.close_read_view(view);
-    } else {
-        storage.unregister_snapshot(txn.snapshot_ts());
-    }
+    txn.close_views(storage);
+}
+
+pub(crate) fn txn_with_views(
+    storage: &dyn Storage,
+    snapshot_ts: u64,
+    preserve_consistent: bool,
+) -> Txn {
+    let write_view = storage.open_read_view(snapshot_ts);
+    let consistent_view = storage.open_read_view(snapshot_ts);
+    let mut txn = Txn::with_views(snapshot_ts, write_view, snapshot_ts, consistent_view);
+    txn.set_preserve_consistent(preserve_consistent);
+    txn
 }
 
 pub(crate) fn lock_insert_intention_for(
@@ -300,6 +307,17 @@ pub(crate) fn lock_filter_gaps(
 ) -> SqlResult<()> {
     let indexed = indexed_lock_columns(schema);
     if indexed.is_empty() {
+        // InnoDB still has an implicit clustered index; conservatively lock a
+        // table-wide gap for tables without any declared index.
+        access.lock_gap(
+            session.conn_id,
+            table,
+            "*",
+            yasql_storage_api::GapBound::Unbounded,
+            yasql_storage_api::GapBound::Unbounded,
+            mode,
+            lock_wait_ms(session),
+        )?;
         return Ok(());
     }
     let mut constraints = std::collections::BTreeMap::new();
@@ -410,7 +428,18 @@ pub(crate) fn lock_insert_intentions_for_row(
     schema: &TableSchema,
     row: &[Value],
 ) -> SqlResult<()> {
-    for ci in indexed_lock_columns(schema) {
+    let indexed = indexed_lock_columns(schema);
+    if indexed.is_empty() {
+        lock_insert_intention_for(
+            access,
+            session,
+            table,
+            "*",
+            &yasql_storage_api::KeyPart::Int(0),
+        )?;
+        return Ok(());
+    }
+    for ci in indexed {
         let val = row.get(ci).cloned().unwrap_or(Value::Null);
         if val.is_null() {
             continue;

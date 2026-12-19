@@ -152,7 +152,7 @@ use super::*;
         // A opens a transaction and writes; B must not see it
         assert_eq!(storage.active_read_view_count(), 0);
         run(&storage, &mut a, "BEGIN").unwrap();
-        assert_eq!(storage.active_read_view_count(), 1);
+        assert_eq!(storage.active_read_view_count(), 2);
         run(&storage, &mut a, "INSERT INTO u VALUES (2, 'pending')").unwrap();
         let unseen = run(&storage, &mut b, "SELECT v FROM u WHERE id = 2").unwrap();
         match unseen {
@@ -337,13 +337,96 @@ use super::*;
             Value::Int(50)
         );
         run(&storage, &mut c, "ROLLBACK TO SAVEPOINT sp_rc").unwrap();
-        assert_eq!(storage.active_read_view_count(), 2);
+        assert_eq!(storage.active_read_view_count(), 4);
         let rows = match run(&storage, &mut c, "SELECT id, v FROM sec WHERE id = 1").unwrap() {
             Outcome::Rows { rows, .. } => rows,
             other => panic!("unexpected {:?}", other),
         };
         assert_eq!(rows, vec![vec![Value::Int(1), Value::Int(50)]]);
         run(&storage, &mut c, "COMMIT").unwrap();
+        assert_eq!(storage.active_read_view_count(), 0);
+    }
+
+    #[test]
+    fn rr_dml_consistent_snapshot_range_current_read_and_no_index_gap() {
+        let storage = MemoryStorage::new();
+        let mut a = Session::new(1, "root");
+        let mut b = Session::new(2, "root");
+        let mut c = Session::new(3, "root");
+        let run = |s: &dyn Storage, sess: &mut Session, sql: &str| execute_sql(s, sess, sql);
+        let first = |s: &dyn Storage, sess: &mut Session, sql: &str| match run(s, sess, sql).unwrap() {
+            Outcome::Rows { rows, .. } => rows
+                .first()
+                .and_then(|r| r.first())
+                .cloned()
+                .unwrap_or(Value::Null),
+            other => panic!("unexpected {:?}", other),
+        };
+        run(&storage, &mut a, "CREATE TABLE dm (id INT PRIMARY KEY, k INT, v INT)").unwrap();
+        run(&storage, &mut a, "INSERT INTO dm VALUES (1, 10, 1), (2, 20, 10)").unwrap();
+        run(&storage, &mut b, "SET SESSION innodb_lock_wait_timeout = 0").unwrap();
+        run(&storage, &mut c, "SET SESSION innodb_lock_wait_timeout = 0").unwrap();
+
+        // RR UPDATE is a current read but must not advance the plain SELECT snapshot.
+        run(&storage, &mut a, "BEGIN").unwrap();
+        assert_eq!(first(&storage, &mut a, "SELECT v FROM dm WHERE id = 2"), Value::Int(10));
+        run(&storage, &mut b, "UPDATE dm SET v = 20 WHERE id = 2").unwrap();
+        run(&storage, &mut a, "UPDATE dm SET v = 99 WHERE id = 1").unwrap();
+        assert_eq!(first(&storage, &mut a, "SELECT v FROM dm WHERE id = 2"), Value::Int(10));
+        assert_eq!(first(&storage, &mut a, "SELECT v FROM dm WHERE id = 1"), Value::Int(99));
+        run(&storage, &mut a, "COMMIT").unwrap();
+        assert_eq!(first(&storage, &mut b, "SELECT v FROM dm WHERE id = 2"), Value::Int(20));
+        assert_eq!(first(&storage, &mut b, "SELECT v FROM dm WHERE id = 1"), Value::Int(99));
+
+        // RR DELETE likewise keeps the snapshot stable for untouched rows.
+        run(&storage, &mut a, "BEGIN").unwrap();
+        assert_eq!(first(&storage, &mut a, "SELECT v FROM dm WHERE id = 2"), Value::Int(20));
+        run(&storage, &mut b, "UPDATE dm SET v = 30 WHERE id = 2").unwrap();
+        run(&storage, &mut a, "DELETE FROM dm WHERE id = 1").unwrap();
+        assert_eq!(first(&storage, &mut a, "SELECT v FROM dm WHERE id = 2"), Value::Int(20));
+        run(&storage, &mut a, "COMMIT").unwrap();
+        assert_eq!(first(&storage, &mut b, "SELECT v FROM dm WHERE id = 2"), Value::Int(30));
+
+        // Range UPDATE sees rows committed after the RR transaction snapshot.
+        run(&storage, &mut a, "BEGIN").unwrap();
+        run(&storage, &mut b, "INSERT INTO dm VALUES (3, 15, 3)").unwrap();
+        run(&storage, &mut a, "UPDATE dm SET v = 99 WHERE k BETWEEN 10 AND 20").unwrap();
+        run(&storage, &mut a, "COMMIT").unwrap();
+        assert_eq!(
+            match run(&storage, &mut b, "SELECT v FROM dm ORDER BY id").unwrap() {
+                Outcome::Rows { rows, .. } => rows,
+                other => panic!("unexpected {:?}", other),
+            },
+            vec![vec![Value::Int(99)], vec![Value::Int(99)]]
+        );
+
+        // Range DELETE sees a row inserted after the RR snapshot.
+        run(&storage, &mut a, "CREATE TABLE dm2 (id INT PRIMARY KEY, v INT)").unwrap();
+        run(&storage, &mut a, "INSERT INTO dm2 VALUES (1, 10), (10, 20)").unwrap();
+        run(&storage, &mut a, "BEGIN").unwrap();
+        run(&storage, &mut b, "INSERT INTO dm2 VALUES (5, 5)").unwrap();
+        run(&storage, &mut a, "DELETE FROM dm2 WHERE id BETWEEN 1 AND 10").unwrap();
+        run(&storage, &mut a, "COMMIT").unwrap();
+        assert_eq!(
+            match run(&storage, &mut b, "SELECT COUNT(*) FROM dm2").unwrap() {
+                Outcome::Rows { rows, .. } => rows[0][0].clone(),
+                other => panic!("unexpected {:?}", other),
+            },
+            Value::Int(0)
+        );
+
+        // Tables with no declared index still get an implicit clustered gap lock.
+        run(&storage, &mut a, "CREATE TABLE nopk (a INT, b INT)").unwrap();
+        run(&storage, &mut a, "INSERT INTO nopk VALUES (1, 1)").unwrap();
+        run(&storage, &mut a, "BEGIN").unwrap();
+        run(&storage, &mut a, "SELECT * FROM nopk WHERE a = 1 FOR UPDATE").unwrap();
+        run(&storage, &mut c, "BEGIN").unwrap();
+        let err = run(&storage, &mut c, "INSERT INTO nopk VALUES (1, 2)").unwrap_err();
+        assert_eq!(err.code, 1205, "no-index table gap insert must be blocked: {}", err.msg);
+        run(&storage, &mut c, "ROLLBACK").unwrap();
+        run(&storage, &mut a, "ROLLBACK").unwrap();
+        run(&storage, &mut c, "INSERT INTO nopk VALUES (1, 2)").unwrap();
+
         assert_eq!(storage.active_read_view_count(), 0);
     }
 

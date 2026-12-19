@@ -802,6 +802,9 @@ pub(crate) fn exec_update(
     if let Some(f) = filter {
         validate_expr(f, cols)?;
     }
+    if access.is_transactional() {
+        access.refresh_read_view()?;
+    }
 
     if access.is_transactional() || access.locks_active() {
         lock_table_for(&*access, session, table_name, DbLockMode::IntentionExclusive)?;
@@ -1072,6 +1075,9 @@ pub(crate) fn exec_delete(
     let cols = &cols_owned;
     if let Some(f) = filter {
         validate_expr(f, cols)?;
+    }
+    if access.is_transactional() {
+        access.refresh_read_view()?;
     }
     if access.is_transactional() || access.locks_active() {
         lock_table_for(&*access, session, table_name, DbLockMode::IntentionExclusive)?;

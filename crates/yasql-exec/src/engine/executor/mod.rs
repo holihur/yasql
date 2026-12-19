@@ -56,8 +56,11 @@ pub fn execute(storage: &dyn Storage, session: &mut Session, stmt: &Stmt) -> Sql
             // BEGIN implicitly commits an open transaction (MySQL semantics)
             commit_open(storage, session)?;
             let snap = storage.current_ts();
-            let view = storage.open_read_view(snap);
-            session.txn = Some(Txn::with_read_view(snap, view));
+            let preserve = matches!(
+                session.isolation,
+                IsolationLevel::RepeatableRead | IsolationLevel::Serializable
+            );
+            session.txn = Some(txn_with_views(storage, snap, preserve));
             session.txn_read_only = *read_only;
             Ok(Outcome::ok_empty())
         }
@@ -89,10 +92,7 @@ pub fn execute(storage: &dyn Storage, session: &mut Session, stmt: &Stmt) -> Sql
                     close_txn_read_view(storage, &old);
                 }
                 let checkpoint = storage.lock_checkpoint(session.conn_id);
-                let mut sp_txn = txn.clone();
-                let ts = sp_txn.snapshot_ts();
-                let sp_view = storage.open_read_view(ts);
-                sp_txn.set_read_view(ts, sp_view);
+                let sp_txn = txn.clone_for_savepoint(storage);
                 session.savepoints.push((key, sp_txn, checkpoint));
             }
             Ok(Outcome::ok_empty())
@@ -105,9 +105,8 @@ pub fn execute(storage: &dyn Storage, session: &mut Session, stmt: &Stmt) -> Sql
                 .rposition(|(n, _, _)| n.eq_ignore_ascii_case(&key))
             {
                 let restored_base = session.savepoints[pos].1.clone();
-                let restored_ts = restored_base.snapshot_ts();
                 let checkpoint = session.savepoints[pos].2;
-                let new_view = storage.open_read_view(restored_ts);
+                let restored = restored_base.clone_for_savepoint(storage);
                 if let Some(old) = session.txn.take() {
                     close_txn_read_view(storage, &old);
                 }
@@ -115,8 +114,6 @@ pub fn execute(storage: &dyn Storage, session: &mut Session, stmt: &Stmt) -> Sql
                 for (_, sp, _) in later {
                     close_txn_read_view(storage, &sp);
                 }
-                let mut restored = restored_base;
-                restored.set_read_view(restored_ts, new_view);
                 session.txn = Some(restored);
                 storage.rollback_locks_to(session.conn_id, checkpoint);
             }
@@ -195,8 +192,11 @@ pub fn execute(storage: &dyn Storage, session: &mut Session, stmt: &Stmt) -> Sql
             );
             if !session.autocommit && is_dml && session.txn.is_none() {
                 let snap = storage.current_ts();
-                let view = storage.open_read_view(snap);
-                session.txn = Some(Txn::with_read_view(snap, view));
+                let preserve = matches!(
+                    session.isolation,
+                    IsolationLevel::RepeatableRead | IsolationLevel::Serializable
+                );
+                session.txn = Some(txn_with_views(storage, snap, preserve));
             }
             // DDL implicitly commits in MySQL, so it never runs inside a txn
             let is_ddl = matches!(
@@ -235,8 +235,11 @@ pub fn execute(storage: &dyn Storage, session: &mut Session, stmt: &Stmt) -> Sql
                     };
                     if storage.needs_implicit_txn(&qual) {
                         let snap = storage.current_ts();
-                        let view = storage.open_read_view(snap);
-                        let mut txn = Txn::with_read_view(snap, view);
+                        let preserve = matches!(
+                            session.isolation,
+                            IsolationLevel::RepeatableRead | IsolationLevel::Serializable
+                        );
+                        let mut txn = txn_with_views(storage, snap, preserve);
                         let result = {
                             let mut access = TxnAccess {
                                 txn: &mut txn,
@@ -261,7 +264,7 @@ pub fn execute(storage: &dyn Storage, session: &mut Session, stmt: &Stmt) -> Sql
                             }
                             Err(e) => Err(e),
                         };
-                        storage.close_read_view(view);
+                        close_txn_read_view(storage, &txn);
                         storage.clear_uncommitted(session.conn_id);
                         storage.release_locks(session.conn_id);
                         return final_result;
@@ -282,18 +285,27 @@ pub fn execute(storage: &dyn Storage, session: &mut Session, stmt: &Stmt) -> Sql
                     other,
                     Stmt::Select(sel) if sel.lock.is_some()
                 );
+                let plain_select = matches!(
+                    other,
+                    Stmt::Select(sel) if sel.lock.is_none()
+                );
                 let temporary_rr_read = locking_select && !permanent_rebase;
                 let mut restore_txn: Option<Txn> = None;
-                if permanent_rebase || locking_select {
+                let mut temp_write_view: Option<u64> = None;
+                let mut plain_restore: Option<(Txn, u64)> = None;
+                if permanent_rebase {
                     let new_ts = storage.current_ts();
                     if new_ts > txn.snapshot_ts() {
-                        let old_ts = txn.snapshot_ts();
-                        let old_view = txn.read_view_id();
-                        let original = if temporary_rr_read {
-                            Some(txn.clone())
-                        } else {
-                            None
-                        };
+                        let saved_dirty = yasql_storage_api::dirty_view_conn();
+                        yasql_storage_api::set_dirty_view_conn(None);
+                        let rebase_result = txn.rebase_write_snapshot(storage, new_ts);
+                        yasql_storage_api::set_dirty_view_conn(saved_dirty);
+                        rebase_result?;
+                    }
+                } else if locking_select {
+                    let new_ts = storage.current_ts();
+                    if new_ts > txn.snapshot_ts() {
+                        let original = txn.clone();
                         let new_view = storage.open_read_view(new_ts);
                         let saved_dirty = yasql_storage_api::dirty_view_conn();
                         yasql_storage_api::set_dirty_view_conn(None);
@@ -301,19 +313,31 @@ pub fn execute(storage: &dyn Storage, session: &mut Session, stmt: &Stmt) -> Sql
                         yasql_storage_api::set_dirty_view_conn(saved_dirty);
                         if let Err(e) = rebase_result {
                             storage.close_read_view(new_view);
-                            session.txn = Some(original.unwrap_or(txn));
+                            session.txn = Some(original);
                             return Err(e);
                         }
                         txn.set_read_view(new_ts, new_view);
-                        if temporary_rr_read {
-                            restore_txn = original;
-                        } else if old_view != 0 {
-                            storage.close_read_view(old_view);
-                        } else {
-                            storage.unregister_snapshot(old_ts);
-                        }
+                        restore_txn = Some(original);
+                        temp_write_view = Some(new_view);
                     }
+                } else if plain_select
+                    && txn.preserve_consistent()
+                    && txn.consistent_snapshot_ts() < txn.snapshot_ts()
+                {
+                    let consistent_ts = txn.consistent_snapshot_ts();
+                    let temp_view = storage.open_read_view(consistent_ts);
+                    let temp_txn = match txn.consistent_clone(storage, temp_view) {
+                        Ok(t) => t,
+                        Err(e) => {
+                            storage.close_read_view(temp_view);
+                            session.txn = Some(txn);
+                            return Err(e);
+                        }
+                    };
+                    let original = std::mem::replace(&mut txn, temp_txn);
+                    plain_restore = Some((original, temp_view));
                 }
+                let _ = temporary_rr_read;
                 let trigger_dml = dml_table_name(other)
                     .map(|tbl| {
                         let qual = if tbl.contains('.') {
@@ -336,9 +360,20 @@ pub fn execute(storage: &dyn Storage, session: &mut Session, stmt: &Stmt) -> Sql
                 if let Err(ref e) = result {
                     if e.code == 1213 {
                         let conn = session.conn_id;
-                        close_txn_read_view(storage, &txn);
+                        if let Some(view) = temp_write_view.take() {
+                            storage.close_read_view(view);
+                        }
                         if let Some(original) = restore_txn.take() {
                             close_txn_read_view(storage, &original);
+                        }
+                        if let Some((original, temp_view)) = plain_restore.take() {
+                            storage.close_read_view(temp_view);
+                            close_txn_read_view(storage, &original);
+                        } else if restore_txn.is_none() {
+                            close_txn_read_view(storage, &txn);
+                        } else {
+                            // temp_write_view path already closed the temp view;
+                            // shared consistent view was closed with original.
                         }
                         session.close_savepoints(storage);
                         txn.rollback();
@@ -350,8 +385,14 @@ pub fn execute(storage: &dyn Storage, session: &mut Session, stmt: &Stmt) -> Sql
                         txn = b;
                     }
                 }
-                if let Some(original) = restore_txn {
-                    close_txn_read_view(storage, &txn);
+                if let Some((original, temp_view)) = plain_restore.take() {
+                    storage.close_read_view(temp_view);
+                    txn = original;
+                }
+                if let Some(original) = restore_txn.take() {
+                    if let Some(view) = temp_write_view.take() {
+                        storage.close_read_view(view);
+                    }
                     txn = original;
                 }
                 if session.txn.is_none() {

@@ -3,7 +3,8 @@
 
 - 新增 `ReadViewPool`（稳定 view id + snapshot 时间戳映射）：`State`/`FastState` 按活跃视图集合精确回收行/唯一键/二级索引历史版本，只保留最新版本与每个活跃视图可见版本；`Storage`/memory/wal/fast-wal/`Txn`/executor/server 全链路支持 open/close 视图，提交、回滚、README/RC 重绑与连接断开/重置均正确注销，`active_read_view_count()` 可观测。
 - 新增 next-key/gap 锁与插入意向锁：`LockManager` 支持列 KeyPart 区间锁、区间冲突等待/1205 超时/1213 死锁、`SAVEPOINT` lock checkpoint 与 ROLLBACK TO SAVEPOINT 锁回滚（升级 S→X 回滚恢复原模式），SELECT FOR UPDATE/SHARE 范围/缺失键/非唯一二级索引等值与范围谓词、事务性 UPDATE/DELETE 范围谓词、INSERT/UPDATE 新键均纳入；RR 锁定读使用临时 current-read 视图并在语句后恢复快照，保证普通 SELECT 稳定可见；SAVEPOINT 固定独立 read view，回滚/释放/提交/死锁自动回滚/断连均注销，避免版本被 GC 丢失。`isolation_locks_interop.py` 扩展真实 mysql-connector 协议回归（49+2 checks，含 WAL kill-9 重启）。
-- 新增引擎/存储/协议回归：`next_key_gap_locks_block_range_inserts`、`next_key_secondary_savepoint_rr_and_mvcc_views`、`deadlock_rollback_releases_read_view`、`read_view_pool_prunes_unneeded_intermediate_versions`、`fast_read_view_pool_prunes_unneeded_intermediate_versions`、LockManager unit gap/savepoint 测试、WAL/FastWAL gap+read-view reopen 测试、`next_key_gap_savepoint_and_rr_views_over_the_wire`（wire_it）；`cargo test --workspace` 共 227 项，文档与 COMPATIBILITY 同步。
+- 按审计补强：事务性 UPDATE/DELETE 保留独立 consistent read view（普通 SELECT 在 RR 下不被 DML 推进快照）；范围 UPDATE/DELETE 在扫描前刷新当前读以覆盖快照后提交的行并可通过 `TableCommit` 更新/删除；无任何索引列的表使用隐式 clustered-index 全表 gap 锁；`isolation_locks_interop.py` 扩展真实 mysql-connector 回归（59+2 checks，含 RR DML 快照、范围当前读与无索引 gap）。
+- 新增引擎/存储/协议回归：`next_key_gap_locks_block_range_inserts`、`next_key_secondary_savepoint_rr_and_mvcc_views`、`rr_dml_consistent_snapshot_range_current_read_and_no_index_gap`、`deadlock_rollback_releases_read_view`、`read_view_pool_prunes_unneeded_intermediate_versions`、`fast_read_view_pool_prunes_unneeded_intermediate_versions`、LockManager unit gap/savepoint 测试、WAL/FastWAL gap+read-view reopen 测试、`next_key_gap_savepoint_and_rr_views_over_the_wire`（wire_it）；`cargo test --workspace` 共 228 项，文档与 COMPATIBILITY 同步。
 
 ## 新增 go-sql-driver/mysql 真实协议兼容门禁
 

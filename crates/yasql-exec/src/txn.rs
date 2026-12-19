@@ -26,11 +26,17 @@ pub fn txn_key(name: &str) -> String {
 
 #[derive(Debug, Clone, Default)]
 pub struct Txn {
-    /// Commit timestamp the transaction reads at; versions newer than this are
-    /// invisible to it.
+    /// Commit timestamp the transaction's write/current-read state uses;
+    /// versions newer than this are invisible to it.
     snapshot_ts: u64,
-    /// Stable id of the registered read view (0 when created directly in tests).
+    /// Stable id of the registered read view for the write/current state.
     read_view_id: u64,
+    /// Snapshot timestamp for plain consistent SELECTs under RR/SERIALIZABLE.
+    consistent_ts: u64,
+    /// Stable id of the pinned consistent-read view (distinct from the write view).
+    consistent_view_id: u64,
+    /// Whether current-read DML must preserve the original consistent snapshot.
+    preserve_consistent: bool,
     state: State,
     /// Rows as they were when the table was first touched.
     base: BTreeMap<String, BTreeMap<RowId, Vec<Value>>>,
@@ -47,6 +53,8 @@ impl Txn {
     pub fn with_snapshot(snapshot_ts: u64) -> Txn {
         Txn {
             snapshot_ts,
+            consistent_ts: snapshot_ts,
+            preserve_consistent: true,
             ..Txn::default()
         }
     }
@@ -55,6 +63,23 @@ impl Txn {
         Txn {
             snapshot_ts,
             read_view_id,
+            consistent_ts: snapshot_ts,
+            preserve_consistent: true,
+            ..Txn::default()
+        }
+    }
+
+    pub fn with_views(
+        snapshot_ts: u64,
+        read_view_id: u64,
+        consistent_ts: u64,
+        consistent_view_id: u64,
+    ) -> Txn {
+        Txn {
+            snapshot_ts,
+            read_view_id,
+            consistent_ts,
+            consistent_view_id,
             ..Txn::default()
         }
     }
@@ -67,9 +92,133 @@ impl Txn {
         self.read_view_id
     }
 
+    pub fn consistent_snapshot_ts(&self) -> u64 {
+        self.consistent_ts
+    }
+
+    pub fn consistent_view_id(&self) -> u64 {
+        self.consistent_view_id
+    }
+
+    pub fn preserve_consistent(&self) -> bool {
+        self.preserve_consistent
+    }
+
+    pub fn set_preserve_consistent(&mut self, preserve: bool) {
+        self.preserve_consistent = preserve;
+    }
+
     pub fn set_read_view(&mut self, snapshot_ts: u64, read_view_id: u64) {
         self.snapshot_ts = snapshot_ts;
         self.read_view_id = read_view_id;
+    }
+
+    /// Close both read views owned by this transaction. Safely falls back to
+    /// timestamp-keyed registration for direct unit-test transactions.
+    pub fn close_views(&self, storage: &dyn Storage) {
+        let w = self.read_view_id;
+        let c = self.consistent_view_id;
+        if w != 0 {
+            storage.close_read_view(w);
+        } else if c == 0 && self.snapshot_ts == self.consistent_ts {
+            storage.unregister_snapshot(self.snapshot_ts);
+        }
+        if c != 0 && c != w {
+            storage.close_read_view(c);
+        } else if w == 0 && c == 0 && self.snapshot_ts != self.consistent_ts {
+            storage.unregister_snapshot(self.consistent_ts);
+        }
+    }
+
+    /// Advance the write/current-read snapshot. When `preserve_consistent` is
+    /// set (RR/SERIALIZABLE), the original consistent read view/snapshot stays
+    /// pinned; otherwise (RC/RU) both snapshots advance to `new_ts`.
+    pub fn rebase_write_snapshot(&mut self, storage: &dyn Storage, new_ts: u64) -> SqlResult<()> {
+        if new_ts <= self.snapshot_ts {
+            return Ok(());
+        }
+        let old_write_view = self.read_view_id;
+        let old_consistent_view = self.consistent_view_id;
+        let old_consistent_ts = self.consistent_ts;
+        if self.preserve_consistent {
+            // Real sessions already own a distinct consistent view; direct
+            // callers may only have one view, so pin the old snapshot before
+            // replacing the write view.
+            if self.consistent_view_id == 0 && self.consistent_ts < new_ts {
+                self.consistent_view_id = storage.open_read_view(self.consistent_ts);
+            }
+            let new_write = storage.open_read_view(new_ts);
+            if let Err(e) = self.rebase_read_committed(storage, new_ts) {
+                storage.close_read_view(new_write);
+                return Err(e);
+            }
+            self.read_view_id = new_write;
+            if old_write_view != 0 {
+                storage.close_read_view(old_write_view);
+            }
+        } else {
+            let new_write = storage.open_read_view(new_ts);
+            let new_consistent = storage.open_read_view(new_ts);
+            if let Err(e) = self.rebase_read_committed(storage, new_ts) {
+                storage.close_read_view(new_write);
+                storage.close_read_view(new_consistent);
+                return Err(e);
+            }
+            self.read_view_id = new_write;
+            self.consistent_view_id = new_consistent;
+            self.consistent_ts = new_ts;
+            if old_write_view != 0 {
+                storage.close_read_view(old_write_view);
+            }
+            if old_consistent_view != 0 && old_consistent_view != old_write_view {
+                storage.close_read_view(old_consistent_view);
+            }
+            let _ = old_consistent_ts;
+        }
+        Ok(())
+    }
+
+    /// Clone this transaction with fresh read views (for SAVEPOINT snapshot
+    /// ownership so rollback/commit cannot double-close shared views).
+    pub fn clone_for_savepoint(&self, storage: &dyn Storage) -> Txn {
+        let mut sp = self.clone();
+        sp.read_view_id = storage.open_read_view(sp.snapshot_ts);
+        sp.consistent_view_id = storage.open_read_view(sp.consistent_ts);
+        sp
+    }
+
+    /// Build a read-only transaction at the consistent snapshot plus all of
+    /// this transaction's uncommitted local changes (used for plain SELECT
+    /// after a current-read DML advanced the write snapshot).
+    pub fn consistent_clone(&self, storage: &dyn Storage, view_id: u64) -> SqlResult<Txn> {
+        let mut out = Txn::with_views(self.consistent_ts, view_id, self.consistent_ts, 0);
+        out.preserve_consistent = true;
+        for commit in self.commits()? {
+            let name = commit.schema.name.clone();
+            if commit.drop {
+                let _ = out.touch(storage, &name);
+                if out.state.has_table(&name) {
+                    let _ = out.drop_table(&name);
+                }
+                continue;
+            }
+            if commit.create {
+                out.create_table(commit.schema.clone())?;
+            } else {
+                out.touch(storage, &name)?;
+            }
+            if !commit.delete.is_empty() {
+                let _ = out.delete(&name, &commit.delete);
+            }
+            for (id, patch) in &commit.update {
+                let _ = out.update(&name, &[(*id, patch.clone())]);
+            }
+            if !commit.insert.is_empty() {
+                let rows: Vec<Vec<Value>> = commit.insert.iter().map(|(_, v)| v.clone()).collect();
+                out.insert(&name, rows)?;
+            }
+        }
+        Ok(out)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1518,23 +1667,11 @@ impl TableAccess for TxnAccess<'_> {
     fn refresh_read_view(&mut self) -> SqlResult<()> {
         let new_ts = self.storage.current_ts();
         if new_ts > self.txn.snapshot_ts() {
-            let old_view = self.txn.read_view_id();
-            let old_ts = self.txn.snapshot_ts();
-            let new_view = self.storage.open_read_view(new_ts);
             let saved_dirty = yasql_storage_api::dirty_view_conn();
             yasql_storage_api::set_dirty_view_conn(None);
-            let rebase_result = self.txn.rebase_read_committed(self.storage, new_ts);
+            let rebase_result = self.txn.rebase_write_snapshot(self.storage, new_ts);
             yasql_storage_api::set_dirty_view_conn(saved_dirty);
-            if let Err(e) = rebase_result {
-                self.storage.close_read_view(new_view);
-                return Err(e);
-            }
-            self.txn.set_read_view(new_ts, new_view);
-            if old_view != 0 {
-                self.storage.close_read_view(old_view);
-            } else {
-                self.storage.unregister_snapshot(old_ts);
-            }
+            rebase_result?;
         }
         Ok(())
     }

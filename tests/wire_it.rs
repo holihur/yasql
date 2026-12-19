@@ -2325,6 +2325,50 @@ fn next_key_gap_savepoint_and_rr_views_over_the_wire() {
     let r = a.query("SELECT id, v FROM wgap WHERE id = 1");
     assert_eq!(r.rows(), &vec![vec![Some("1".to_string()), Some("30".to_string())]]);
     a.query("COMMIT");
+
+    // RR DML current reads must not advance the plain SELECT snapshot, and
+    // range UPDATE/DELETE must include rows committed after the snapshot.
+    a.query("CREATE TABLE wdml (id INT PRIMARY KEY, k INT, v INT)");
+    a.query("INSERT INTO wdml VALUES (1, 10, 1), (2, 20, 10)");
+    a.query("BEGIN");
+    assert_eq!(a.query("SELECT v FROM wdml WHERE id = 2").rows()[0][0].as_deref(), Some("10"));
+    b.query("UPDATE wdml SET v = 20 WHERE id = 2").ok();
+    a.query("UPDATE wdml SET v = 99 WHERE id = 1");
+    assert_eq!(a.query("SELECT v FROM wdml WHERE id = 2").rows()[0][0].as_deref(), Some("10"));
+    assert_eq!(a.query("SELECT v FROM wdml WHERE id = 1").rows()[0][0].as_deref(), Some("99"));
+    a.query("COMMIT");
+    assert_eq!(b.query("SELECT v FROM wdml WHERE id = 2").rows()[0][0].as_deref(), Some("20"));
+
+    a.query("BEGIN");
+    b.query("INSERT INTO wdml VALUES (3, 15, 3)").ok();
+    a.query("UPDATE wdml SET v = 77 WHERE k BETWEEN 10 AND 20");
+    a.query("COMMIT");
+    let r = b.query("SELECT v FROM wdml ORDER BY id");
+    assert_eq!(r.rows(), &vec![
+        vec![Some("77".to_string())],
+        vec![Some("77".to_string())],
+        vec![Some("77".to_string())],
+    ]);
+
+    a.query("CREATE TABLE wdml2 (id INT PRIMARY KEY, v INT)");
+    a.query("INSERT INTO wdml2 VALUES (1, 1), (10, 10)");
+    a.query("BEGIN");
+    b.query("INSERT INTO wdml2 VALUES (5, 5)").ok();
+    a.query("DELETE FROM wdml2 WHERE id BETWEEN 1 AND 10");
+    a.query("COMMIT");
+    assert_eq!(b.query("SELECT COUNT(*) FROM wdml2").rows(), &vec![vec![Some("0".to_string())]]);
+
+    a.query("CREATE TABLE wnopk (a INT, b INT)");
+    a.query("INSERT INTO wnopk VALUES (1, 1)");
+    a.query("BEGIN");
+    a.query("SELECT * FROM wnopk WHERE a = 1 FOR UPDATE");
+    b.query("BEGIN");
+    assert_eq!(b.query("INSERT INTO wnopk VALUES (1, 2)").err().0, 1205);
+    b.query("ROLLBACK");
+    a.query("ROLLBACK");
+    b.query("BEGIN");
+    assert!(b.query("INSERT INTO wnopk VALUES (1, 2)").ok().0 == 1);
+    b.query("COMMIT");
 }
 
 #[test]

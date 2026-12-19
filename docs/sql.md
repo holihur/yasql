@@ -258,7 +258,7 @@ ROLLBACK;                                -- 丢弃；或者 COMMIT 落库
   权限切换、匿名用户来源 host 匹配；`CREATE USER` 口令以明文保存在目录/WAL/快照中
   （非生产安全模型）。
 - **隔离/锁边界**：四种隔离级别均有可观察语义；锁定读/事务性 UPDATE/DELETE 对
-  主键/唯一/普通二级索引列上的范围、等值（含非唯一索引已有值）与缺失键谓词获取 next-key/gap 锁，不可解析的复杂谓词保守锁定相关索引全范围；INSERT/UPDATE
+  主键/唯一/普通二级索引列上的范围、等值（含非唯一索引已有值）与缺失键谓词获取 next-key/gap 锁，不可解析的复杂谓词保守锁定相关索引全范围，无索引表使用隐式 clustered-index 全表 gap 锁；INSERT/UPDATE
   新键检查插入意向并阻塞区间内写入，ROLLBACK TO SAVEPOINT 回滚 checkpoint 之后的锁；
   `MVCC ReadViewPool` 按稳定视图 id 追踪活跃快照并按活跃视图集合精确 GC；
   `NOWAIT`/`SKIP LOCKED` 仅解析接受；锁等待超时

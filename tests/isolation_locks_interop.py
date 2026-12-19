@@ -397,6 +397,66 @@ def full():
     sa.close()
     sb.close()
 
+    # RR DML keeps plain SELECT on the original snapshot while range DML
+    # performs current reads including rows committed after the snapshot.
+    cur.execute("CREATE TABLE rrd (id INT PRIMARY KEY, k INT, v INT)")
+    cur.execute("INSERT INTO rrd VALUES (1, 10, 1), (2, 20, 10)")
+    ra = connect(autocommit=False)
+    rac = ra.cursor()
+    rb = connect(autocommit=False)
+    rbc = rb.cursor()
+    rbc.execute("SET SESSION innodb_lock_wait_timeout = 1")
+    rac.execute("BEGIN")
+    check("RR DML initial snapshot", rows(rac, "SELECT v FROM rrd WHERE id = 2"), [(10,)])
+    cur.execute("UPDATE rrd SET v = 20 WHERE id = 2")
+    rac.execute("UPDATE rrd SET v = 99 WHERE id = 1")
+    check("RR plain read stable after UPDATE", rows(rac, "SELECT v FROM rrd WHERE id = 2"), [(10,)])
+    check("RR own UPDATE visible", rows(rac, "SELECT v FROM rrd WHERE id = 1"), [(99,)])
+    rac.execute("COMMIT")
+    check("RR UPDATE commit applies", rows(cur, "SELECT id, v FROM rrd ORDER BY id"), [(1, 99), (2, 20)])
+
+    rac.execute("BEGIN")
+    check("RR DELETE initial snapshot", rows(rac, "SELECT v FROM rrd WHERE id = 2"), [(20,)])
+    cur.execute("UPDATE rrd SET v = 30 WHERE id = 2")
+    rac.execute("DELETE FROM rrd WHERE id = 1")
+    check("RR plain read stable after DELETE", rows(rac, "SELECT v FROM rrd WHERE id = 2"), [(20,)])
+    rac.execute("COMMIT")
+    check("RR DELETE commit applies", rows(cur, "SELECT id, v FROM rrd ORDER BY id"), [(2, 30)])
+
+    rac.execute("BEGIN")
+    cur.execute("INSERT INTO rrd VALUES (3, 15, 3)")
+    rac.execute("UPDATE rrd SET v = 99 WHERE k BETWEEN 10 AND 20")
+    rac.execute("COMMIT")
+    check(
+        "RR range UPDATE current read includes new row",
+        rows(cur, "SELECT id, v FROM rrd ORDER BY id"),
+        [(2, 99), (3, 99)],
+    )
+
+    cur.execute("CREATE TABLE rrd2 (id INT PRIMARY KEY, v INT)")
+    cur.execute("INSERT INTO rrd2 VALUES (1, 10), (10, 20)")
+    rac.execute("BEGIN")
+    cur.execute("INSERT INTO rrd2 VALUES (5, 5)")
+    rac.execute("DELETE FROM rrd2 WHERE id BETWEEN 1 AND 10")
+    rac.execute("COMMIT")
+    check("RR range DELETE current read includes new row", rows(cur, "SELECT COUNT(*) FROM rrd2"), [(0,)])
+
+    # Tables without declared indexes still have an implicit clustered gap lock.
+    cur.execute("CREATE TABLE nopk (a INT, b INT)")
+    cur.execute("INSERT INTO nopk VALUES (1, 1)")
+    rac.execute("BEGIN")
+    rac.execute("SELECT * FROM nopk WHERE a = 1 FOR UPDATE")
+    rac.fetchall()
+    rbc.execute("BEGIN")
+    expect_error("no-index table gap blocks insert", rbc, "INSERT INTO nopk VALUES (1, 2)", 1205)
+    rbc.execute("ROLLBACK")
+    rac.execute("ROLLBACK")
+    rbc.execute("BEGIN")
+    rbc.execute("INSERT INTO nopk VALUES (1, 2)")
+    rbc.execute("COMMIT")
+    ra.close()
+    rb.close()
+
     # Concurrent FOR UPDATE increments are serialised without lost updates
     cur.execute("CREATE TABLE lockctr (id INT PRIMARY KEY, n INT)")
     cur.execute("INSERT INTO lockctr VALUES (1, 0)")
