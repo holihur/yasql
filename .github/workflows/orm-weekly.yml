@@ -6,6 +6,9 @@ on:
     # caches and yasql runtime data are confined to RUNNER_TEMP and cleaned up.
     - cron: '0 3 * * 0'
   workflow_dispatch:
+  push:
+    tags:
+      - 'orm-weekly-*' 
 
 permissions:
   contents: write
@@ -16,17 +19,23 @@ jobs:
     timeout-minutes: 60
     env:
       ORM_PLATFORM: github-actions
-      CARGO_HOME: ${{ runner.temp }}/orm-ci/cargo-home
-      CARGO_TARGET_DIR: ${{ runner.temp }}/orm-ci/cargo-target
-      YASQL_BIN: ${{ runner.temp }}/orm-ci/cargo-target/release/yasql
-      GOCACHE: ${{ runner.temp }}/orm-ci/go-cache
-      GOMODCACHE: ${{ runner.temp }}/orm-ci/go-mod
-      npm_config_cache: ${{ runner.temp }}/orm-ci/npm-cache
-      PIP_CACHE_DIR: ${{ runner.temp }}/orm-ci/pip-cache
-      COMPOSER_CACHE_DIR: ${{ runner.temp }}/orm-ci/composer-cache
-      COMPOSER_HOME: ${{ runner.temp }}/orm-ci/composer-home
     steps:
       - uses: actions/checkout@v4
+
+      - name: Prepare temporary workspace environment
+        run: |
+          mkdir -p "$RUNNER_TEMP/orm-ci"
+          {
+            echo "CARGO_HOME=$RUNNER_TEMP/orm-ci/cargo-home"
+            echo "CARGO_TARGET_DIR=$RUNNER_TEMP/orm-ci/cargo-target"
+            echo "YASQL_BIN=$RUNNER_TEMP/orm-ci/cargo-target/release/yasql"
+            echo "GOCACHE=$RUNNER_TEMP/orm-ci/go-cache"
+            echo "GOMODCACHE=$RUNNER_TEMP/orm-ci/go-mod"
+            echo "npm_config_cache=$RUNNER_TEMP/orm-ci/npm-cache"
+            echo "PIP_CACHE_DIR=$RUNNER_TEMP/orm-ci/pip-cache"
+            echo "COMPOSER_CACHE_DIR=$RUNNER_TEMP/orm-ci/composer-cache"
+            echo "COMPOSER_HOME=$RUNNER_TEMP/orm-ci/composer-home"
+          } >> "$GITHUB_ENV"
 
       - name: Rust toolchain
         uses: dtolnay/rust-toolchain@stable
