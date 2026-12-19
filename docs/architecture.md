@@ -20,7 +20,7 @@ yasql-core (Value / Column / 错误类型) + yasql-storage-api（共享 State、
 
 - **零核心依赖**：存储引擎、WAL、MVCC、索引、SQL 解析与执行、MySQL 协议、
   SHA-1 全部自研。第三方 crate 只有白名单里的 `rustls` + `rustls-pemfile`（TLS）与 `serde_json`（JSON 函数）；
-  `Cargo.lock` 共 51 个包（含 yasql 自身、12 个内部 workspace crate 与 38 个传递依赖，如 ring/getrandom 等）。
+  `Cargo.lock` 共 54 个包（含 yasql 自身、12 个内部 workspace crate 与 41 个传递依赖，如 ring/getrandom/mio 等）。
 - **Workspace 子 crate 边界**：`crates/yasql-core` 提供共享类型；`crates/yasql-storage-api`
   提供 `Storage` trait、schema/index/key/校验/锁、MVCC `State` 与通用 WAL record codec；
   `yasql-storage-memory`、`yasql-storage-wal`、`yasql-storage-fast` 三个引擎 crate 只依赖

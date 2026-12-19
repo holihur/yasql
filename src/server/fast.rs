@@ -5,6 +5,67 @@ use super::query::session_status;
 /// Strict scanner for the common single-row literal INSERT shape. Returns
 /// `None` (caller falls back to the full parser/executor) on any syntax or
 /// value shape not covered, preserving all error messages and semantics.
+fn pin_thread_cpu(cpu: usize) {
+    if let Ok(link) = std::fs::read_link("/proc/thread-self") {
+        if let Some(tid) = link.file_name().and_then(|s| s.to_str()) {
+            let _ = std::process::Command::new("taskset")
+                .args(["-pc", &cpu.to_string(), tid])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    }
+}
+
+fn pin_roles_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let env_on = std::env::var("YASQL_PIN_ROLES")
+            .map(|v| v == "1")
+            .unwrap_or(false);
+        let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+        env_on && cpus >= 2
+    })
+}
+
+struct InlineText {
+    buf: [u8; 128],
+    len: u8,
+    heap: Option<String>,
+}
+
+impl InlineText {
+    fn new(s: &str) -> InlineText {
+        if s.len() <= 128 {
+            let mut buf = [0u8; 128];
+            buf[..s.len()].copy_from_slice(s.as_bytes());
+            InlineText { buf, len: s.len() as u8, heap: None }
+        } else {
+            InlineText { buf: [0u8; 128], len: 0, heap: Some(s.to_string()) }
+        }
+    }
+    fn as_str(&self) -> &str {
+        match &self.heap {
+            Some(s) => s.as_str(),
+            None => utf8_slice(&self.buf[..self.len as usize]),
+        }
+    }
+}
+
+fn utf8_slice(b: &[u8]) -> &str {
+    std::str::from_utf8(b).unwrap_or("")
+}
+
+thread_local! {
+    static DEFERRED_HANDOFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+pub(super) fn mark_deferred_handoff() {
+    DEFERRED_HANDOFF.with(|c| c.set(true));
+}
+pub(super) fn take_deferred_handoff() -> bool {
+    DEFERRED_HANDOFF.with(|c| c.replace(false))
+}
+
 pub(super) struct SimpleInsertScan<'a> {
     b: &'a [u8],
     i: usize,
@@ -103,75 +164,130 @@ pub(super) enum FastUpdateResult {
     Deferred,
 }
 
-pub(super) fn write_ok_raw_packet(
-    stream: &std::net::TcpStream,
-    seq: u8,
-    affected: u64,
-    last_insert_id: u64,
-    status: u16,
-) -> io::Result<()> {
-    let mut buf = [0u8; 256];
-    let mut pos = 4usize;
-    buf[pos] = 0x00;
-    pos += 1;
-    for v in [affected, last_insert_id] {
-        if v < 251 {
-            buf[pos] = v as u8;
-            pos += 1;
-        } else if v < 1 << 16 {
-            buf[pos] = 0xfc;
-            buf[pos + 1..pos + 3].copy_from_slice(&(v as u16).to_le_bytes());
-            pos += 3;
-        } else if v < 1 << 24 {
-            buf[pos] = 0xfd;
-            buf[pos + 1..pos + 4].copy_from_slice(&(v as u32).to_le_bytes()[..3]);
-            pos += 4;
-        } else {
-            buf[pos] = 0xfe;
-            buf[pos + 1..pos + 9].copy_from_slice(&v.to_le_bytes());
-            pos += 9;
+struct RatePacer {
+    interval_ns: u64,
+    next_ns: std::sync::atomic::AtomicU64,
+    origin: std::time::Instant,
+}
+
+fn rate_pacer() -> Option<&'static RatePacer> {
+    static PACER: std::sync::OnceLock<Option<RatePacer>> = std::sync::OnceLock::new();
+    PACER
+        .get_or_init(|| {
+            let rate: u64 = std::env::var("YASQL_READ_RATE")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            if rate == 0 {
+                None
+            } else {
+                Some(RatePacer {
+                    interval_ns: 1_000_000_000 / rate.max(1),
+                    next_ns: std::sync::atomic::AtomicU64::new(0),
+                    origin: std::time::Instant::now(),
+                })
+            }
+        })
+        .as_ref()
+}
+
+impl RatePacer {
+    fn pace(&self) {
+        let now = self.origin.elapsed().as_nanos() as u64;
+        let mut cur = self.next_ns.load(std::sync::atomic::Ordering::Relaxed);
+        loop {
+            let slot = cur.max(now);
+            let next = slot + self.interval_ns;
+            match self.next_ns.compare_exchange_weak(
+                cur,
+                next,
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    if slot > now {
+                        std::thread::sleep(std::time::Duration::from_nanos(slot - now));
+                    }
+                    return;
+                }
+                Err(c) => cur = c,
+            }
         }
     }
-    buf[pos..pos + 2].copy_from_slice(&status.to_le_bytes());
-    pos += 2;
-    buf[pos..pos + 2].copy_from_slice(&0u16.to_le_bytes());
-    pos += 2;
-    let len = pos - 4;
+}
+
+struct ReaderPacer {
+    limit: usize,
+    hold_us: u64,
+    active: std::sync::Mutex<usize>,
+    cv: std::sync::Condvar,
+}
+
+fn reader_pacer() -> &'static ReaderPacer {
+    static PACER: std::sync::OnceLock<ReaderPacer> = std::sync::OnceLock::new();
+    PACER.get_or_init(|| {
+        let limit = std::env::var("YASQL_READ_SLOTS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1usize);
+        let hold_us = std::env::var("YASQL_READ_HOLD_US")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(10u64);
+        ReaderPacer {
+            limit,
+            hold_us,
+            active: std::sync::Mutex::new(0),
+            cv: std::sync::Condvar::new(),
+        }
+    })
+}
+
+impl ReaderPacer {
+    fn enter(&self) {
+        if self.limit == 0 {
+            return;
+        }
+        let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        while *guard >= self.limit {
+            guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+        *guard += 1;
+    }
+    fn leave(&self) {
+        if self.limit == 0 {
+            return;
+        }
+        let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = guard.saturating_sub(1);
+        self.cv.notify_one();
+    }
+}
+
+fn encode_ok_raw_packet(affected: u64, last_insert_id: u64, status: u16) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(32);
+    buf.extend_from_slice(&[0, 0, 0, 1]);
+    buf.push(0x00);
+    push_lenenc_int(&mut buf, affected);
+    push_lenenc_int(&mut buf, last_insert_id);
+    buf.extend_from_slice(&status.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    let len = buf.len() - 4;
     buf[0] = (len & 0xff) as u8;
     buf[1] = ((len >> 8) & 0xff) as u8;
     buf[2] = ((len >> 16) & 0xff) as u8;
-    buf[3] = seq;
-    let mut s = stream;
-    s.write_all(&buf[..pos])?;
-    s.flush()
+    buf
 }
 
-pub(super) fn write_raw_packet(
-    stream: &std::net::TcpStream,
-    seq: u8,
-    payload: &[u8],
-) -> io::Result<()> {
+fn encode_raw_packet(payload: &[u8]) -> Vec<u8> {
     let len = payload.len();
-    let mut s = stream;
-    if len <= 252 {
-        let mut buf = [0u8; 256];
-        buf[0] = (len & 0xff) as u8;
-        buf[1] = ((len >> 8) & 0xff) as u8;
-        buf[2] = ((len >> 16) & 0xff) as u8;
-        buf[3] = seq;
-        buf[4..4 + len].copy_from_slice(payload);
-        s.write_all(&buf[..4 + len])?;
-    } else {
-        let hdr = [
-            (len & 0xff) as u8,
-            ((len >> 8) & 0xff) as u8,
-            ((len >> 16) & 0xff) as u8,
-            seq,
-        ];
-        s.write_all(&hdr)?;
-        s.write_all(payload)?;
-    }
-    s.flush()
+    let mut buf = Vec::with_capacity(len + 4);
+    buf.push((len & 0xff) as u8);
+    buf.push(((len >> 8) & 0xff) as u8);
+    buf.push(((len >> 16) & 0xff) as u8);
+    buf.push(1);
+    buf.extend_from_slice(payload);
+    buf
 }
 
 pub(super) struct FastInsertPlan {
@@ -182,6 +298,28 @@ pub(super) struct FastInsertPlan {
     qual: String,
     schema: Arc<crate::storage::TableSchema>,
     auto_idx: Option<usize>,
+    auto_pk_safe: bool,
+}
+
+pub(super) fn auto_pk_safe_schema(schema: &crate::storage::TableSchema) -> bool {
+    if !schema.foreign_keys.is_empty() || !schema.uniques.is_empty() {
+        return false;
+    }
+    if schema.indexes.iter().any(|ix| ix.unique) {
+        return false;
+    }
+    let mut pk = None;
+    let mut count = 0usize;
+    for (i, c) in schema.columns.iter().enumerate() {
+        if c.primary_key {
+            pk = Some(i);
+            count += 1;
+        }
+    }
+    if count != 1 {
+        return false;
+    }
+    matches!(schema.auto_increment_column(), Some(ai) if pk == Some(ai))
 }
 
 thread_local! {
@@ -202,6 +340,15 @@ pub(super) fn fast_root_insert(
 ) -> Option<FastInsertResult> {
     if !session.autocommit || session.txn.is_some() || !session.user.eq_ignore_ascii_case("root") {
         return None;
+    }
+    if pin_roles_enabled() {
+        thread_local! {
+            static PINNED_W: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+        if !PINNED_W.with(|c| c.get()) {
+            PINNED_W.with(|c| c.set(true));
+            pin_thread_cpu(0);
+        }
     }
     let mut sc = SimpleInsertScan { b: sql.as_bytes(), i: 0 };
     if !sc.kw("INSERT") || !sc.kw("INTO") {
@@ -235,6 +382,7 @@ pub(super) fn fast_root_insert(
                     return None;
                 }
                 let auto_idx = schema.auto_increment_column();
+                let auto_pk_safe = auto_pk_safe_schema(&schema);
                 let p = Rc::new(FastInsertPlan {
                     storage: sid,
                     version: ver,
@@ -243,6 +391,7 @@ pub(super) fn fast_root_insert(
                     qual,
                     schema,
                     auto_idx,
+                    auto_pk_safe,
                 });
                 FAST_INSERT_PLAN.with(|c| *c.borrow_mut() = Some(p.clone()));
                 p
@@ -260,6 +409,7 @@ pub(super) fn fast_root_insert(
                 return None;
             }
             let auto_idx = schema.auto_increment_column();
+            let auto_pk_safe = auto_pk_safe_schema(&schema);
             let p = Rc::new(FastInsertPlan {
                 storage: sid,
                 version: ver,
@@ -268,6 +418,7 @@ pub(super) fn fast_root_insert(
                 qual,
                 schema,
                 auto_idx,
+                auto_pk_safe,
             });
             FAST_INSERT_PLAN.with(|c| *c.borrow_mut() = Some(p.clone()));
             p
@@ -285,6 +436,7 @@ pub(super) fn fast_root_insert(
             return None;
         }
         let auto_idx = schema.auto_increment_column();
+        let auto_pk_safe = auto_pk_safe_schema(&schema);
         Rc::new(FastInsertPlan {
             storage: sid,
             version: 0,
@@ -293,6 +445,7 @@ pub(super) fn fast_root_insert(
             qual,
             schema,
             auto_idx,
+            auto_pk_safe,
         })
     };
     let qual = &plan.qual;
@@ -379,25 +532,36 @@ pub(super) fn fast_root_insert(
     ) {
         let status = session_status(session);
         let cfg2 = cfg.clone();
-        let db2 = session.db_name().to_string();
-        let sql2 = sql.to_string();
+        let db2 = InlineText::new(session.db_name());
+        let sql2 = InlineText::new(sql);
         let stream2 = stream.clone();
         let hold = ack_gate.map(|gate| gate.hold());
+        let reactor_shard = super::conn::reactor_sink_shard();
         let callback = Box::new(move |res: SqlResult<(u64, u64)>| {
-            match res {
-                Ok((affected, last)) => {
-                    let _ = write_ok_raw_packet(&stream2, 1, affected, last, status);
-                }
+            let bytes = match res {
+                Ok((affected, last)) => encode_ok_raw_packet(affected, last, status),
                 Err(e) => {
-                    log_query_error(&cfg2, &e, &db2, &sql2);
+                    log_query_error(&cfg2, &e, db2.as_str(), sql2.as_str());
                     let payload = err_packet(e.code, e.state, &e.msg);
-                    let _ = write_raw_packet(&stream2, 1, &payload);
+                    encode_raw_packet(&payload)
                 }
+            };
+            if let Some(shard) = reactor_shard {
+                super::conn::reactor_push_ack(shard, stream2.clone(), bytes);
+            } else {
+                let mut s = stream2.as_ref();
+                let _ = s.write_all(&bytes);
+                let _ = s.flush();
             }
             drop(hold);
         });
-        return match storage.insert_auto_deferred(qual, vec![row], ai, callback) {
-            Ok(true) => Some(FastInsertResult::Deferred),
+        let auto_assigned = crate::storage::needs_auto_value(row.get(ai));
+        let auto_only = plan.auto_pk_safe && auto_assigned;
+        return match storage.insert_auto_row_deferred(qual, row, ai, auto_only, callback) {
+            Ok(true) => {
+                mark_deferred_handoff();
+                Some(FastInsertResult::Deferred)
+            }
             Ok(false) => None,
             Err(e) => Some(FastInsertResult::Respond(Err(e))),
         };
@@ -507,16 +671,22 @@ pub(super) fn fast_root_update(
         let sql2 = sql.to_string();
         let stream2 = stream.clone();
         let hold = ack_gate.map(|gate| gate.hold());
+        let reactor_shard = super::conn::reactor_sink_shard();
         let callback = Box::new(move |res: SqlResult<u64>| {
-            match res {
-                Ok(affected) => {
-                    let _ = write_ok_raw_packet(&stream2, 1, affected, 0, status);
-                }
+            let bytes = match res {
+                Ok(affected) => encode_ok_raw_packet(affected, 0, status),
                 Err(e) => {
                     log_query_error(&cfg2, &e, &db2, &sql2);
                     let payload = err_packet(e.code, e.state, &e.msg);
-                    let _ = write_raw_packet(&stream2, 1, &payload);
+                    encode_raw_packet(&payload)
                 }
+            };
+            if let Some(shard) = reactor_shard {
+                super::conn::reactor_push_ack(shard, stream2.clone(), bytes);
+            } else {
+                let mut s = stream2.as_ref();
+                let _ = s.write_all(&bytes);
+                let _ = s.flush();
             }
             drop(hold);
         });
@@ -527,7 +697,10 @@ pub(super) fn fast_root_update(
             &[(col_idx, delta)],
             callback,
         ) {
-            Ok(true) => Some(FastUpdateResult::Deferred),
+            Ok(true) => {
+                mark_deferred_handoff();
+                Some(FastUpdateResult::Deferred)
+            }
             Ok(false) => None,
             Err(e) => Some(FastUpdateResult::Respond(Err(e))),
         };
@@ -672,6 +845,67 @@ pub(super) fn execute_select_plan(
 /// It avoids AST parsing/query-cache moves and, for repeated structural
 /// queries with different literal keys, reuses a schema-validated plan.
 pub(super) fn fast_root_select_text(
+    io: &mut PacketIo,
+    storage: &dyn Storage,
+    session: &Session,
+    sql: &str,
+) -> Option<io::Result<()>> {
+    let fast_wal = storage.kind() == crate::storage::StorageKind::FastWal;
+    if fast_wal {
+        if pin_roles_enabled() {
+            thread_local! {
+                static PINNED_R: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+            }
+            if !PINNED_R.with(|c| c.get()) {
+                PINNED_R.with(|c| c.set(true));
+                pin_thread_cpu(1);
+            }
+        }
+        loop {
+            if let Some(gate) = storage.reader_gate() {
+                gate.wait();
+            }
+            if let Some(pacer) = rate_pacer() {
+                pacer.pace();
+            }
+            if let Some(gate) = storage.reader_gate() {
+                if !gate.is_open() {
+                    continue;
+                }
+            }
+            break;
+        }
+        reader_pacer().enter();
+    }
+    let result = fast_root_select_text_inner(io, storage, session, sql);
+    if fast_wal {
+        if let Some(Ok(())) = &result {
+            let pacer = reader_pacer();
+            let _ = io.flush_pending();
+            if pacer.hold_us > 0 {
+                static SPIN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let spin = *SPIN.get_or_init(|| {
+                    std::env::var("YASQL_READ_SPIN")
+                        .map(|v| v == "1")
+                        .unwrap_or(false)
+                });
+                if spin && pacer.hold_us <= 200 {
+                    let start = std::time::Instant::now();
+                    let dur = std::time::Duration::from_micros(pacer.hold_us);
+                    while start.elapsed() < dur {
+                        std::hint::spin_loop();
+                    }
+                } else {
+                    std::thread::sleep(std::time::Duration::from_micros(pacer.hold_us));
+                }
+            }
+        }
+        reader_pacer().leave();
+    }
+    result
+}
+
+fn fast_root_select_text_inner(
     io: &mut PacketIo,
     storage: &dyn Storage,
     session: &Session,

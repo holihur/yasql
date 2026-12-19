@@ -191,7 +191,7 @@ python3 tests/sqlalchemy_interop.py 3306    # SQLAlchemy
 ## 依赖与许可
 
 - 第三方 crate：`rustls`、`rustls-pemfile`（TLS 1.2/1.3，ring 后端）与 `serde_json`（JSON 函数）；
-  `Cargo.lock` 共 51 个包（含 yasql 自身、12 个内部 workspace crate 与 38 个传递依赖，如 ring/getrandom 等）。未启用 TLS 时不触发。
+  `Cargo.lock` 共 54 个包（含 yasql 自身、12 个内部 workspace crate 与 41 个传递依赖，如 ring/getrandom/mio 等）。未启用 TLS 时不触发。
 - Rust 代码不含 `unsafe`：SIGTERM/SIGINT/SIGHUP 由 `build.rs` 用系统 `cc` 编译的
   `src/signal_helper.c` 安装 handler（只创建 `/tmp/yasql-shutdown-<pid>` 标志
   文件），`src/signals.rs` 用安全 `std::fs` 轮询。

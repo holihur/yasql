@@ -34,6 +34,10 @@ impl FastWalStorage {
         }
 
         // 2. write-ahead log
+        let gate_enabled = std::env::var("YASQL_READ_GATE")
+            .map(|v| v != "0")
+            .unwrap_or(false);
+        let reader_gate = Arc::new(yasql_storage_api::ReaderGate::new());
         let wal_path = dir.join(WAL_NAME);
         let bytes = fs::read(&wal_path).unwrap_or_default();
         let (records, good_len) = parse_frames(&bytes);
@@ -58,6 +62,85 @@ impl FastWalStorage {
         // force metadata journal commits on every fdatasync).
         let cap = wal_cap_for(good_len as u64);
         preallocate_zeroed(&file, good_len as u64, cap)?;
+        let o_dsync = std::env::var("YASQL_O_DSYNC")
+            .map(|v| v != "0")
+            .unwrap_or(false);
+        let file = if o_dsync {
+            use std::os::unix::fs::OpenOptionsExt;
+            match OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(0o10000)
+                .open(&wal_path)
+            {
+                Ok(f) => f,
+                Err(_) => file,
+            }
+        } else {
+            file
+        };
+        let dsync = o_dsync;
+
+        let shard_count: usize = std::env::var("YASQL_WAL_SHARDS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|n| (1..=9).contains(n))
+            .unwrap_or(1);
+        let extra_count = shard_count - 1;
+        let mut extra_wals: Vec<WalFile> = Vec::with_capacity(extra_count);
+        for idx in 0..extra_count {
+            let wal_path = dir.join(format!("wal-{}.log", idx + 1));
+            let bytes = fs::read(&wal_path).unwrap_or_default();
+            let (records, good_len) = parse_frames(&bytes);
+            for rec in &records {
+                replay_or_fail(&mut state, rec)?;
+            }
+            if good_len < bytes.len() {
+                let truncate_handle = OpenOptions::new().write(true).open(&wal_path)?;
+                truncate_handle.set_len(good_len as u64)?;
+                truncate_handle.sync_all()?;
+            }
+            let file = OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(&wal_path)?;
+            let cap = wal_cap_for(good_len as u64);
+            preallocate_zeroed(&file, good_len as u64, cap)?;
+            extra_wals.push(WalFile {
+                file,
+                gate: None,
+                dsync,
+                len: good_len as u64,
+                cap,
+                syncs: 0,
+                records: records.len() as u64,
+            });
+        }
+        let mut fast_shards: Vec<Arc<FastShard>> = Vec::with_capacity(extra_count);
+        for wal in extra_wals {
+            fast_shards.push(Arc::new(FastShard {
+                writer_count: std::sync::atomic::AtomicUsize::new(0),
+                wal: Mutex::new(wal),
+                commit: Mutex::new(CommitState {
+                    jobs: Vec::new(),
+                    results: HashMap::new(),
+                    inflight: 0,
+                    closed: false,
+                    next_id: 1,
+                    waiting_empty: false,
+                    waiting_batch: false,
+                    want_full: false,
+                    first_job_at: None,
+                }),
+                applier_cv: std::sync::Condvar::new(),
+                result_cv: std::sync::Condvar::new(),
+                applier: Mutex::new(None),
+            }));
+        }
+        static NEXT_STORAGE_ID: AtomicU64 = AtomicU64::new(1);
+        let storage_id = NEXT_STORAGE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
         let max_ts = state.current_ts();
         let state_has_views = !state.views.is_empty();
@@ -105,14 +188,25 @@ impl FastWalStorage {
         } else {
             match std::env::var("YASQL_ACK_CPUS") {
                 Ok(v) => parse_cpu_list(&v),
-                Err(_) if available_cpus >= 2 => vec![1],
+                Err(_) if available_cpus >= 2 => vec![0, 1],
                 Err(_) => Vec::new(),
             }
         };
         let inner = Arc::new(Inner {
+            id: storage_id,
+            fast_shards: fast_shards.clone(),
+            barrier: RwLock::new(()),
+            sharded_writes: AtomicBool::new(false),
             state: RwLock::new(state),
+            reader_gate: reader_gate.clone(),
             wal: Mutex::new(WalFile {
                 file,
+                gate: if gate_enabled && extra_count == 0 {
+                    Some(reader_gate.clone())
+                } else {
+                    None
+                },
+                dsync,
                 len: good_len as u64,
                 cap,
                 syncs: 0,
@@ -129,6 +223,7 @@ impl FastWalStorage {
                 next_id: 1,
                 waiting_empty: false,
                 waiting_batch: false,
+                want_full: false,
                 first_job_at: None,
             }),
             applier_cv: std::sync::Condvar::new(),
@@ -158,6 +253,14 @@ impl FastWalStorage {
                 applier_loop(&applier_inner);
             })?;
         *inner.applier.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+        for shard in &fast_shards {
+            let applier_inner = inner.clone();
+            let applier_shard = shard.clone();
+            let handle = std::thread::Builder::new()
+                .name("yasql-fast-wal-shard".to_string())
+                .spawn(move || fast_shard_loop(&applier_inner, &applier_shard))?;
+            *shard.applier.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+        }
         let mut handles = Vec::with_capacity(ack_workers.max(1));
         for i in 0..ack_workers.max(1) {
             let q = ack_queue.clone();
@@ -172,6 +275,7 @@ impl FastWalStorage {
                     if let Some(cpu) = cpu {
                         pin_current_thread(cpu);
                     }
+                    boost_current_thread();
                     while let Some((cb, res)) = q.pop_task() {
                         cb(res);
                         q.complete_task();
@@ -191,19 +295,37 @@ impl FastWalStorage {
     }
 
     pub fn wal_len(&self) -> u64 {
-        self.inner
+        let mut total = self
+            .inner
             .wal
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .len
+            .len;
+        for shard in &self.inner.fast_shards {
+            total += shard
+                .wal
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len;
+        }
+        total
     }
 
     pub fn sync_count(&self) -> u64 {
-        self.inner
+        let mut total = self
+            .inner
             .wal
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .syncs
+            .syncs;
+        for shard in &self.inner.fast_shards {
+            total += shard
+                .wal
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .syncs;
+        }
+        total
     }
 
     pub(super) fn submit_op(&self, rec: WalRecord) -> SqlResult<u64> {
@@ -361,6 +483,31 @@ impl FastWalStorage {
         Ok(counter)
     }
 
+    /// Allocate the next auto-increment value without cloning the shared
+    /// counter Arc on the hot path.
+    pub(super) fn next_auto(&self, table: &str) -> SqlResult<i64> {
+        let ver = self
+            .inner
+            .meta_version
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let kc = crate::fast_state::table_key(table);
+        let k = kc.as_ref();
+        let hit = AUTO_LAST_TL.with(|c| {
+            let b = c.borrow();
+            if let Some((v, name, counter)) = b.as_ref() {
+                if *v == ver && name == k {
+                    return Some(counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+                }
+            }
+            None
+        });
+        if let Some(id) = hit {
+            return Ok(id);
+        }
+        let counter = self.auto_ref(table)?;
+        Ok(counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+
     pub(super) fn auto_ref_slow(&self, table: &str) -> SqlResult<Arc<AtomicI64>> {
         if let Some(cur) = self
             .inner
@@ -433,6 +580,27 @@ impl FastWalStorage {
 
 impl Drop for FastWalStorage {
     fn drop(&mut self) {
+        for shard in &self.inner.fast_shards {
+            let mut cs = shard.commit.lock().unwrap_or_else(|e| e.into_inner());
+            cs.closed = true;
+            shard.applier_cv.notify_all();
+            shard.result_cv.notify_all();
+            while cs.inflight > 0 || !cs.jobs.is_empty() {
+                let (g, _) = shard
+                    .result_cv
+                    .wait_timeout(cs, std::time::Duration::from_millis(10))
+                    .unwrap_or_else(|e| e.into_inner());
+                cs = g;
+            }
+            if let Some(handle) = shard
+                .applier
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                let _ = handle.join();
+            }
+        }
         let mut cs = self
             .inner
             .commit

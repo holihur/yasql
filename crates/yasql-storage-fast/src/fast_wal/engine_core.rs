@@ -24,6 +24,10 @@ pub(super) type Outbox = Vec<(Reply, SqlResult<OkVal>)>;
 pub(super) enum JobBody {
     /// Prepared mutation record (row ids / auto ids already allocated).
     Prepared(WalRecord),
+    /// Prepared auto-increment insert whose row id/auto id were engine-assigned
+    /// on a table with no unique constraints besides the auto PK (so batch
+    /// uniqueness validation is unnecessary).
+    PreparedAutoInsert(WalRecord),
     /// Optimistic UPDATE: conflict check happens in the elected batch leader
     /// against the live state plus any earlier job in the same batch.
     UpdateChecked {
@@ -66,16 +70,18 @@ pub(super) struct CommitState {
     pub(super) next_id: u64,
     pub(super) waiting_empty: bool,
     pub(super) waiting_batch: bool,
+    pub(super) want_full: bool,
     pub(super) first_job_at: Option<std::time::Instant>,
 }
 
 pub(super) fn take_wake(cs: &mut CommitState, target: usize, n: usize) -> bool {
-    if n == 1 && cs.waiting_empty {
+    if n == 1 && cs.waiting_empty && !cs.want_full {
         cs.waiting_empty = false;
         return true;
     }
-    if n >= target && cs.waiting_batch {
+    if n >= target && (cs.waiting_batch || cs.waiting_empty) {
         cs.waiting_batch = false;
+        cs.waiting_empty = false;
         return true;
     }
     false
@@ -83,6 +89,8 @@ pub(super) fn take_wake(cs: &mut CommitState, target: usize, n: usize) -> bool {
 
 pub(super) struct WalFile {
     pub(super) file: File,
+    pub(super) gate: Option<Arc<yasql_storage_api::ReaderGate>>,
+    pub(super) dsync: bool,
     pub(super) len: u64,
     /// Preallocated logical file length (sparse tail of zeroes). Appends
     /// overwrite within this allocation, avoiding per-append ext4 metadata
@@ -129,11 +137,25 @@ pub(super) fn wal_write_synced(guard: &mut WalFile, buf: &[u8]) -> SqlResult<()>
         preallocate_zeroed(&guard.file, from, new_cap).map_err(io_err)?;
         guard.cap = new_cap;
     }
-    guard
-        .file
-        .write_all_at(buf, guard.len)
-        .map_err(io_err)?;
-    guard.file.sync_data().map_err(io_err)?;
+    if guard.dsync {
+        guard
+            .file
+            .write_all_at(buf, guard.len)
+            .map_err(io_err)?;
+    } else {
+        guard
+            .file
+            .write_all_at(buf, guard.len)
+            .map_err(io_err)?;
+        if let Some(gate) = &guard.gate {
+            gate.open();
+        }
+        let sync_res = guard.file.sync_data();
+        if let Some(gate) = &guard.gate {
+            gate.close();
+        }
+        sync_res.map_err(io_err)?;
+    }
     guard.len = end;
     guard.syncs += 1;
     guard.records += 1;
@@ -271,14 +293,49 @@ pub(super) fn pin_current_thread(cpu: usize) {
     let _ = cpu;
 }
 
+pub(super) fn boost_current_thread() {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ENABLED.get_or_init(|| {
+        std::env::var("YASQL_RT_BOOST")
+            .map(|v| v != "0")
+            .unwrap_or(false)
+    });
+    if !on {
+        return;
+    }
+    if let Ok(link) = std::fs::read_link("/proc/thread-self") {
+        if let Some(tid) = link.file_name().and_then(|s| s.to_str()) {
+            let _ = std::process::Command::new("chrt")
+                .args(["-r", "2", "-p", tid])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    }
+}
+
 pub(super) fn parse_cpu_list(raw: &str) -> Vec<usize> {
     raw.split(',')
         .filter_map(|part| part.trim().parse::<usize>().ok())
         .collect()
 }
 
+pub(super) struct FastShard {
+    pub(super) writer_count: std::sync::atomic::AtomicUsize,
+    pub(super) wal: Mutex<WalFile>,
+    pub(super) commit: Mutex<CommitState>,
+    pub(super) applier_cv: std::sync::Condvar,
+    pub(super) result_cv: std::sync::Condvar,
+    pub(super) applier: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
 pub(super) struct Inner {
+    pub(super) id: u64,
+    pub(super) fast_shards: Vec<Arc<FastShard>>,
+    pub(super) barrier: RwLock<()>,
+    pub(super) sharded_writes: AtomicBool,
     pub(super) state: RwLock<State>,
+    pub(super) reader_gate: Arc<yasql_storage_api::ReaderGate>,
     pub(super) wal: Mutex<WalFile>,
     pub(super) scanned: AtomicU64,
     pub(super) dir: PathBuf,
@@ -361,6 +418,31 @@ pub(super) struct TableMeta {
     pub(super) schema: Arc<TableSchema>,
     pub(super) row_count: AtomicU64,
     pub(super) needs_implicit: bool,
+    pub(super) shardable: bool,
+}
+
+pub(super) fn auto_pk_only_schema(schema: &TableSchema) -> bool {
+    if !schema.foreign_keys.is_empty() || !schema.uniques.is_empty() {
+        return false;
+    }
+    if schema.indexes.iter().any(|ix| ix.unique) {
+        return false;
+    }
+    let mut pk = None;
+    let mut count = 0usize;
+    for (i, c) in schema.columns.iter().enumerate() {
+        if c.primary_key {
+            pk = Some(i);
+            count += 1;
+        }
+    }
+    if count != 1 {
+        return false;
+    }
+    match schema.auto_increment_column() {
+        Some(ai) => pk == Some(ai),
+        None => false,
+    }
 }
 
 thread_local! {
@@ -379,12 +461,14 @@ pub(super) fn build_meta_map(state: &State) -> HashMap<String, Arc<TableMeta>> {
         let k = crate::fast_state::key_dir(&name);
         let has_triggers = state.has_triggers_for_table(&name);
         let has_fk = state.has_fk_involvement(&name);
+        let needs_implicit = has_triggers || has_fk;
         map.insert(
             k,
             Arc::new(TableMeta {
+                shardable: !needs_implicit && auto_pk_only_schema(&t.schema),
                 schema: Arc::new(t.schema.clone()),
                 row_count: AtomicU64::new(t.rows.len() as u64),
-                needs_implicit: has_triggers || has_fk,
+                needs_implicit,
             }),
         );
     }
@@ -569,18 +653,27 @@ pub(super) fn apply_record(state: &mut State, rec: &WalRecord) -> SqlResult<u64>
     }
 }
 
+fn truncate_wal(wal: &Mutex<WalFile>) -> SqlResult<()> {
+    let mut wal = wal.lock().unwrap_or_else(|e| e.into_inner());
+    wal.file.set_len(0).map_err(io_err)?;
+    wal.file.sync_data().map_err(io_err)?;
+    wal.len = 0;
+    wal.cap = 0;
+    Ok(())
+}
+
 pub(super) fn do_checkpoint(inner: &Inner) -> SqlResult<()> {
     {
         let state = inner.state.read().unwrap_or_else(|e| e.into_inner());
         write_snapshot(&inner.dir, &state)?;
     }
-    let mut wal = inner.wal.lock().unwrap_or_else(|e| e.into_inner());
-    // Drop all frames. The next append re-preallocates the sparse tail lazily
-    // so a quiescent/shutdown server keeps an empty, inspectable wal.log.
-    wal.file.set_len(0).map_err(io_err)?;
-    wal.file.sync_data().map_err(io_err)?;
-    wal.len = 0;
-    wal.cap = 0;
+    truncate_wal(&inner.wal)?;
+    for shard in &inner.fast_shards {
+        truncate_wal(&shard.wal)?;
+    }
+    inner
+        .sharded_writes
+        .store(false, std::sync::atomic::Ordering::Release);
     Ok(())
 }
 

@@ -202,8 +202,63 @@ impl PacketIo {
         self.seq = 0;
     }
 
+    pub fn set_sequence(&mut self, seq: u8) {
+        self.seq = seq;
+    }
+
+    pub fn take_unread_bytes(&mut self) -> Vec<u8> {
+        let unread = if self.rpos < self.rlen {
+            self.rbuf[self.rpos..self.rlen].to_vec()
+        } else {
+            Vec::new()
+        };
+        self.rpos = 0;
+        self.rlen = 0;
+        unread
+    }
+
+    pub fn set_nonblocking(&mut self, nonblocking: bool) -> io::Result<()> {
+        match self.stream.as_ref() {
+            Some(Conn::Plain(s)) => s.set_nonblocking(nonblocking),
+            _ => Ok(()),
+        }
+    }
+
+    pub fn read_raw(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self.stream.as_mut() {
+            Some(Conn::Plain(s)) => s.read(buf),
+            Some(Conn::Tls(s)) => s.read(buf),
+            None => Err(io::Error::new(io::ErrorKind::NotConnected, "connection closed")),
+        }
+    }
+
+    /// Detach a plain TCP stream together with any bytes already buffered but
+    /// not yet consumed by the packet layer (used by the writer reactor).
+    pub fn take_plain_and_unread(&mut self) -> Option<(TcpStream, Vec<u8>)> {
+        let _ = self.flush_writes();
+        let unread = if self.rpos < self.rlen {
+            self.rbuf[self.rpos..self.rlen].to_vec()
+        } else {
+            Vec::new()
+        };
+        self.rpos = 0;
+        self.rlen = 0;
+        match self.stream.take()? {
+            Conn::Plain(s) => Some((s, unread)),
+            other => {
+                self.stream = Some(other);
+                None
+            }
+        }
+    }
+
     pub fn sequence(&self) -> u8 {
         self.seq
+    }
+
+    /// Flush any buffered response bytes to the socket immediately.
+    pub fn flush_pending(&mut self) -> io::Result<()> {
+        self.flush_writes()
     }
 
     fn flush_writes(&mut self) -> io::Result<()> {

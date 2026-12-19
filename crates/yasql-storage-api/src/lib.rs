@@ -533,6 +533,59 @@ pub fn validate_unique_state(
 /// Deferred acknowledgement for accepted writes: `(affected_rows, last_insert_id)`.
 pub type InsertAck = Box<dyn FnOnce(SqlResult<(u64, u64)>) + Send>;
 
+/// Phase gate: readers may run while the WAL applier waits on fdatasync, and
+/// are paused during the short commit/ACK roundtrip so the writer critical
+/// path is not delayed on small hosts.
+#[derive(Debug)]
+pub struct ReaderGate {
+    open: std::sync::atomic::AtomicBool,
+    lock: std::sync::Mutex<()>,
+    cv: std::sync::Condvar,
+}
+
+impl Default for ReaderGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ReaderGate {
+    pub fn new() -> ReaderGate {
+        ReaderGate {
+            open: std::sync::atomic::AtomicBool::new(true),
+            lock: std::sync::Mutex::new(()),
+            cv: std::sync::Condvar::new(),
+        }
+    }
+    pub fn wait(&self) {
+        if self.open.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        let mut guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !self.open.load(std::sync::atomic::Ordering::Acquire) {
+            let (g, _) = self
+                .cv
+                .wait_timeout(guard, std::time::Duration::from_millis(5))
+                .unwrap_or_else(|e| e.into_inner());
+            guard = g;
+            if !self.open.load(std::sync::atomic::Ordering::Acquire) {
+                break;
+            }
+        }
+    }
+    pub fn open(&self) {
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.open.store(true, std::sync::atomic::Ordering::Release);
+        self.cv.notify_all();
+    }
+    pub fn close(&self) {
+        self.open.store(false, std::sync::atomic::Ordering::Release);
+    }
+    pub fn is_open(&self) -> bool {
+        self.open.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
 /// The contract every storage engine must satisfy.
 ///
 /// All methods take `&self`: implementations are responsible for their own
@@ -631,8 +684,28 @@ pub trait Storage: Send + Sync {
         Ok(false)
     }
 
+    /// Single-row deferred auto-increment insert. `auto_only` is true when the
+    /// caller verified the auto column will be engine-assigned and the table
+    /// has no uniqueness constraints beyond a single auto-increment primary key.
+    fn insert_auto_row_deferred(
+        &self,
+        table: &str,
+        row: Vec<Value>,
+        auto_col: usize,
+        auto_only: bool,
+        ack: InsertAck,
+    ) -> SqlResult<bool> {
+        let _ = auto_only;
+        self.insert_auto_deferred(table, vec![row], auto_col, ack)
+    }
+
     fn supports_deferred_insert(&self) -> bool {
         false
+    }
+
+    /// Optional reader phase gate (fast WAL commit path).
+    fn reader_gate(&self) -> Option<&std::sync::Arc<ReaderGate>> {
+        None
     }
 
     /// Deferred-ack variant of `increment_by_unique`.

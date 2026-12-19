@@ -1,19 +1,72 @@
 use super::*;
+use std::rc::Rc;
 use super::record::*;
 use super::engine_core::*;
+
+fn ack_inline_enabled() -> bool {
+    static INLINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *INLINE.get_or_init(|| {
+        std::env::var("YASQL_ACK_INLINE")
+            .map(|v| v != "0")
+            .unwrap_or(true)
+    })
+}
+
+fn ack_inline_split() -> usize {
+    static SPLIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *SPLIT.get_or_init(|| {
+        std::env::var("YASQL_ACK_SPLIT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(usize::MAX)
+    })
+}
+
+fn deliver_acks(inner: &Arc<Inner>, callbacks: Vec<(AckFn, SqlResult<OkVal>)>) {
+    if callbacks.is_empty() {
+        return;
+    }
+    if !ack_inline_enabled() {
+        inner.ack_queue.push_callbacks(callbacks);
+        return;
+    }
+    let split = ack_inline_split();
+    if split >= callbacks.len() {
+        for (cb, res) in callbacks {
+            cb(res);
+        }
+        return;
+    }
+    let mut iter = callbacks.into_iter();
+    let inline_part: Vec<(AckFn, SqlResult<OkVal>)> = iter.by_ref().take(split).collect();
+    let rest: Vec<(AckFn, SqlResult<OkVal>)> = iter.collect();
+    if !rest.is_empty() {
+        inner.ack_queue.push_callbacks(rest);
+    }
+    for (cb, res) in inline_part {
+        cb(res);
+    }
+}
+
 /// Process a batch of prepared single-statement / optimistic-update jobs with
 /// one WAL append+fsync when the whole batch validates.
-pub(super) fn process_prepared_batch(inner: &Arc<Inner>, jobs: Vec<Job>, outbox: &mut Outbox) {
+pub(super) fn process_prepared_batch(inner: &Arc<Inner>, wal: &Mutex<WalFile>, jobs: Vec<Job>, outbox: &mut Outbox) {
     let job_count = jobs.len();
     let mut planned: Vec<(WalRecord, JobPayload, Reply)> = Vec::with_capacity(job_count);
     let mut errors: Vec<(Reply, SqlResult<OkVal>)> = Vec::new();
+    let mut all_auto_insert = true;
     let valid = {
         let state = inner.state.read().unwrap_or_else(|e| e.into_inner());
         let mut batch_changed: std::collections::HashSet<(String, RowId)> =
             std::collections::HashSet::new();
         for job in jobs {
             match job.body {
+                JobBody::PreparedAutoInsert(rec) => {
+                    all_auto_insert &= matches!(rec, WalRecord::Insert { .. });
+                    planned.push((rec, job.payload, job.id));
+                }
                 JobBody::Prepared(rec) => {
+                    all_auto_insert = false;
                     match &rec {
                         WalRecord::Update { table, changes } => {
                             for (id, _) in changes {
@@ -34,6 +87,7 @@ pub(super) fn process_prepared_batch(inner: &Arc<Inner>, jobs: Vec<Job>, outbox:
                     changes,
                     snapshot_ts,
                 } => {
+                    all_auto_insert = false;
                     let conflict = changes.iter().any(|(id, _)| {
                         state.row_changed_since(&table, *id, snapshot_ts)
                             || batch_changed.contains(&(table.clone(), *id))
@@ -52,6 +106,7 @@ pub(super) fn process_prepared_batch(inner: &Arc<Inner>, jobs: Vec<Job>, outbox:
                     }
                 }
                 JobBody::Increment { table, key_cols, key_values, changes } => {
+                    all_auto_insert = false;
                     planned.push((
                         WalRecord::Increment { table, key_cols, key_values, changes },
                         job.payload,
@@ -72,6 +127,8 @@ pub(super) fn process_prepared_batch(inner: &Arc<Inner>, jobs: Vec<Job>, outbox:
         }
         if planned.is_empty() {
             false
+        } else if all_auto_insert {
+            true
         } else {
             let recs: Vec<&WalRecord> = planned.iter().map(|(r, _, _)| r).collect();
             state.validate_batch_refs(&recs).is_ok()
@@ -84,7 +141,7 @@ pub(super) fn process_prepared_batch(inner: &Arc<Inner>, jobs: Vec<Job>, outbox:
     let recs: Vec<&WalRecord> = planned.iter().map(|(r, _, _)| r).collect();
     if valid {
         inner.wal_batches.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if let Err(e) = append_batch_refs(&inner.wal, &recs) {
+        if let Err(e) = append_batch_refs(wal, &recs) {
             for (_, _, reply) in planned {
                 outbox.push((reply, Err(e.clone())));
             }
@@ -172,7 +229,7 @@ pub(super) fn process_prepared_batch(inner: &Arc<Inner>, jobs: Vec<Job>, outbox:
             }
             drop(meta_map);
             drop(st);
-            inner.ack_queue.push_callbacks(callbacks);
+            deliver_acks(inner, callbacks);
             return;
         }
         {
@@ -245,7 +302,7 @@ pub(super) fn process_prepared_batch(inner: &Arc<Inner>, jobs: Vec<Job>, outbox:
             outbox.push((reply, Err(e)));
             continue;
         }
-        if let Err(e) = append_batch_refs(&inner.wal, &[&rec]) {
+        if let Err(e) = append_batch_refs(wal, &[&rec]) {
             outbox.push((reply, Err(e)));
             continue;
         }
@@ -309,7 +366,10 @@ pub(super) fn process_jobs(inner: &Arc<Inner>, jobs: Vec<Job>) {
     for job in jobs {
         let Job { id, body, payload } = job;
         match body {
-            JobBody::Prepared(_) | JobBody::UpdateChecked { .. } | JobBody::Increment { .. } => {
+            JobBody::Prepared(_)
+            | JobBody::PreparedAutoInsert(_)
+            | JobBody::UpdateChecked { .. }
+            | JobBody::Increment { .. } => {
                 prepared.push(Job { id, body, payload });
             }
             JobBody::Txn {
@@ -317,14 +377,14 @@ pub(super) fn process_jobs(inner: &Arc<Inner>, jobs: Vec<Job>) {
                 snapshot_ts,
             } => {
                 if !prepared.is_empty() {
-                    process_prepared_batch(inner, std::mem::take(&mut prepared), &mut outbox);
+                    process_prepared_batch(inner, &inner.wal, std::mem::take(&mut prepared), &mut outbox);
                 }
                 let _ = payload;
                 process_txn_job(inner, commits, snapshot_ts, id, &mut outbox);
             }
             JobBody::Checkpoint => {
                 if !prepared.is_empty() {
-                    process_prepared_batch(inner, std::mem::take(&mut prepared), &mut outbox);
+                    process_prepared_batch(inner, &inner.wal, std::mem::take(&mut prepared), &mut outbox);
                 }
                 let res = do_checkpoint(inner);
                 outbox.push((id, res.map(|_| OkVal::Unit)));
@@ -332,7 +392,7 @@ pub(super) fn process_jobs(inner: &Arc<Inner>, jobs: Vec<Job>) {
         }
     }
     if !prepared.is_empty() {
-        process_prepared_batch(inner, prepared, &mut outbox);
+        process_prepared_batch(inner, &inner.wal, prepared, &mut outbox);
     }
     let has_sync_reply = outbox.iter().any(|(r, _)| matches!(r, Reply::Id(_)));
     if has_sync_reply {
@@ -371,9 +431,7 @@ pub(super) fn process_jobs(inner: &Arc<Inner>, jobs: Vec<Job>) {
         }
         cs.inflight = cs.inflight.saturating_sub(total);
         drop(cs);
-        if !callbacks.is_empty() {
-            inner.ack_queue.push_callbacks(callbacks);
-        }
+        deliver_acks(inner, callbacks);
         inner.result_cv.notify_all();
         let closed_done = {
             let cs = inner.commit.lock().unwrap_or_else(|e| e.into_inner());
@@ -447,6 +505,14 @@ pub(super) fn submit_deferred(
     payload: JobPayload,
     cb: AckFn,
 ) -> SqlResult<()> {
+    if let Some(shard) = select_fast_shard(inner, &body) {
+        let job = Job {
+            id: Reply::Callback(cb),
+            body,
+            payload,
+        };
+        return enqueue_fast(inner, &shard, job);
+    }
     let job = Job {
         id: Reply::Callback(cb),
         body,
@@ -455,33 +521,224 @@ pub(super) fn submit_deferred(
     enqueue_job(inner, job)
 }
 
+thread_local! {
+    static FAST_SHARD_TLS: std::cell::RefCell<Option<(u64, usize, Rc<FastShardGuard>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+static NEXT_WRITER_SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+struct FastShardGuard(Arc<FastShard>);
+impl Drop for FastShardGuard {
+    fn drop(&mut self) {
+        self.0
+            .writer_count
+            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+fn table_is_shardable(inner: &Arc<Inner>, table: &str) -> bool {
+    let kc = crate::fast_state::table_key(table);
+    inner
+        .meta
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(kc.as_ref())
+        .map(|m| m.shardable)
+        .unwrap_or(false)
+}
+
+fn select_fast_shard(inner: &Arc<Inner>, body: &JobBody) -> Option<Arc<FastShard>> {
+    if inner.fast_shards.is_empty() {
+        return None;
+    }
+    let routable = match body {
+        JobBody::PreparedAutoInsert(_) => true,
+        JobBody::Increment { table, .. } => !table_is_shardable(inner, table),
+        _ => false,
+    };
+    if !routable {
+        return None;
+    }
+    let extras = inner.fast_shards.len();
+    let idx = FAST_SHARD_TLS.with(|cell| {
+        let mut c = cell.borrow_mut();
+        if let Some((sid, idx, _)) = c.as_ref() {
+            if *sid == inner.id && *idx < extras {
+                return *idx;
+            }
+        }
+        let seq = NEXT_WRITER_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let idx = (seq / 2) % extras;
+        let shard = inner.fast_shards[idx].clone();
+        shard
+            .writer_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        *c = Some((inner.id, idx, Rc::new(FastShardGuard(shard))));
+        idx
+    });
+    Some(inner.fast_shards[idx].clone())
+}
+
+fn enqueue_fast(inner: &Arc<Inner>, shard: &Arc<FastShard>, job: Job) -> SqlResult<()> {
+    let target = shard
+        .writer_count
+        .load(std::sync::atomic::Ordering::Relaxed)
+        .clamp(1, inner.group_target);
+    let wake = {
+        let mut cs = shard.commit.lock().unwrap_or_else(|e| e.into_inner());
+        if cs.closed {
+            return Err(closed());
+        }
+        if cs.jobs.is_empty() {
+            cs.first_job_at = Some(std::time::Instant::now());
+        }
+        cs.jobs.push(job);
+        cs.inflight += 1;
+        let n = cs.jobs.len();
+        take_wake(&mut cs, target, n)
+    };
+    if wake {
+        shard.applier_cv.notify_one();
+    }
+    Ok(())
+}
+
+pub(super) fn fast_shard_loop(inner: &Arc<Inner>, shard: &Arc<FastShard>) {
+    let mut last_batch_len = 1usize;
+    loop {
+        let target = shard
+            .writer_count
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .clamp(1, inner.group_target);
+        let jobs = {
+            let mut cs = shard.commit.lock().unwrap_or_else(|e| e.into_inner());
+            if cs.jobs.is_empty() && cs.closed {
+                return;
+            }
+            let want_full = target > 1 && last_batch_len >= target;
+            cs.want_full = want_full;
+            let mut partial_timeout = false;
+            while cs.jobs.is_empty() && !cs.closed {
+                cs.waiting_empty = true;
+                let timeout_us = if want_full { 1500 } else { 2000 };
+                let (guard, _) = shard
+                    .applier_cv
+                    .wait_timeout(cs, std::time::Duration::from_micros(timeout_us))
+                    .unwrap_or_else(|e| e.into_inner());
+                cs = guard;
+                cs.waiting_empty = false;
+                if !cs.jobs.is_empty() && want_full && cs.jobs.len() < target {
+                    partial_timeout = true;
+                }
+            }
+            if cs.jobs.is_empty() && cs.closed {
+                return;
+            }
+            if !partial_timeout && cs.jobs.len() < target {
+                let probe_us = inner.group_probe_us;
+                let first = cs.first_job_at.unwrap_or_else(std::time::Instant::now);
+                let max_deadline =
+                    first + std::time::Duration::from_micros(inner.group_window_us);
+                let mut probing = last_batch_len <= 1 && cs.jobs.len() <= 1;
+                let probe_deadline = if probing {
+                    Some(std::time::Instant::now() + std::time::Duration::from_micros(probe_us))
+                } else {
+                    None
+                };
+                while cs.jobs.len() < target && !cs.closed {
+                    let now = std::time::Instant::now();
+                    if now >= max_deadline {
+                        break;
+                    }
+                    let wait_until = if probing && cs.jobs.len() <= 1 {
+                        let pd = probe_deadline.unwrap_or(now);
+                        if now >= pd {
+                            break;
+                        }
+                        pd.min(max_deadline)
+                    } else {
+                        probing = false;
+                        max_deadline
+                    };
+                    cs.waiting_batch = true;
+                    let (guard, _) = shard
+                        .applier_cv
+                        .wait_timeout(cs, wait_until - now)
+                        .unwrap_or_else(|e| e.into_inner());
+                    cs = guard;
+                    cs.waiting_batch = false;
+                }
+            }
+            let jobs = std::mem::take(&mut cs.jobs);
+            cs.first_job_at = None;
+            jobs
+        };
+        last_batch_len = jobs.len();
+        let count = jobs.len();
+        let _barrier = inner.barrier.read().unwrap_or_else(|e| e.into_inner());
+        inner
+            .sharded_writes
+            .store(true, std::sync::atomic::Ordering::Release);
+        let mut outbox: Outbox = Vec::with_capacity(count);
+        process_prepared_batch(inner, &shard.wal, jobs, &mut outbox);
+        for (reply, res) in outbox {
+            match reply {
+                Reply::Callback(cb) => cb(res),
+                Reply::Id(id) => {
+                    let mut cs = shard.commit.lock().unwrap_or_else(|e| e.into_inner());
+                    cs.results.insert(id, res);
+                    shard.result_cv.notify_all();
+                }
+            }
+        }
+        let closed_done = {
+            let mut cs = shard.commit.lock().unwrap_or_else(|e| e.into_inner());
+            cs.inflight = cs.inflight.saturating_sub(count);
+            let done = cs.closed && cs.inflight == 0 && cs.jobs.is_empty();
+            if done {
+                shard.result_cv.notify_all();
+                shard.applier_cv.notify_all();
+            }
+            done
+        };
+        let _ = closed_done;
+    }
+}
+
 pub(super) fn applier_loop(inner: &Arc<Inner>) {
     let target = inner.group_target;
     let window_us = inner.group_window_us;
-    let mut last_batch_single = true;
+    let mut last_batch_len = 1usize;
     loop {
         let jobs = {
             let mut cs = inner.commit.lock().unwrap_or_else(|e| e.into_inner());
             if cs.jobs.is_empty() && cs.closed {
                 return;
             }
+            let want_full = target > 1 && last_batch_len >= target;
+            cs.want_full = want_full;
+            let mut partial_timeout = false;
             while cs.jobs.is_empty() && !cs.closed {
                 cs.waiting_empty = true;
+                let timeout_us = if want_full { 1500 } else { 2000 };
                 let (guard, _) = inner
                     .applier_cv
-                    .wait_timeout(cs, std::time::Duration::from_millis(50))
+                    .wait_timeout(cs, std::time::Duration::from_micros(timeout_us))
                     .unwrap_or_else(|e| e.into_inner());
                 cs = guard;
                 cs.waiting_empty = false;
+                if !cs.jobs.is_empty() && want_full && cs.jobs.len() < target {
+                    partial_timeout = true;
+                }
             }
             if cs.jobs.is_empty() && cs.closed {
                 return;
             }
-            if cs.jobs.len() < target {
+            if !partial_timeout && cs.jobs.len() < target {
                 let probe_us = inner.group_probe_us;
                 let first = cs.first_job_at.unwrap_or_else(std::time::Instant::now);
                 let max_deadline = first + std::time::Duration::from_micros(window_us);
-                let mut probing = last_batch_single && cs.jobs.len() <= 1;
+                let mut probing = last_batch_len <= 1 && cs.jobs.len() <= 1;
                 let probe_deadline = if probing {
                     Some(std::time::Instant::now() + std::time::Duration::from_micros(probe_us))
                 } else {
@@ -515,7 +772,21 @@ pub(super) fn applier_loop(inner: &Arc<Inner>) {
             cs.first_job_at = None;
             jobs
         };
-        last_batch_single = jobs.len() <= 1;
-        process_jobs(inner, jobs);
+        last_batch_len = jobs.len();
+        if !inner.fast_shards.is_empty() {
+            let has_checkpoint = jobs.iter().any(|j| matches!(j.body, JobBody::Checkpoint));
+            let guard = inner.barrier.write().unwrap_or_else(|e| e.into_inner());
+            if !has_checkpoint
+                && inner
+                    .sharded_writes
+                    .load(std::sync::atomic::Ordering::Acquire)
+            {
+                let _ = do_checkpoint(inner);
+            }
+            process_jobs(inner, jobs);
+            drop(guard);
+        } else {
+            process_jobs(inner, jobs);
+        }
     }
 }

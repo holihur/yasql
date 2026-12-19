@@ -249,11 +249,66 @@ fn unique_key_key_schema(schema: &TableSchema, row: &[Value], cols: &[usize]) ->
     if cols.is_empty() {
         return Some(KeyKey::Many(Vec::new()));
     }
+    // Fast path: no prefix-index applies to this column set, so build the key
+    // directly without the temporary Vec<Option<u32>> / Vec<KeyPart> the
+    // generic schema helper allocates.
+    if !schema
+        .indexes
+        .iter()
+        .any(|ix| ix.columns == cols && ix.unique && ix.prefixes.iter().any(|p| p.is_some()))
+    {
+        if cols.len() == 1 {
+            let kp = yasql_storage_api::key_part_for_schema_col(
+                schema,
+                cols[0],
+                row.get(cols[0]).unwrap_or(&Value::Null),
+            );
+            if kp == KeyPart::Null {
+                return None;
+            }
+            return Some(KeyKey::One(kp));
+        }
+        let mut parts = Vec::with_capacity(cols.len());
+        for &c in cols {
+            let kp = yasql_storage_api::key_part_for_schema_col(
+                schema,
+                c,
+                row.get(c).unwrap_or(&Value::Null),
+            );
+            if kp == KeyPart::Null {
+                return None;
+            }
+            parts.push(kp);
+        }
+        return Some(KeyKey::Many(parts));
+    }
     let parts = yasql_storage_api::unique_key_for_schema(schema, row, cols)?;
     Some(key_from_parts(parts))
 }
 
 fn index_key_schema(schema: &TableSchema, row: &[Value], cols: &[usize]) -> KeyKey {
+    if !schema
+        .indexes
+        .iter()
+        .any(|ix| ix.columns == cols && ix.prefixes.iter().any(|p| p.is_some()))
+    {
+        if cols.len() == 1 {
+            return KeyKey::One(yasql_storage_api::key_part_for_schema_col(
+                schema,
+                cols[0],
+                row.get(cols[0]).unwrap_or(&Value::Null),
+            ));
+        }
+        let mut parts = Vec::with_capacity(cols.len());
+        for &c in cols {
+            parts.push(yasql_storage_api::key_part_for_schema_col(
+                schema,
+                c,
+                row.get(c).unwrap_or(&Value::Null),
+            ));
+        }
+        return key_from_parts(parts);
+    }
     key_from_parts(yasql_storage_api::index_key_for_schema(schema, row, cols))
 }
 

@@ -27,9 +27,9 @@ impl FastState {
         let t = tables
             .get_mut(k)
             .ok_or_else(|| table_not_found("yasql", table))?;
-        let groups = t.unique_cols.clone();
-        let sec_cols = t.secondary_cols.clone();
-        let schema = t.schema.clone();
+        let groups = &t.unique_cols;
+        let sec_cols = &t.secondary_cols;
+        let schema = &t.schema;
         let auto_idx = t.schema.auto_increment_column();
         let pk_col = t.pk_col;
         let mut pk_aligned = t.pk_row_aligned;
@@ -61,14 +61,14 @@ impl FastState {
             if let Some(index) = index_opt.as_mut() {
                 if old.is_none() {
                     for (gi, cols) in groups.iter().enumerate() {
-                        if let Some(nk) = unique_key_key_schema(&schema, &values, cols) {
+                        if let Some(nk) = unique_key_key_schema(schema, &values, cols) {
                             if let Some(m) = index.groups.get_mut(gi) {
                                 set_hash(m, nk, ts, Some(id));
                             }
                         }
                         if cols.len() == 1 {
                             let part =
-                                yasql_storage_api::key_part_for_schema_col(&schema, cols[0], values.get(cols[0]).unwrap_or(&Value::Null));
+                                yasql_storage_api::key_part_for_schema_col(schema, cols[0], values.get(cols[0]).unwrap_or(&Value::Null));
                             if part != KeyPart::Null {
                                 if let Some(m) = index.ranges.get_mut(gi) {
                                     set_btree(m, part, ts, Some(id));
@@ -78,7 +78,7 @@ impl FastState {
                     }
                     let new_sk = pk_sort_key(pk_col, id, &values);
                     for (si, cols) in sec_cols.iter().enumerate() {
-                        let new_key = index_key_schema(&schema, &values, cols);
+                        let new_key = index_key_schema(schema, &values, cols);
                         if let Some(m) = index.secondary.get_mut(si) {
                             let rh = m.entry(new_key).or_default();
                             set_btree(rh, new_sk.clone(), ts, true);
@@ -88,8 +88,8 @@ impl FastState {
                     continue;
                 }
                 for (gi, cols) in groups.iter().enumerate() {
-                    let old_key = old.as_ref().and_then(|r| unique_key_key_schema(&schema, r, cols));
-                    let new_key = unique_key_key_schema(&schema, &values, cols);
+                    let old_key = old.as_ref().and_then(|r| unique_key_key_schema(schema, r, cols));
+                    let new_key = unique_key_key_schema(schema, &values, cols);
                     if old_key != new_key {
                         if let (Some(ok), Some(m)) = (old_key, index.groups.get_mut(gi)) {
                             set_hash(m, ok, ts, None);
@@ -103,9 +103,9 @@ impl FastState {
                     if cols.len() == 1 {
                         let old_part = old
                             .as_ref()
-                            .map(|r| yasql_storage_api::key_part_for_schema_col(&schema, cols[0], r.get(cols[0]).unwrap_or(&Value::Null)));
+                            .map(|r| yasql_storage_api::key_part_for_schema_col(schema, cols[0], r.get(cols[0]).unwrap_or(&Value::Null)));
                         let new_part =
-                            yasql_storage_api::key_part_for_schema_col(&schema, cols[0], values.get(cols[0]).unwrap_or(&Value::Null));
+                            yasql_storage_api::key_part_for_schema_col(schema, cols[0], values.get(cols[0]).unwrap_or(&Value::Null));
                         if old_part != Some(new_part.clone()) {
                             if let Some(op) = old_part {
                                 if op != KeyPart::Null {
@@ -125,8 +125,8 @@ impl FastState {
                 let new_sk = pk_sort_key(pk_col, id, &values);
                 let old_sk = old.as_ref().map(|r| pk_sort_key(pk_col, id, r));
                 for (si, cols) in sec_cols.iter().enumerate() {
-                    let old_key = old.as_ref().map(|r| index_key_schema(&schema, r, cols));
-                    let new_key = index_key_schema(&schema, &values, cols);
+                    let old_key = old.as_ref().map(|r| index_key_schema(schema, r, cols));
+                    let new_key = index_key_schema(schema, &values, cols);
                     if let Some(m) = index.secondary.get_mut(si) {
                         if old_key.as_ref() != Some(&new_key) {
                             if let Some(ok) = old_key {

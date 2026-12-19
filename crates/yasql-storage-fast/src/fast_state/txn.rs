@@ -242,6 +242,7 @@ impl FastState {
             struct InsertTable<'a, 'r> {
                 key: &'r str,
                 t: &'a MemTable,
+                schema: &'a TableSchema,
                 index: Option<&'a TableIndex>,
                 seen: Vec<Vec<KeyKey>>,
                 rows_cap: usize,
@@ -267,6 +268,7 @@ impl FastState {
                         tables.push(InsertTable {
                             key: table,
                             t,
+                            schema: &t.schema,
                             index,
                             seen: Vec::new(),
                             rows_cap: rows.len(),
@@ -281,11 +283,11 @@ impl FastState {
                         tables[pos].seen.push(Vec::with_capacity(cap));
                     }
                 }
-                let schema = tables[pos].t.schema.clone();
+                let schema = tables[pos].schema;
                 let tb = &mut tables[pos];
                 for (_id, values) in rows {
                     for (gi, (label, cols)) in tb.t.unique_specs.iter().enumerate() {
-                        let Some(key) = unique_key_key_schema(&schema, values, cols) else {
+                        let Some(key) = unique_key_key_schema(schema, values, cols) else {
                             continue;
                         };
                         if tb.seen[gi].iter().any(|k| k == &key) {

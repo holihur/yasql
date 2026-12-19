@@ -39,7 +39,6 @@ impl AckGate {
     }
 
     pub(super) fn hold(self: &Arc<Self>) -> AckHold {
-        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         self.pending
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         AckHold { gate: self.clone() }
@@ -115,6 +114,7 @@ pub(super) fn handle_connection(
     let multi_statements = client_caps & CAP_MULTI_STATEMENTS != 0;
 
     let mut query_cache: Vec<(String, crate::sql::ast::Stmt)> = Vec::new();
+    let mut handoff_requested = false;
     let result = (|| -> io::Result<()> {
     let mut packet_buf: Vec<u8> = Vec::with_capacity(256);
     loop {
@@ -132,148 +132,56 @@ pub(super) fn handle_connection(
         let cmd = packet_buf[0];
         let data = &packet_buf[1..];
 
-        match cmd {
-            COM_QUIT => return Ok(()),
-            COM_PING => write_ok(&mut io, session_status(&session))?,
-            COM_INIT_DB => {
-                let db = String::from_utf8_lossy(data).to_string();
-                match engine::use_database(storage.as_ref(), &mut session, &db) {
-                    Ok(()) => write_ok(&mut io, session_status(&session))?,
-                    Err(e) => {
-                        crate::error_analysis::record(e.code, e.state, &e.msg, &session.db, &format!("USE {}", db));
-                        write_err(&mut io, &e)?;
-                    }
+        let outcome = process_command(
+            &mut io,
+            storage.as_ref(),
+            conn_id,
+            &mut session,
+            cmd,
+            data,
+            multi_statements,
+            &cfg,
+            &shutdown,
+            &mut query_cache,
+            ack_stream.as_ref(),
+            ack_gate.as_ref(),
+            &mut stmts,
+            &mut next_stmt_id,
+        )?;
+        match outcome {
+            CommandOutcome::Continue => {}
+            CommandOutcome::Quit | CommandOutcome::Shutdown => return Ok(()),
+            CommandOutcome::Deferred => {
+                if reactor_enabled() && !io.is_tls() {
+                    handoff_requested = true;
+                    return Ok(());
                 }
-            }
-            COM_QUERY => {
-                let decoded = match decode_query_bytes_for_session(data, &session) {
-                    Ok(s) => s,
-                    Err(e) => { write_err(&mut io, &e)?; continue; }
-                };
-                let sql: &str = &decoded;
-                run_query(
-                    &mut io,
-                    storage.as_ref(),
-                    &mut session,
-                    sql,
-                    multi_statements,
-                    &cfg,
-                    &shutdown,
-                    &mut query_cache,
-                    ack_stream.as_ref(),
-                    ack_gate.as_ref(),
-                )?;
-            }
-            COM_STMT_PREPARE => {
-                let sql = match decode_query_bytes_for_session(data, &session) {
-                    Ok(s) => s,
-                    Err(e) => { write_err(&mut io, &e)?; continue; }
-                };
-                let prepared = parser::parse_with_params(&sql).and_then(|(stmt, params)| {
-                    let columns = engine::prepare_stmt(storage.as_ref(), &session, &stmt)?;
-                    Ok((stmt, params as usize, columns))
-                });
-                match prepared {
-                    Ok((stmt, param_count, columns)) => {
-                        let id = next_stmt_id;
-                        next_stmt_id = next_stmt_id.wrapping_add(1);
-                        if next_stmt_id == 0 {
-                            next_stmt_id = 1;
-                        }
-                        stmts.insert(
-                            id,
-                            Prepared {
-                                stmt,
-                                param_count,
-                                types: Vec::new(),
-                                sql_key: sql,
-                            },
-                        );
-                        write_prepare_ok(&mut io, id, param_count, &columns, super::query::result_charset_id(&session))?;
-                    }
-                    Err(e) => {
-                        crate::error_analysis::record(e.code, e.state, &e.msg, &session.db, &sql);
-                        write_err(&mut io, &e)?;
-                    }
-                }
-            }
-            COM_STMT_EXECUTE => {
-                let _ = exec_prepared(&mut io, storage.as_ref(), &mut session, &mut stmts, data)?;
-            }
-            COM_STMT_CLOSE => {
-                if data.len() >= 4 {
-                    let id = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                    stmts.remove(&id);
-                }
-                // no response for COM_STMT_CLOSE
-            }
-            COM_STMT_RESET => {
-                if data.len() >= 4 {
-                    let id = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                    if let Some(p) = stmts.get_mut(&id) {
-                        p.types.clear();
-                        write_ok(&mut io, session_status(&session))?;
-                    } else {
-                        write_err(
-                            &mut io,
-                            &MysqlError::new(
-                                1243,
-                                "HY000",
-                                format!("Unknown prepared statement handler ({}) given to yasql", id),
-                            ),
-                        )?;
-                    }
-                } else {
-                    write_err(&mut io, &MysqlError::new(1243, "HY000", "Malformed COM_STMT_RESET"))?;
-                }
-            }
-            COM_SHUTDOWN => {
-                shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-                write_ok(&mut io, session_status(&session))?;
-                return Ok(());
-            }
-            COM_SET_OPTION => {
-                io.write_packet(&eof_packet(0, SERVER_STATUS_AUTOCOMMIT))?;
-            }
-            COM_RESET_CONNECTION => {
-                if let Some(txn) = session.txn.take() {
-                    let ts = txn.snapshot_ts();
-                    txn.rollback();
-                    storage.unregister_snapshot(ts);
-                }
-                storage.clear_uncommitted(conn_id);
-                storage.release_locks(conn_id);
-                session.db.clear();
-                session.user_vars.clear();
-                session.sql_mode = "ONLY_FULL_GROUP_BY".to_string();
-                session.isolation = storage.global_isolation();
-                session.lock_wait_timeout_secs = 50;
-                stmts.clear();
-                write_ok(&mut io, session_status(&session))?;
-            }
-            COM_FIELD_LIST => {
-                write_err(
-                    &mut io,
-                    &MysqlError::new(
-                        1235,
-                        "42000",
-                        "COM_FIELD_LIST is not supported by yasql; use SHOW COLUMNS instead",
-                    ),
-                )?;
-            }
-            other => {
-                write_err(
-                    &mut io,
-                    &MysqlError::new(
-                        1047,
-                        "08S01",
-                        format!("Unknown command {:#04x} to yasql", other),
-                    ),
-                )?;
             }
         }
     }
     })();
+    if handoff_requested {
+        let unread = io.take_unread_bytes();
+        let _ = io.set_nonblocking(true);
+        register_reactor(ReactorConn {
+            io,
+            mio_stream: None,
+            token: 0,
+            conn_id,
+            session,
+            storage,
+            cfg,
+            shutdown,
+            query_cache,
+            stmts,
+            next_stmt_id,
+            multi_statements,
+            ack_stream,
+            ack_gate,
+            read_buf: unread,
+        });
+        return Ok(());
+    }
     if let Some(txn) = session.txn.take() {
         let ts = txn.snapshot_ts();
         txn.rollback();
@@ -282,6 +190,22 @@ pub(super) fn handle_connection(
     storage.clear_uncommitted(conn_id);
     storage.release_locks(conn_id);
     result
+}
+
+fn client_charset_is_utf8(session: &Session) -> bool {
+    match session
+        .system_vars
+        .get("character_set_client")
+    {
+        Some(Value::Str(cs)) => {
+            cs.eq_ignore_ascii_case("utf8mb4")
+                || cs.eq_ignore_ascii_case("utf8mb3")
+                || cs.eq_ignore_ascii_case("utf8")
+                || cs.eq_ignore_ascii_case("binary")
+        }
+        Some(_) => false,
+        None => true,
+    }
 }
 
 fn decode_query_bytes_for_session(data: &[u8], session: &Session) -> Result<String, MysqlError> {
@@ -544,3 +468,459 @@ pub(super) fn log_query_error(cfg: &Config, e: &MysqlError, db: &str, sql: &str)
 }
 
 // -- query execution --------------------------------------------------------
+
+pub(super) enum CommandOutcome {
+    Continue,
+    Quit,
+    Shutdown,
+    Deferred,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_command(
+    io: &mut PacketIo,
+    storage: &dyn Storage,
+    conn_id: u32,
+    session: &mut Session,
+    cmd: u8,
+    data: &[u8],
+    multi_statements: bool,
+    cfg: &Arc<Config>,
+    shutdown: &Arc<std::sync::atomic::AtomicBool>,
+    query_cache: &mut Vec<(String, crate::sql::ast::Stmt)>,
+    ack_stream: Option<&Arc<std::net::TcpStream>>,
+    ack_gate: Option<&Arc<AckGate>>,
+    stmts: &mut HashMap<u32, Prepared>,
+    next_stmt_id: &mut u32,
+) -> io::Result<CommandOutcome> {
+    {
+            match cmd {
+            COM_QUIT => return Ok(CommandOutcome::Quit),
+            COM_PING => write_ok(io, session_status(session))?,
+            COM_INIT_DB => {
+                let db = String::from_utf8_lossy(data).to_string();
+                match engine::use_database(storage, session, &db) {
+                    Ok(()) => write_ok(io, session_status(session))?,
+                    Err(e) => {
+                        crate::error_analysis::record(e.code, e.state, &e.msg, &session.db, &format!("USE {}", db));
+                        write_err(io, &e)?;
+                    }
+                }
+            }
+            COM_QUERY => {
+                let sql_owned: std::borrow::Cow<'_, str> = if client_charset_is_utf8(session) {
+                    match std::str::from_utf8(data) {
+                        Ok(s) => std::borrow::Cow::Borrowed(s),
+                        Err(_) => std::borrow::Cow::Owned(decode_sql_bytes(data)),
+                    }
+                } else {
+                    match decode_query_bytes_for_session(data, session) {
+                        Ok(s) => std::borrow::Cow::Owned(s),
+                        Err(e) => { write_err(io, &e)?; return Ok(CommandOutcome::Continue); }
+                    }
+                };
+                let sql: &str = &sql_owned;
+                run_query(
+                    io,
+                    storage,
+                    session,
+                    sql,
+                    multi_statements,
+                    cfg,
+                    shutdown,
+                    query_cache,
+                    ack_stream,
+                    ack_gate,
+                )?;
+                if super::fast::take_deferred_handoff() {
+                    return Ok(CommandOutcome::Deferred);
+                }
+            }
+            COM_STMT_PREPARE => {
+                let sql = match decode_query_bytes_for_session(data, session) {
+                    Ok(s) => s,
+                    Err(e) => { write_err(io, &e)?; return Ok(CommandOutcome::Continue); }
+                };
+                let prepared = parser::parse_with_params(&sql).and_then(|(stmt, params)| {
+                    let columns = engine::prepare_stmt(storage, session, &stmt)?;
+                    Ok((stmt, params as usize, columns))
+                });
+                match prepared {
+                    Ok((stmt, param_count, columns)) => {
+                        let id = *next_stmt_id;
+                        *next_stmt_id = next_stmt_id.wrapping_add(1);
+                        if *next_stmt_id == 0 {
+                            *next_stmt_id = 1;
+                        }
+                        stmts.insert(
+                            id,
+                            Prepared {
+                                stmt,
+                                param_count,
+                                types: Vec::new(),
+                                sql_key: sql,
+                            },
+                        );
+                        write_prepare_ok(io, id, param_count, &columns, super::query::result_charset_id(session))?;
+                    }
+                    Err(e) => {
+                        crate::error_analysis::record(e.code, e.state, &e.msg, &session.db, &sql);
+                        write_err(io, &e)?;
+                    }
+                }
+            }
+            COM_STMT_EXECUTE => {
+                let _ = exec_prepared(io, storage, session, stmts, data)?;
+            }
+            COM_STMT_CLOSE => {
+                if data.len() >= 4 {
+                    let id = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+                    stmts.remove(&id);
+                }
+                // no response for COM_STMT_CLOSE
+            }
+            COM_STMT_RESET => {
+                if data.len() >= 4 {
+                    let id = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+                    if let Some(p) = stmts.get_mut(&id) {
+                        p.types.clear();
+                        write_ok(io, session_status(session))?;
+                    } else {
+                        write_err(
+                            io,
+                            &MysqlError::new(
+                                1243,
+                                "HY000",
+                                format!("Unknown prepared statement handler ({}) given to yasql", id),
+                            ),
+                        )?;
+                    }
+                } else {
+                    write_err(io, &MysqlError::new(1243, "HY000", "Malformed COM_STMT_RESET"))?;
+                }
+            }
+            COM_SHUTDOWN => {
+                shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
+                write_ok(io, session_status(session))?;
+                return Ok(CommandOutcome::Shutdown);
+            }
+            COM_SET_OPTION => {
+                io.write_packet(&eof_packet(0, SERVER_STATUS_AUTOCOMMIT))?;
+            }
+            COM_RESET_CONNECTION => {
+                if let Some(txn) = session.txn.take() {
+                    let ts = txn.snapshot_ts();
+                    txn.rollback();
+                    storage.unregister_snapshot(ts);
+                }
+                storage.clear_uncommitted(conn_id);
+                storage.release_locks(conn_id);
+                session.db.clear();
+                session.user_vars.clear();
+                session.sql_mode = "ONLY_FULL_GROUP_BY".to_string();
+                session.isolation = storage.global_isolation();
+                session.lock_wait_timeout_secs = 50;
+                stmts.clear();
+                write_ok(io, session_status(session))?;
+            }
+            COM_FIELD_LIST => {
+                write_err(
+                    io,
+                    &MysqlError::new(
+                        1235,
+                        "42000",
+                        "COM_FIELD_LIST is not supported by yasql; use SHOW COLUMNS instead",
+                    ),
+                )?;
+            }
+            other => {
+                write_err(
+                    io,
+                    &MysqlError::new(
+                        1047,
+                        "08S01",
+                        format!("Unknown command {:#04x} to yasql", other),
+                    ),
+                )?;
+            }
+        }
+
+    }
+    Ok(CommandOutcome::Continue)
+}
+
+fn reactor_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("YASQL_WRITER_REACTOR")
+            .map(|v| v != "0")
+            .unwrap_or(false)
+    })
+}
+
+fn reactor_shard_count() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        let cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        std::env::var("YASQL_REACTOR_SHARDS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|n: &usize| *n >= 1 && *n <= 16)
+            .unwrap_or_else(|| cpus.clamp(1, 4))
+    })
+}
+
+struct ReactorConn {
+    io: PacketIo,
+    mio_stream: Option<mio::net::TcpStream>,
+    token: usize,
+    conn_id: u32,
+    session: Session,
+    storage: Arc<dyn Storage>,
+    cfg: Arc<Config>,
+    shutdown: Arc<std::sync::atomic::AtomicBool>,
+    query_cache: Vec<(String, crate::sql::ast::Stmt)>,
+    stmts: HashMap<u32, Prepared>,
+    next_stmt_id: u32,
+    multi_statements: bool,
+    ack_stream: Option<Arc<std::net::TcpStream>>,
+    ack_gate: Option<Arc<AckGate>>,
+    read_buf: Vec<u8>,
+}
+
+struct ReactorHub {
+    queue: Vec<ReactorConn>,
+    acks: Vec<(Arc<std::net::TcpStream>, Vec<u8>)>,
+    running: bool,
+    waker: Option<mio::Waker>,
+}
+
+thread_local! {
+    static REACTOR_CURRENT_SHARD: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn reactor_sink_shard() -> Option<usize> {
+    REACTOR_CURRENT_SHARD.with(|c| c.get())
+}
+
+pub(super) fn reactor_push_ack(shard: usize, stream: Arc<std::net::TcpStream>, bytes: Vec<u8>) {
+    let hubs = reactor_hubs();
+    if let Some(hub_mutex) = hubs.get(shard) {
+        {
+            let mut hub = hub_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let was_empty = hub.acks.is_empty();
+            hub.acks.push((stream, bytes));
+            if was_empty {
+                if let Some(waker) = hub.waker.as_ref() {
+                    let _ = waker.wake();
+                }
+            }
+        }
+    }
+}
+
+const REACTOR_WAKE_TOKEN: usize = 0;
+
+fn reactor_hubs() -> &'static Vec<std::sync::Mutex<ReactorHub>> {
+    static HUBS: std::sync::OnceLock<Vec<std::sync::Mutex<ReactorHub>>> =
+        std::sync::OnceLock::new();
+    HUBS.get_or_init(|| {
+        (0..reactor_shard_count())
+            .map(|_| {
+                std::sync::Mutex::new(ReactorHub {
+                    queue: Vec::new(),
+                    acks: Vec::new(),
+                    running: false,
+                    waker: None,
+                })
+            })
+            .collect()
+    })
+}
+
+static NEXT_REACTOR_SHARD: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+fn register_reactor(conn: ReactorConn) {
+    let hubs = reactor_hubs();
+    let shard = NEXT_REACTOR_SHARD.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        % hubs.len();
+    let start;
+    {
+        let mut hub = hubs[shard].lock().unwrap_or_else(|e| e.into_inner());
+        hub.queue.push(conn);
+        start = !hub.running;
+        if start {
+            hub.running = true;
+        } else if let Some(waker) = hub.waker.as_ref() {
+            let _ = waker.wake();
+        }
+    }
+    if start {
+        let _ = std::thread::Builder::new()
+            .name(format!("yasql-writer-reactor-{}", shard))
+            .spawn(move || reactor_thread(shard));
+    }
+}
+
+fn reactor_thread(shard: usize) {
+    let hubs = reactor_hubs();
+    let hub_mutex = &hubs[shard];
+    let mut poll = match mio::Poll::new() {
+        Ok(p) => p,
+        Err(_) => {
+            let mut hub = hub_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            hub.running = false;
+            hub.waker = None;
+            return;
+        }
+    };
+    if let Ok(waker) = mio::Waker::new(poll.registry(), mio::Token(REACTOR_WAKE_TOKEN)) {
+        let mut hub = hub_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        hub.waker = Some(waker);
+    }
+    let mut events = mio::Events::with_capacity(128);
+    let mut conns: std::collections::HashMap<usize, ReactorConn> =
+        std::collections::HashMap::new();
+    let mut next_token = 1usize;
+    loop {
+        let mut incoming = Vec::new();
+        {
+            let mut hub = hub_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            incoming.append(&mut hub.queue);
+            if incoming.is_empty() && conns.is_empty() {
+                hub.running = false;
+                hub.waker = None;
+                return;
+            }
+        }
+        for mut conn in incoming {
+            let clone = match conn.io.plain_clone_stream() {
+                Some(s) => s,
+                None => continue,
+            };
+            let _ = clone.set_nonblocking(true);
+            let mut mio_stream = mio::net::TcpStream::from_std(clone);
+            let token = next_token;
+            next_token += 1;
+            if poll
+                .registry()
+                .register(&mut mio_stream, mio::Token(token), mio::Interest::READABLE)
+                .is_err()
+            {
+                continue;
+            }
+            conn.mio_stream = Some(mio_stream);
+            conn.token = token;
+            conns.insert(token, conn);
+        }
+        match poll.poll(&mut events, None) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => continue,
+        }
+        // Deliver deferred ACK packets queued by the applier for this shard.
+        let acks = {
+            let mut hub = hub_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut hub.acks)
+        };
+        for (stream, bytes) in acks {
+            let _ = stream.set_nonblocking(false);
+            let mut s = stream.as_ref();
+            let _ = s.write_all(&bytes);
+            let _ = stream.set_nonblocking(true);
+        }
+        let mut closed_tokens = Vec::new();
+        for event in events.iter() {
+            let token = event.token().0;
+            if token == REACTOR_WAKE_TOKEN {
+                continue;
+            }
+            if let Some(conn) = conns.get_mut(&token) {
+                if reactor_poll_mio_conn(conn, shard) {
+                    closed_tokens.push(token);
+                }
+            }
+        }
+        for token in closed_tokens {
+            if let Some(mut conn) = conns.remove(&token) {
+                if let Some(ms) = conn.mio_stream.as_mut() {
+                    let _ = poll.registry().deregister(ms);
+                }
+            }
+        }
+    }
+}
+
+fn reactor_poll_mio_conn(conn: &mut ReactorConn, shard: usize) -> bool {
+    let mut tmp = [0u8; 4096];
+    loop {
+        match conn.io.read_raw(&mut tmp) {
+            Ok(0) => return true,
+            Ok(n) => conn.read_buf.extend_from_slice(&tmp[..n]),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return true,
+        }
+    }
+    loop {
+        if conn.read_buf.len() < 4 {
+            break;
+        }
+        let len = (conn.read_buf[0] as usize)
+            | ((conn.read_buf[1] as usize) << 8)
+            | ((conn.read_buf[2] as usize) << 16);
+        if len >= 0xff_ffff {
+            return true;
+        }
+        if conn.read_buf.len() < 4 + len {
+            break;
+        }
+        let seq = conn.read_buf[3];
+        let packet: Vec<u8> = conn.read_buf[4..4 + len].to_vec();
+        conn.read_buf.drain(..4 + len);
+        if packet.is_empty() {
+            continue;
+        }
+        if let Some(g) = conn.ack_gate.as_ref() {
+            g.wait_idle();
+        }
+        let cmd = packet[0];
+        let data = &packet[1..];
+        if conn.io.set_nonblocking(false).is_err() {
+            return true;
+        }
+        conn.io.set_sequence(seq.wrapping_add(1));
+        REACTOR_CURRENT_SHARD.with(|c| c.set(Some(shard)));
+        let outcome = process_command(
+            &mut conn.io,
+            conn.storage.as_ref(),
+            conn.conn_id,
+            &mut conn.session,
+            cmd,
+            data,
+            conn.multi_statements,
+            &conn.cfg,
+            &conn.shutdown,
+            &mut conn.query_cache,
+            conn.ack_stream.as_ref(),
+            conn.ack_gate.as_ref(),
+            &mut conn.stmts,
+            &mut conn.next_stmt_id,
+        );
+        REACTOR_CURRENT_SHARD.with(|c| c.set(None));
+        let _ = conn.io.flush_pending();
+        let _ = conn.io.set_nonblocking(true);
+        let outcome = match outcome {
+            Ok(o) => o,
+            Err(_) => return true,
+        };
+        match outcome {
+            CommandOutcome::Quit | CommandOutcome::Shutdown => return true,
+            CommandOutcome::Continue | CommandOutcome::Deferred => {}
+        }
+    }
+    false
+}

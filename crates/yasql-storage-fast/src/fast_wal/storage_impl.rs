@@ -291,6 +291,10 @@ impl Storage for FastWalStorage {
         true
     }
 
+    fn reader_gate(&self) -> Option<&Arc<yasql_storage_api::ReaderGate>> {
+        Some(&self.inner.reader_gate)
+    }
+
     fn insert_auto_deferred(
         &self,
         table: &str,
@@ -298,56 +302,19 @@ impl Storage for FastWalStorage {
         auto_col: usize,
         ack: yasql_storage_api::InsertAck,
     ) -> SqlResult<bool> {
-        let count = rows.len();
-        let mut rows = rows;
-        let counter = self.auto_ref(table)?;
-        let mut last_auto = 0i64;
-        for r in rows.iter_mut() {
-            if yasql_storage_api::needs_auto_value(r.get(auto_col)) {
-                let id = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if let Some(slot) = r.get_mut(auto_col) {
-                    *slot = Value::Int(id);
-                }
-                last_auto = id;
-            } else {
-                let val = r.get(auto_col).and_then(yasql_storage_api::value_i64).unwrap_or(0);
-                if val >= 0 {
-                    counter.fetch_max(
-                        val.saturating_add(1),
-                        std::sync::atomic::Ordering::Relaxed,
-                    );
-                }
-                last_auto = val;
-            }
-        }
-        let start = self
-            .inner
-            .next_row
-            .fetch_add(count as u64, std::sync::atomic::Ordering::Relaxed);
-        let with_ids: Vec<(RowId, Vec<Value>)> = rows
-            .into_iter()
-            .enumerate()
-            .map(|(i, row)| (start + i as u64, row))
-            .collect();
-        let rec = WalRecord::Insert {
-            table: table.to_string(),
-            rows: with_ids,
-        };
-        let last_id = if count > 0 { last_auto.max(0) as u64 } else { 0 };
-        let mapped = Box::new(move |res: SqlResult<OkVal>| {
-            let out = match res {
-                Ok(_) => Ok((count as u64, last_id)),
-                Err(e) => Err(e),
-            };
-            ack(out);
-        });
-        submit_deferred(
-            &self.inner,
-            JobBody::Prepared(rec),
-            JobPayload::Unit,
-            mapped,
-        )?;
-        Ok(true)
+        self.insert_auto_deferred_impl(table, rows, auto_col, false, ack)
+    }
+
+    fn insert_auto_row_deferred(
+        &self,
+        table: &str,
+        row: Vec<Value>,
+        auto_col: usize,
+        auto_only: bool,
+        ack: yasql_storage_api::InsertAck,
+    ) -> SqlResult<bool> {
+        let rows = vec![row];
+        self.insert_auto_deferred_impl(table, rows, auto_col, auto_only, ack)
     }
 
     fn increment_by_unique(
@@ -614,7 +581,17 @@ impl Storage for FastWalStorage {
             .unwrap_or_else(|e| e.into_inner())
             .file
             .sync_data()
-            .map_err(io_err)
+            .map_err(io_err)?;
+        for shard in &self.inner.fast_shards {
+            shard
+                .wal
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .file
+                .sync_data()
+                .map_err(io_err)?;
+        }
+        Ok(())
     }
 
     fn checkpoint(&self) -> SqlResult<()> {
@@ -951,7 +928,21 @@ impl Storage for FastWalStorage {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .row_counts();
-        let wal = self.inner.wal.lock().unwrap_or_else(|e| e.into_inner());
+        let mut wal_bytes = 0u64;
+        let mut wal_syncs = 0u64;
+        let mut wal_records = 0u64;
+        {
+            let wal = self.inner.wal.lock().unwrap_or_else(|e| e.into_inner());
+            wal_bytes += wal.len;
+            wal_syncs += wal.syncs;
+            wal_records += wal.records;
+        }
+        for shard in &self.inner.fast_shards {
+            let wal = shard.wal.lock().unwrap_or_else(|e| e.into_inner());
+            wal_bytes += wal.len;
+            wal_syncs += wal.syncs;
+            wal_records += wal.records;
+        }
         let scanned = self
             .inner
             .scanned
@@ -960,15 +951,15 @@ impl Storage for FastWalStorage {
             ("tables".to_string(), tables),
             ("rows".to_string(), rows),
             ("bytes".to_string(), bytes),
-            ("wal_bytes".to_string(), wal.len),
-            ("wal_syncs".to_string(), wal.syncs),
+            ("wal_bytes".to_string(), wal_bytes),
+            ("wal_syncs".to_string(), wal_syncs),
             (
                 "wal_batches".to_string(),
                 self.inner
                     .wal_batches
                     .load(std::sync::atomic::Ordering::Relaxed),
             ),
-            ("wal_records".to_string(), wal.records),
+            ("wal_records".to_string(), wal_records),
             ("rows_scanned".to_string(), scanned),
         ]
     }
@@ -977,5 +968,99 @@ impl Storage for FastWalStorage {
         self.inner
             .scanned
             .load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+impl FastWalStorage {
+    fn insert_auto_deferred_impl(
+        &self,
+        table: &str,
+        mut rows: Vec<Vec<Value>>,
+        auto_col: usize,
+        auto_only: bool,
+        ack: yasql_storage_api::InsertAck,
+    ) -> SqlResult<bool> {
+        if rows.len() == 1 && yasql_storage_api::needs_auto_value(rows[0].get(auto_col)) {
+            let id = self.next_auto(table)?;
+            if let Some(slot) = rows[0].get_mut(auto_col) {
+                *slot = Value::Int(id);
+            }
+            let start = self
+                .inner
+                .next_row
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let row = rows.pop().unwrap_or_default();
+            let with_ids = vec![(start, row)];
+            let rec = WalRecord::Insert {
+                table: table.to_string(),
+                rows: with_ids,
+            };
+            let last_id = id.max(0) as u64;
+            let mapped = Box::new(move |res: SqlResult<OkVal>| {
+                let out = match res {
+                    Ok(_) => Ok((1u64, last_id)),
+                    Err(e) => Err(e),
+                };
+                ack(out);
+            });
+            let body = if auto_only {
+                JobBody::PreparedAutoInsert(rec)
+            } else {
+                JobBody::Prepared(rec)
+            };
+            submit_deferred(&self.inner, body, JobPayload::Unit, mapped)?;
+            return Ok(true);
+        }
+        let count = rows.len();
+        let counter = self.auto_ref(table)?;
+        let mut last_auto = 0i64;
+        let mut all_engine_auto = true;
+        for r in rows.iter_mut() {
+            if yasql_storage_api::needs_auto_value(r.get(auto_col)) {
+                let id = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if let Some(slot) = r.get_mut(auto_col) {
+                    *slot = Value::Int(id);
+                }
+                last_auto = id;
+            } else {
+                all_engine_auto = false;
+                let val = r.get(auto_col).and_then(yasql_storage_api::value_i64).unwrap_or(0);
+                if val >= 0 {
+                    counter.fetch_max(
+                        val.saturating_add(1),
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                }
+                last_auto = val;
+            }
+        }
+        let start = self
+            .inner
+            .next_row
+            .fetch_add(count as u64, std::sync::atomic::Ordering::Relaxed);
+        let with_ids: Vec<(RowId, Vec<Value>)> = rows
+            .into_iter()
+            .enumerate()
+            .map(|(i, row)| (start + i as u64, row))
+            .collect();
+        let rec = WalRecord::Insert {
+            table: table.to_string(),
+            rows: with_ids,
+        };
+        let last_id = if count > 0 { last_auto.max(0) as u64 } else { 0 };
+        let mapped = Box::new(move |res: SqlResult<OkVal>| {
+            let out = match res {
+                Ok(_) => Ok((count as u64, last_id)),
+                Err(e) => Err(e),
+            };
+            ack(out);
+        });
+        let body = if auto_only && all_engine_auto {
+            JobBody::PreparedAutoInsert(rec)
+        } else {
+            JobBody::Prepared(rec)
+        };
+        submit_deferred(&self.inner, body, JobPayload::Unit, mapped)?;
+        Ok(true)
     }
 }
