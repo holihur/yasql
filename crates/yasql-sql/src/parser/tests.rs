@@ -164,7 +164,7 @@ fn select_expr_precedence() {
 #[test]
 fn dml_statements() {
     match p("UPDATE t SET a = a + 1, b = 'x' WHERE id = 3") {
-        Stmt::Update { table, sets, filter } => {
+        Stmt::Update { table, sets, filter, .. } => {
             assert_eq!(table, "t");
             assert_eq!(sets.len(), 2);
             assert!(filter.is_some());

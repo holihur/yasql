@@ -143,7 +143,7 @@ behavior and durability/ACK semantics. See [docs/architecture.md](docs/architect
   and Docker volume persistence in GitHub Actions.
 - ORM compatibility quality matrix/report: [docs/orm_compatibility.md](docs/orm_compatibility.md)
   and machine-readable `reports/orm_compatibility.{json,tsv}` cover real MySQL
-  protocol gates for GORM (upstream full suite), SQLAlchemy (Python), Prisma
+  protocol gates for GORM (upstream full suite), XORM (Go), SQLAlchemy (Python), Prisma
   (Node.js/TypeScript), Hibernate ORM (Java), and Laravel Eloquent (PHP), all
   against ephemeral `--storage memory` instances (see `tests/orm/run_*.sh`).
 - Weekly ORM CI: `.github/workflows/orm-weekly.yml` runs Sunday 03:00 UTC and
@@ -172,7 +172,7 @@ tests/go_mysql_server_test.sh 3391
 - [docs/release.md](docs/release.md) — versioning, release artifacts, upgrade
   and rollback policy.
 - [docs/testing.md](docs/testing.md) — detailed test and gate inventory (Chinese).
-- [docs/orm_compatibility.md](docs/orm_compatibility.md) — real-client ORM compatibility quality matrix (GORM/SQLAlchemy/Prisma/Hibernate/Laravel) and weekly CI report.
+- [docs/orm_compatibility.md](docs/orm_compatibility.md) — real-client ORM compatibility quality matrix (GORM/XORM/SQLAlchemy/Prisma/Hibernate/Laravel) and weekly CI report.
 - [docs/iteration-model.md](docs/iteration-model.md) / [AGENTS.md](AGENTS.md) — AI-native iteration model and fast triage/targeted-eval helper (`scripts/iterate.py`).
 - [docs/error-analysis.md](docs/error-analysis.md) — compile-time `error-analysis` Cargo feature: bounded error collection, classification hints, `SHOW STATUS` rows, logs and library API.
 - [CHANGELOG.md](CHANGELOG.md) — release history.

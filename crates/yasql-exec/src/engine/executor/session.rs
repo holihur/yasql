@@ -563,7 +563,9 @@ pub(crate) fn execute_with(
             table,
             sets,
             filter,
-        } => exec_update(access, session, table, sets, filter),
+            order_by,
+            limit,
+        } => exec_update(access, session, table, sets, filter, order_by, *limit),
         Stmt::UpdateJoin {
             table,
             alias,

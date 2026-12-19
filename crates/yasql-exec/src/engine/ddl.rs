@@ -1828,6 +1828,9 @@ fn escape_comment(s: &str) -> String {
 fn default_literal(v: &Value) -> String {
     match v {
         Value::Null => "NULL".to_string(),
+        Value::Str(s) if s.eq_ignore_ascii_case("CURRENT_TIMESTAMP") => {
+            "CURRENT_TIMESTAMP".to_string()
+        }
         other => {
             let txt = other.to_text().unwrap_or_default();
             format!("'{}'", txt.replace('\\', "\\\\").replace('\'', "''"))

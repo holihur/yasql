@@ -1,4 +1,10 @@
 # Changelog
+## 新增 XORM 真实 MySQL 测试门禁
+
+- 新增 `tests/orm/run_xorm.sh`：在临时目录拉取上游 `go-xorm/xorm`，通过 `go test -db=mysql -conn_str=...` 运行全部 XORM 真实 MySQL 协议测试（243/243 通过，0 失败，0 跳过），并写入 `reports/orm_runs/xorm.json` 与 ORM 兼容报告/每周 CI。
+- 补产品兼容：`UPDATE ... ORDER BY ... LIMIT` 解析与执行（按排序截断目标行）；`DEFAULT CURRENT_TIMESTAMP[(n)]` 元数据/执行支持（`information_schema.COLUMNS.COLUMN_DEFAULT`、`SHOW CREATE TABLE`、默认值填充）以及 `ON UPDATE CURRENT_TIMESTAMP(n)` 消费。
+- 扩展现有 `orm_client_compatibility_regressions` 回归；`python3 scripts/generate_orm_report.py --check` 现在覆盖六个 ORM 门禁；`.github/workflows/orm-weekly.yml` 增加 XORM 步骤；文档同步 README/README.en/docs/testing/docs/architecture/COMPATIBILITY。
+
 ## 主流语言 ORM 兼容质量报告与每周门禁
 
 - 新增机器可读与人类可读 ORM 兼容质量报告：`reports/orm_runs/*.json` → `reports/orm_compatibility.json` / `.tsv` / `docs/orm_compatibility.md`，由 `scripts/generate_orm_report.py` 确定性生成并支持 `--check`。

@@ -56,6 +56,8 @@ pub(crate) fn resolve_statement(
             table,
             sets,
             filter,
+            order_by,
+            limit,
         } => {
             let mut out = Vec::with_capacity(sets.len());
             for (name, e) in sets {
@@ -69,6 +71,8 @@ pub(crate) fn resolve_statement(
                 table: table.clone(),
                 sets: out,
                 filter,
+                order_by: order_by.clone(),
+                limit: *limit,
             }
         }
         Stmt::Delete {

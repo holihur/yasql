@@ -34,11 +34,28 @@ impl Parser {
                 filter,
             });
         }
-        // ORDER BY / LIMIT on UPDATE are accepted and ignored
+        let mut order_by = Vec::new();
+        if self.eat_word("ORDER") {
+            self.expect_word("BY")?;
+            loop {
+                order_by.push(self.parse_order_item()?);
+                if !self.eat_sym(",") {
+                    break;
+                }
+            }
+        }
+        let lim = self.parse_limit()?;
+        if lim.limit_param.is_some() || lim.offset_param.is_some() {
+            return Err(MysqlError::syntax(
+                "parameter placeholders are not supported in UPDATE LIMIT",
+            ));
+        }
         Ok(Stmt::Update {
             table,
             sets,
             filter,
+            order_by,
+            limit: lim.limit,
         })
     }
 

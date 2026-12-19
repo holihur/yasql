@@ -89,9 +89,15 @@ impl Parser {
                 }
                 col.charset = info.name.into();
             } else if self.eat_word("ON") {
-                // ON UPDATE CURRENT_TIMESTAMP
+                // ON UPDATE CURRENT_TIMESTAMP[(n)]
                 self.eat_word("UPDATE");
-                self.advance();
+                let _ = self.advance();
+                if self.eat_sym("(") {
+                    if !self.at_sym(")") {
+                        let _ = self.advance();
+                    }
+                    let _ = self.expect_sym(")");
+                }
             } else if self.eat_word("BINARY") {
                 // ignored
             } else if self.eat_word("COLUMN_FORMAT") || self.eat_word("STORAGE") {
@@ -126,12 +132,12 @@ impl Parser {
                     || w.eq_ignore_ascii_case("NOW") =>
             {
                 if self.eat_sym("(") {
-                    if self.peek().is_some() && !self.at_sym(")") {
-                        let _ = self.advance();
+                    if !self.at_sym(")") {
+                        let _ = self.parse_u64()?;
                     }
                     self.expect_sym(")")?;
                 }
-                Ok(None)
+                Ok(Some(Value::Str("CURRENT_TIMESTAMP".to_string())))
             }
             other => Err(MysqlError::syntax(format!(
                 "unsupported DEFAULT value: {:?}",

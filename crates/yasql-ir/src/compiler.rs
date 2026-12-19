@@ -527,11 +527,11 @@ mod tests {
             BinOp::Add,
             Box::new(Expr::Lit(Value::Int(2))),
         );
-        let stmt = Stmt::Update { table: "t".into(), sets: vec![("x".into(), folded_expr)], filter: None };
+        let stmt = Stmt::Update { table: "t".into(), sets: vec![("x".into(), folded_expr)], filter: None, order_by: Vec::new(), limit: None };
         let mut backend = FakeSql { calls: 0, folded_ok: false };
         assert_eq!(rt.execute_sql("UPDATE t SET x = 1 + 2", stmt, &mut backend).unwrap(), 1);
         assert!(backend.folded_ok);
-        let stmt2 = Stmt::Update { table: "t".into(), sets: vec![("x".into(), Expr::Lit(Value::Int(9)))], filter: None };
+        let stmt2 = Stmt::Update { table: "t".into(), sets: vec![("x".into(), Expr::Lit(Value::Int(9)))], filter: None, order_by: Vec::new(), limit: None };
         assert_eq!(rt.execute_sql("UPDATE t SET x = 1 + 2", stmt2, &mut backend).unwrap(), 2);
         assert_eq!(backend.calls, 2);
         let stats = rt.stats();
@@ -577,8 +577,8 @@ mod tests {
             }
         }
         let mut backend = EchoSql;
-        let out1 = rt.execute_sql("UPDATE t SET x = 1 + 2", Stmt::Update { table: "t".into(), sets: vec![("x".into(), expr)], filter: None }, &mut backend).unwrap();
-        let out2 = rt.execute_sql("UPDATE t SET x = 9 + 0", Stmt::Update { table: "t".into(), sets: vec![("x".into(), Expr::Bin(Box::new(Expr::Lit(Value::Int(9))), BinOp::Add, Box::new(Expr::Lit(Value::Int(0)))))], filter: None }, &mut backend).unwrap();
+        let out1 = rt.execute_sql("UPDATE t SET x = 1 + 2", Stmt::Update { table: "t".into(), sets: vec![("x".into(), expr)], filter: None, order_by: Vec::new(), limit: None }, &mut backend).unwrap();
+        let out2 = rt.execute_sql("UPDATE t SET x = 9 + 0", Stmt::Update { table: "t".into(), sets: vec![("x".into(), Expr::Bin(Box::new(Expr::Lit(Value::Int(9))), BinOp::Add, Box::new(Expr::Lit(Value::Int(0)))))], filter: None, order_by: Vec::new(), limit: None }, &mut backend).unwrap();
         assert!(out1.contains("Int(3)"), "out1={out1}");
         assert!(out2.contains("Int(9)"), "shape cache must not reuse stale AST literal: {out2}");
         let stats = rt.stats();

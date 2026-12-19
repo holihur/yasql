@@ -1024,4 +1024,30 @@ fn orm_client_compatibility_regressions() {
     db.run("CREATE TABLE orm_dc (id INT PRIMARY KEY, name VARCHAR(10), UNIQUE KEY uni_dc (name))");
     db.run("ALTER TABLE orm_dc DROP CONSTRAINT uni_dc");
     assert_eq!(db.rows("SELECT COUNT(*) FROM information_schema.statistics WHERE TABLE_NAME = 'orm_dc' AND INDEX_NAME = 'uni_dc'").1, vec![vec![Value::Int(0)]]);
+    // Multi-row UPDATE with ORDER BY + LIMIT (xorm).
+    db.run("CREATE TABLE orm_upd (id INT PRIMARY KEY AUTO_INCREMENT, name VARCHAR(16), age INT)");
+    db.run("INSERT INTO orm_upd (name, age) VALUES ('test1', 35), ('test2', 35)");
+    match db.run("UPDATE orm_upd SET age = 30 ORDER BY name DESC LIMIT 1") {
+        Outcome::Ok { affected, .. } => assert_eq!(affected, 1),
+        other => panic!("unexpected {:?}", other),
+    }
+    assert_eq!(
+        db.rows("SELECT id, name, age FROM orm_upd ORDER BY id").1,
+        vec![
+            vec![Value::Int(1), s("test1"), Value::Int(35)],
+            vec![Value::Int(2), s("test2"), Value::Int(30)],
+        ]
+    );
+    // CURRENT_TIMESTAMP default metadata and execution (xorm DBMetas / inserts).
+    db.run("CREATE TABLE orm_ts (id INT PRIMARY KEY, created DATETIME DEFAULT CURRENT_TIMESTAMP)");
+    assert_eq!(
+        db.rows("SELECT COLUMN_DEFAULT FROM information_schema.columns WHERE TABLE_NAME = 'orm_ts' AND COLUMN_NAME = 'created'").1,
+        vec![vec![s("CURRENT_TIMESTAMP")]]
+    );
+    assert!(db.rows("SHOW CREATE TABLE orm_ts").1[0][1]
+        .to_text()
+        .unwrap_or_default()
+        .contains("DEFAULT CURRENT_TIMESTAMP"));
+    db.run("INSERT INTO orm_ts (id) VALUES (1)");
+    assert!(!db.rows("SELECT created FROM orm_ts WHERE id = 1").1[0][0].is_null());
 }

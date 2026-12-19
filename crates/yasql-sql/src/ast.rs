@@ -340,6 +340,8 @@ pub enum Stmt {
         table: String,
         sets: Vec<(String, Expr)>,
         filter: Option<Expr>,
+        order_by: Vec<(String, bool)>,
+        limit: Option<u64>,
     },
     UpdateJoin {
         table: String,

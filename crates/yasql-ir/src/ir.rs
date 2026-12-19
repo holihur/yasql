@@ -149,10 +149,12 @@ pub fn fold_stmt(stmt: &Stmt) -> Stmt {
             rows: rows.iter().map(|r| r.iter().map(fold_expr).collect()).collect(),
             updates: updates.iter().map(|(c, e)| (c.clone(), fold_expr(e))).collect(),
         },
-        Stmt::Update { table, sets, filter } => Stmt::Update {
+        Stmt::Update { table, sets, filter, order_by, limit } => Stmt::Update {
             table: table.clone(),
             sets: sets.iter().map(|(c, e)| (c.clone(), fold_expr(e))).collect(),
             filter: filter.as_ref().map(fold_expr),
+            order_by: order_by.clone(),
+            limit: *limit,
         },
         Stmt::UpdateJoin { table, alias, joins, sets, filter } => Stmt::UpdateJoin {
             table: table.clone(), alias: alias.clone(),

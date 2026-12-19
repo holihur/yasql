@@ -50,6 +50,38 @@
       "yasql_version": "1.0.0"
     },
     {
+      "driver": "github.com/go-xorm/xorm + go-sql-driver/mysql v1.4.1",
+      "duration_ms": 162310,
+      "environment": {
+        "arch": "x86_64",
+        "os": "linux",
+        "platform": "local",
+        "runtime": "go version go1.27.4 linux/amd64"
+      },
+      "failed": 0,
+      "failure_categories": {},
+      "id": "xorm",
+      "language": "Go",
+      "last_run_utc": "2026-12-19T08:40:38Z",
+      "name": "XORM",
+      "orm_version": "f39e5d9bfdb7",
+      "passed": 243,
+      "protocol": "mysql",
+      "reproduce": "bash tests/orm/run_xorm.sh",
+      "schema": 1,
+      "skip_details": [],
+      "skip_policy": "none: upstream xorm tests run with -db=mysql (Go vet disabled only because legacy upstream test code fails modern vet)",
+      "skipped": 0,
+      "storage": "memory",
+      "suite_description": "upstream go-xorm/xorm `go test -db=mysql ...`",
+      "suite_source": "https://github.com/go-xorm/xorm@f39e5d9bfdb70c435f8649555f224c0fa4f51e54",
+      "suite_version": "f39e5d9bfdb7",
+      "total": 243,
+      "yasql_commit": "2af9fe9b7504f14507808e5da6d06deacb99de89",
+      "yasql_dirty": true,
+      "yasql_version": "1.0.0"
+    },
+    {
       "driver": "SQLAlchemy 2.1.10 + mysql-connector-python 26.10.0",
       "duration_ms": 202,
       "environment": {
@@ -180,12 +212,12 @@
   ],
   "schema": 1,
   "summary": {
-    "duration_ms": 556689,
+    "duration_ms": 718999,
     "failed": 0,
-    "orm_count": 5,
-    "passed": 15182,
+    "orm_count": 6,
+    "passed": 15425,
     "skipped": 16,
     "status": "pass",
-    "total": 15198
+    "total": 15441
   }
 }

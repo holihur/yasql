@@ -223,6 +223,8 @@ where
             table,
             sets,
             filter,
+            order_by,
+            limit,
         } => {
             let mut ns = Vec::with_capacity(sets.len());
             for (n, e) in sets {
@@ -235,6 +237,8 @@ where
                     Some(e) => Some(f(e)?),
                     None => None,
                 },
+                order_by: order_by.clone(),
+                limit: *limit,
             }
         }
         Stmt::Delete {

@@ -2,6 +2,20 @@ use super::*;
 
 // -- DML --------------------------------------------------------------------
 
+pub(crate) fn column_default_value(c: &Column) -> Value {
+    if let Some(Value::Str(s)) = &c.default {
+        if s.eq_ignore_ascii_case("CURRENT_TIMESTAMP")
+            && matches!(c.ty, DataType::DateTime | DataType::Date)
+        {
+            let now = crate::engine::expr::now_string();
+            if let Ok(v) = coerce_value(Value::Str(now), c) {
+                return v;
+            }
+        }
+    }
+    c.default.clone().unwrap_or(Value::Null)
+}
+
 pub(crate) fn exec_insert(
     access: &mut dyn TableAccess,
     session: &mut Session,
@@ -64,7 +78,7 @@ pub(crate) fn exec_insert(
         if exprs.len() == indices.len() {
             let mut row: Vec<Value> = cols
                 .iter()
-                .map(|c| c.default.clone().unwrap_or(Value::Null))
+                .map(column_default_value)
                 .collect();
             let mut ok = true;
             for (expr, idx) in exprs.iter().zip(indices.iter()) {
@@ -123,11 +137,11 @@ pub(crate) fn exec_insert(
 
         let mut row: Vec<Value> = cols
             .iter()
-            .map(|c| c.default.clone().unwrap_or(Value::Null))
+            .map(column_default_value)
             .collect();
         for (expr, idx) in exprs.iter().zip(indices.iter()) {
             let v = if matches!(expr, Expr::Default) {
-                cols[*idx].default.clone().unwrap_or(Value::Null)
+                column_default_value(&cols[*idx])
             } else {
                 eval_expr(access, expr, cols, &row, session)?
             };
@@ -333,11 +347,11 @@ pub(crate) fn exec_insert_on_dup(
         let mut incoming: Vec<Value> = schema
             .columns
             .iter()
-            .map(|c| c.default.clone().unwrap_or(Value::Null))
+            .map(column_default_value)
             .collect();
         for (expr, idx) in row_exprs.iter().zip(indices.iter()) {
             let v = if matches!(expr, Expr::Default) {
-                schema.columns[*idx].default.clone().unwrap_or(Value::Null)
+                column_default_value(&schema.columns[*idx])
             } else {
                 eval_expr(access, expr, &cols, &incoming, session)?
             };
@@ -398,7 +412,7 @@ pub(crate) fn exec_insert_on_dup(
                     let idx = find_column(&cols, col_name).ok_or_else(|| unknown_column(col_name))?;
                     let expr2 = substitute_values_args(expr, &incoming, &schema.columns);
                     let v = if matches!(expr2, Expr::Default) {
-                        schema.columns[idx].default.clone().unwrap_or(Value::Null)
+                        column_default_value(&schema.columns[idx])
                     } else {
                         eval_expr(access, &expr2, &cols, &new_vals, session)?
                     };
@@ -686,7 +700,7 @@ pub(crate) fn exec_update_join(
                 continue;
             };
             let v = if matches!(expr, Expr::Default) {
-                schema.columns[*col_idx].default.clone().unwrap_or(Value::Null)
+                column_default_value(&schema.columns[*col_idx])
             } else {
                 eval_expr(access, expr, &eval_cols, row, session)?
             };
@@ -768,6 +782,8 @@ pub(crate) fn exec_update(
     table_name: &str,
     sets: &[(String, Expr)],
     filter: &Option<Expr>,
+    order_by: &[(String, bool)],
+    limit: Option<u64>,
 ) -> SqlResult<Outcome> {
     access.touch(table_name)?;
     let schema = require_schema(&*access, table_name, session)?;
@@ -796,7 +812,12 @@ pub(crate) fn exec_update(
     } else {
         String::new()
     };
-    if !row_path && !access.is_transactional() && !access.locks_active() {
+    if !row_path
+        && !access.is_transactional()
+        && !access.locks_active()
+        && order_by.is_empty()
+        && limit.is_none()
+    {
         if let Some((_, key_col, key_val)) = indexed_equality(&schema, filter) {
             if let Some(incs) = increment_specs(&schema, cols, &targets) {
                 if let Some(affected) =
@@ -826,16 +847,48 @@ pub(crate) fn exec_update(
                 None => access.scan_at(table_name, snap)?,
             };
 
-            let mut candidates: Vec<RowId> = Vec::new();
+            let mut matched_rows: Vec<StoredRow> = Vec::new();
             for stored in source_rows {
                 let matches = match filter {
                     Some(f) => eval_bool(access, f, cols, &stored.values, session)?,
                     None => true,
                 };
                 if matches {
-                    candidates.push(stored.id);
+                    matched_rows.push(stored);
                 }
             }
+            if !order_by.is_empty() {
+                let mut keyed: Vec<(Vec<Value>, StoredRow)> = Vec::with_capacity(matched_rows.len());
+                for row in matched_rows {
+                    let mut keys = Vec::with_capacity(order_by.len());
+                    for (name, _) in order_by {
+                        keys.push(order_key_value(
+                            access,
+                            session,
+                            name,
+                            cols,
+                            &row.values,
+                            cols,
+                            &row.values,
+                        )?);
+                    }
+                    keyed.push((keys, row));
+                }
+                keyed.sort_by(|(ak, _), (bk, _)| {
+                    for (k, (_, asc)) in order_by.iter().enumerate() {
+                        let ord = cmp_for_sort(&ak[k], &bk[k]);
+                        if ord != Ordering::Equal {
+                            return if *asc { ord } else { ord.reverse() };
+                        }
+                    }
+                    Ordering::Equal
+                });
+                matched_rows = keyed.into_iter().map(|(_, row)| row).collect();
+            }
+            if let Some(n) = limit {
+                matched_rows.truncate(n as usize);
+            }
+            let candidates: Vec<RowId> = matched_rows.into_iter().map(|r| r.id).collect();
             for id in &candidates {
                 if access.is_transactional() {
                     lock_row_for(&*access, session, table_name, *id, DbLockMode::Exclusive)?;
@@ -867,7 +920,7 @@ pub(crate) fn exec_update(
                 let mut new_row = stored.values.clone();
                 for (idx, expr) in &targets {
                     let v = if matches!(expr, Expr::Default) {
-                        cols[*idx].default.clone().unwrap_or(Value::Null)
+                        column_default_value(&cols[*idx])
                     } else {
                         eval_expr(access, expr, cols, &new_row, session)?
                     };

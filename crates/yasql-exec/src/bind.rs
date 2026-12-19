@@ -60,6 +60,8 @@ pub fn bind(stmt: &Stmt, params: &[Value]) -> SqlResult<Stmt> {
             table,
             sets,
             filter,
+            order_by,
+            limit,
         } => {
             let mut out = Vec::with_capacity(sets.len());
             for (name, e) in sets {
@@ -72,6 +74,8 @@ pub fn bind(stmt: &Stmt, params: &[Value]) -> SqlResult<Stmt> {
                     Some(f) => Some(bind_expr(f, params)?),
                     None => None,
                 },
+                order_by: order_by.clone(),
+                limit: *limit,
             }
         }
         Stmt::Delete {
