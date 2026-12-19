@@ -251,6 +251,7 @@ impl OverlayKvStore {
 }
 impl KvStore for OverlayKvStore {
     fn db(&self) -> u32 { self.current_db }
+    fn select_db(&mut self, db: u32) { self.current_db = db; }
     fn get_raw(&mut self, key: &[u8]) -> SqlResult<Option<KvEntry>> { self.get_in(self.current_db, key) }
     fn get_in(&mut self, db: u32, key: &[u8]) -> SqlResult<Option<KvEntry>> {
         if let Some(v) = self.map.get(&(db, key.to_vec())) { return Ok(v.clone()); }
@@ -441,7 +442,7 @@ fn execute_inner_with(
     client: &mut ConnState,
     cfg: &RedisConfig,
     storage: &Arc<dyn Storage>,
-    overlay: Option<&mut dyn KvStore>,
+    mut overlay: Option<&mut dyn KvStore>,
 ) -> RespValue {
     let resolved = match resolve_command(args) {
         Ok(r) => r,
@@ -456,6 +457,11 @@ fn execute_inner_with(
         return RespValue::Error("NOAUTH Authentication required.".into());
     }
     if let Some(reply) = handle_framework(args, &resolved, client, cfg, storage) {
+        if top == "SELECT" && matches!(reply, RespValue::Simple(_)) {
+            if let Some(ov) = overlay.as_deref_mut() {
+                ov.select_db(client.db);
+            }
+        }
         return reply;
     }
     if top == "SCRIPT" && args.get(1).is_some_and(|a| a.eq_ignore_ascii_case(b"HELP")) {
@@ -639,7 +645,6 @@ fn handle_connection(
             }
             "WATCH" => {
                 if client.multi.is_some() {
-                    client.multi_error = true;
                     write_reply(&writer, &RespValue::Error("ERR WATCH inside MULTI is not allowed".into()), client.proto)?;
                     continue;
                 }

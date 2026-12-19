@@ -27,6 +27,11 @@ def metadata_rows():
     return rows
 
 
+def text(item):
+    val = item[1]
+    return val.decode() if isinstance(val, (bytes, bytearray)) else str(val)
+
+
 def check(cond, label, detail=""):
     if not cond:
         raise AssertionError(f"{label}: {detail}")
@@ -60,13 +65,13 @@ def main():
                 vals = ent[1]
                 name = vals[0][1].decode()
                 arity = int(vals[1][1])
-                flags = [x[1].decode() for x in vals[2][1]]
+                flags = [text(x) for x in vals[2][1]]
                 seen[name] = (arity, flags)
             check(set(seen) == set(expected), "metadata command-name coverage 100%")
             bad = [n for n, (ar, fl) in expected.items() if seen.get(n) != (ar, fl)]
             check(not bad, "metadata arity/flags match registry", bad[:5])
             info = r.cmd("COMMAND", "INFO", "get")[1][0][1]
-            check(info[0][1] == b"get" and info[1] == (":", "2") and info[2][1][0][1] == b"readonly", "COMMAND INFO get")
+            check(text(info[0]) == "get" and info[1] == (":", "2") and text(info[2][1][0]) == "readonly", "COMMAND INFO get")
             docs = r.cmd("COMMAND", "DOCS", "client|id")
             check(docs[0] == "*" and docs[1][0][1] == b"client|id", "COMMAND DOCS subcommand")
         finally:

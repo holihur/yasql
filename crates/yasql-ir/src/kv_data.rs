@@ -28,6 +28,34 @@ pub(crate) fn parse_u64(b: &[u8]) -> SqlResult<u64> {
         .and_then(|s| s.parse::<u64>().ok())
         .ok_or_else(not_int)
 }
+pub(crate) fn parse_cursor(b: &[u8]) -> SqlResult<u64> {
+    let raw = std::str::from_utf8(b).map_err(|_| error("ERR invalid cursor"))?;
+    let bytes = raw.as_bytes();
+    if bytes.is_empty() {
+        return Err(error("ERR invalid cursor"));
+    }
+    let (neg, digits) = match bytes[0] {
+        b'-' => (true, &bytes[1..]),
+        b'+' => (false, &bytes[1..]),
+        _ => (false, bytes),
+    };
+    if digits.is_empty() || !digits.iter().all(|c| c.is_ascii_digit()) {
+        return Err(error("ERR invalid cursor"));
+    }
+    let mut value = 0u128;
+    for &d in digits {
+        value = value
+            .checked_mul(10)
+            .and_then(|v| v.checked_add((d - b'0') as u128))
+            .ok_or_else(|| error("ERR invalid cursor"))?;
+        if value > u64::MAX as u128 {
+            return Err(error("ERR invalid cursor"));
+        }
+    }
+    let v = value as u64;
+    Ok(if neg { v.wrapping_neg() } else { v })
+}
+
 pub(crate) fn parse_f64(b: &[u8]) -> SqlResult<f64> {
     let s = std::str::from_utf8(b).map_err(|_| error("ERR value is not a valid float"))?;
     let v = s.parse::<f64>().map_err(|_| error("ERR value is not a valid float"))?;
@@ -270,7 +298,8 @@ pub fn execute_data(store: &mut dyn KvStore, name: &str, args: &[Vec<u8>]) -> Sq
         "BITCOUNT" => cmd_bitcount(store, args),
         "BITPOS" => cmd_bitpos(store, args),
         "BITOP" => cmd_bitop(store, args),
-        "BITFIELD" | "BITFIELD_RO" => cmd_bitfield(store, args),
+        "BITFIELD" => cmd_bitfield(store, args, false),
+        "BITFIELD_RO" => cmd_bitfield(store, args, true),
         "LCS" => cmd_lcs(store, args),
         "HSET" => cmd_hset(store, args, false),
         "HMSET" => cmd_hset(store, args, true),
@@ -342,7 +371,8 @@ pub fn execute_data(store: &mut dyn KvStore, name: &str, args: &[Vec<u8>]) -> Sq
         "SUNION" => cmd_setop(store, args, SetOp::Union),
         "SUNIONSTORE" => cmd_setop_store(store, args, SetOp::Union),
         "SSCAN" => cmd_sscan(store, args),
-        "SORT" | "SORT_RO" => crate::kv_extra::cmd_sort(store, args),
+        "SORT" => crate::kv_extra::cmd_sort(store, args, false),
+        "SORT_RO" => crate::kv_extra::cmd_sort(store, args, true),
         "DBSIZE" => Ok(RespValue::Integer(live_keys(store)?.len() as i64)),
         "MEMORY" => cmd_memory(store, args),
         "FLUSHDB" | "FLUSHALL" => { store.flush_db()?; Ok(simple("OK")) }
@@ -384,7 +414,6 @@ fn cmd_ttl(store: &mut dyn KvStore, args: &[Vec<u8>], ms: bool) -> SqlResult<Res
     Ok(RespValue::Integer(if ms { remain } else { (remain + 500) / 1000 }))
 }
 fn cmd_expire(store: &mut dyn KvStore, args: &[Vec<u8>], ms_unit: bool, absolute: bool) -> SqlResult<RespValue> {
-    let Some(e) = live_entry(store, &args[0])? else { return Ok(RespValue::Integer(0)) };
     let n = parse_i64(&args[1])?;
     let (mut nx, mut xx, mut gt, mut lt) = (false, false, false, false);
     for a in args.iter().skip(2) {
@@ -393,12 +422,16 @@ fn cmd_expire(store: &mut dyn KvStore, args: &[Vec<u8>], ms_unit: bool, absolute
             "XX" => xx = true,
             "GT" => gt = true,
             "LT" => lt = true,
-            _ => return Err(syntax()),
+            _ => return Err(error(format!("ERR Unsupported option {}", String::from_utf8_lossy(a)))),
         }
     }
-    if (nx && (xx || gt || lt)) || (gt && lt) {
+    if nx && (xx || gt || lt) {
         return Err(error("ERR NX and XX, GT or LT options at the same time are not compatible"));
     }
+    if gt && lt {
+        return Err(error("ERR GT and LT options at the same time are not compatible"));
+    }
+    let Some(e) = live_entry(store, &args[0])? else { return Ok(RespValue::Integer(0)) };
     let now = now_ms();
     let when = if absolute {
         if ms_unit { n } else { n.checked_mul(1000).ok_or_else(not_int)? }
@@ -417,6 +450,7 @@ fn cmd_expire(store: &mut dyn KvStore, args: &[Vec<u8>], ms_unit: bool, absolute
     if when <= now { store.del_raw(&args[0])?; } else { store.set_raw(&args[0], e.value, Some(when))?; }
     Ok(RespValue::Integer(1))
 }
+
 fn cmd_expiretime(store: &mut dyn KvStore, args: &[Vec<u8>], ms: bool) -> SqlResult<RespValue> {
     let Some(e) = live_entry(store, &args[0])? else { return Ok(RespValue::Integer(-2)) };
     let Some(exp) = e.expire_at_ms else { return Ok(RespValue::Integer(-1)) };
@@ -438,7 +472,7 @@ fn cmd_keys(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
     Ok(RespValue::Array(Some(keys.into_iter().filter(|k| glob_match(&args[0], k)).map(bulk).collect())))
 }
 fn cmd_scan(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
-    let cursor = parse_u64(&args[0])?;
+    let cursor = parse_cursor(&args[0])?;
     let mut pattern: Option<Vec<u8>> = None;
     let mut count = 10usize;
     let mut ty: Option<String> = None;
@@ -588,8 +622,13 @@ fn cmd_object(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue>
             if args.len() != 2 { return Err(error("ERR wrong number of arguments for 'object|encoding' command")); }
             let Some((v, _)) = load(store, &args[1])? else { return Ok(RespValue::Bulk(None)); };
             match sub.as_str() {
-                "ENCODING" => Ok(bulk(match v {
-                    KvValue::Str(_) | KvValue::Hll(_) => "embstr",
+                "ENCODING" => Ok(bulk(match &v {
+                    KvValue::Str(s) | KvValue::Hll(s) => {
+                        let text = std::str::from_utf8(s).ok();
+                        let is_int = text.and_then(|t| t.parse::<i64>().ok())
+                            .is_some_and(|n| text == Some(n.to_string().as_str()));
+                        if is_int { "int" } else if s.len() <= 44 { "embstr" } else { "raw" }
+                    }
                     KvValue::Hash(_) => "listpack",
                     KvValue::Set(_) => "listpack",
                     KvValue::List(_) => "quicklist",
@@ -669,7 +708,10 @@ fn cmd_setnx(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> 
 }
 fn cmd_setex(store: &mut dyn KvStore, args: &[Vec<u8>], ms: bool) -> SqlResult<RespValue> {
     let n = parse_i64(&args[1])?;
-    if n <= 0 { return Err(error("ERR invalid expire time in 'setex' command")); }
+    if n <= 0 {
+        let cmd = if ms { "psetex" } else { "setex" };
+        return Err(error(format!("ERR invalid expire time in '{}' command", cmd)));
+    }
     let exp = now_ms().saturating_add(if ms { n } else { n.saturating_mul(1000) });
     store.set_raw(&args[0], encode_value(&KvValue::Str(args[2].clone())), Some(exp))?;
     Ok(simple("OK"))
@@ -691,42 +733,46 @@ fn cmd_getdel(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue>
     Ok(v)
 }
 fn cmd_getex(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
-    let mut exp: Option<Option<i64>> = None;
+    // Validate option syntax/conflicts before touching the key, but defer
+    // numeric expiry parsing/positivity until the key exists (Redis behavior).
+    let mut opt: Option<(u8, Option<Vec<u8>>)> = None;
     let mut i = 1;
     while i < args.len() {
-        if exp.is_some() {
+        if opt.is_some() {
             return Err(syntax());
         }
         match upper(&args[i]).as_str() {
-            "PERSIST" => { exp = Some(None); i += 1; }
+            "PERSIST" => { opt = Some((0, None)); i += 1; }
             o @ ("EX" | "PX" | "EXAT" | "PXAT") => {
                 if i + 1 >= args.len() { return Err(syntax()); }
-                let n = parse_i64(&args[i + 1])?;
-                if n <= 0 { return Err(error("ERR invalid expire time in 'getex' command")); }
-                let now = now_ms();
-                let when = match o {
-                    "EX" => now.saturating_add(n.saturating_mul(1000)),
-                    "PX" => now.saturating_add(n),
-                    "EXAT" => n.saturating_mul(1000),
-                    _ => n,
-                };
-                exp = Some(Some(when));
+                let kind = match o { "EX" => 1, "PX" => 2, "EXAT" => 3, _ => 4 };
+                opt = Some((kind, Some(args[i + 1].clone())));
                 i += 2;
             }
             _ => return Err(syntax()),
         }
     }
-    let Some(e) = live_entry(store, &args[0])? else { return Ok(RespValue::Bulk(None)); };
+    let Some(e) = live_entry(store, &args[0])? else { return Ok(RespValue::Bulk(None)) };
     let KvValue::Str(s) = decode_value(&e.value)? else { return Err(wrongtype()); };
-    if let Some(new_exp) = exp {
-        if let Some(when) = new_exp {
-            if when <= now_ms() { store.del_raw(&args[0])?; } else { store.set_raw(&args[0], e.value, Some(when))?; }
-        } else if e.expire_at_ms.is_some() {
-            store.set_raw(&args[0], e.value, None)?;
+    if let Some((kind, raw)) = opt {
+        if kind == 0 {
+            if e.expire_at_ms.is_some() { store.set_raw(&args[0], e.value, None)?; }
+        } else {
+            let n = parse_i64(raw.as_deref().unwrap_or(b""))?;
+            if n <= 0 { return Err(error("ERR invalid expire time in 'getex' command")); }
+            let now = now_ms();
+            let when = match kind {
+                1 => now.saturating_add(n.saturating_mul(1000)),
+                2 => now.saturating_add(n),
+                3 => n.saturating_mul(1000),
+                _ => n,
+            };
+            if when <= now { store.del_raw(&args[0])?; } else { store.set_raw(&args[0], e.value, Some(when))?; }
         }
     }
     Ok(RespValue::Bulk(Some(s)))
 }
+
 fn cmd_append(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
     let cur = get_string(store, &args[0])?;
     let exp = cur.as_ref().and_then(|(_, e)| *e);
@@ -822,18 +868,23 @@ fn cmd_incrbyfloat(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespV
     store.set_raw(&args[0], encode_value(&KvValue::Str(text.clone().into_bytes())), exp)?;
     Ok(bulk(text))
 }
+fn parse_bit_offset(b: &[u8]) -> SqlResult<i64> {
+    let n = parse_i64(b).map_err(|_| error("ERR bit offset is not an integer or out of range"))?;
+    if !(0..=(1i64 << 32) - 1).contains(&n) {
+        return Err(error("ERR bit offset is not an integer or out of range"));
+    }
+    Ok(n)
+}
 fn cmd_getbit(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
-    let off = parse_i64(&args[1])?;
-    if off < 0 { return Err(error("ERR bit offset is not an integer or out of range")); }
+    let off = parse_bit_offset(&args[1])?;
     let s = get_string(store, &args[0])?.map(|(s, _)| s).unwrap_or_default();
     let byte = (off / 8) as usize;
     let bit = (off % 8) as u32;
     Ok(RespValue::Integer(if byte < s.len() { ((s[byte] >> (7 - bit)) & 1) as i64 } else { 0 }))
 }
 fn cmd_setbit(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
-    let off = parse_i64(&args[1])?;
-    if off < 0 { return Err(error("ERR bit offset is not an integer or out of range")); }
-    let bit = parse_i64(&args[2])?;
+    let off = parse_bit_offset(&args[1])?;
+    let bit = parse_i64(&args[2]).map_err(|_| error("ERR bit is not an integer or out of range"))?;
     if bit != 0 && bit != 1 { return Err(error("ERR bit is not an integer or out of range")); }
     let off = off as usize;
     let byte = off / 8;
@@ -886,6 +937,9 @@ fn cmd_bitpos(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue>
     let bit = parse_i64(&args[1])?;
     if bit != 0 && bit != 1 { return Err(error("ERR The bit argument must be 1 or 0.")); }
     let s = get_string(store, &args[0])?.map(|(s, _)| s).unwrap_or_default();
+    if s.is_empty() {
+        return Ok(RespValue::Integer(if bit == 0 { 0 } else { -1 }));
+    }
     let bit_mode = args.len() >= 5 && eqi(&args[4], "BIT");
     if args.len() >= 5 && !bit_mode && !eqi(&args[4], "BYTE") { return Err(syntax()); }
     let total = if bit_mode { s.len() * 8 } else { s.len() };
@@ -938,7 +992,7 @@ fn cmd_bitop(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> 
     if out.is_empty() { store.del_raw(&dest)?; } else { store.set_raw(&dest, encode_value(&KvValue::Str(out.clone())), None)?; }
     Ok(RespValue::Integer(out.len() as i64))
 }
-fn cmd_bitfield(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+fn cmd_bitfield(store: &mut dyn KvStore, args: &[Vec<u8>], read_only: bool) -> SqlResult<RespValue> {
     let mut s = get_string(store, &args[0])?.map(|(s, _)| s).unwrap_or_default();
     let exp = live_entry_exp(store, &args[0])?;
     let mut out = Vec::new();
@@ -948,6 +1002,9 @@ fn cmd_bitfield(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValu
     while i < args.len() {
         let op = upper(&args[i]);
         i += 1;
+        if read_only && op != "GET" {
+            return Err(error("ERR BITFIELD_RO only supports the GET subcommand"));
+        }
         if op == "OVERFLOW" {
             if i >= args.len() { return Err(syntax()); }
             overflow = upper(&args[i]);
@@ -1190,7 +1247,7 @@ fn cmd_hrandfield(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespVa
     Ok(RespValue::Array(Some(out)))
 }
 fn cmd_hscan(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
-    let cursor = parse_u64(&args[1])? as usize;
+    let cursor = parse_cursor(&args[1])? as usize;
     let mut pattern: Option<Vec<u8>> = None;
     let mut count = 10usize;
     let mut i = 2;
@@ -1551,8 +1608,20 @@ fn cmd_lpos(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
     while i < args.len() {
         match upper(&args[i]).as_str() {
             "RANK" => { if i + 1 >= args.len() { return Err(syntax()); } rank = parse_i64(&args[i + 1])?; if rank == 0 { return Err(error("ERR RANK can't be zero")); } i += 2; }
-            "COUNT" => { if i + 1 >= args.len() { return Err(syntax()); } count = Some(parse_i64(&args[i + 1])?.max(0) as usize); i += 2; }
-            "MAXLEN" => { if i + 1 >= args.len() { return Err(syntax()); } maxlen = parse_i64(&args[i + 1])?.max(0) as usize; i += 2; }
+            "COUNT" => {
+                if i + 1 >= args.len() { return Err(syntax()); }
+                let c = parse_i64(&args[i + 1])?;
+                if c < 0 { return Err(error("ERR COUNT can't be negative")); }
+                count = Some(c as usize);
+                i += 2;
+            }
+            "MAXLEN" => {
+                if i + 1 >= args.len() { return Err(syntax()); }
+                let m = parse_i64(&args[i + 1])?;
+                if m < 0 { return Err(error("ERR MAXLEN can't be negative")); }
+                maxlen = m as usize;
+                i += 2;
+            }
             _ => return Err(syntax()),
         }
     }
@@ -1818,7 +1887,7 @@ fn cmd_sintercard(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespVa
     Ok(RespValue::Integer(if limit > 0 { out.len().min(limit) as i64 } else { out.len() as i64 }))
 }
 fn cmd_sscan(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
-    let cursor = parse_u64(&args[1])? as usize;
+    let cursor = parse_cursor(&args[1])? as usize;
     let mut pattern: Option<Vec<u8>> = None;
     let mut count = 10usize;
     let mut i = 2;

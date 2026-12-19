@@ -99,6 +99,7 @@ pub struct PendingEntry {
 pub struct StreamConsumer {
     pub name: Vec<u8>,
     pub seen_time_ms: u64,
+    pub active_time_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -151,6 +152,8 @@ pub trait KvStore {
     fn scan_raw(&mut self, cursor: u64, count: usize) -> SqlResult<KvScanResult>;
     fn flush_db(&mut self) -> SqlResult<()>;
     fn db(&self) -> u32 { 0 }
+    /// Switch the current namespace for subsequent reads/writes (SELECT).
+    fn select_db(&mut self, _db: u32) {}
     fn get_in(&mut self, db: u32, key: &[u8]) -> SqlResult<Option<KvEntry>> {
         if db == self.db() || db == 0 { self.get_raw(key) } else { Err(MysqlError::new(1105, "HY000", "ERR DB index is out of range")) }
     }
@@ -514,6 +517,7 @@ pub fn encode_value(v: &KvValue) -> Vec<u8> {
                 for c in &g.consumers {
                     put_bytes(&mut out, &c.name);
                     put_u64(&mut out, c.seen_time_ms);
+                    put_u64(&mut out, c.active_time_ms.unwrap_or(u64::MAX));
                 }
                 put_u32(&mut out, g.pending.len());
                 for p in &g.pending {
@@ -609,9 +613,13 @@ pub fn decode_value(data: &[u8]) -> SqlResult<KvValue> {
                 let nc = get_u32(data, &mut pos)?;
                 let mut consumers = Vec::with_capacity(nc);
                 for _ in 0..nc {
+                    let name = get_bytes(data, &mut pos)?;
+                    let seen_time_ms = get_u64(data, &mut pos)?;
+                    let active = get_u64(data, &mut pos)?;
                     consumers.push(StreamConsumer {
-                        name: get_bytes(data, &mut pos)?,
-                        seen_time_ms: get_u64(data, &mut pos)?,
+                        name,
+                        seen_time_ms,
+                        active_time_ms: if active == u64::MAX { None } else { Some(active) },
                     });
                 }
                 let np = get_u32(data, &mut pos)?;
@@ -691,7 +699,7 @@ mod tests {
                     name: b"g".to_vec(),
                     last_id: (1, 2),
                     entries_read: Some(1),
-                    consumers: vec![StreamConsumer { name: b"c".to_vec(), seen_time_ms: 7 }],
+                    consumers: vec![StreamConsumer { name: b"c".to_vec(), seen_time_ms: 7, active_time_ms: None }],
                     pending: vec![PendingEntry { id: (1, 2), consumer: b"c".to_vec(), delivery_time_ms: 8, delivery_count: 2 }],
                 }],
             }),

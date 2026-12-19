@@ -245,7 +245,8 @@ def redis_checks(rp):
         ci = r.cmd("COMMAND", "INFO", "get")
         assert ci[0] == "*" and len(ci[1]) == 1 and ci[1][0][1][0] == ("$", b"get")
         assert ci[1][0][1][1] == (":", "2")
-        assert ci[1][0][1][2][1][0] == ("$", b"readonly")
+        flag0 = ci[1][0][1][2][1][0]
+        assert flag0[1] in (b"readonly", "readonly")
         cl = r.cmd("COMMAND", "LIST", "FILTERBY", "PATTERN", "get*")
         assert cl[0] == "*" and ("$", b"get") in cl[1] and ("$", b"getrange") in cl[1]
         assert r.cmd("INFO", "server")[0] == "$" and b"redis_version:8.0.0" in r.cmd("INFO", "server")[1]

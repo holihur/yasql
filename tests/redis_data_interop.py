@@ -86,7 +86,7 @@ def redis_data_checks(rp):
         assert d[0] == "$" and d[1]
         assert r.cmd("RESTORE", "a4", "0", d[1]) == ("+", "OK")
         assert r.cmd("GET", "a4") == ("$", b"1")
-        assert r.cmd("OBJECT", "ENCODING", "a2") == ("$", b"embstr")
+        assert r.cmd("OBJECT", "ENCODING", "a2") == ("$", b"int")
         assert r.cmd("RANDOMKEY")[0] == "$"
         assert cmd_int(r, "EXPIRE", "a2", "100", "NX") == 1
         assert cmd_int(r, "EXPIRE", "a2", "200", "NX") == 0

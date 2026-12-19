@@ -5,7 +5,7 @@ use crate::kv::{
 };
 use crate::kv_data::{
     bulk, eqi, error, fmt_f64, get_hash_field, get_stream, get_string, get_zset, glob_match,
-    live_entry_exp, load, load_hash, parse_f64, parse_i64, parse_u64, save, save_nonempty,
+    live_entry_exp, load, load_hash, parse_cursor, parse_f64, parse_i64, parse_u64, save, save_nonempty,
     simple, syntax, upper, wrongtype,
 };
 
@@ -47,13 +47,13 @@ pub(crate) fn execute_extra(store: &mut dyn KvStore, name: &str, args: &[Vec<u8>
         "ZREMRANGEBYRANK" => cmd_zremrangebyrank(store, args),
         "ZREMRANGEBYSCORE" => cmd_zremrangebyscore(store, args),
         "ZREMRANGEBYLEX" => cmd_zremrangebylex(store, args),
-        "ZUNION" => cmd_zsetop(store, args, ZSetOp::Union),
-        "ZUNIONSTORE" => cmd_zsetop_store(store, args, ZSetOp::Union),
-        "ZINTER" => cmd_zsetop(store, args, ZSetOp::Inter),
-        "ZINTERSTORE" => cmd_zsetop_store(store, args, ZSetOp::Inter),
+        "ZUNION" => cmd_zsetop(store, args, ZSetOp::Union, "zunion"),
+        "ZUNIONSTORE" => cmd_zsetop_store(store, args, ZSetOp::Union, "zunionstore"),
+        "ZINTER" => cmd_zsetop(store, args, ZSetOp::Inter, "zinter"),
+        "ZINTERSTORE" => cmd_zsetop_store(store, args, ZSetOp::Inter, "zinterstore"),
         "ZINTERCARD" => cmd_zintercard(store, args),
-        "ZDIFF" => cmd_zsetop(store, args, ZSetOp::Diff),
-        "ZDIFFSTORE" => cmd_zsetop_store(store, args, ZSetOp::Diff),
+        "ZDIFF" => cmd_zsetop(store, args, ZSetOp::Diff, "zdiff"),
+        "ZDIFFSTORE" => cmd_zsetop_store(store, args, ZSetOp::Diff, "zdiffstore"),
         "ZMPOP" => cmd_zmpop(store, args),
         "ZSCAN" => cmd_zscan(store, args),
         "BZPOPMIN" => cmd_bzpop(store, args, true),
@@ -363,7 +363,8 @@ fn cmd_zrangestore(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespV
         }
     }
     let z = get_zset(store, &args[1])?.map(|(z, _)| z).unwrap_or_default();
-    let items = zrange_collect(&z, args, &mode, rev, 2, limit)?;
+    let mut items = zrange_collect(&z, args, &mode, rev, 2, limit)?;
+    zsort(&mut items);
     let n = items.len() as i64;
     if items.is_empty() { store.del_raw(&args[0])?; } else { save(store, &args[0], &KvValue::ZSet(items), None)?; }
     Ok(RespValue::Integer(n))
@@ -460,9 +461,11 @@ fn cmd_zremrangebylex(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<Re
 }
 #[derive(Clone, Copy)]
 enum ZSetOp { Union, Inter, Diff }
-fn zsetop(store: &mut dyn KvStore, args: &[Vec<u8>], op: ZSetOp, start: usize) -> SqlResult<Vec<(Vec<u8>, f64)>> {
+fn zsetop(store: &mut dyn KvStore, args: &[Vec<u8>], op: ZSetOp, start: usize, cmd: &str) -> SqlResult<Vec<(Vec<u8>, f64)>> {
     let n = parse_i64(&args[start])?;
-    if n <= 0 { return Err(error("ERR at least 1 input key is needed for this command")); }
+    if n <= 0 {
+        return Err(error(format!("ERR at least 1 input key is needed for '{}' command", cmd)));
+    }
     let n = n as usize;
     let keys = args.get(start + 1..start + 1 + n).ok_or_else(syntax)?;
     let mut weights = vec![1.0f64; n];
@@ -527,14 +530,14 @@ fn zsetop(store: &mut dyn KvStore, args: &[Vec<u8>], op: ZSetOp, start: usize) -
     zsort(&mut out);
     Ok(out)
 }
-fn cmd_zsetop(store: &mut dyn KvStore, args: &[Vec<u8>], op: ZSetOp) -> SqlResult<RespValue> {
+fn cmd_zsetop(store: &mut dyn KvStore, args: &[Vec<u8>], op: ZSetOp, cmd: &str) -> SqlResult<RespValue> {
     let withscores = args.iter().any(|a| eqi(a, "WITHSCORES"));
-    let out = zsetop(store, args, op, 0)?;
+    let out = zsetop(store, args, op, 0, cmd)?;
     if withscores { return Ok(RespValue::ScorePairs(out)); }
     Ok(RespValue::Array(Some(out.into_iter().map(|(m, _)| bulk(m)).collect())))
 }
-fn cmd_zsetop_store(store: &mut dyn KvStore, args: &[Vec<u8>], op: ZSetOp) -> SqlResult<RespValue> {
-    let out = zsetop(store, args, op, 1)?;
+fn cmd_zsetop_store(store: &mut dyn KvStore, args: &[Vec<u8>], op: ZSetOp, cmd: &str) -> SqlResult<RespValue> {
+    let out = zsetop(store, args, op, 1, cmd)?;
     let n = out.len() as i64;
     if out.is_empty() { store.del_raw(&args[0])?; } else { save(store, &args[0], &KvValue::ZSet(out), None)?; }
     Ok(RespValue::Integer(n))
@@ -593,7 +596,7 @@ fn cmd_zmpop(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> 
     Ok(RespValue::Array(None))
 }
 fn cmd_zscan(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
-    let cursor = parse_u64(&args[1])? as usize;
+    let cursor = parse_cursor(&args[1])? as usize;
     let mut pattern: Option<Vec<u8>> = None;
     let mut count = 10usize;
     let mut i = 2;
@@ -779,7 +782,7 @@ fn cmd_geoadd(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue>
         let lon = parse_f64(&args[i])?;
         let lat = parse_f64(&args[i + 1])?;
         if !(-180.0..=180.0).contains(&lon) || !(-85.05112878..=85.05112878).contains(&lat) {
-            return Err(error("ERR invalid longitude,latitude pair"));
+            return Err(error(format!("ERR invalid longitude,latitude pair {:.6},{:.6}", lon, lat)));
         }
         let member = args[i + 2].clone();
         let score = geo_encode(lon, lat) as f64;
@@ -1032,7 +1035,7 @@ fn cmd_georadius(store: &mut dyn KvStore, name: &str, args: &[Vec<u8>]) -> SqlRe
 }
 
 // -- sort ------------------------------------------------------------------
-pub(crate) fn cmd_sort(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+pub(crate) fn cmd_sort(store: &mut dyn KvStore, args: &[Vec<u8>], read_only: bool) -> SqlResult<RespValue> {
     let mut desc = false;
     let mut alpha = false;
     let mut limit: Option<(usize, usize)> = None;
@@ -1054,7 +1057,11 @@ pub(crate) fn cmd_sort(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<R
                 limit = Some((off, if cnt < 0 { usize::MAX } else { cnt as usize }));
                 i += 3;
             }
-            "STORE" => { if i + 1 >= args.len() { return Err(syntax()); } store_dest = Some(args[i + 1].clone()); i += 2; }
+            "STORE" => {
+                if read_only || i + 1 >= args.len() { return Err(syntax()); }
+                store_dest = Some(args[i + 1].clone());
+                i += 2;
+            }
             _ => return Err(syntax()),
         }
     }
@@ -1380,7 +1387,7 @@ fn stream_consumer_mut<'a>(g: &'a mut StreamGroup, name: &[u8]) -> &'a mut Strea
     if let Some(pos) = g.consumers.iter().position(|c| c.name == name) {
         &mut g.consumers[pos]
     } else {
-        g.consumers.push(StreamConsumer { name: name.to_vec(), seen_time_ms: now_ms().max(0) as u64 });
+        g.consumers.push(StreamConsumer { name: name.to_vec(), seen_time_ms: now_ms().max(0) as u64, active_time_ms: None });
         g.consumers.last_mut().unwrap()
     }
 }
@@ -1422,8 +1429,14 @@ fn cmd_xgroup(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue>
         }
         "SETID" => {
             if args.len() < 4 { return Err(syntax()); }
-            let Some((mut s, exp)) = get_stream(store, &args[1])? else { return Err(error("NOGROUP No such key or consumer group")); };
-            let Some(g) = s.groups.iter_mut().find(|g| g.name == args[2]) else { return Err(error("NOGROUP No such key or consumer group")); };
+            let key_name = String::from_utf8_lossy(&args[1]).into_owned();
+            let group_name = String::from_utf8_lossy(&args[2]).into_owned();
+            let Some((mut s, exp)) = get_stream(store, &args[1])? else {
+                return Err(error("ERR The XGROUP subcommand requires the key to exist. Note that for CREATE you may want to use the MKSTREAM option to create an empty stream automatically."));
+            };
+            let Some(g) = s.groups.iter_mut().find(|g| g.name == args[2]) else {
+                return Err(error(format!("NOGROUP No such consumer group '{}' for key name '{}'", group_name, key_name)));
+            };
             let last_id = if args[3] == b"$" { s.last_id } else { let (a,b,_) = parse_stream_id_part(&args[3], 0, false)?; (a,b) };
             g.last_id = last_id;
             if args.len() >= 6 && eqi(&args[4], "ENTRIESREAD") { g.entries_read = Some(parse_u64(&args[5])?); }
@@ -1441,17 +1454,29 @@ fn cmd_xgroup(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue>
         }
         "CREATECONSUMER" => {
             if args.len() != 4 { return Err(syntax()); }
-            let Some((mut s, exp)) = get_stream(store, &args[1])? else { return Err(error("NOGROUP No such key or consumer group")); };
-            let Some(g) = s.groups.iter_mut().find(|g| g.name == args[2]) else { return Err(error("NOGROUP No such key or consumer group")); };
+            let key_name = String::from_utf8_lossy(&args[1]).into_owned();
+            let group_name = String::from_utf8_lossy(&args[2]).into_owned();
+            let Some((mut s, exp)) = get_stream(store, &args[1])? else {
+                return Err(error("ERR The XGROUP subcommand requires the key to exist. Note that for CREATE you may want to use the MKSTREAM option to create an empty stream automatically."));
+            };
+            let Some(g) = s.groups.iter_mut().find(|g| g.name == args[2]) else {
+                return Err(error(format!("NOGROUP No such consumer group '{}' for key name '{}'", group_name, key_name)));
+            };
             if g.consumers.iter().any(|c| c.name == args[3]) { return Ok(RespValue::Integer(0)); }
-            g.consumers.push(StreamConsumer { name: args[3].clone(), seen_time_ms: now_ms().max(0) as u64 });
+            g.consumers.push(StreamConsumer { name: args[3].clone(), seen_time_ms: now_ms().max(0) as u64, active_time_ms: None });
             save(store, &args[1], &KvValue::Stream(s), exp)?;
             Ok(RespValue::Integer(1))
         }
         "DELCONSUMER" => {
             if args.len() != 4 { return Err(syntax()); }
-            let Some((mut s, exp)) = get_stream(store, &args[1])? else { return Err(error("NOGROUP No such key or consumer group")); };
-            let Some(g) = s.groups.iter_mut().find(|g| g.name == args[2]) else { return Err(error("NOGROUP No such key or consumer group")); };
+            let key_name = String::from_utf8_lossy(&args[1]).into_owned();
+            let group_name = String::from_utf8_lossy(&args[2]).into_owned();
+            let Some((mut s, exp)) = get_stream(store, &args[1])? else {
+                return Err(error("ERR The XGROUP subcommand requires the key to exist. Note that for CREATE you may want to use the MKSTREAM option to create an empty stream automatically."));
+            };
+            let Some(g) = s.groups.iter_mut().find(|g| g.name == args[2]) else {
+                return Err(error(format!("NOGROUP No such consumer group '{}' for key name '{}'", group_name, key_name)));
+            };
             let Some(pos) = g.consumers.iter().position(|c| c.name == args[3]) else { return Ok(RespValue::Integer(0)); };
             g.consumers.remove(pos);
             let before = g.pending.len();
@@ -1494,19 +1519,29 @@ fn cmd_xreadgroup(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespVa
     let ids = &rest[n..];
     let mut out = Vec::new();
     for (k, idb) in keys.iter().zip(ids) {
-        let Some((mut s, exp)) = get_stream(store, k)? else { continue; };
-        let Some(gi) = s.groups.iter().position(|g| g.name == group) else { return Err(error("NOGROUP No such key or consumer group")); };
+        let Some((mut s, exp)) = get_stream(store, k)? else {
+            return Err(error(format!(
+                "NOGROUP No such key '{}' or consumer group '{}' in XREADGROUP with GROUP option",
+                String::from_utf8_lossy(k), String::from_utf8_lossy(&group)
+            )));
+        };
+        let Some(gi) = s.groups.iter().position(|g| g.name == group) else {
+            return Err(error(format!(
+                "NOGROUP No such key '{}' or consumer group '{}' in XREADGROUP with GROUP option",
+                String::from_utf8_lossy(k), String::from_utf8_lossy(&group)
+            )));
+        };
         let last = s.groups[gi].last_id;
         let start = if idb == b">" { last } else { parse_xrange_id(idb, false)?.0 };
         let delivered: Vec<StreamEntry> = s.entries.iter().filter(|e| e.id > start).take(count.unwrap_or(usize::MAX)).cloned().collect();
-        if delivered.is_empty() { continue; }
         let now = now_ms().max(0) as u64;
-        let new_last = delivered.last().unwrap().id;
         let entries_resp: Vec<RespValue> = delivered.iter().map(stream_entry_resp).collect();
         {
             let g = &mut s.groups[gi];
-            if idb == b">" {
+            if idb == b">" && !delivered.is_empty() {
+                let new_last = delivered.last().unwrap().id;
                 g.last_id = new_last;
+                g.entries_read = Some(g.entries_read.unwrap_or(0).saturating_add(delivered.len() as u64));
                 if !noack {
                     for e in &delivered {
                         if let Some(p) = g.pending.iter_mut().find(|p| p.id == e.id) {
@@ -1519,12 +1554,18 @@ fn cmd_xreadgroup(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespVa
             }
             let c = stream_consumer_mut(g, &consumer);
             c.seen_time_ms = now;
+            if idb == b">" && !delivered.is_empty() {
+                c.active_time_ms = Some(now);
+            }
         }
         save(store, k, &KvValue::Stream(s), exp)?;
-        out.push((bulk(k), RespValue::Array(Some(entries_resp))));
+        if !delivered.is_empty() {
+            out.push((bulk(k), RespValue::Array(Some(entries_resp))));
+        }
     }
     if out.is_empty() { Ok(RespValue::Array(None)) } else { Ok(RespValue::PairMap(out)) }
 }
+
 fn cmd_xack(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
     if args.len() < 3 { return Err(syntax()); }
     let Some((mut s, exp)) = get_stream(store, &args[0])? else { return Ok(RespValue::Integer(0)); };
@@ -1539,9 +1580,15 @@ fn cmd_xack(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
 }
 fn cmd_xpending(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
     if args.len() < 2 { return Err(syntax()); }
-    let Some((s, _)) = get_stream(store, &args[0])? else { return Err(error("NOGROUP No such key or consumer group")); };
-    let Some(g) = s.groups.iter().find(|g| g.name == args[1]) else { return Err(error("NOGROUP No such key or consumer group")); };
-    if args.len() == 2 || (args.len() >= 3 && eqi(&args[2], "IDLE")) {
+    let key_name = String::from_utf8_lossy(&args[0]).into_owned();
+    let group_name = String::from_utf8_lossy(&args[1]).into_owned();
+    let Some((s, _)) = get_stream(store, &args[0])? else {
+        return Err(error(format!("NOGROUP No such key '{}' or consumer group '{}'", key_name, group_name)));
+    };
+    let Some(g) = s.groups.iter().find(|g| g.name == args[1]) else {
+        return Err(error(format!("NOGROUP No such key '{}' or consumer group '{}'", key_name, group_name)));
+    };
+    if args.len() == 2 {
         let mut min_id = (u64::MAX, u64::MAX);
         let mut max_id = (0u64, 0u64);
         let mut counts = Vec::<(Vec<u8>, usize)>::new();
@@ -1555,17 +1602,40 @@ fn cmd_xpending(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValu
         let max = if g.pending.is_empty() { RespValue::Bulk(None) } else { bulk(format!("{}-{}", max_id.0, max_id.1)) };
         return Ok(RespValue::Array(Some(vec![RespValue::Integer(g.pending.len() as i64), min, max, RespValue::Array(Some(consumers))])));
     }
+    let mut i = 2usize;
+    let mut min_idle = 0u64;
+    if i < args.len() && eqi(&args[i], "IDLE") {
+        if i + 1 >= args.len() { return Err(syntax()); }
+        min_idle = parse_u64(&args[i + 1])?;
+        i += 2;
+    }
+    if i + 2 >= args.len() { return Err(syntax()); }
+    let start_id = if args[i] == b"-" { (0u64, 0u64) } else { parse_xrange_id(&args[i], false)?.0 };
+    let end_id = if args[i + 1] == b"+" { (u64::MAX, u64::MAX) } else { parse_xrange_id(&args[i + 1], true)?.0 };
+    let count = parse_i64(&args[i + 2])?;
+    if count < 0 { return Err(error("ERR value is out of range, must be positive")); }
+    let count = count as usize;
+    i += 3;
+    let consumer_filter = if i < args.len() { Some(args[i].clone()) } else { None };
+    if args.len() > i + 1 { return Err(syntax()); }
+    let now = now_ms().max(0) as u64;
     let mut out = Vec::new();
     for p in &g.pending {
+        if p.id < start_id || p.id > end_id { continue; }
+        if let Some(c) = &consumer_filter { if &p.consumer != c { continue; } }
+        let idle_ms = now.saturating_sub(p.delivery_time_ms);
+        if idle_ms < min_idle { continue; }
+        if count > 0 && out.len() >= count { break; }
         out.push(RespValue::Array(Some(vec![
             bulk(format!("{}-{}", p.id.0, p.id.1)),
             bulk(&p.consumer),
-            RespValue::Integer(p.delivery_time_ms as i64),
+            RespValue::Integer(idle_ms as i64),
             RespValue::Integer(p.delivery_count as i64),
         ])));
     }
     Ok(RespValue::Array(Some(out)))
 }
+
 fn cmd_xclaim(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
     if args.len() < 5 { return Err(syntax()); }
     let (key, group, consumer) = (&args[0], &args[1], &args[2]);
@@ -1589,8 +1659,14 @@ fn cmd_xclaim(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue>
             _ => return Err(syntax()),
         }
     }
-    let Some((mut s, exp)) = get_stream(store, key)? else { return Err(error("NOGROUP No such key or consumer group")); };
-    let Some(gi) = s.groups.iter().position(|g| g.name == *group) else { return Err(error("NOGROUP No such key or consumer group")); };
+    let key_name = String::from_utf8_lossy(key).into_owned();
+    let group_name = String::from_utf8_lossy(group).into_owned();
+    let Some((mut s, exp)) = get_stream(store, key)? else {
+        return Err(error(format!("NOGROUP No such key '{}' or consumer group '{}'", key_name, group_name)));
+    };
+    let Some(gi) = s.groups.iter().position(|g| g.name == *group) else {
+        return Err(error(format!("NOGROUP No such key '{}' or consumer group '{}'", key_name, group_name)));
+    };
     let now = now_ms().max(0) as u64;
     let mut out = Vec::new();
     let entries: Vec<StreamEntry> = s.entries.clone();
@@ -1613,6 +1689,11 @@ fn cmd_xclaim(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue>
         else if let Some(e) = entries.iter().find(|e| e.id == id) { out.push(stream_entry_resp(e)); }
     }
     let _ = idle;
+    let c = stream_consumer_mut(g, consumer);
+    c.seen_time_ms = now;
+    if !out.is_empty() {
+        c.active_time_ms = Some(now);
+    }
     save(store, key, &KvValue::Stream(s), exp)?;
     Ok(RespValue::Array(Some(out)))
 }
@@ -1631,8 +1712,14 @@ fn cmd_xautoclaim(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespVa
             _ => return Err(syntax()),
         }
     }
-    let Some((mut s, exp)) = get_stream(store, key)? else { return Err(error("NOGROUP No such key or consumer group")); };
-    let Some(gi) = s.groups.iter().position(|g| g.name == *group) else { return Err(error("NOGROUP No such key or consumer group")); };
+    let key_name = String::from_utf8_lossy(key).into_owned();
+    let group_name = String::from_utf8_lossy(group).into_owned();
+    let Some((mut s, exp)) = get_stream(store, key)? else {
+        return Err(error(format!("NOGROUP No such key '{}' or consumer group '{}'", key_name, group_name)));
+    };
+    let Some(gi) = s.groups.iter().position(|g| g.name == *group) else {
+        return Err(error(format!("NOGROUP No such key '{}' or consumer group '{}'", key_name, group_name)));
+    };
     let now = now_ms().max(0) as u64;
     let entries = s.entries.clone();
     let g = &mut s.groups[gi];
@@ -1651,6 +1738,9 @@ fn cmd_xautoclaim(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespVa
     }
     let c = stream_consumer_mut(g, consumer);
     c.seen_time_ms = now;
+    if !claimed.is_empty() {
+        c.active_time_ms = Some(now);
+    }
     save(store, key, &KvValue::Stream(s), exp)?;
     Ok(RespValue::Array(Some(vec![
         bulk(format!("{}-{}", next.0, next.1)),
@@ -1685,25 +1775,47 @@ fn cmd_xinfo(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> 
             (bulk("last-entry"), s.entries.last().map(stream_entry_resp).unwrap_or(RespValue::Null)),
         ])),
         "GROUPS" => {
-            let out: Vec<RespValue> = s.groups.iter().map(|g| RespValue::Map(vec![
-                (bulk("name"), bulk(&g.name)),
-                (bulk("consumers"), RespValue::Integer(g.consumers.len() as i64)),
-                (bulk("pending"), RespValue::Integer(g.pending.len() as i64)),
-                (bulk("last-delivered-id"), bulk(format!("{}-{}", g.last_id.0, g.last_id.1))),
-                (bulk("entries-read"), g.entries_read.map(|n| RespValue::Integer(n as i64)).unwrap_or(RespValue::Null)),
-                (bulk("lag"), RespValue::Integer(0)),
-            ])).collect();
+            let now = now_ms().max(0) as u64;
+            let _ = now;
+            let out: Vec<RespValue> = s.groups.iter().map(|g| {
+                let lag = s.entries.iter().filter(|e| e.id > g.last_id).count() as i64;
+                let entries_read = match g.entries_read {
+                    Some(n) => RespValue::Integer(n as i64),
+                    None if g.last_id == (0, 0) => RespValue::Null,
+                    None => RespValue::Integer(s.entries.iter().filter(|e| e.id <= g.last_id).count() as i64),
+                };
+                RespValue::Map(vec![
+                    (bulk("name"), bulk(&g.name)),
+                    (bulk("consumers"), RespValue::Integer(g.consumers.len() as i64)),
+                    (bulk("pending"), RespValue::Integer(g.pending.len() as i64)),
+                    (bulk("last-delivered-id"), bulk(format!("{}-{}", g.last_id.0, g.last_id.1))),
+                    (bulk("entries-read"), entries_read),
+                    (bulk("lag"), RespValue::Integer(lag)),
+                ])
+            }).collect();
             Ok(RespValue::Array(Some(out)))
         }
         "CONSUMERS" => {
             if args.len() < 3 { return Err(syntax()); }
-            let Some(g) = s.groups.iter().find(|g| g.name == args[2]) else { return Err(error("NOGROUP No such consumer group")); };
-            let out: Vec<RespValue> = g.consumers.iter().map(|c| RespValue::Map(vec![
-                (bulk("name"), bulk(&c.name)),
-                (bulk("pending"), RespValue::Integer(g.pending.iter().filter(|p| p.consumer == c.name).count() as i64)),
-                (bulk("idle"), RespValue::Integer(0)),
-                (bulk("inactive"), RespValue::Integer(0)),
-            ])).collect();
+            let Some(g) = s.groups.iter().find(|g| g.name == args[2]) else {
+                return Err(error(format!(
+                    "NOGROUP No such consumer group '{}' for key name '{}'",
+                    String::from_utf8_lossy(&args[2]), String::from_utf8_lossy(&args[1])
+                )));
+            };
+            let now = now_ms();
+            let out: Vec<RespValue> = g.consumers.iter().map(|c| {
+                let idle = now.saturating_sub(c.seen_time_ms as i64).max(0);
+                let inactive = c.active_time_ms
+                    .map(|t| now.saturating_sub(t as i64).max(0))
+                    .unwrap_or(-1);
+                RespValue::Map(vec![
+                    (bulk("name"), bulk(&c.name)),
+                    (bulk("pending"), RespValue::Integer(g.pending.iter().filter(|p| p.consumer == c.name).count() as i64)),
+                    (bulk("idle"), RespValue::Integer(idle)),
+                    (bulk("inactive"), RespValue::Integer(inactive)),
+                ])
+            }).collect();
             Ok(RespValue::Array(Some(out)))
         }
         "HELP" => Ok(RespValue::Array(Some(vec![bulk("XINFO STREAM|GROUPS|CONSUMERS key [group]")]))),

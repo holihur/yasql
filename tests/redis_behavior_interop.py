@@ -5,6 +5,8 @@ compatibility beyond the basic type matrix: keyspace DB semantics, RESP3
 shapes, WATCH/MULTI overlay commits, eviction/OOM, INFO/MEMORY/CLIENT/COMMAND
 metadata, Lua 5.1 libraries/FUNCTION, HLL accuracy, SORT BY/GET and SCAN.
 """
+import time
+
 from pg_redis_interop import Resp
 
 
@@ -564,6 +566,182 @@ def admin_command_checks(r):
     ok(r, "FLUSHALL")
 
 
+def _text(item):
+    val = item[1]
+    return val.decode() if isinstance(val, (bytes, bytearray)) else str(val)
+
+
+def audit_followup_checks(r, rp):
+    ok(r, "FLUSHALL")
+    # BITFIELD_RO/SORT_RO are read-only even when called via EVAL_RO/FCALL_RO.
+    assert r.cmd("BITFIELD", "bfr", "SET", "u8", "0", "255") == ("*", [(":", "0")])
+    bf_set = r.cmd("BITFIELD_RO", "bfr", "SET", "u8", "0", "1")
+    assert bf_set == ("-", "ERR BITFIELD_RO only supports the GET subcommand"), bf_set
+    bf_inc = r.cmd("BITFIELD_RO", "bfr", "INCRBY", "u8", "0", "5")
+    assert bf_inc == ("-", "ERR BITFIELD_RO only supports the GET subcommand"), bf_inc
+    assert r.cmd("BITFIELD_RO", "bfr", "GET", "u8", "0") == ("*", [(":", "255")])
+    assert integer(r, "RPUSH", "srl", "3", "1", "2") == 3
+    sr_store = r.cmd("SORT_RO", "srl", "STORE", "srdst")
+    assert sr_store == ("-", "ERR syntax error"), sr_store
+    assert r.cmd("EXISTS", "srdst") == (":", "0")
+    for script, args in (
+        ("return redis.call('BITFIELD_RO', KEYS[1], 'INCRBY', 'u8', '0', '5')", ("1", "bfr")),
+        ("return redis.call('SORT_RO', KEYS[1], 'STORE', KEYS[2])", ("2", "srl", "srdst")),
+    ):
+        res = r.cmd("EVAL_RO", script, *args)
+        assert res[0] == "-" and ("BITFIELD_RO" in res[1] or "syntax error" in res[1]), (script, res)
+    assert r.cmd("EXISTS", "srdst") == (":", "0")
+    assert r.cmd("BITFIELD_RO", "bfr", "GET", "u8", "0") == ("*", [(":", "255")])
+    code = (
+        "#!lua name=roaudit\n"
+        "redis.register_function{function_name='robit', callback=function(keys,args) "
+        "return redis.call('BITFIELD_RO', KEYS[1], 'INCRBY', 'u8', '0', '5') end, flags={'no-writes'}}\n"
+        "redis.register_function{function_name='rosort', callback=function(keys,args) "
+        "return redis.call('SORT_RO', KEYS[1], 'STORE', KEYS[2]) end, flags={'no-writes'}}\n"
+    )
+    ok(r, "FUNCTION", "FLUSH")
+    assert r.cmd("FUNCTION", "LOAD", code) == ("$", b"roaudit")
+    for fn, cargs in (("robit", ("1", "bfr")), ("rosort", ("2", "srl", "srdst"))):
+        res = r.cmd("FCALL_RO", fn, *cargs)
+        assert res[0] == "-" and ("BITFIELD_RO" in res[1] or "syntax error" in res[1]), (fn, res)
+    assert r.cmd("EXISTS", "srdst") == (":", "0")
+    assert r.cmd("BITFIELD_RO", "bfr", "GET", "u8", "0") == ("*", [(":", "255")])
+    ok(r, "FUNCTION", "FLUSH")
+
+    # MULTI SELECT ordering and WATCH-inside-MULTI reply semantics.
+    ok(r, "FLUSHALL")
+    ok(r, "SET", "mtx", "old")
+    ok(r, "MULTI")
+    assert r.cmd("SELECT", "1") == ("+", "QUEUED")
+    assert r.cmd("SET", "mtx", "new") == ("+", "QUEUED")
+    assert r.cmd("SELECT", "0") == ("+", "QUEUED")
+    assert r.cmd("EXEC") == ("*", [("+", "OK"), ("+", "OK"), ("+", "OK")])
+    assert r.cmd("GET", "mtx") == ("$", b"old")
+    ok(r, "SELECT", "1")
+    assert r.cmd("GET", "mtx") == ("$", b"new")
+    ok(r, "SELECT", "0")
+    ok(r, "SET", "wmulti", "old")
+    ok(r, "MULTI")
+    wm = r.cmd("WATCH", "wmulti")
+    assert wm == ("-", "ERR WATCH inside MULTI is not allowed"), wm
+    assert r.cmd("SET", "wmulti", "2") == ("+", "QUEUED")
+    assert r.cmd("EXEC") == ("*", [("+", "OK")])
+    assert r.cmd("GET", "wmulti") == ("$", b"2")
+
+    # Expiration validation before key lookup and GETEX missing-key behavior.
+    for cmd, msg in (
+        (("EXPIRE", "nope", "100", "BAD"), "ERR Unsupported option BAD"),
+        (("EXPIRE", "nope", "100", "NX", "XX"), "ERR NX and XX, GT or LT options at the same time are not compatible"),
+        (("EXPIRE", "nope", "100", "GT", "LT"), "ERR GT and LT options at the same time are not compatible"),
+        (("EXPIRE", "nope", "abc"), "ERR value is not an integer or out of range"),
+    ):
+        res = r.cmd(*cmd)
+        assert res == ("-", msg), (cmd, res)
+    assert r.cmd("GETEX", "missing_gex", "EX", "0") == ("$", None)
+    assert r.cmd("GETEX", "missing_gex", "EX", "abc") == ("$", None)
+    assert r.cmd("GETEX", "missing_gex", "PERSIST", "EX", "10") == ("-", "ERR syntax error")
+    ok(r, "SET", "gexk", "v")
+    bad_gex = r.cmd("GETEX", "gexk", "EX", "0")
+    assert bad_gex[0] == "-" and "invalid expire time" in bad_gex[1], bad_gex
+
+    # Remaining edge semantics / error formats.
+    assert r.cmd("BITPOS", "no_bitpos", "0") == (":", "0")
+    assert r.cmd("RPUSH", "lposl", "a", "b", "a") == (":", "3")
+    assert r.cmd("LPOS", "lposl", "a", "COUNT", "-1") == ("-", "ERR COUNT can't be negative")
+    assert r.cmd("LPOS", "lposl", "a", "MAXLEN", "-1") == ("-", "ERR MAXLEN can't be negative")
+    assert integer(r, "ZADD", "zsrc", "1", "a", "2", "b", "3", "c") == 3
+    assert integer(r, "ZRANGESTORE", "zdst", "zsrc", "+inf", "-inf", "BYSCORE", "REV", "LIMIT", "0", "2") == 2
+    assert r.cmd("ZRANGE", "zdst", "0", "-1", "WITHSCORES") == (
+        "*", [("$", b"b"), ("$", b"2"), ("$", b"c"), ("$", b"3")]
+    )
+    ok(r, "SET", "intenc", "123")
+    assert r.cmd("OBJECT", "ENCODING", "intenc") == ("$", b"int")
+    ok(r, "SET", "bigenc", "123456789012345678901234567890123456789012345")
+    assert r.cmd("OBJECT", "ENCODING", "bigenc") == ("$", b"raw")
+    ok(r, "SET", "smallenc", "abc")
+    assert r.cmd("OBJECT", "ENCODING", "smallenc") == ("$", b"embstr")
+    assert r.cmd("SCAN", "abc") == ("-", "ERR invalid cursor")
+    assert r.cmd("SCAN", "-1")[0] == "*" and r.cmd("SCAN", "+1")[0] == "*"
+    assert r.cmd("CLIENT", "REPLY", "BAD") == ("-", "ERR syntax error")
+    bad_caching = r.cmd("CLIENT", "CACHING", "YES")
+    assert bad_caching == (
+        "-", "ERR CLIENT CACHING can be called only when the client is in tracking mode with OPTIN or OPTOUT mode enabled"
+    ), bad_caching
+    ok(r, "CLIENT", "TRACKING", "ON")
+    bad_caching2 = r.cmd("CLIENT", "CACHING", "YES")
+    assert bad_caching2 == (
+        "-", "ERR CLIENT CACHING YES is only valid when tracking is enabled in OPTIN mode."
+    ), bad_caching2
+    ok(r, "CLIENT", "TRACKING", "ON", "OPTIN")
+    ok(r, "CLIENT", "CACHING", "YES")
+    ok(r, "CLIENT", "TRACKING", "OFF")
+    psetex = r.cmd("PSETEX", "pkbad", "0", "v")
+    assert psetex == ("-", "ERR invalid expire time in 'psetex' command"), psetex
+    assert r.cmd("GETBIT", "pkbad", "abc") == ("-", "ERR bit offset is not an integer or out of range")
+    assert r.cmd("GETBIT", "pkbad", "-1") == ("-", "ERR bit offset is not an integer or out of range")
+    assert integer(r, "ZADD", "zneg", "1", "m") == 1
+    zneg = r.cmd("ZUNIONSTORE", "zdst", "-1", "zneg")
+    assert zneg == ("-", "ERR at least 1 input key is needed for 'zunionstore' command"), zneg
+    geo_bad = r.cmd("GEOADD", "geon", "200", "100", "x")
+    assert geo_bad == ("-", "ERR invalid longitude,latitude pair 200.000000,100.000000"), geo_bad
+    geo_bad2 = r.cmd("GEOADD", "geon", "abc", "1", "x")
+    assert geo_bad2 == ("-", "ERR value is not a valid float"), geo_bad2
+
+    # Stream boundary replies, XPENDING idle units and XINFO lag/consumer counters.
+    assert r.cmd("XADD", "xaudit", "1-1", "f", "v") == ("$", b"1-1")
+    assert r.cmd("XADD", "xaudit", "1-2", "f", "v") == ("$", b"1-2")
+    assert r.cmd("XGROUP", "CREATE", "xaudit", "g", "0") == ("+", "OK")
+    assert r.cmd("XGROUP", "CREATE", "xaudit", "g", "0") == ("-", "BUSYGROUP Consumer Group name already exists")
+    assert r.cmd("XACK", "xaudit", "g", "1-0") == (":", "0")
+    assert r.cmd("XREADGROUP", "GROUP", "g", "c", "COUNT", "1", "STREAMS", "xaudit", ">")[0] == "*"
+    summary = r.cmd("XPENDING", "xaudit", "g")
+    assert summary == ("*", [(":", "1"), ("$", b"1-1"), ("$", b"1-1"), ("*", [("*", [("$", b"c"), ("$", b"1")])])])
+    time.sleep(0.02)
+    ext = r.cmd("XPENDING", "xaudit", "g", "-", "+", "10")
+    row = ext[1][0][1]
+    assert row[0] == ("$", b"1-1") and row[1] == ("$", b"c")
+    idle = int(row[2][1])
+    assert 0 <= idle < 1_000_000, idle
+    xg = _array_entry_map(r.cmd("XINFO", "GROUPS", "xaudit")[1][0])
+    assert xg[b"entries-read"] == (":", "1") and xg[b"lag"] == (":", "1")
+    xc = _array_entry_map(r.cmd("XINFO", "CONSUMERS", "xaudit", "g")[1][0])
+    assert xc[b"name"] == ("$", b"c") and int(xc[b"idle"][1]) >= 1 and int(xc[b"inactive"][1]) >= 1
+    for cmd, msg in (
+        (("XREADGROUP", "GROUP", "nog", "c", "STREAMS", "xaudit", ">"),
+         "NOGROUP No such key 'xaudit' or consumer group 'nog' in XREADGROUP with GROUP option"),
+        (("XPENDING", "nokey", "g"), "NOGROUP No such key 'nokey' or consumer group 'g'"),
+        (("XCLAIM", "nokey", "g", "c", "0", "1-0"), "NOGROUP No such key 'nokey' or consumer group 'g'"),
+        (("XAUTOCLAIM", "nokey", "g", "c", "0", "0-0"), "NOGROUP No such key 'nokey' or consumer group 'g'"),
+    ):
+        res = r.cmd(*cmd)
+        assert res == ("-", msg), (cmd, res)
+    xset = r.cmd("XGROUP", "SETID", "no_xgroup_key", "g", "0")
+    assert xset[0] == "-" and "XGROUP subcommand requires the key to exist" in xset[1], xset
+
+    # COMMAND/ACL metadata details.
+    cinfo = r.cmd("COMMAND", "INFO", "config")
+    centry = cinfo[1][0][1]
+    subs = centry[9][1]
+    assert len(subs) >= 5 and any(_text(x[1][0]) == "config|get" for x in subs), subs[:2]
+    ginfo = r.cmd("COMMAND", "INFO", "get")
+    gentry = ginfo[1][0][1]
+    assert len(gentry[8][1]) >= 1, gentry[8]
+    gflags = r.cmd("COMMAND", "GETKEYSANDFLAGS", "GET", "a")
+    assert [ _text(x) for x in gflags[1][0][1][1][1] ] == ["RO", "access"], gflags
+    sflags = r.cmd("COMMAND", "GETKEYSANDFLAGS", "SET", "k", "v")
+    assert [ _text(x) for x in sflags[1][0][1][1][1] ] == ["OW", "update"], sflags
+    docs = r.cmd("COMMAND", "DOCS", "get")
+    dmap = _array_entry_map(docs[1][1])
+    assert b"arguments" in dmap and len(dmap[b"arguments"][1]) >= 1 and b"history" in dmap, dmap
+    assert len(r.cmd("ACL", "CAT")[1]) == 21
+    bitmap = r.cmd("ACL", "CAT", "bitmap")
+    assert b"bitcount" in [x[1] for x in bitmap[1]] and all(x[1] == x[1].lower() for x in bitmap[1])
+    assert r.cmd("ACL", "CAT", "nosuch") == ("-", "ERR Unknown category 'nosuch'")
+    gu = _array_entry_map(r.cmd("ACL", "GETUSER", "default"))
+    assert b"selectors" in gu and gu[b"selectors"] == ("*", []), gu
+    ok(r, "FLUSHALL")
+
+
 def redis_behavior_checks(rp):
     r = Resp(rp)
     try:
@@ -575,5 +753,6 @@ def redis_behavior_checks(rp):
         edge_semantics_checks(r, rp)
         pubsub_monitor_quit_checks(r, rp)
         admin_command_checks(r)
+        audit_followup_checks(r, rp)
     finally:
         r.close()

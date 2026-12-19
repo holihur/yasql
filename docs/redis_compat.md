@@ -39,13 +39,29 @@
 - 405 条官方命令元数据：`COMMAND`/`COUNT`/`INFO`/`DOCS`/`LIST`/`GETKEYS`/
   `GETKEYSANDFLAGS` 与完整 arity/flags/未知命令/未知子命令错误。
 - 客户端/运维命令：`CLIENT`（ID/GETNAME/SETNAME/SETINFO/INFO/LIST/GETREDIR/
-  TRACKINGINFO/KILL/REPLY 等）、`CONFIG GET/SET/RESETSTAT`（真实可变 `maxmemory`/
-  `maxmemory-policy` 等）、`INFO` 实时统计/内存/keyspace、`MEMORY USAGE/STATS/DOCTOR/
-  PURGE/MALLOC-STATS/HELP`、`ACL` 用户/密码/元数据与 `AUTH`、`SLOWLOG`、`LATENCY`、
-  `DEBUG`、`MODULE LIST`、`TIME`、`LASTSAVE`、`LOLWUT`、`PFDEBUG`、`ROLE`、`SAVE`/
-  `BGSAVE`/`BGREWRITEAOF`、`SCRIPT`/`FUNCTION` 帮助与状态等。
+  TRACKINGINFO/KILL/REPLY/TRACKING/CACHING 等，含 OPTIN/OPTOUT 与非法参数校验）、
+  `CONFIG GET/SET/RESETSTAT`（真实可变 `maxmemory`/`maxmemory-policy` 等）、`INFO` 实时
+  统计/内存/keyspace、`MEMORY USAGE/STATS/DOCTOR/PURGE/MALLOC-STATS/HELP`、`ACL` 用户/
+  密码/元数据与 `AUTH`（`CAT` 21 类别、大小写与未知类别错误、`GETUSER` 含 `selectors`）、
+  `SLOWLOG`、`LATENCY`、`DEBUG`、`MODULE LIST`、`TIME`、`LASTSAVE`、`LOLWUT`、
+  `PFDEBUG`、`ROLE`、`SAVE`/`BGSAVE`/`BGREWRITEAOF`、`SCRIPT`/`FUNCTION` 帮助与状态等。
+- 元数据：`COMMAND INFO` 返回子命令与 key_specs、`COMMAND GETKEYSANDFLAGS` 按命令类型
+  返回 `RO/access`、`OW/update`、`RM/delete` 等（RESP3 flags 为 set）；`COMMAND DOCS`
+  带 `arguments`/`history` 字段；`COMMAND` flags/ACL 类别按 RESP 简单字符串/集合形状输出。
 - 多库键空间：`MOVE key db`、`COPY src dst [DB n] [REPLACE]`、`SWAPDB`、`FLUSHDB`/
-  `FLUSHALL` 的异步/同步选项校验。
+  `FLUSHALL` 的异步/同步选项校验；`MULTI` 内 `SELECT` 按队列顺序切换后续命令的 DB 并在
+  `EXEC` 中正确提交，`WATCH` 位于 `MULTI` 内仅返回错误而不污染 `EXECABORT` 标记。
+- 只读命令/变体：`BITFIELD_RO` 仅允许 `GET`（拒绝 `SET`/`INCRBY` 并报
+  `ERR BITFIELD_RO only supports the GET subcommand`），`SORT_RO` 拒绝 `STORE`；
+  `EVAL_RO`/`EVALSHA_RO`/`FCALL_RO`（含 `no-writes` 函数）仍强制这些只读变体语义。
+- 过期选项与边界校验：`EXPIRE`/`PEXPIRE`/`EXPIREAT`/`PEXPIREAT` 在查键前解析整数与
+  NX/XX/GT/LT 冲突（`Unsupported option`、官方冲突与整数错误）；`GETEX` 先校验选项语法/
+  互斥、缺键返回 nil 再解析过期数值；`BITPOS` 空键、`LPOS` 负数 COUNT/MAXLEN、
+  `ZRANGESTORE` 排序、`XPENDING` idle 毫秒与范围/消费者过滤、`OBJECT ENCODING` int/
+  embstr/raw、`SCAN` 游标（非法 cursor、正负游标接受）、`PSETEX` 错误命令名、`GETBIT`/
+  `SETBIT` bit offset 错误、`GEOADD` 坐标/浮点错误、`ZUNIONSTORE` 负 numkeys、
+  `BUSYGROUP`/`NOGROUP` 官方错误前缀、`XINFO GROUPS` lag/entries-read 与
+  `XINFO CONSUMERS` idle/inactive（活跃时间为 -1 表示尚无成功交付）按官方语义计算。
 
 ### 3. 核心数据类型与语义
 
@@ -105,11 +121,14 @@
   3. `tests/redis_differential.py`：启动真实本地 `redis-server`，在 RESP2 与 RESP3 下
      逐命令比较值、错误与聚合类型（Map/Set/Double/PairMap/Lua setresp 等）。
   4. 边界回归：`tests/redis_behavior_interop.py` 覆盖 `BITCOUNT BIT`/`BITFIELD`
-     OVERFLOW、`ZINTERCARD LIMIT`/`ZMPOP` 嵌套 pair、`SORT` 非数字错误、`GETEX` 互斥、
-     `OBJECT` 缺失/LFU、`LPOP`/`SPOP`/阻塞超时形状、Stream `BUSYGROUP`/`NOGROUP`/`XSETID`、
-     Pub/Sub RESP2 订阅态限制与 PING 形状、`MONITOR` 实时流、`QUIT`/`RESET`、Lua 只读/
-     沙箱/`pcall` 与 `FUNCTION` flag/重名/FLUSH 语义；专用门禁另以独立进程验证
-     `SHUTDOWN NOSAVE` 以退出码 0 终止。
+     OVERFLOW、只读 `BITFIELD_RO`/`SORT_RO`（含 `EVAL_RO`/`FCALL_RO no-writes` 不写入）、
+     `MULTI SELECT`/`WATCH` 语义、过期选项/`GETEX` 校验、`BITPOS`/`LPOS`/`ZRANGESTORE`/
+     `XPENDING`/`OBJECT ENCODING`/`SCAN` 游标/`CLIENT REPLY/TRACKING/CACHING`/`PSETEX`/
+     `GETBIT`/`GEOADD`/`ZUNIONSTORE`、Stream `BUSYGROUP`/`NOGROUP`/`XSETID`/`XINFO`
+     lag 与 idle/inactive、`COMMAND INFO` 子命令/key_specs、`GETKEYSANDFLAGS`、
+     `COMMAND DOCS arguments`、`ACL CAT 21 类别`/未知类别/`GETUSER selectors`、Pub/Sub
+     RESP2 限制与 PING、`MONITOR`/`QUIT`/`RESET`、Lua 只读/沙箱/`pcall` 与 `FUNCTION`
+     flag/重名/FLUSH 语义；专用门禁另以独立进程验证 `SHUTDOWN NOSAVE` 以退出码 0 终止。
   5. 真实客户端：`redis-cli`（RESP2/RESP3/`--pipe`）、`redis-benchmark`。
   6. `tests/pg_redis_interop.py`：三引擎协议/行为/持久化回归。
   7. `tests/redis_asynq_test.sh`：外部 asynq v0.25.1（commit
