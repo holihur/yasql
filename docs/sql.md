@@ -257,8 +257,11 @@ ROLLBACK;                                -- 丢弃；或者 COMMIT 落库
   GRANT/REVOKE（内核细节见下节）；未实现角色（ROLE）、列级权限、存储程序 DEFINER
   权限切换、匿名用户来源 host 匹配；`CREATE USER` 口令以明文保存在目录/WAL/快照中
   （非生产安全模型）。
-- **隔离/锁边界**：四种隔离级别均有可观察语义，但 SERIALIZABLE 采用粗粒度表共享锁
-  （非 InnoDB next-key/gap 行锁）；`NOWAIT`/`SKIP LOCKED` 仅解析接受；锁等待超时
+- **隔离/锁边界**：四种隔离级别均有可观察语义；锁定读/事务性 UPDATE/DELETE 对
+  主键/唯一/普通索引列上的范围与缺失键等值谓词获取 next-key/gap 锁，INSERT/UPDATE
+  新键检查插入意向并阻塞区间内写入，ROLLBACK TO SAVEPOINT 回滚 checkpoint 之后的锁；
+  `MVCC ReadViewPool` 按稳定视图 id 追踪活跃快照并按活跃视图集合精确 GC；
+  `NOWAIT`/`SKIP LOCKED` 仅解析接受；锁等待超时
   回滚当前语句，死锁回滚牺牲者整笔事务；多写者并行执行与准备（行/表锁隔离冲突，
   全局 row-id 原子分配 + 按表自增分配器锁），由任一写线程被选为 leader 组提交：
   WAL 追加+fsync 与有序 MVCC 应用是全局提交点，跨表事务以单条 `Txn` 记录原子落盘。

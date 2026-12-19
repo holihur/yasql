@@ -186,8 +186,13 @@ pub(super) fn handle_connection(
     }
     if let Some(txn) = session.txn.take() {
         let ts = txn.snapshot_ts();
+        let view_id = txn.read_view_id();
         txn.rollback();
-        storage.unregister_snapshot(ts);
+        if view_id != 0 {
+            storage.close_read_view(view_id);
+        } else {
+            storage.unregister_snapshot(ts);
+        }
     }
     storage.clear_uncommitted(conn_id);
     storage.release_locks(conn_id);
@@ -618,8 +623,13 @@ fn process_command(
             COM_RESET_CONNECTION => {
                 if let Some(txn) = session.txn.take() {
                     let ts = txn.snapshot_ts();
+                    let view_id = txn.read_view_id();
                     txn.rollback();
-                    storage.unregister_snapshot(ts);
+                    if view_id != 0 {
+                        storage.close_read_view(view_id);
+                    } else {
+                        storage.unregister_snapshot(ts);
+                    }
                 }
                 storage.clear_uncommitted(conn_id);
                 storage.release_locks(conn_id);

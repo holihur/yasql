@@ -14,8 +14,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use yasql_storage_api::state::State;
 use yasql_storage_api::{
-    table_not_found, InsertOutcome, RoutineDef, RowId, Storage, StoredRow, TableCommit,
-    TableSchema, TriggerDef, UserDef, ViewDef,
+    table_not_found, GapBound, InsertOutcome, KeyPart, RoutineDef, RowId, Storage, StoredRow,
+    TableCommit, TableSchema, TriggerDef, UserDef, ViewDef,
 };
 use yasql_core::types::{IsolationLevel, SqlResult, Value};
 use yasql_storage_api::DbLockMode;
@@ -29,6 +29,8 @@ pub struct Txn {
     /// Commit timestamp the transaction reads at; versions newer than this are
     /// invisible to it.
     snapshot_ts: u64,
+    /// Stable id of the registered read view (0 when created directly in tests).
+    read_view_id: u64,
     state: State,
     /// Rows as they were when the table was first touched.
     base: BTreeMap<String, BTreeMap<RowId, Vec<Value>>>,
@@ -49,8 +51,25 @@ impl Txn {
         }
     }
 
+    pub fn with_read_view(snapshot_ts: u64, read_view_id: u64) -> Txn {
+        Txn {
+            snapshot_ts,
+            read_view_id,
+            ..Txn::default()
+        }
+    }
+
     pub fn snapshot_ts(&self) -> u64 {
         self.snapshot_ts
+    }
+
+    pub fn read_view_id(&self) -> u64 {
+        self.read_view_id
+    }
+
+    pub fn set_read_view(&mut self, snapshot_ts: u64, read_view_id: u64) {
+        self.snapshot_ts = snapshot_ts;
+        self.read_view_id = read_view_id;
     }
 
     pub fn is_empty(&self) -> bool {
@@ -554,6 +573,38 @@ pub trait TableAccess {
     ) -> SqlResult<()> {
         self.lock_row(conn_id, table, row, mode, wait_ms)
     }
+    #[allow(clippy::too_many_arguments)]
+    fn lock_gap(
+        &self,
+        conn_id: u32,
+        table: &str,
+        column: &str,
+        lo: GapBound,
+        hi: GapBound,
+        mode: DbLockMode,
+        wait_ms: u64,
+    ) -> SqlResult<()> {
+        let _ = (conn_id, table, column, lo, hi, mode, wait_ms);
+        Ok(())
+    }
+    fn lock_insert_intention(
+        &self,
+        conn_id: u32,
+        table: &str,
+        column: &str,
+        value: &KeyPart,
+        wait_ms: u64,
+    ) -> SqlResult<()> {
+        let _ = (conn_id, table, column, value, wait_ms);
+        Ok(())
+    }
+    fn lock_checkpoint(&self, conn_id: u32) -> u64 {
+        let _ = conn_id;
+        0
+    }
+    fn rollback_locks_to(&self, conn_id: u32, checkpoint: u64) {
+        let _ = (conn_id, checkpoint);
+    }
     fn release_locks(&self, conn_id: u32) {
         let _ = conn_id;
     }
@@ -852,6 +903,41 @@ impl TableAccess for StoreAccess<'_> {
     ) -> SqlResult<()> {
         self.storage
             .lock_row(conn_id, &self.qual(table), row, mode, wait_ms)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lock_gap(
+        &self,
+        conn_id: u32,
+        table: &str,
+        column: &str,
+        lo: GapBound,
+        hi: GapBound,
+        mode: DbLockMode,
+        wait_ms: u64,
+    ) -> SqlResult<()> {
+        self.storage
+            .lock_gap(conn_id, &self.qual(table), column, lo, hi, mode, wait_ms)
+    }
+
+    fn lock_insert_intention(
+        &self,
+        conn_id: u32,
+        table: &str,
+        column: &str,
+        value: &KeyPart,
+        wait_ms: u64,
+    ) -> SqlResult<()> {
+        self.storage
+            .lock_insert_intention(conn_id, &self.qual(table), column, value, wait_ms)
+    }
+
+    fn lock_checkpoint(&self, conn_id: u32) -> u64 {
+        self.storage.lock_checkpoint(conn_id)
+    }
+
+    fn rollback_locks_to(&self, conn_id: u32, checkpoint: u64) {
+        self.storage.rollback_locks_to(conn_id, checkpoint);
     }
 
     fn release_locks(&self, conn_id: u32) {
@@ -1374,6 +1460,41 @@ impl TableAccess for TxnAccess<'_> {
             .lock_row(conn_id, &self.qual(table), row, mode, wait_ms)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn lock_gap(
+        &self,
+        conn_id: u32,
+        table: &str,
+        column: &str,
+        lo: GapBound,
+        hi: GapBound,
+        mode: DbLockMode,
+        wait_ms: u64,
+    ) -> SqlResult<()> {
+        self.storage
+            .lock_gap(conn_id, &self.qual(table), column, lo, hi, mode, wait_ms)
+    }
+
+    fn lock_insert_intention(
+        &self,
+        conn_id: u32,
+        table: &str,
+        column: &str,
+        value: &KeyPart,
+        wait_ms: u64,
+    ) -> SqlResult<()> {
+        self.storage
+            .lock_insert_intention(conn_id, &self.qual(table), column, value, wait_ms)
+    }
+
+    fn lock_checkpoint(&self, conn_id: u32) -> u64 {
+        self.storage.lock_checkpoint(conn_id)
+    }
+
+    fn rollback_locks_to(&self, conn_id: u32, checkpoint: u64) {
+        self.storage.rollback_locks_to(conn_id, checkpoint);
+    }
+
     fn release_locks(&self, conn_id: u32) {
         self.storage.release_locks(conn_id);
     }
@@ -1397,17 +1518,23 @@ impl TableAccess for TxnAccess<'_> {
     fn refresh_read_view(&mut self) -> SqlResult<()> {
         let new_ts = self.storage.current_ts();
         if new_ts > self.txn.snapshot_ts() {
-            let old = self.txn.snapshot_ts();
-            self.storage.register_snapshot(new_ts);
+            let old_view = self.txn.read_view_id();
+            let old_ts = self.txn.snapshot_ts();
+            let new_view = self.storage.open_read_view(new_ts);
             let saved_dirty = yasql_storage_api::dirty_view_conn();
             yasql_storage_api::set_dirty_view_conn(None);
             let rebase_result = self.txn.rebase_read_committed(self.storage, new_ts);
             yasql_storage_api::set_dirty_view_conn(saved_dirty);
             if let Err(e) = rebase_result {
-                self.storage.unregister_snapshot(new_ts);
+                self.storage.close_read_view(new_view);
                 return Err(e);
             }
-            self.storage.unregister_snapshot(old);
+            self.txn.set_read_view(new_ts, new_view);
+            if old_view != 0 {
+                self.storage.close_read_view(old_view);
+            } else {
+                self.storage.unregister_snapshot(old_ts);
+            }
         }
         Ok(())
     }

@@ -133,9 +133,12 @@ WAL 记录类型：`CreateTable`、`DropTable`、`Truncate`、`Insert`（显式 
   `databases`、用户/授权 `users`）保存在 `State` 内，DDL 以独立 WAL 记录提交
   （不允许放进 `Txn`），随 WAL 重放与快照 checkpoint 持久化；触发器按表名/时机/
   事件查找。`DROP DATABASE` 清理该库前缀的全部表、索引、触发器、视图与存储程序。
-- 隔离/锁：`Session` 保存 `isolation` 与 `lock_wait_timeout_secs`；`Storage::lock_table/row`
-  委托 `LockManager`（表意向锁 IS/IX 与共享/排他 S/X；行 S/X），等待图检测死锁返回
-  1213 并唤醒等待者，超时 1205。`State.uncommitted` 保存每连接当前事务的未提交
+- 隔离/锁：`Session` 保存 `isolation` 与 `lock_wait_timeout_secs`；`Storage::lock_table/row/gap/insert_intention`
+  委托 `LockManager`（表意向锁 IS/IX、记录 S/X、按列 KeyPart 区间的 gap/next-key 锁与
+  插入意向锁；键范围锁阻塞区间内的 INSERT/UPDATE 新键并支持 1205/1213 等待图与
+  SAVEPOINT checkpoint 回滚）；`ReadViewPool` 按稳定 view id 和快照时间戳管理活跃读视图，
+  `State/FastState::gc` 仅保留最新版本及每个活跃视图可见的版本并回收其余历史版本，
+  提交/回滚/断连/重绑读视图时注销。`State.uncommitted` 保存每连接当前事务的未提交
   insert/update/delete 快照，供 READ UNCOMMITTED 读在 `scan/scan_at/scan_filtered_at`
   叠加；READ COMMITTED / 锁定读通过 `Txn::rebase_read_committed` 刷新读视图并保留本地
   写。自动提交 DML 的表意向锁/行 probe 不跨越 WAL fsync，保留组提交聚合。
@@ -227,7 +230,7 @@ WAL 记录类型：`CreateTable`、`DropTable`、`Truncate`、`Insert`（显式 
   加载声明级 setup fixture；`runner.py` 使用真实 `mysql-connector-python` 连接
   release 内存实例，严格比较列名/列序、类型化行值（整数/浮点/十进制/字符串/字节/
   NULL/日期时间）、错误码、影响行数/InsertID，仅对文档化非确定性值归一化。
-- **当前覆盖统计**：`cargo test --workspace` 共 218 项（根 `yasql` lib 10、`yasql-core` 5、`yasql-exec` 75、`yasql-sql` 15、`yasql-ir` 4、`yasql-storage-api` 12、`yasql-storage-fast` 8、`yasql-storage-memory` 3、`yasql-storage-wal` 15、`yasql-protocol-mysql` 10、`yasql-protocol-redis` 2、main 6、concurrency 7、fuzz 17、wire 29）；go-mysql-server 6201 条候选中启用 **3445 条全部通过、0 失败、
+- **当前覆盖统计**：`cargo test --workspace` 共 221 项（根 `yasql` lib 10、`yasql-core` 5、`yasql-exec` 76、`yasql-sql` 15、`yasql-ir` 4、`yasql-storage-api` 13、`yasql-storage-fast` 9、`yasql-storage-memory` 3、`yasql-storage-wal` 15、`yasql-protocol-mysql` 10、`yasql-protocol-redis` 2、main 6、concurrency 7、fuzz 17、wire 29）；go-mysql-server 6201 条候选中启用 **3445 条全部通过、0 失败、
   0 unexpected error**，其余 **2756 条**逐条记录在 `tests/go_mysql_server/manifest.tsv`
   （`id<TAB>category<TAB>reason`）；主要边界类别为 result-mismatch 620、
   out-of-scope-feature 610、unsupported-warning-assertions 300、setup-error 191、

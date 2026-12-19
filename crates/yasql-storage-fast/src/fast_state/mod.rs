@@ -11,6 +11,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
+use yasql_storage_api::state::ReadViewPool;
 use yasql_storage_api::{
     duplicate_error, table_not_found, value_i64, Grant, InsertOutcome, KeyPart, RoutineDef,
     RowId, StoredRow, TableCommit, TableSchema, TriggerDef, UserDef, ViewDef,
@@ -60,15 +61,17 @@ impl<T: Clone> Vers<T> {
     fn changed_after(&self, ts: Ts) -> bool {
         self.latest_ts > ts || self.old.iter().any(|(t, _)| *t > ts)
     }
-    fn prune(&mut self, min: Ts) {
-        if self.latest_ts <= min {
-            self.old.clear();
-        } else {
-            let idx = self.old.partition_point(|(t, _)| *t <= min);
-            if idx > 1 {
-                self.old.drain(0..idx - 1);
+    fn prune_views(&mut self, active: &BTreeSet<Ts>) {
+        let mut keep = BTreeSet::new();
+        for &s in active {
+            if s < self.latest_ts {
+                let idx = self.old.partition_point(|(t, _)| *t <= s);
+                if idx > 0 {
+                    keep.insert(self.old[idx - 1].0);
+                }
             }
         }
+        self.old.retain(|(t, _)| keep.contains(t));
     }
 }
 
@@ -351,10 +354,9 @@ fn hist_at_bool(hist: &Vers<bool>, snap: Ts) -> bool {
     hist.at(snap).copied().unwrap_or(false)
 }
 
-fn prune_bool_hist(hist: &mut Vers<bool>, min: Ts) -> bool {
-    hist.prune(min);
-    if hist.latest_ts <= min && !hist.latest {
-        hist.old.clear();
+fn prune_bool_hist(hist: &mut Vers<bool>, active: &BTreeSet<Ts>) -> bool {
+    hist.prune_views(active);
+    if !hist.latest && hist.old.is_empty() && active.iter().all(|&s| s >= hist.latest_ts) {
         return true;
     }
     false
@@ -448,7 +450,7 @@ pub(crate) struct FastState {
     pub tables: BTreeMap<String, MemTable>,
     indexes: BTreeMap<String, TableIndex>,
     pub commit_ts: Ts,
-    active_snapshots: BTreeMap<Ts, usize>,
+    read_views: ReadViewPool,
     last_gc_ts: Ts,
     pub views: BTreeMap<String, ViewDef>,
     pub triggers: BTreeMap<String, TriggerDef>,
@@ -492,12 +494,14 @@ fn hist_at<T: Clone>(hist: &Vers<Option<T>>, snap: Ts) -> Option<T> {
     hist.at(snap).cloned().flatten()
 }
 
-/// Keep every entry newer than `min` plus the newest entry at/before `min`.
-/// Returns true when the whole entry is dead and can be removed.
-fn prune_hist<T: Clone>(hist: &mut Vers<Option<T>>, min: Ts) -> bool {
-    hist.prune(min);
-    if hist.latest_ts <= min && hist.latest.is_none() {
-        hist.old.clear();
+/// Keep the latest version plus the newest version visible to each active
+/// read view. Returns true when the whole entry is dead and can be removed.
+fn prune_hist<T: Clone>(hist: &mut Vers<Option<T>>, active: &BTreeSet<Ts>) -> bool {
+    hist.prune_views(active);
+    if hist.latest.is_none()
+        && hist.old.is_empty()
+        && active.iter().all(|&s| s >= hist.latest_ts)
+    {
         return true;
     }
     false

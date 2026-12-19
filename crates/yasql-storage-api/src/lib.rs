@@ -25,7 +25,7 @@ pub mod conformance;
 pub mod state;
 pub mod record;
 
-pub use locks::DbLockMode;
+pub use locks::{DbLockMode, GapBound};
 
 thread_local! {
     static DIRTY_VIEW_CONN: Cell<Option<u32>> = const { Cell::new(None) };
@@ -798,6 +798,42 @@ pub trait Storage: Send + Sync {
     ) -> SqlResult<()> {
         self.lock_row(conn_id, table, row, mode, wait_ms)
     }
+    #[allow(clippy::too_many_arguments)]
+    fn lock_gap(
+        &self,
+        conn_id: u32,
+        table: &str,
+        column: &str,
+        lo: GapBound,
+        hi: GapBound,
+        mode: DbLockMode,
+        wait_ms: u64,
+    ) -> SqlResult<()> {
+        let _ = (conn_id, table, column, lo, hi, mode, wait_ms);
+        Ok(())
+    }
+
+    fn lock_insert_intention(
+        &self,
+        conn_id: u32,
+        table: &str,
+        column: &str,
+        value: &KeyPart,
+        wait_ms: u64,
+    ) -> SqlResult<()> {
+        let _ = (conn_id, table, column, value, wait_ms);
+        Ok(())
+    }
+
+    fn lock_checkpoint(&self, conn_id: u32) -> u64 {
+        let _ = conn_id;
+        0
+    }
+
+    fn rollback_locks_to(&self, conn_id: u32, checkpoint: u64) {
+        let _ = (conn_id, checkpoint);
+    }
+
     fn release_locks(&self, conn_id: u32) {
         let _ = conn_id;
     }
@@ -1035,6 +1071,23 @@ pub trait Storage: Send + Sync {
     /// Track an active snapshot so GC keeps versions it can still see.
     fn register_snapshot(&self, ts: u64) {
         let _ = ts;
+    }
+
+    /// Open a read view and return its stable id. Engines with a read-view
+    /// pool override this; the default keeps timestamp-keyed compatibility.
+    fn open_read_view(&self, snapshot_ts: u64) -> u64 {
+        self.register_snapshot(snapshot_ts);
+        snapshot_ts
+    }
+
+    /// Close a read view previously returned by [`open_read_view`].
+    fn close_read_view(&self, view_id: u64) {
+        self.unregister_snapshot(view_id);
+    }
+
+    /// Number of live MVCC read views (for lifecycle diagnostics/tests).
+    fn active_read_view_count(&self) -> usize {
+        0
     }
 
     /// Atomically read the current timestamp and pin it as an active snapshot

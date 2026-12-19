@@ -597,35 +597,40 @@ impl State {
 
     // -- snapshot registry / garbage collection ----------------------------
 
+    pub fn open_read_view(&mut self, ts: Ts) -> u64 {
+        self.read_views.open(ts)
+    }
+
+    pub fn close_read_view(&mut self, id: u64) {
+        if self.read_views.close(id).is_some() {
+            self.gc();
+        }
+    }
+
     pub fn register_snapshot(&mut self, ts: Ts) {
-        *self.active_snapshots.entry(ts).or_insert(0) += 1;
+        let _ = self.read_views.open(ts);
     }
 
     pub fn unregister_snapshot(&mut self, ts: Ts) {
-        if let Some(count) = self.active_snapshots.get_mut(&ts) {
-            if *count <= 1 {
-                self.active_snapshots.remove(&ts);
-            } else {
-                *count -= 1;
-            }
-        }
+        self.read_views.close_timestamp(ts);
         self.gc();
     }
 
-    pub fn min_active_snapshot(&self) -> Ts {
-        self.active_snapshots
-            .keys()
-            .next()
-            .copied()
-            .unwrap_or(self.commit_ts)
+    pub fn active_read_views(&self) -> usize {
+        self.read_views.len()
     }
 
-    /// Prune versions that no active snapshot can see.
+    pub fn min_active_snapshot(&self) -> Ts {
+        self.read_views.min_timestamp().unwrap_or(self.commit_ts)
+    }
+
+    /// Prune versions that no active read view can observe.
     pub fn gc(&mut self) {
-        let min = self.min_active_snapshot();
+        let active = self.read_views.active_timestamps();
+        let min = active.iter().next().copied().unwrap_or(self.commit_ts);
         for t in self.tables.values_mut() {
             for hist in t.rows.values_mut() {
-                prune_hist(hist, min);
+                prune_hist(hist, &active);
             }
             t.rows.retain(|_, h| !h.is_empty());
             prune_truncates(&mut t.truncates, min);
@@ -633,20 +638,20 @@ impl State {
         for idx in self.indexes.values_mut() {
             for m in &mut idx.groups {
                 for h in m.values_mut() {
-                    prune_hist(h, min);
+                    prune_hist(h, &active);
                 }
                 m.retain(|_, h| !h.is_empty());
             }
             for m in &mut idx.ranges {
                 for h in m.values_mut() {
-                    prune_hist(h, min);
+                    prune_hist(h, &active);
                 }
                 m.retain(|_, h| !h.is_empty());
             }
             for m in &mut idx.secondary {
                 for rh in m.values_mut() {
                     for h in rh.values_mut() {
-                        prune_bool_hist(h, min);
+                        prune_bool_hist(h, &active);
                     }
                     rh.retain(|_, h| !h.is_empty());
                 }
@@ -657,9 +662,7 @@ impl State {
     }
 
     pub fn gc_if_needed(&mut self) {
-        if self.active_snapshots.is_empty()
-            && self.commit_ts.saturating_sub(self.last_gc_ts) >= 256
-        {
+        if self.commit_ts.saturating_sub(self.last_gc_ts) >= 256 {
             self.gc();
         }
     }

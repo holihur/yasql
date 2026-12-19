@@ -30,6 +30,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use crate::fast_state::FastState as State;
 use yasql_storage_api::locks::{DbLockMode, LockManager};
+use yasql_storage_api::{GapBound, KeyPart};
 use yasql_storage_api::{
     table_not_found, Grant, IndexDef, InsertOutcome, RoutineDef, RowId, Storage, StorageKind,
     StoredRow, TableSchema, TableCommit, TriggerDef, UserDef, ViewDef,

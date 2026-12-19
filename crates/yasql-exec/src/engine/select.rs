@@ -975,6 +975,17 @@ pub(crate) fn exec_select_single(
             SelectLock::Update => DbLockMode::Exclusive,
             SelectLock::Share => DbLockMode::Shared,
         };
+        if let Some(schema) = access.schema(table) {
+            lock_filter_gaps(
+                access,
+                session,
+                table,
+                &src_cols,
+                &schema,
+                &sel.filter,
+                mode,
+            )?;
+        }
         for row in &matched {
             if access.is_transactional() {
                 lock_row_for(&*access, session, table, row.id, mode)?;

@@ -223,6 +223,43 @@ impl Storage for FastWalStorage {
         )
     }
 
+    fn lock_gap(
+        &self,
+        conn_id: u32,
+        table: &str,
+        column: &str,
+        lo: GapBound,
+        hi: GapBound,
+        mode: DbLockMode,
+        wait_ms: u64,
+    ) -> SqlResult<()> {
+        self.inner
+            .locks
+            .lock_gap(conn_id, table, column, lo, hi, mode, wait_ms)
+    }
+
+    fn lock_insert_intention(
+        &self,
+        conn_id: u32,
+        table: &str,
+        column: &str,
+        value: &KeyPart,
+        wait_ms: u64,
+    ) -> SqlResult<()> {
+        self.inner
+            .locks
+            .lock_insert_intention(conn_id, table, column, value, wait_ms)
+    }
+
+    fn lock_checkpoint(&self, conn_id: u32) -> u64 {
+        let _ = conn_id;
+        self.inner.locks.lock_checkpoint()
+    }
+
+    fn rollback_locks_to(&self, conn_id: u32, checkpoint: u64) {
+        self.inner.locks.rollback_to(conn_id, checkpoint);
+    }
+
     fn release_locks(&self, conn_id: u32) {
         self.inner.locks.release_all(conn_id);
     }
@@ -884,6 +921,30 @@ impl Storage for FastWalStorage {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .register_snapshot(ts);
+    }
+
+    fn open_read_view(&self, snapshot_ts: u64) -> u64 {
+        self.inner
+            .state
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .open_read_view(snapshot_ts)
+    }
+
+    fn close_read_view(&self, view_id: u64) {
+        self.inner
+            .state
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .close_read_view(view_id);
+    }
+
+    fn active_read_view_count(&self) -> usize {
+        self.inner
+            .state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .active_read_views()
     }
 
     fn pin_snapshot(&self) -> u64 {

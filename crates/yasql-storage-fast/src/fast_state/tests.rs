@@ -178,3 +178,56 @@ fn fast_state_visit_helpers_preserve_topk_unique_and_propagate_errors() {
     );
     assert!(matches!(res, Some(Err(_))), "visitor I/O error must propagate");
 }
+
+
+#[test]
+fn fast_read_view_pool_prunes_unneeded_intermediate_versions() {
+    let mut s = FastState::new();
+    s.create_table(schema()).unwrap();
+    s.insert("t", vec![vec![int(1), int(0), Value::Str("v0".into())]]).unwrap();
+    let v1 = s.current_ts();
+    s.register_snapshot(v1);
+    s.update("t", &[(1, vec![(1, int(1)), (2, Value::Str("v1".into()))])]).unwrap();
+    let v2 = s.current_ts();
+    s.update("t", &[(1, vec![(1, int(2)), (2, Value::Str("v2".into()))])]).unwrap();
+    let v3 = s.current_ts();
+    assert!(v3 > v2 && v2 > v1);
+    s.register_snapshot(v2);
+    s.unregister_snapshot(v2);
+    let vers = s.tables.get("t").unwrap().rows.get(&1).unwrap();
+    assert_eq!(vers.old.len() + 1, 2, "expected only v1 and latest v3");
+    assert_eq!(s.scan_at("t", v1).unwrap()[0].values[2], Value::Str("v0".into()));
+    assert_eq!(s.scan("t").unwrap()[0].values[2], Value::Str("v2".into()));
+    s.unregister_snapshot(v1);
+    let vers = s.tables.get("t").unwrap().rows.get(&1).unwrap();
+    assert_eq!(vers.old.len() + 1, 1, "after last view closes only latest remains");
+
+    let rid = s
+        .insert("t", vec![vec![int(2), int(0), Value::Str("w0".into())]])
+        .unwrap()
+        .row_ids[0];
+    let t1 = s.current_ts();
+    let id1 = s.open_read_view(t1);
+    s.update("t", &[(rid, vec![(1, int(1)), (2, Value::Str("w1".into()))])]).unwrap();
+    let t2 = s.current_ts();
+    let id2 = s.open_read_view(t2);
+    s.update("t", &[(rid, vec![(1, int(2)), (2, Value::Str("w2".into()))])]).unwrap();
+    let t3 = s.current_ts();
+    assert_eq!(s.active_read_views(), 2);
+    s.gc();
+    let vers = s.tables.get("t").unwrap().rows.get(&rid).unwrap();
+    assert_eq!(vers.old.len() + 1, 3);
+    assert_eq!(s.row_by_id_at("t", rid, t1).unwrap().values[2], Value::Str("w0".into()));
+    assert_eq!(s.row_by_id_at("t", rid, t2).unwrap().values[2], Value::Str("w1".into()));
+    assert_eq!(s.row_by_id_at("t", rid, t3).unwrap().values[2], Value::Str("w2".into()));
+    s.close_read_view(id1);
+    assert_eq!(s.active_read_views(), 1);
+    let vers = s.tables.get("t").unwrap().rows.get(&rid).unwrap();
+    let mut ts_keep = vec![vers.latest_ts];
+    ts_keep.extend(vers.old.iter().map(|(ts, _)| *ts));
+    assert_eq!(ts_keep, vec![t3, t2]);
+    assert_eq!(s.row_by_id_at("t", rid, t2).unwrap().values[2], Value::Str("w1".into()));
+    s.close_read_view(id2);
+    assert_eq!(s.active_read_views(), 0);
+    assert_eq!(s.tables.get("t").unwrap().rows.get(&rid).unwrap().old.len(), 0);
+}

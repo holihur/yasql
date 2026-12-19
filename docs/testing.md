@@ -2,20 +2,20 @@
 
 ## 测试清单
 
-`cargo test --workspace` 共 **218** 项（基线 203 项完整保留并新增 10 项；当前按 workspace crate 分布）：
+`cargo test --workspace` 共 **221** 项（含 next-key/gap 锁、插入意向锁与 ReadViewPool/GC 新增回归；当前按 workspace crate 分布）：
 
 | 测试 | 内容 |
 | --- | --- |
-| `yasql` lib 单元测试（10） | 存储 conformance/恢复/撕裂尾部/幂等重放/自增、MVCC 快照与 GC、事务提交/冲突、SQL 解析与执行（聚合/JOIN/子查询/函数/类型/DECIMAL/DATE/TIME/BLOB/rows_scanned/日期）、RIGHT/NATURAL/USING JOIN 与相关子查询、视图/触发器/存储过程与函数/用户变量、外键约束与级联、显式索引/优化器/ONLY_FULL_GROUP_BY（覆盖索引、真实 ICP、索引序扫描、JOIN 逐表 EXPLAIN/内表索引嵌套循环、代价选择、LEFT/RIGHT JOIN WHERE 空值拒绝与反连接回归）、SHOW TABLES FROM 与集合运算公共类型/括号分支 LIMIT、数据库目录与用户/GRANT/REVOKE、四种隔离级别（RU 脏读/RC/RR/SERIALIZABLE）、行/表锁、1205 超时、等待图死锁 1213、并发 FOR UPDATE 递增无丢失更新、全局隔离级别 WAL 恢复、绑定参数、协议编解码、`wal-fast` 专用引擎快速路径、MVCC/索引/批量校验、WAL 记录编解码、视图/触发器/存储程序/用户元数据重放、checkpoint 与撕裂尾部恢复、并行 ACK 队列批次屏障/单连接 FIFO、延迟 ACK gate 阻塞语义、零拷贝 visitor 与错误传播、fast-wal 并发一致性等 |
+| `yasql` lib 单元测试（10） | 存储 conformance/恢复/撕裂尾部/幂等重放/自增、MVCC 快照与 GC、事务提交/冲突、SQL 解析与执行（聚合/JOIN/子查询/函数/类型/DECIMAL/DATE/TIME/BLOB/rows_scanned/日期）、RIGHT/NATURAL/USING JOIN 与相关子查询、视图/触发器/存储过程与函数/用户变量、外键约束与级联、显式索引/优化器/ONLY_FULL_GROUP_BY（覆盖索引、真实 ICP、索引序扫描、JOIN 逐表 EXPLAIN/内表索引嵌套循环、代价选择、LEFT/RIGHT JOIN WHERE 空值拒绝与反连接回归）、SHOW TABLES FROM 与集合运算公共类型/括号分支 LIMIT、数据库目录与用户/GRANT/REVOKE、四种隔离级别（RU 脏读/RC/RR/SERIALIZABLE）、行/表/gap/next-key 锁与插入意向锁、1205 超时、等待图死锁 1213、SAVEPOINT 锁回滚、ReadViewPool 精确版本回收、并发 FOR UPDATE 递增无丢失更新、全局隔离级别 WAL 恢复、绑定参数、协议编解码、`wal-fast` 专用引擎快速路径、MVCC/索引/批量校验、WAL 记录编解码、视图/触发器/存储程序/用户元数据重放、checkpoint 与撕裂尾部恢复、并行 ACK 队列批次屏障/单连接 FIFO、延迟 ACK gate 阻塞语义、零拷贝 visitor 与错误传播、fast-wal 并发一致性等 |
 | `src/main.rs`（6） | CLI 参数、配置文件默认值与 CLI 覆盖 |
-| `crates/yasql-exec`（75） | Session/事务/MVCC/隔离锁/DDL/DML/查询/表达式/存储层错误与 SQL 执行回归（原 engine 单测迁入） |
+| `crates/yasql-exec`（76） | Session/事务/MVCC/隔离锁/DDL/DML/查询/表达式/存储层错误与 SQL 执行回归（原 engine 单测迁入） |
 | `crates/yasql-sql`（15） | 词法/解析器/AST 语法与类型解析回归（原 parser 测试迁入） |
 | `crates/yasql-core`（5） | 字符集/collation 目录、38 字符集矩阵 roundtrip/非法输入、binary 无损、主流 collation 比较/LIKE 核心规则 |
 | `crates/yasql-ir`（4） | IR lowering/校验/常量折叠、SQL 形状缓存与错误传播、KV VM 命令与形状缓存 |
 | `crates/yasql-protocol-mysql`（10） | MySQL wire 包编解码/握手/类型/错误/握手认证 |
 | `crates/yasql-protocol-redis`（2） | RESP2 编解码与 Redis KV 存储后端 |
-| `crates/yasql-storage-api`（12） | Storage trait/MVCC State/索引/唯一键/collation 键/记录编解码/schema 字符集旧记录兼容 |
-| `crates/yasql-storage-fast`（8） | FastWal 日志/恢复/状态索引/快照/持久化/并发 ACK 基础测试 |
+| `crates/yasql-storage-api`（13） | Storage trait/MVCC State/索引/唯一键/collation 键/记录编解码/schema 字符集旧记录兼容 |
+| `crates/yasql-storage-fast`（9） | FastWal 日志/恢复/状态索引/快照/持久化/并发 ACK 基础测试 |
 | `crates/yasql-storage-memory`（3） | Memory 引擎接口与事务/元数据一致性 |
 | `crates/yasql-storage-wal`（15） | WAL 引擎恢复/重放/checkpoint/撕裂尾部/外键/索引/数据库权限/隔离/记录兼容 |
 | `tests/wire_it.rs`（29） | 手写 std 客户端的协议级集成测试：握手、查询、错误、预处理、`autocommit=0` 回滚、多语句、集合运算/CTE/窗口、视图/触发器/存储过程、RIGHT/NATURAL/USING JOIN 与相关子查询、外键约束/级联/ALTER/元数据、显式索引/优化器/EXPLAIN/ONLY_FULL_GROUP_BY、多库/用户认证/GRANT/REVOKE/SHOW GRANTS、SHOW TABLES FROM、集合运算类型提升与括号分支 ORDER/LIMIT、隔离级别/行锁/超时/死锁/并发 FOR UPDATE 递增、未配置 TLS 时 SSLRequest 拒绝路径、专用 `wal-fast` 引擎快速 INSERT/索引 Top-K/增量 UPDATE、视图/触发器/存储程序/唯一约束/外键级联/显式事务回滚提交，以及 `USE`/`COM_INIT_DB` 切换同名表跨库缓存隔离、并行 ACK worker 并发读写、同一连接流水线请求 FIFO 响应顺序回归等 |
@@ -61,7 +61,7 @@ multidb/shutdown 门禁，确保 10k 门禁采用的专用引擎同样通过真�
 
 ```bash
 cargo bench                             # 协议编解码 / 词法语法 / 引擎 / 存储原语
-cargo test --workspace                  # 全部 workspace crate 测试（218 项）
+cargo test --workspace                  # 全部 workspace crate 测试（221 项）
 YASQL_FUZZ_ITERS=200000 cargo test --workspace --test fuzz_it   # 放大 fuzz 轮次
 cargo llvm-cov --lib --tests            # 覆盖率（需 cargo-llvm-cov）
 ```
@@ -177,7 +177,7 @@ cargo llvm-cov --lib --tests            # 覆盖率（需 cargo-llvm-cov）
 ## 原 143 项测试保留与断言迁移说明（t8 验收）
 
 新目标开始前（旧里程碑 HEAD `d856145`）的 **143 项测试用例全部保留**（测试函数名与
-覆盖点均在当前 `cargo test` 的 218 项中，未删除、未改名；新增 36 项）。仅因补齐
+覆盖点均在当前 `cargo test` 的 221 项中，未删除、未改名；新增 36 项）。仅因补齐
 此前"未支持/限制"能力而按 MySQL 语义更新了以下断言，并在对应里程碑的 CHANGELOG
 与新增回归中重复覆盖：
 

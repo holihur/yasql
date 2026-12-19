@@ -200,8 +200,11 @@ pub(crate) fn exec_insert(
             }
         }
     }
-    if access.locks_active() {
+    if access.is_transactional() || access.locks_active() {
         lock_table_for(&*access, session, table_name, DbLockMode::IntentionExclusive)?;
+        for row in &new_rows {
+            lock_insert_intentions_for_row(access, session, table_name, schema, row)?;
+        }
     }
     let triggers_active = access.has_triggers(table_name);
     let fk_child = !schema.foreign_keys.is_empty() && fk_checks_enabled(session);
@@ -800,8 +803,19 @@ pub(crate) fn exec_update(
         validate_expr(f, cols)?;
     }
 
-    if access.locks_active() {
+    if access.is_transactional() || access.locks_active() {
         lock_table_for(&*access, session, table_name, DbLockMode::IntentionExclusive)?;
+        if access.is_transactional() {
+            lock_filter_gaps(
+                access,
+                session,
+                table_name,
+                cols,
+                &schema,
+                filter,
+                DbLockMode::Exclusive,
+            )?;
+        }
     }
     let triggers_active = access.has_triggers(table_name);
     let fks_active = fk_checks_enabled(session)
@@ -935,6 +949,20 @@ pub(crate) fn exec_update(
                         ));
                     }
                 }
+                if access.is_transactional() || access.locks_active() {
+                    let key_changed = indexed_lock_columns(&schema)
+                        .into_iter()
+                        .any(|i| stored.values.get(i) != new_row.get(i));
+                    if key_changed {
+                        lock_insert_intentions_for_row(
+                            access,
+                            session,
+                            table_name,
+                            &schema,
+                            &new_row,
+                        )?;
+                    }
+                }
                 updates.push((id, stored.values, new_row));
             }
             let matched_count = updates.len() as u64;
@@ -1045,8 +1073,19 @@ pub(crate) fn exec_delete(
     if let Some(f) = filter {
         validate_expr(f, cols)?;
     }
-    if access.locks_active() {
+    if access.is_transactional() || access.locks_active() {
         lock_table_for(&*access, session, table_name, DbLockMode::IntentionExclusive)?;
+        if access.is_transactional() {
+            lock_filter_gaps(
+                access,
+                session,
+                table_name,
+                cols,
+                &schema,
+                filter,
+                DbLockMode::Exclusive,
+            )?;
+        }
     }
 
     let source_rows = match indexed_equality(&schema, filter) {

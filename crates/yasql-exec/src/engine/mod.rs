@@ -31,7 +31,7 @@ pub struct Session {
     pub system_vars: HashMap<String, Value>,
     pub prepared_sql: HashMap<String, String>,
     /// Named savepoint transaction snapshots (MySQL SAVEPOINT / ROLLBACK TO).
-    pub savepoints: Vec<(String, Txn)>,
+    pub savepoints: Vec<(String, Txn, u64)>,
     pub isolation: IsolationLevel,
     pub lock_wait_timeout_secs: u64,
     /// Session default `SET SESSION TRANSACTION READ ONLY`.

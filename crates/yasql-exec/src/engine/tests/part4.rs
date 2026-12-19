@@ -150,7 +150,9 @@ use super::*;
         run(&storage, &mut a, "INSERT INTO u VALUES (1, 'committed')").unwrap();
 
         // A opens a transaction and writes; B must not see it
+        assert_eq!(storage.active_read_view_count(), 0);
         run(&storage, &mut a, "BEGIN").unwrap();
+        assert_eq!(storage.active_read_view_count(), 1);
         run(&storage, &mut a, "INSERT INTO u VALUES (2, 'pending')").unwrap();
         let unseen = run(&storage, &mut b, "SELECT v FROM u WHERE id = 2").unwrap();
         match unseen {
@@ -159,11 +161,71 @@ use super::*;
         }
 
         run(&storage, &mut a, "COMMIT").unwrap();
+        assert_eq!(storage.active_read_view_count(), 0);
         let seen = run(&storage, &mut b, "SELECT v FROM u WHERE id = 2").unwrap();
         match seen {
             Outcome::Rows { rows, .. } => assert_eq!(rows.len(), 1),
             other => panic!("unexpected {:?}", other),
         }
+    }
+
+    #[test]
+    fn next_key_gap_locks_block_range_inserts() {
+        let storage = MemoryStorage::new();
+        let mut a = Session::new(1, "root");
+        let mut b = Session::new(2, "root");
+        let run = |s: &dyn Storage, sess: &mut Session, sql: &str| execute_sql(s, sess, sql);
+        run(&storage, &mut a, "CREATE TABLE gap (id INT PRIMARY KEY, v INT)").unwrap();
+        run(&storage, &mut a, "INSERT INTO gap VALUES (1, 10), (10, 100), (20, 200)").unwrap();
+        run(&storage, &mut b, "SET SESSION innodb_lock_wait_timeout = 0").unwrap();
+
+        // Range SELECT ... FOR UPDATE must lock the next-key range (1,10],
+        // blocking an insert into the gap even though no row has id=5.
+        run(&storage, &mut a, "BEGIN").unwrap();
+        run(&storage, &mut a, "SELECT * FROM gap WHERE id BETWEEN 1 AND 10 FOR UPDATE").unwrap();
+        run(&storage, &mut b, "BEGIN").unwrap();
+        let err = run(&storage, &mut b, "INSERT INTO gap VALUES (5, 50)").unwrap_err();
+        assert_eq!(err.code, 1205, "gap insert must wait/timeout: {}", err.msg);
+        run(&storage, &mut b, "ROLLBACK").unwrap();
+        run(&storage, &mut a, "ROLLBACK").unwrap();
+
+        // Equality on a missing key also takes a gap lock under RR.
+        run(&storage, &mut a, "BEGIN").unwrap();
+        run(&storage, &mut a, "SELECT * FROM gap WHERE id = 15 FOR UPDATE").unwrap();
+        run(&storage, &mut b, "BEGIN").unwrap();
+        let err = run(&storage, &mut b, "INSERT INTO gap VALUES (15, 150)").unwrap_err();
+        assert_eq!(err.code, 1205, "missing-key gap insert must be blocked: {}", err.msg);
+        run(&storage, &mut b, "ROLLBACK").unwrap();
+        run(&storage, &mut a, "ROLLBACK").unwrap();
+
+        // Transactional UPDATE range also takes gap/next-key locks.
+        run(&storage, &mut a, "BEGIN").unwrap();
+        run(&storage, &mut a, "UPDATE gap SET v = v + 1 WHERE id BETWEEN 1 AND 10").unwrap();
+        run(&storage, &mut b, "BEGIN").unwrap();
+        let err = run(&storage, &mut b, "INSERT INTO gap VALUES (4, 40)").unwrap_err();
+        assert_eq!(err.code, 1205, "UPDATE range gap insert must be blocked: {}", err.msg);
+        run(&storage, &mut b, "ROLLBACK").unwrap();
+        run(&storage, &mut a, "ROLLBACK").unwrap();
+
+        // ROLLBACK TO SAVEPOINT releases gap/row locks acquired after it.
+        run(&storage, &mut a, "BEGIN").unwrap();
+        run(&storage, &mut a, "SAVEPOINT sp_gap").unwrap();
+        run(&storage, &mut a, "SELECT * FROM gap WHERE id BETWEEN 1 AND 10 FOR UPDATE").unwrap();
+        run(&storage, &mut b, "BEGIN").unwrap();
+        let err = run(&storage, &mut b, "INSERT INTO gap VALUES (3, 30)").unwrap_err();
+        assert_eq!(err.code, 1205, "savepoint-held gap lock must block insert: {}", err.msg);
+        run(&storage, &mut b, "ROLLBACK").unwrap();
+        run(&storage, &mut a, "ROLLBACK TO SAVEPOINT sp_gap").unwrap();
+        run(&storage, &mut b, "INSERT INTO gap VALUES (3, 30)").unwrap();
+        run(&storage, &mut a, "ROLLBACK").unwrap();
+
+        // After rollback the gap lock is gone and the insert succeeds.
+        run(&storage, &mut b, "INSERT INTO gap VALUES (5, 50)").unwrap();
+        let rows = match run(&storage, &mut a, "SELECT id FROM gap ORDER BY id").unwrap() {
+            Outcome::Rows { rows, .. } => rows,
+            other => panic!("unexpected {:?}", other),
+        };
+        assert_eq!(rows, vec![vec![Value::Int(1)], vec![Value::Int(3)], vec![Value::Int(5)], vec![Value::Int(10)], vec![Value::Int(20)]]);
     }
 
     #[test]

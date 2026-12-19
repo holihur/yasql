@@ -84,16 +84,25 @@ fn hist_at_bool(hist: &BTreeMap<Ts, bool>, snap: Ts) -> bool {
     hist.range(..=snap).next_back().map(|(_, v)| *v).unwrap_or(false)
 }
 
-fn prune_bool_hist(hist: &mut BTreeMap<Ts, bool>, min: Ts) {
-    if hist.len() > 1 {
-        let keep = hist.range(..=min).next_back().map(|(k, _)| *k);
-        let remove: Vec<Ts> = hist
-            .keys()
-            .copied()
-            .filter(|t| *t < min && Some(*t) != keep)
-            .collect();
-        for t in remove {
-            hist.remove(&t);
+fn prune_bool_hist(hist: &mut BTreeMap<Ts, bool>, active: &BTreeSet<Ts>) {
+    if hist.is_empty() {
+        return;
+    }
+    let mut keep = BTreeSet::new();
+    if let Some(&latest) = hist.keys().next_back() {
+        keep.insert(latest);
+    }
+    for &s in active {
+        if let Some((&k, _)) = hist.range(..=s).next_back() {
+            keep.insert(k);
+        }
+    }
+    hist.retain(|k, _| keep.contains(k));
+    if hist.len() == 1 {
+        if let Some((&k, &v)) = hist.iter().next() {
+            if !v && active.iter().all(|&s| s >= k) {
+                hist.clear();
+            }
         }
     }
 }
@@ -171,12 +180,77 @@ fn build_table_index(
 
 type UpdateCandidates = (Vec<(RowId, Vec<Value>)>, BTreeSet<RowId>);
 
+/// Registry of active MVCC read views.
+///
+/// Each registered read view has a stable id and a snapshot timestamp. The
+/// active timestamp set lets GC preserve exactly the versions visible to every
+/// live view (plus the latest committed version) instead of retaining all
+/// versions newer than a single watermark.
+#[derive(Debug, Clone, Default)]
+pub struct ReadViewPool {
+    next_id: u64,
+    views: BTreeMap<u64, Ts>,
+    by_ts: BTreeMap<Ts, Vec<u64>>,
+}
+
+impl ReadViewPool {
+    pub fn open(&mut self, ts: Ts) -> u64 {
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        let id = self.next_id;
+        self.views.insert(id, ts);
+        self.by_ts.entry(ts).or_default().push(id);
+        id
+    }
+
+    pub fn close(&mut self, id: u64) -> Option<Ts> {
+        let ts = self.views.remove(&id)?;
+        if let Some(ids) = self.by_ts.get_mut(&ts) {
+            ids.retain(|v| *v != id);
+            if ids.is_empty() {
+                self.by_ts.remove(&ts);
+            }
+        }
+        Some(ts)
+    }
+
+    /// Legacy timestamp-keyed release: removes one active view at `ts`.
+    pub fn close_timestamp(&mut self, ts: Ts) -> bool {
+        let Some(ids) = self.by_ts.get_mut(&ts) else {
+            return false;
+        };
+        let Some(id) = ids.pop() else {
+            return false;
+        };
+        self.views.remove(&id);
+        if ids.is_empty() {
+            self.by_ts.remove(&ts);
+        }
+        true
+    }
+
+    pub fn active_timestamps(&self) -> BTreeSet<Ts> {
+        self.by_ts.keys().copied().collect()
+    }
+
+    pub fn min_timestamp(&self) -> Option<Ts> {
+        self.by_ts.keys().next().copied()
+    }
+
+    pub fn len(&self) -> usize {
+        self.views.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.views.is_empty()
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct State {
     pub tables: BTreeMap<String, MemTable>,
     indexes: BTreeMap<String, TableIndex>,
     pub commit_ts: Ts,
-    active_snapshots: BTreeMap<Ts, usize>,
+    read_views: ReadViewPool,
     last_gc_ts: Ts,
     pub views: BTreeMap<String, ViewDef>,
     pub triggers: BTreeMap<String, TriggerDef>,
@@ -210,22 +284,25 @@ fn hist_at<T: Clone>(hist: &BTreeMap<Ts, Option<T>>, snap: Ts) -> Option<T> {
     hist.range(..=snap).next_back().and_then(|(_, v)| v.clone())
 }
 
-/// Keep every entry newer than `min` plus the newest entry at/before `min`.
-fn prune_hist<T>(hist: &mut BTreeMap<Ts, Option<T>>, min: Ts) {
-    if hist.len() > 1 {
-        let keep = hist.range(..=min).next_back().map(|(k, _)| *k);
-        let remove: Vec<Ts> = hist
-            .keys()
-            .copied()
-            .filter(|t| *t < min && Some(*t) != keep)
-            .collect();
-        for t in remove {
-            hist.remove(&t);
+/// Keep the latest version plus the newest version visible to each active
+/// read view. Versions that no active view can observe are reclaimed.
+fn prune_hist<T>(hist: &mut BTreeMap<Ts, Option<T>>, active: &BTreeSet<Ts>) {
+    if hist.is_empty() {
+        return;
+    }
+    let mut keep = BTreeSet::new();
+    if let Some(&latest) = hist.keys().next_back() {
+        keep.insert(latest);
+    }
+    for &s in active {
+        if let Some((&k, _)) = hist.range(..=s).next_back() {
+            keep.insert(k);
         }
     }
+    hist.retain(|k, _| keep.contains(k));
     if hist.len() == 1 {
         if let Some((&k, v)) = hist.iter().next() {
-            if k <= min && v.is_none() {
+            if v.is_none() && active.iter().all(|&s| s >= k) {
                 hist.clear();
             }
         }

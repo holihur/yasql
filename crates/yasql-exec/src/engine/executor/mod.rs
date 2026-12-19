@@ -56,8 +56,8 @@ pub fn execute(storage: &dyn Storage, session: &mut Session, stmt: &Stmt) -> Sql
             // BEGIN implicitly commits an open transaction (MySQL semantics)
             commit_open(storage, session)?;
             let snap = storage.current_ts();
-            storage.register_snapshot(snap);
-            session.txn = Some(Txn::with_snapshot(snap));
+            let view = storage.open_read_view(snap);
+            session.txn = Some(Txn::with_read_view(snap, view));
             session.txn_read_only = *read_only;
             Ok(Outcome::ok_empty())
         }
@@ -70,8 +70,13 @@ pub fn execute(storage: &dyn Storage, session: &mut Session, stmt: &Stmt) -> Sql
             session.savepoints.clear();
             if let Some(txn) = session.txn.take() {
                 let snap = txn.snapshot_ts();
+                let view_id = txn.read_view_id();
                 txn.rollback();
-                storage.unregister_snapshot(snap);
+                if view_id != 0 {
+                    storage.close_read_view(view_id);
+                } else {
+                    storage.unregister_snapshot(snap);
+                }
             }
             session.txn_read_only = false;
             storage.clear_uncommitted(session.conn_id);
@@ -81,8 +86,9 @@ pub fn execute(storage: &dyn Storage, session: &mut Session, stmt: &Stmt) -> Sql
         Stmt::SavePoint(name) => {
             if let Some(txn) = session.txn.as_ref() {
                 let key = name.to_ascii_lowercase();
-                session.savepoints.retain(|(n, _)| !n.eq_ignore_ascii_case(&key));
-                session.savepoints.push((key, txn.clone()));
+                let checkpoint = storage.lock_checkpoint(session.conn_id);
+                session.savepoints.retain(|(n, _, _)| !n.eq_ignore_ascii_case(&key));
+                session.savepoints.push((key, txn.clone(), checkpoint));
             }
             Ok(Outcome::ok_empty())
         }
@@ -91,11 +97,13 @@ pub fn execute(storage: &dyn Storage, session: &mut Session, stmt: &Stmt) -> Sql
             if let Some(pos) = session
                 .savepoints
                 .iter()
-                .rposition(|(n, _)| n.eq_ignore_ascii_case(&key))
+                .rposition(|(n, _, _)| n.eq_ignore_ascii_case(&key))
             {
                 let txn = session.savepoints[pos].1.clone();
+                let checkpoint = session.savepoints[pos].2;
                 session.txn = Some(txn);
                 session.savepoints.truncate(pos + 1);
+                storage.rollback_locks_to(session.conn_id, checkpoint);
             }
             Ok(Outcome::ok_empty())
         }
@@ -104,7 +112,7 @@ pub fn execute(storage: &dyn Storage, session: &mut Session, stmt: &Stmt) -> Sql
             if let Some(pos) = session
                 .savepoints
                 .iter()
-                .rposition(|(n, _)| n.eq_ignore_ascii_case(&key))
+                .rposition(|(n, _, _)| n.eq_ignore_ascii_case(&key))
             {
                 session.savepoints.remove(pos);
             }
@@ -171,8 +179,8 @@ pub fn execute(storage: &dyn Storage, session: &mut Session, stmt: &Stmt) -> Sql
             );
             if !session.autocommit && is_dml && session.txn.is_none() {
                 let snap = storage.current_ts();
-                storage.register_snapshot(snap);
-                session.txn = Some(Txn::with_snapshot(snap));
+                let view = storage.open_read_view(snap);
+                session.txn = Some(Txn::with_read_view(snap, view));
             }
             // DDL implicitly commits in MySQL, so it never runs inside a txn
             let is_ddl = matches!(
@@ -211,8 +219,8 @@ pub fn execute(storage: &dyn Storage, session: &mut Session, stmt: &Stmt) -> Sql
                     };
                     if storage.needs_implicit_txn(&qual) {
                         let snap = storage.current_ts();
-                        storage.register_snapshot(snap);
-                        let mut txn = Txn::with_snapshot(snap);
+                        let view = storage.open_read_view(snap);
+                        let mut txn = Txn::with_read_view(snap, view);
                         let result = {
                             let mut access = TxnAccess {
                                 txn: &mut txn,
@@ -237,7 +245,7 @@ pub fn execute(storage: &dyn Storage, session: &mut Session, stmt: &Stmt) -> Sql
                             }
                             Err(e) => Err(e),
                         };
-                        storage.unregister_snapshot(snap);
+                        storage.close_read_view(view);
                         storage.clear_uncommitted(session.conn_id);
                         storage.release_locks(session.conn_id);
                         return final_result;
@@ -263,18 +271,24 @@ pub fn execute(storage: &dyn Storage, session: &mut Session, stmt: &Stmt) -> Sql
                 {
                     let new_ts = storage.current_ts();
                     if new_ts > txn.snapshot_ts() {
-                        let old = txn.snapshot_ts();
-                        storage.register_snapshot(new_ts);
+                        let old_ts = txn.snapshot_ts();
+                        let old_view = txn.read_view_id();
+                        let new_view = storage.open_read_view(new_ts);
                         let saved_dirty = yasql_storage_api::dirty_view_conn();
                         yasql_storage_api::set_dirty_view_conn(None);
                         let rebase_result = txn.rebase_read_committed(storage, new_ts);
                         yasql_storage_api::set_dirty_view_conn(saved_dirty);
                         if let Err(e) = rebase_result {
-                            storage.unregister_snapshot(new_ts);
+                            storage.close_read_view(new_view);
                             session.txn = Some(txn);
                             return Err(e);
                         }
-                        storage.unregister_snapshot(old);
+                        txn.set_read_view(new_ts, new_view);
+                        if old_view != 0 {
+                            storage.close_read_view(old_view);
+                        } else {
+                            storage.unregister_snapshot(old_ts);
+                        }
                     }
                 }
                 let trigger_dml = dml_table_name(other)

@@ -284,6 +284,58 @@ def full():
     afc.execute("ROLLBACK")
     after.close()
 
+    # Next-key/gap locks: range FOR UPDATE blocks inserts in gaps, missing-key
+    # equality gap locks, UPDATE range gaps and ROLLBACK TO SAVEPOINT release.
+    cur.execute("CREATE TABLE gap (id INT PRIMARY KEY, v INT)")
+    cur.execute("INSERT INTO gap VALUES (1, 10), (10, 100), (20, 200)")
+    ga = connect(autocommit=False)
+    gac = ga.cursor()
+    gb = connect(autocommit=False)
+    gbc = gb.cursor()
+    gbc.execute("SET SESSION innodb_lock_wait_timeout = 1")
+    gac.execute("BEGIN")
+    gac.execute("SELECT * FROM gap WHERE id BETWEEN 1 AND 10 FOR UPDATE")
+    gac.fetchall()
+    gbc.execute("BEGIN")
+    expect_error("range FOR UPDATE blocks gap insert", gbc, "INSERT INTO gap VALUES (5, 50)", 1205)
+    gbc.execute("ROLLBACK")
+    gac.execute("ROLLBACK")
+
+    gac.execute("BEGIN")
+    gac.execute("SELECT * FROM gap WHERE id = 15 FOR UPDATE")
+    gac.fetchall()
+    gbc.execute("BEGIN")
+    expect_error("missing-key FOR UPDATE blocks gap insert", gbc, "INSERT INTO gap VALUES (15, 150)", 1205)
+    gbc.execute("ROLLBACK")
+    gac.execute("ROLLBACK")
+
+    gac.execute("BEGIN")
+    gac.execute("UPDATE gap SET v = v + 1 WHERE id BETWEEN 1 AND 10")
+    gbc.execute("BEGIN")
+    expect_error("UPDATE range blocks gap insert", gbc, "INSERT INTO gap VALUES (4, 40)", 1205)
+    gbc.execute("ROLLBACK")
+    gac.execute("ROLLBACK")
+
+    gac.execute("BEGIN")
+    gac.execute("SAVEPOINT sp_gap")
+    gac.execute("SELECT * FROM gap WHERE id BETWEEN 1 AND 10 FOR UPDATE")
+    gac.fetchall()
+    gbc.execute("BEGIN")
+    expect_error("savepoint gap lock blocks insert", gbc, "INSERT INTO gap VALUES (3, 30)", 1205)
+    gbc.execute("ROLLBACK")
+    gac.execute("ROLLBACK TO SAVEPOINT sp_gap")
+    gbc.execute("BEGIN")
+    gbc.execute("INSERT INTO gap VALUES (3, 30)")
+    gbc.execute("COMMIT")
+    gac.execute("ROLLBACK")
+    check(
+        "gap insert after savepoint rollback",
+        rows(cur, "SELECT COUNT(*) FROM gap WHERE id = 3"),
+        [(1,)],
+    )
+    ga.close()
+    gb.close()
+
     # Concurrent FOR UPDATE increments are serialised without lost updates
     cur.execute("CREATE TABLE lockctr (id INT PRIMARY KEY, n INT)")
     cur.execute("INSERT INTO lockctr VALUES (1, 0)")

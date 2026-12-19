@@ -1,10 +1,11 @@
-//! Row/table lock manager with wait timeout (1205) and deadlock detection (1213).
+//! Row/table/gap lock manager with wait timeout (1205) and deadlock detection (1213).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::KeyPart;
 use yasql_core::types::{MysqlError, SqlResult};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -15,10 +16,42 @@ pub enum DbLockMode {
     Exclusive,
 }
 
+/// Inclusive/exclusive range boundary for gap/next-key locks.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum GapBound {
+    Unbounded,
+    Included(KeyPart),
+    Excluded(KeyPart),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum LockKey {
     Table(String),
     Row(String, u64),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct GapKey {
+    table: String,
+    column: String,
+    lo: GapBound,
+    hi: GapBound,
+}
+
+impl GapKey {
+    fn contains(&self, v: &KeyPart) -> bool {
+        let lower = match &self.lo {
+            GapBound::Unbounded => true,
+            GapBound::Included(b) => v >= b,
+            GapBound::Excluded(b) => v > b,
+        };
+        let upper = match &self.hi {
+            GapBound::Unbounded => true,
+            GapBound::Included(b) => v <= b,
+            GapBound::Excluded(b) => v < b,
+        };
+        lower && upper
+    }
 }
 
 impl LockKey {
@@ -27,15 +60,57 @@ impl LockKey {
     }
 }
 
+#[derive(Clone)]
+struct Holder {
+    mode: DbLockMode,
+    seq: u64,
+}
+
 #[derive(Default)]
 struct LockEntry {
-    holders: HashMap<u32, DbLockMode>,
+    holders: HashMap<u32, Holder>,
+}
+
+#[derive(Clone)]
+struct GapLockEntry {
+    conn: u32,
+    key: GapKey,
+    mode: DbLockMode,
+    seq: u64,
+}
+
+#[derive(Clone)]
+struct InsertIntention {
+    conn: u32,
+    table: String,
+    column: String,
+    value: KeyPart,
+    seq: u64,
+}
+
+#[derive(Clone)]
+enum WaitState {
+    Lock {
+        key: LockKey,
+        mode: DbLockMode,
+    },
+    Gap {
+        key: GapKey,
+    },
+    InsertIntention {
+        table: String,
+        column: String,
+        value: KeyPart,
+    },
 }
 
 #[derive(Default)]
 struct LockState {
     entries: HashMap<LockKey, LockEntry>,
-    waiting: HashMap<u32, (LockKey, DbLockMode)>,
+    gaps: Vec<GapLockEntry>,
+    inserts: Vec<InsertIntention>,
+    waiting: HashMap<u32, WaitState>,
+    next_seq: u64,
 }
 
 #[derive(Default)]
@@ -97,42 +172,72 @@ impl LockManager {
         LockManager::default()
     }
 
+    fn recount(st: &LockState, held: &AtomicUsize) {
+        let n = st.entries.len() + st.gaps.len() + st.inserts.len();
+        held.store(n, Ordering::Relaxed);
+    }
+
     fn can_grant(st: &LockState, conn: u32, key: &LockKey, mode: DbLockMode) -> bool {
         match st.entries.get(key) {
             None => true,
-            Some(entry) => entry
-                .holders
-                .iter()
-                .all(|(other, other_mode)| *other == conn || !modes_conflict(key, mode, *other_mode)),
+            Some(entry) => entry.holders.iter().all(|(other, h)| {
+                *other == conn || !modes_conflict(key, mode, h.mode)
+            }),
         }
     }
 
-    fn grant(st: &mut LockState, conn: u32, key: &LockKey, mode: DbLockMode) -> bool {
-        let is_new_entry = !st.entries.contains_key(key);
+    fn grant(st: &mut LockState, conn: u32, key: &LockKey, mode: DbLockMode) {
+        st.next_seq = st.next_seq.saturating_add(1);
+        let seq = st.next_seq;
         let entry = st.entries.entry(key.clone()).or_default();
-        let merged = match entry.holders.get(&conn) {
-            Some(old) => merge_mode(*old, mode),
-            None => mode,
-        };
-        entry.holders.insert(conn, merged);
-        is_new_entry
+        if let Some(h) = entry.holders.get_mut(&conn) {
+            h.mode = merge_mode(h.mode, mode);
+        } else {
+            entry.holders.insert(conn, Holder { mode, seq });
+        }
     }
 
     fn blockers(st: &LockState, node: u32) -> Vec<u32> {
-        let Some((key, mode)) = st.waiting.get(&node) else {
+        let Some(wait) = st.waiting.get(&node) else {
             return Vec::new();
         };
-        let Some(entry) = st.entries.get(key) else {
-            return Vec::new();
-        };
-        entry
-            .holders
-            .iter()
-            .filter(|(other, other_mode)| {
-                **other != node && modes_conflict(key, *mode, **other_mode)
-            })
-            .map(|(other, _)| *other)
-            .collect()
+        match wait {
+            WaitState::Lock { key, mode } => match st.entries.get(key) {
+                None => Vec::new(),
+                Some(entry) => entry
+                    .holders
+                    .iter()
+                    .filter(|(other, h)| **other != node && modes_conflict(key, *mode, h.mode))
+                    .map(|(other, _)| *other)
+                    .collect(),
+            },
+            WaitState::Gap { key, .. } => st
+                .inserts
+                .iter()
+                .filter(|ins| {
+                    ins.conn != node
+                        && ins.table == key.table
+                        && ins.column == key.column
+                        && key.contains(&ins.value)
+                })
+                .map(|ins| ins.conn)
+                .collect(),
+            WaitState::InsertIntention {
+                table,
+                column,
+                value,
+            } => st
+                .gaps
+                .iter()
+                .filter(|g| {
+                    g.conn != node
+                        && g.key.table == *table
+                        && g.key.column == *column
+                        && g.key.contains(value)
+                })
+                .map(|g| g.conn)
+                .collect(),
+        }
     }
 
     fn reaches(st: &LockState, from: u32, target: u32, visited: &mut HashSet<u32>) -> bool {
@@ -158,20 +263,29 @@ impl LockManager {
         false
     }
 
+    fn wait_deadline(wait_ms: u64) -> Instant {
+        Instant::now() + Duration::from_millis(wait_ms)
+    }
+
     fn acquire(&self, conn: u32, key: LockKey, mode: DbLockMode, wait_ms: u64) -> SqlResult<()> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let deadline = Instant::now() + Duration::from_millis(wait_ms);
+        let deadline = Self::wait_deadline(wait_ms);
         loop {
-            if LockManager::can_grant(&st, conn, &key, mode) {
+            if Self::can_grant(&st, conn, &key, mode) {
                 st.waiting.remove(&conn);
-                if LockManager::grant(&mut st, conn, &key, mode) {
-                    self.entries_held.fetch_add(1, Ordering::Relaxed);
-                }
+                Self::grant(&mut st, conn, &key, mode);
+                Self::recount(&st, &self.entries_held);
                 self.cond.notify_all();
                 return Ok(());
             }
-            st.waiting.insert(conn, (key.clone(), mode));
-            if LockManager::has_deadlock(&st, conn) {
+            st.waiting.insert(
+                conn,
+                WaitState::Lock {
+                    key: key.clone(),
+                    mode,
+                },
+            );
+            if Self::has_deadlock(&st, conn) {
                 st.waiting.remove(&conn);
                 return Err(deadlock_error());
             }
@@ -180,13 +294,199 @@ impl LockManager {
                 st.waiting.remove(&conn);
                 return Err(timeout_error());
             }
-            let (guard, res) = self
+            let (guard, _) = self
                 .cond
                 .wait_timeout(st, deadline.saturating_duration_since(now))
                 .unwrap_or_else(|e| e.into_inner());
             st = guard;
-            let _ = res;
         }
+    }
+
+    fn grant_gap(st: &mut LockState, conn: u32, key: GapKey, mode: DbLockMode) -> bool {
+        if let Some(e) = st
+            .gaps
+            .iter_mut()
+            .find(|e| e.conn == conn && e.key == key)
+        {
+            e.mode = merge_mode(e.mode, mode);
+            return false;
+        }
+        st.next_seq = st.next_seq.saturating_add(1);
+        let seq = st.next_seq;
+        st.gaps.push(GapLockEntry {
+            conn,
+            key,
+            mode,
+            seq,
+        });
+        true
+    }
+
+    fn gap_blocked(st: &LockState, conn: u32, key: &GapKey) -> bool {
+        st.inserts.iter().any(|ins| {
+            ins.conn != conn
+                && ins.table == key.table
+                && ins.column == key.column
+                && key.contains(&ins.value)
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn lock_gap(
+        &self,
+        conn: u32,
+        table: &str,
+        column: &str,
+        lo: GapBound,
+        hi: GapBound,
+        mode: DbLockMode,
+        wait_ms: u64,
+    ) -> SqlResult<()> {
+        let key = GapKey {
+            table: table.to_ascii_lowercase(),
+            column: column.to_string(),
+            lo,
+            hi,
+        };
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let deadline = Self::wait_deadline(wait_ms);
+        loop {
+            if !Self::gap_blocked(&st, conn, &key) {
+                st.waiting.remove(&conn);
+                Self::grant_gap(&mut st, conn, key.clone(), mode);
+                Self::recount(&st, &self.entries_held);
+                self.cond.notify_all();
+                return Ok(());
+            }
+            st.waiting.insert(
+                conn,
+                WaitState::Gap {
+                    key: key.clone(),
+                },
+            );
+            if Self::has_deadlock(&st, conn) {
+                st.waiting.remove(&conn);
+                return Err(deadlock_error());
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                st.waiting.remove(&conn);
+                return Err(timeout_error());
+            }
+            let (guard, _) = self
+                .cond
+                .wait_timeout(st, deadline.saturating_duration_since(now))
+                .unwrap_or_else(|e| e.into_inner());
+            st = guard;
+        }
+    }
+
+    fn insert_blocked(st: &LockState, conn: u32, table: &str, column: &str, value: &KeyPart) -> bool {
+        st.gaps.iter().any(|g| {
+            g.conn != conn
+                && g.key.table.eq_ignore_ascii_case(table)
+                && g.key.column == column
+                && g.key.contains(value)
+        })
+    }
+
+    fn grant_insert(
+        st: &mut LockState,
+        conn: u32,
+        table: &str,
+        column: &str,
+        value: &KeyPart,
+    ) {
+        if st.inserts.iter().any(|i| {
+            i.conn == conn
+                && i.table.eq_ignore_ascii_case(table)
+                && i.column == column
+                && i.value == *value
+        }) {
+            return;
+        }
+        st.next_seq = st.next_seq.saturating_add(1);
+        let seq = st.next_seq;
+        st.inserts.push(InsertIntention {
+            conn,
+            table: table.to_ascii_lowercase(),
+            column: column.to_string(),
+            value: value.clone(),
+            seq,
+        });
+    }
+
+    pub fn lock_insert_intention(
+        &self,
+        conn: u32,
+        table: &str,
+        column: &str,
+        value: &KeyPart,
+        wait_ms: u64,
+    ) -> SqlResult<()> {
+        let table_l = table.to_ascii_lowercase();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let deadline = Self::wait_deadline(wait_ms);
+        loop {
+            if !Self::insert_blocked(&st, conn, &table_l, column, value) {
+                st.waiting.remove(&conn);
+                Self::grant_insert(&mut st, conn, &table_l, column, value);
+                Self::recount(&st, &self.entries_held);
+                self.cond.notify_all();
+                return Ok(());
+            }
+            st.waiting.insert(
+                conn,
+                WaitState::InsertIntention {
+                    table: table_l.clone(),
+                    column: column.to_string(),
+                    value: value.clone(),
+                },
+            );
+            if Self::has_deadlock(&st, conn) {
+                st.waiting.remove(&conn);
+                return Err(deadlock_error());
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                st.waiting.remove(&conn);
+                return Err(timeout_error());
+            }
+            let (guard, _) = self
+                .cond
+                .wait_timeout(st, deadline.saturating_duration_since(now))
+                .unwrap_or_else(|e| e.into_inner());
+            st = guard;
+        }
+    }
+
+    pub fn lock_checkpoint(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .next_seq
+    }
+
+    pub fn rollback_to(&self, conn: u32, checkpoint: u64) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut empty_keys = Vec::new();
+        for (key, entry) in st.entries.iter_mut() {
+            entry
+                .holders
+                .retain(|c, h| !(*c == conn && h.seq > checkpoint));
+            if entry.holders.is_empty() {
+                empty_keys.push(key.clone());
+            }
+        }
+        for key in empty_keys {
+            st.entries.remove(&key);
+        }
+        st.gaps
+            .retain(|g| !(g.conn == conn && g.seq > checkpoint));
+        st.inserts
+            .retain(|i| !(i.conn == conn && i.seq > checkpoint));
+        Self::recount(&st, &self.entries_held);
+        self.cond.notify_all();
     }
 
     /// True when any connection currently holds a persistent lock entry.
@@ -221,8 +521,6 @@ impl LockManager {
     }
 
     /// Wait until a row lock could be granted, then release immediately.
-    /// Used by autocommit statements so they observe explicit-transaction
-    /// locks without serialising group-committed writers.
     pub fn probe_row(
         &self,
         conn: u32,
@@ -243,8 +541,8 @@ impl LockManager {
         }
         if removed_entry {
             st.entries.remove(&key);
-            self.entries_held.fetch_sub(1, Ordering::Relaxed);
         }
+        Self::recount(&st, &self.entries_held);
         self.cond.notify_all();
         Ok(())
     }
@@ -259,13 +557,12 @@ impl LockManager {
                 empty.push(key.clone());
             }
         }
-        let removed = empty.len();
         for k in empty {
             st.entries.remove(&k);
         }
-        if removed > 0 {
-            self.entries_held.fetch_sub(removed, Ordering::Relaxed);
-        }
+        st.gaps.retain(|g| g.conn != conn);
+        st.inserts.retain(|i| i.conn != conn);
+        Self::recount(&st, &self.entries_held);
         self.cond.notify_all();
     }
 }

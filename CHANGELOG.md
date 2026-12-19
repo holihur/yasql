@@ -1,4 +1,10 @@
 # Changelog
+## 实现 next-key/gap 锁与完整 MVCC 读视图池
+
+- 新增 `ReadViewPool`（稳定 view id + snapshot 时间戳映射）：`State`/`FastState` 按活跃视图集合精确回收行/唯一键/二级索引历史版本，只保留最新版本与每个活跃视图可见版本；`Storage`/memory/wal/fast-wal/`Txn`/executor/server 全链路支持 open/close 视图，提交、回滚、README/RC 重绑与连接断开/重置均正确注销，`active_read_view_count()` 可观测。
+- 新增 next-key/gap 锁与插入意向锁：`LockManager` 支持列 KeyPart 区间锁、区间冲突等待/1205 超时/1213 死锁、`SAVEPOINT` lock checkpoint 与 ROLLBACK TO SAVEPOINT 锁回滚；SELECT FOR UPDATE/SHARE 范围与缺失键等值谓词、事务性 UPDATE/DELETE 范围谓词、INSERT/UPDATE 新键均纳入；`isolation_locks_interop.py` 扩展真实 mysql-connector 协议回归（39+2 checks，含 WAL kill-9 重启）。
+- 新增引擎/存储回归 `next_key_gap_locks_block_range_inserts`、`read_view_pool_prunes_unneeded_intermediate_versions`、`fast_read_view_pool_prunes_unneeded_intermediate_versions`；`cargo test --workspace` 共 221 项，文档与 COMPATIBILITY 同步。
+
 ## 新增 go-sql-driver/mysql 真实协议兼容门禁
 
 - 新增 `tests/orm/run_gomysql_driver.sh`：在临时目录按固定 commit 拉取上游 `go-sql-driver/mysql`，自签临时 TLS 证书启动 `--storage memory` 实例，运行全部真实服务器测试（927/933 通过，0 失败，6 条上游环境条件跳过逐条列明），写入 `reports/orm_runs/gomysql.json` 并接入 ORM/驱动兼容报告与每周 CI（Go 工具链升级至 1.27.x）。

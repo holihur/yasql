@@ -5,6 +5,7 @@ pub(crate) fn commit_open(storage: &dyn Storage, session: &mut Session) -> SqlRe
     session.savepoints.clear();
     if let Some(txn) = session.txn.take() {
         let snap = txn.snapshot_ts();
+        let view_id = txn.read_view_id();
         let conn = session.conn_id;
         let result = (|| -> SqlResult<()> {
             let commits = txn.commits()?;
@@ -13,7 +14,11 @@ pub(crate) fn commit_open(storage: &dyn Storage, session: &mut Session) -> SqlRe
             }
             Ok(())
         })();
-        storage.unregister_snapshot(snap);
+        if view_id != 0 {
+            storage.close_read_view(view_id);
+        } else {
+            storage.unregister_snapshot(snap);
+        }
         storage.clear_uncommitted(conn);
         storage.release_locks(conn);
         result?;
@@ -76,6 +81,340 @@ pub(crate) fn lock_row_for(
     mode: DbLockMode,
 ) -> SqlResult<()> {
     access.lock_row(session.conn_id, table, row, mode, lock_wait_ms(session))
+}
+
+pub(crate) fn lock_insert_intention_for(
+    access: &mut dyn TableAccess,
+    session: &Session,
+    table: &str,
+    column: &str,
+    value: &yasql_storage_api::KeyPart,
+) -> SqlResult<()> {
+    access.lock_insert_intention(
+        session.conn_id,
+        table,
+        column,
+        value,
+        lock_wait_ms(session),
+    )
+}
+
+fn column_lock_key(idx: usize) -> String {
+    format!("col:{}", idx)
+}
+
+pub(crate) fn indexed_lock_columns(schema: &TableSchema) -> Vec<usize> {
+    let mut out = Vec::new();
+    for (_, group) in schema.constraint_groups() {
+        out.extend(group);
+    }
+    for idx in &schema.indexes {
+        out.extend(idx.columns.iter().copied());
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+#[derive(Default, Clone)]
+struct LockConstraint {
+    lo: Option<(yasql_storage_api::KeyPart, bool)>,
+    hi: Option<(yasql_storage_api::KeyPart, bool)>,
+    exact: Option<yasql_storage_api::KeyPart>,
+}
+
+fn push_lower(c: &mut LockConstraint, kp: yasql_storage_api::KeyPart, inc: bool) {
+    let replace = match &c.lo {
+        None => true,
+        Some((old, old_inc)) => {
+            kp > *old || (kp == *old && !inc && *old_inc)
+        }
+    };
+    if replace {
+        c.lo = Some((kp, inc));
+    }
+}
+
+fn push_upper(c: &mut LockConstraint, kp: yasql_storage_api::KeyPart, inc: bool) {
+    let replace = match &c.hi {
+        None => true,
+        Some((old, old_inc)) => {
+            kp < *old || (kp == *old && !inc && *old_inc)
+        }
+    };
+    if replace {
+        c.hi = Some((kp, inc));
+    }
+}
+
+fn literal_key(expr: &Expr, schema: &TableSchema, col: usize) -> Option<yasql_storage_api::KeyPart> {
+    match expr {
+        Expr::Lit(v) => Some(yasql_storage_api::key_part_for_schema_col(schema, col, v)),
+        Expr::Neg(inner) => match &**inner {
+            Expr::Lit(v) => {
+                let neg = match v {
+                    Value::Int(i) => Value::Int(-i),
+                    Value::Double(d) => Value::Double(-d),
+                    Value::Decimal(d, s) => Value::Decimal(-d, *s),
+                    _ => return None,
+                };
+                Some(yasql_storage_api::key_part_for_schema_col(schema, col, &neg))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn resolve_lock_col(expr: &Expr, cols: &[Column]) -> Option<usize> {
+    match expr {
+        Expr::Col(name) => find_column(cols, name),
+        _ => None,
+    }
+}
+
+fn apply_cmp(
+    out: &mut std::collections::BTreeMap<usize, LockConstraint>,
+    cols: &[Column],
+    schema: &TableSchema,
+    col_expr: &Expr,
+    lit_expr: &Expr,
+    op: yasql_sql::ast::BinOp,
+) -> bool {
+    use yasql_sql::ast::BinOp::*;
+    let Some(ci) = resolve_lock_col(col_expr, cols) else {
+        return false;
+    };
+    let Some(kp) = literal_key(lit_expr, schema, ci) else {
+        return false;
+    };
+    let c = out.entry(ci).or_default();
+    match op {
+        Eq => {
+            c.exact = Some(kp.clone());
+            push_lower(c, kp.clone(), true);
+            push_upper(c, kp, true);
+            true
+        }
+        Lt => { push_upper(c, kp, false); true }
+        Le => { push_upper(c, kp, true); true }
+        Gt => { push_lower(c, kp, false); true }
+        Ge => { push_lower(c, kp, true); true }
+        _ => false,
+    }
+}
+
+fn collect_lock_constraints(
+    expr: &Expr,
+    cols: &[Column],
+    schema: &TableSchema,
+    out: &mut std::collections::BTreeMap<usize, LockConstraint>,
+) -> bool {
+    use yasql_sql::ast::BinOp::*;
+    match expr {
+        Expr::Bin(l, BinOp::And, r) => {
+            let a = collect_lock_constraints(l, cols, schema, out);
+            let b = collect_lock_constraints(r, cols, schema, out);
+            a || b
+        }
+        Expr::Between(lhs, lo, hi, false) => {
+            let Some(ci) = resolve_lock_col(lhs, cols) else {
+                return false;
+            };
+            let (Some(lo_k), Some(hi_k)) = (
+                literal_key(lo, schema, ci),
+                literal_key(hi, schema, ci),
+            ) else {
+                return false;
+            };
+            let c = out.entry(ci).or_default();
+            push_lower(c, lo_k, true);
+            push_upper(c, hi_k, true);
+            true
+        }
+        Expr::Bin(l, op, r) => {
+            if matches!(
+                op,
+                yasql_sql::ast::BinOp::Eq
+                    | yasql_sql::ast::BinOp::Lt
+                    | yasql_sql::ast::BinOp::Le
+                    | yasql_sql::ast::BinOp::Gt
+                    | yasql_sql::ast::BinOp::Ge
+            ) {
+                if apply_cmp(out, cols, schema, l, r, *op) {
+                    return true;
+                }
+                let rev = match op {
+                    Lt => Gt,
+                    Le => Ge,
+                    Gt => Lt,
+                    Ge => Le,
+                    Eq => Eq,
+                    _ => return false,
+                };
+                return apply_cmp(out, cols, schema, r, l, rev);
+            }
+            false
+        }
+        Expr::In(lhs, list, false) => {
+            let Some(ci) = resolve_lock_col(lhs, cols) else {
+                return false;
+            };
+            let mut vals = Vec::with_capacity(list.len());
+            for e in list {
+                let Some(k) = literal_key(e, schema, ci) else {
+                    return false;
+                };
+                vals.push(k);
+            }
+            if vals.is_empty() {
+                return false;
+            }
+            vals.sort();
+            let lo = vals.first().unwrap().clone();
+            let hi = vals.last().unwrap().clone();
+            let c = out.entry(ci).or_default();
+            push_lower(c, lo, true);
+            push_upper(c, hi, true);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Acquire gap/next-key locks for a locking read or a transactional DML
+/// predicate. The helper conservatively locks every indexed leading/predicate
+/// column; equality on a missing key locks the containing gap.
+pub(crate) fn lock_filter_gaps(
+    access: &mut dyn TableAccess,
+    session: &Session,
+    table: &str,
+    cols: &[Column],
+    schema: &TableSchema,
+    filter: &Option<Expr>,
+    mode: DbLockMode,
+) -> SqlResult<()> {
+    let indexed = indexed_lock_columns(schema);
+    if indexed.is_empty() {
+        return Ok(());
+    }
+    let mut constraints = std::collections::BTreeMap::new();
+    if let Some(f) = filter {
+        collect_lock_constraints(f, cols, schema, &mut constraints);
+    }
+    let mut locked_any = false;
+    for (ci, c) in constraints {
+        if !indexed.contains(&ci) {
+            continue;
+        }
+        locked_any = true;
+        let key = column_lock_key(ci);
+        if let Some(exact) = c.exact {
+            let rows = access.scan(table)?;
+            let mut exists = false;
+            let mut pred: Option<yasql_storage_api::KeyPart> = None;
+            let mut succ: Option<yasql_storage_api::KeyPart> = None;
+            for row in &rows {
+                let val = row.values.get(ci).cloned().unwrap_or(Value::Null);
+                if val.is_null() {
+                    continue;
+                }
+                let kp = yasql_storage_api::key_part_for_schema_col(schema, ci, &val);
+                if kp == exact {
+                    exists = true;
+                    break;
+                }
+                if kp < exact
+                    && pred
+                        .as_ref()
+                        .map(|p| kp > *p)
+                        .unwrap_or(true)
+                {
+                    pred = Some(kp.clone());
+                }
+                if kp > exact
+                    && succ
+                        .as_ref()
+                        .map(|s| kp < *s)
+                        .unwrap_or(true)
+                {
+                    succ = Some(kp);
+                }
+            }
+            if exists {
+                continue;
+            }
+            let lo = pred
+                .map(yasql_storage_api::GapBound::Excluded)
+                .unwrap_or(yasql_storage_api::GapBound::Unbounded);
+            let hi = succ
+                .map(yasql_storage_api::GapBound::Excluded)
+                .unwrap_or(yasql_storage_api::GapBound::Unbounded);
+            access.lock_gap(
+                session.conn_id,
+                table,
+                &key,
+                lo,
+                hi,
+                mode,
+                lock_wait_ms(session),
+            )?;
+        } else if c.lo.is_some() || c.hi.is_some() {
+            let lo = match c.lo {
+                Some((k, true)) => yasql_storage_api::GapBound::Included(k),
+                Some((k, false)) => yasql_storage_api::GapBound::Excluded(k),
+                None => yasql_storage_api::GapBound::Unbounded,
+            };
+            let hi = match c.hi {
+                Some((k, true)) => yasql_storage_api::GapBound::Included(k),
+                Some((k, false)) => yasql_storage_api::GapBound::Excluded(k),
+                None => yasql_storage_api::GapBound::Unbounded,
+            };
+            access.lock_gap(
+                session.conn_id,
+                table,
+                &key,
+                lo,
+                hi,
+                mode,
+                lock_wait_ms(session),
+            )?;
+        }
+    }
+    if !locked_any {
+        // Unrecognized predicate/full scan: take a conservative whole-index
+        // gap lock so phantoms cannot be inserted while the transaction lives.
+        for ci in indexed {
+            access.lock_gap(
+                session.conn_id,
+                table,
+                &column_lock_key(ci),
+                yasql_storage_api::GapBound::Unbounded,
+                yasql_storage_api::GapBound::Unbounded,
+                mode,
+                lock_wait_ms(session),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn lock_insert_intentions_for_row(
+    access: &mut dyn TableAccess,
+    session: &Session,
+    table: &str,
+    schema: &TableSchema,
+    row: &[Value],
+) -> SqlResult<()> {
+    for ci in indexed_lock_columns(schema) {
+        let val = row.get(ci).cloned().unwrap_or(Value::Null);
+        if val.is_null() {
+            continue;
+        }
+        let kp = yasql_storage_api::key_part_for_schema_col(schema, ci, &val);
+        lock_insert_intention_for(access, session, table, &column_lock_key(ci), &kp)?;
+    }
+    Ok(())
 }
 
 pub(crate) const SQL_MODES: &[&str] = &[

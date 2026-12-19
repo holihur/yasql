@@ -298,3 +298,73 @@ fn duplicate_keys_are_rejected() {
         "self-assignment is not a conflict"
     );
 }
+
+
+#[test]
+fn read_view_pool_prunes_unneeded_intermediate_versions() {
+    let mut s = State::new();
+    let mut id = Column::new("id", DataType::Int);
+    id.primary_key = true;
+    s.create_table(TableSchema::new(
+        "rv",
+        vec![id, Column::new("v", DataType::Int)],
+    ))
+    .unwrap();
+    s.insert("rv", vec![vec![int(1), int(0)]]).unwrap();
+    let v1 = s.current_ts();
+    s.register_snapshot(v1);
+    s.update("rv", &[(1, vec![(1, int(1))])]).unwrap();
+    let v2 = s.current_ts();
+    s.update("rv", &[(1, vec![(1, int(2))])]).unwrap();
+    let v3 = s.current_ts();
+    assert!(v3 > v2 && v2 > v1);
+    // A short-lived read view at v2 registers and releases; its intermediate
+    // version must be reclaimed while v1 remains serviceable.
+    s.register_snapshot(v2);
+    s.unregister_snapshot(v2);
+    let hist = s.tables.get("rv").unwrap().rows.get(&1).unwrap();
+    assert_eq!(hist.len(), 2, "expected only v1 and latest v3, got {:?}", hist.keys().collect::<Vec<_>>());
+    assert_eq!(s.scan_at("rv", v1).unwrap()[0].values[1], int(0));
+    assert_eq!(s.scan("rv").unwrap()[0].values[1], int(2));
+    s.unregister_snapshot(v1);
+    let hist = s.tables.get("rv").unwrap().rows.get(&1).unwrap();
+    assert_eq!(hist.len(), 1, "after last view closes only latest remains");
+    assert_eq!(hist.keys().next().copied(), Some(v3));
+
+    // Id-based read-view pool: each live view keeps exactly the versions it
+    // can observe; releasing one view reclaims only versions it needed.
+    s.create_table(TableSchema::new(
+        "rv2",
+        vec![
+            {
+                let mut c = Column::new("id", DataType::Int);
+                c.primary_key = true;
+                c
+            },
+            Column::new("v", DataType::Int),
+        ],
+    ))
+    .unwrap();
+    s.insert("rv2", vec![vec![int(1), int(0)]]).unwrap();
+    let t1 = s.current_ts();
+    let id1 = s.open_read_view(t1);
+    s.update("rv2", &[(1, vec![(1, int(1))])]).unwrap();
+    let t2 = s.current_ts();
+    let id2 = s.open_read_view(t2);
+    s.update("rv2", &[(1, vec![(1, int(2))])]).unwrap();
+    let t3 = s.current_ts();
+    assert_eq!(s.active_read_views(), 2);
+    s.gc();
+    assert_eq!(s.tables.get("rv2").unwrap().rows.get(&1).unwrap().len(), 3);
+    assert_eq!(s.scan_at("rv2", t1).unwrap()[0].values[1], int(0));
+    assert_eq!(s.scan_at("rv2", t2).unwrap()[0].values[1], int(1));
+    assert_eq!(s.scan_at("rv2", t3).unwrap()[0].values[1], int(2));
+    s.close_read_view(id1);
+    assert_eq!(s.active_read_views(), 1);
+    let keys: Vec<Ts> = s.tables.get("rv2").unwrap().rows.get(&1).unwrap().keys().copied().collect();
+    assert_eq!(keys, vec![t2, t3]);
+    assert_eq!(s.scan_at("rv2", t2).unwrap()[0].values[1], int(1));
+    s.close_read_view(id2);
+    assert_eq!(s.active_read_views(), 0);
+    assert_eq!(s.tables.get("rv2").unwrap().rows.get(&1).unwrap().len(), 1);
+}

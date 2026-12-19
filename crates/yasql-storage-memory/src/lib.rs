@@ -9,8 +9,8 @@ use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use yasql_storage_api::locks::LockManager;
 use yasql_storage_api::state::State;
 use yasql_storage_api::{
-    DbLockMode, InsertOutcome, RoutineDef, RowId, Storage, StorageKind, StoredRow, TableCommit,
-    TableSchema, TriggerDef, UserDef, ViewDef,
+    DbLockMode, GapBound, InsertOutcome, KeyPart, RoutineDef, RowId, Storage, StorageKind,
+    StoredRow, TableCommit, TableSchema, TriggerDef, UserDef, ViewDef,
 };
 use yasql_core::types::{IsolationLevel, SqlResult, Value};
 
@@ -167,6 +167,41 @@ impl Storage for MemoryStorage {
         wait_ms: u64,
     ) -> SqlResult<()> {
         self.locks.probe_row(conn_id, table, row, mode, wait_ms)
+    }
+
+    fn lock_gap(
+        &self,
+        conn_id: u32,
+        table: &str,
+        column: &str,
+        lo: GapBound,
+        hi: GapBound,
+        mode: DbLockMode,
+        wait_ms: u64,
+    ) -> SqlResult<()> {
+        self.locks
+            .lock_gap(conn_id, table, column, lo, hi, mode, wait_ms)
+    }
+
+    fn lock_insert_intention(
+        &self,
+        conn_id: u32,
+        table: &str,
+        column: &str,
+        value: &KeyPart,
+        wait_ms: u64,
+    ) -> SqlResult<()> {
+        self.locks
+            .lock_insert_intention(conn_id, table, column, value, wait_ms)
+    }
+
+    fn lock_checkpoint(&self, conn_id: u32) -> u64 {
+        let _ = conn_id;
+        self.locks.lock_checkpoint()
+    }
+
+    fn rollback_locks_to(&self, conn_id: u32, checkpoint: u64) {
+        self.locks.rollback_to(conn_id, checkpoint);
     }
 
     fn release_locks(&self, conn_id: u32) {
@@ -452,6 +487,18 @@ impl Storage for MemoryStorage {
 
     fn register_snapshot(&self, ts: u64) {
         self.write().register_snapshot(ts);
+    }
+
+    fn open_read_view(&self, snapshot_ts: u64) -> u64 {
+        self.write().open_read_view(snapshot_ts)
+    }
+
+    fn close_read_view(&self, view_id: u64) {
+        self.write().close_read_view(view_id);
+    }
+
+    fn active_read_view_count(&self) -> usize {
+        self.read().active_read_views()
     }
 
     fn pin_snapshot(&self) -> u64 {
