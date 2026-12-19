@@ -1,6 +1,6 @@
 {
   "driver": "gorm.io/driver/mysql v1.6.0 + go-sql-driver/mysql",
-  "duration_ms": 305146,
+  "duration_ms": 316754,
   "environment": {
     "arch": "x86_64",
     "os": "linux",
@@ -11,7 +11,7 @@
   "failure_categories": {},
   "id": "gorm",
   "language": "Go",
-  "last_run_utc": "2026-12-19T05:27:18Z",
+  "last_run_utc": "2026-12-19T06:48:52Z",
   "name": "GORM",
   "orm_version": "ead4e04ba7c6",
   "passed": 15118,
@@ -42,7 +42,7 @@
   "suite_source": "https://github.com/go-gorm/gorm@ead4e04ba7c6a49654649131e587133b1d9f3eca",
   "suite_version": "ead4e04ba7c6",
   "total": 15134,
-  "yasql_commit": "897602a5d9da679b576ce413ee33326ada71bdda",
-  "yasql_dirty": true,
+  "yasql_commit": "a910d26054f4f54e411c9dc0c9182e7a97634bc9",
+  "yasql_dirty": false,
   "yasql_version": "1.0.0"
 }

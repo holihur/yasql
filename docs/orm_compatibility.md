@@ -9,16 +9,16 @@
 - Overall status: **PASS**
 - ORM gates: **5**
 - Real-client cases: **15198** (passed **15182**, failed **0**, skipped **16**)
-- Total gate duration: **534359 ms**
+- Total gate duration: **556689 ms**
 - Runtime: yasql MySQL protocol, `--storage memory` (runner-local temporary process; no persisted data).
 
 | ORM | Language | Language/ORM version | Driver | Total | Pass | Fail | Skip | Duration ms | Last run (UTC) | yasql commit |
 | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- | --- |
-| GORM | Go | ead4e04ba7c6 | gorm.io/driver/mysql v1.6.0 + go-sql-driver/mysql | 15134 | 15118 | 0 | 16 | 305146 | 2026-12-19T05:27:18Z | `897602a5d9da679b576ce413ee33326ada71bdda-dirty` |
-| SQLAlchemy | Python | 2.1.10 | SQLAlchemy 2.1.10 + mysql-connector-python 26.10.0 | 16 | 16 | 0 | 0 | 176 | 2026-12-19T04:04:48Z | `897602a5d9da679b576ce413ee33326ada71bdda-dirty` |
-| Prisma | Node.js/TypeScript | 6.19.3 | Prisma CLI 6.19.3 + @prisma/client 6.19.3 + MySQL query engine | 17 | 17 | 0 | 0 | 6323 | 2026-12-19T06:32:13Z | `897602a5d9da679b576ce413ee33326ada71bdda-dirty` |
-| Hibernate ORM | Java | 6.6.59.Final | Hibernate ORM 6.6.59.Final + mysql-connector-j 9.2.0 | 14 | 14 | 0 | 0 | 222442 | 2026-12-19T06:36:21Z | `897602a5d9da679b576ce413ee33326ada71bdda-dirty` |
-| Laravel Eloquent | PHP | 11.51.0 | illuminate/database 11.51.0 + PDO MySQL | 17 | 17 | 0 | 0 | 272 | 2026-12-19T04:39:58Z | `897602a5d9da679b576ce413ee33326ada71bdda-dirty` |
+| GORM | Go | ead4e04ba7c6 | gorm.io/driver/mysql v1.6.0 + go-sql-driver/mysql | 15134 | 15118 | 0 | 16 | 316754 | 2026-12-19T06:48:52Z | `a910d26054f4f54e411c9dc0c9182e7a97634bc9` |
+| SQLAlchemy | Python | 2.1.10 | SQLAlchemy 2.1.10 + mysql-connector-python 26.10.0 | 16 | 16 | 0 | 0 | 202 | 2026-12-19T06:41:05Z | `a910d26054f4f54e411c9dc0c9182e7a97634bc9` |
+| Prisma | Node.js/TypeScript | 6.19.3 | Prisma CLI 6.19.3 + @prisma/client 6.19.3 + MySQL query engine | 17 | 17 | 0 | 0 | 7026 | 2026-12-19T06:42:05Z | `a910d26054f4f54e411c9dc0c9182e7a97634bc9` |
+| Hibernate ORM | Java | 6.6.59.Final | Hibernate ORM 6.6.59.Final + mysql-connector-j 9.2.0 | 14 | 14 | 0 | 0 | 232482 | 2026-12-19T06:52:58Z | `a910d26054f4f54e411c9dc0c9182e7a97634bc9` |
+| Laravel Eloquent | PHP | 11.51.0 | illuminate/database 11.51.0 + PDO MySQL | 17 | 17 | 0 | 0 | 225 | 2026-12-19T06:41:19Z | `a910d26054f4f54e411c9dc0c9182e7a97634bc9` |
 
 ## Gate details
 
@@ -34,7 +34,7 @@
 - Skip policy: Upstream GORM dialect/test guards only (non-MySQL backend tests plus upstream MySQL-specific skips for unique-key matching semantics in TestManyToManyWithCustomizedForeignKeys2 and TestManyToManyPreloadWithMultiPrimaryKeys); all remaining MySQL-targeted tests execute without yasql skips.
 - Skip details: TestCreateInBatchesWithReturning, TestGaussDBReturningIDWhichHasStringType, TestGaussDB, TestGaussDBMany2ManyWithDefaultValueUUID, TestGaussDBOnConstraint, TestGaussDBAlterColumnDataType, TestTiDBMigrateColumns, TestPrimarykeyIDGaussDB, TestInvalidCachedPlanSimpleProtocolGaussDB, TestMigrateDontOverrideAlterColumnByDefaultValue, TestManyToManyWithCustomizedForeignKeys2, TestPostgresReturningIDWhichHasStringType, TestPostgres, TestMany2ManyWithDefaultValueUUID, TestPostgresOnConstraint, TestManyToManyPreloadWithMultiPrimaryKeys
 - Environment: `linux/x86_64`, platform=`local`, runtime=`go version go1.27.4 linux/amd64`
-- yasql: `897602a5d9da679b576ce413ee33326ada71bdda-dirty` (version `1.0.0`)
+- yasql: `a910d26054f4f54e411c9dc0c9182e7a97634bc9` (version `1.0.0`)
 - Reproduce: `bash tests/orm/run_gorm.sh`
 
 ### SQLAlchemy (Python)
@@ -49,7 +49,7 @@
 - Skip policy: none: all checks execute against real MySQL protocol with --storage memory
 - Skip details: none
 - Environment: `linux/x86_64`, platform=`local`, runtime=`python3.12.3 on linux/x86_64`
-- yasql: `897602a5d9da679b576ce413ee33326ada71bdda-dirty` (version `1.0.0`)
+- yasql: `a910d26054f4f54e411c9dc0c9182e7a97634bc9` (version `1.0.0`)
 - Reproduce: `bash tests/orm/run_sqlalchemy.sh`
 
 ### Prisma (Node.js/TypeScript)
@@ -64,7 +64,7 @@
 - Skip policy: none: all checks execute against real MySQL protocol with --storage memory
 - Skip details: none
 - Environment: `linux/x86_64`, platform=`local`, runtime=`node v26.12.1`
-- yasql: `897602a5d9da679b576ce413ee33326ada71bdda-dirty` (version `1.0.0`)
+- yasql: `a910d26054f4f54e411c9dc0c9182e7a97634bc9` (version `1.0.0`)
 - Reproduce: `bash tests/orm/run_prisma.sh`
 
 ### Hibernate ORM (Java)
@@ -79,7 +79,7 @@
 - Skip policy: none: all checks execute against real MySQL protocol with --storage memory
 - Skip details: none
 - Environment: `linux/x86_64`, platform=`local`, runtime=`openjdk openjdk version "21.0.2" 2024-01-16`
-- yasql: `897602a5d9da679b576ce413ee33326ada71bdda-dirty` (version `1.0.0`)
+- yasql: `a910d26054f4f54e411c9dc0c9182e7a97634bc9` (version `1.0.0`)
 - Reproduce: `bash tests/orm/run_hibernate.sh`
 
 ### Laravel Eloquent (PHP)
@@ -94,7 +94,7 @@
 - Skip policy: none: all checks execute against real MySQL protocol with --storage memory
 - Skip details: none
 - Environment: `linux/x86_64`, platform=`local`, runtime=`php 8.3.6`
-- yasql: `897602a5d9da679b576ce413ee33326ada71bdda-dirty` (version `1.0.0`)
+- yasql: `a910d26054f4f54e411c9dc0c9182e7a97634bc9` (version `1.0.0`)
 - Reproduce: `bash tests/orm/run_laravel.sh`
 
 ## CI policy
