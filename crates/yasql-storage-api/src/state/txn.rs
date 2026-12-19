@@ -60,25 +60,29 @@ impl State {
                 }
             }
 
-            // final-state unique validation + fresh row ids for inserts
-            let mut after: BTreeMap<RowId, Vec<Value>> = if commit.create {
-                BTreeMap::new()
-            } else {
-                self.visible_rows_map(&name)
-            };
+            // final-state unique validation + fresh row ids for inserts.
+            // Only rows inserted/updated by this commit can introduce a
+            // duplicate, so validate them against the existing unique indexes
+            // instead of cloning and scanning the whole table on every write.
             let base_id = if commit.create {
                 1
             } else {
                 self.next_row_id(&name).unwrap_or(1)
             };
             let mut insert_rows: Vec<(RowId, Vec<Value>)> = Vec::new();
+            let mut affected: BTreeMap<RowId, Vec<Value>> = BTreeMap::new();
             for (offset, (_old, values)) in commit.insert.iter().enumerate() {
                 let rid = base_id + offset as u64;
-                after.insert(rid, values.clone());
+                affected.insert(rid, values.clone());
                 insert_rows.push((rid, values.clone()));
             }
             for (id, patch) in &commit.update {
-                if let Some(row) = after.get_mut(id) {
+                if !affected.contains_key(id) {
+                    if let Some(row) = self.row_by_id(&name, *id) {
+                        affected.insert(*id, row.values);
+                    }
+                }
+                if let Some(row) = affected.get_mut(id) {
                     for (i, v) in patch {
                         if *i < row.len() {
                             row[*i] = v.clone();
@@ -87,10 +91,60 @@ impl State {
                 }
             }
             for id in &commit.delete {
-                after.remove(id);
+                affected.remove(id);
             }
-            crate::validate_unique_state(&commit.schema, &after)?;
-
+            let multi_commit_same_table = commits
+                .iter()
+                .filter(|c| c.schema.name.eq_ignore_ascii_case(&name) && !c.create && !c.drop)
+                .count()
+                > 1;
+            let prefixed_unique = commit.schema.unique_groups().iter().any(|(_, cols)| {
+                crate::explicit_prefixes_for_cols(&commit.schema, cols, true).iter().any(|p| p.is_some())
+            });
+            if multi_commit_same_table || prefixed_unique {
+                let mut after: BTreeMap<RowId, Vec<Value>> = if commit.create {
+                    BTreeMap::new()
+                } else {
+                    self.visible_rows_map(&name)
+                };
+                for (rid, values) in &insert_rows {
+                    after.insert(*rid, values.clone());
+                }
+                for (id, patch) in &commit.update {
+                    if let Some(row) = after.get_mut(id) {
+                        for (i, v) in patch {
+                            if *i < row.len() {
+                                row[*i] = v.clone();
+                            }
+                        }
+                    }
+                }
+                for id in &commit.delete {
+                    after.remove(id);
+                }
+                crate::validate_unique_state(&commit.schema, &after)?;
+            } else {
+                for (label, cols) in commit.schema.unique_groups() {
+                    let mut seen: HashMap<Vec<crate::KeyPart>, RowId> = HashMap::new();
+                    for (id, row) in &affected {
+                        let Some(key) = crate::unique_key_for_schema(&commit.schema, row, &cols) else { continue };
+                        if seen.insert(key, *id).is_some() {
+                            return Err(duplicate_error(&name, &label, row, &cols));
+                        }
+                        if !commit.create {
+                            let projected: Vec<Value> = cols
+                                .iter()
+                                .map(|&c| row.get(c).cloned().unwrap_or(Value::Null))
+                                .collect();
+                            if let Some(existing) = self.lookup_unique(&name, &cols, &projected) {
+                                if !affected.contains_key(&existing) {
+                                    return Err(duplicate_error(&name, &label, row, &cols));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if !insert_rows.is_empty() {
                 ops.push(WalRecord::Insert {
                     table: name.clone(),

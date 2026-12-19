@@ -627,6 +627,17 @@ pub trait Storage: Send + Sync {
     /// Full scan, ordered by row id.
     fn scan(&self, table: &str) -> SqlResult<Vec<StoredRow>>;
 
+    /// Incremental row-id range scan used by the generic KV cursor.
+    fn scan_from(&self, table: &str, start: RowId, limit: usize) -> SqlResult<Vec<StoredRow>> {
+        let mut out = Vec::new();
+        for row in self.scan(table)? {
+            if row.id < start { continue; }
+            if out.len() >= limit { break; }
+            out.push(row);
+        }
+        Ok(out)
+    }
+
     fn insert(&self, table: &str, rows: Vec<Vec<Value>>) -> SqlResult<InsertOutcome>;
 
     /// Insert rows, assigning auto-increment values for rows whose `auto_col`

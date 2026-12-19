@@ -14,4 +14,5 @@ fi
 echo "  ok   Redis protocol/IR stay behind yasql-storage-api"
 python3 tests/redis_compat_gate.py
 python3 tests/pg_redis_interop.py
+bash tests/redis_asynq_test.sh
 echo "PASS: tests/redis_compat_test.sh"

@@ -1,5 +1,6 @@
 //! Redis RESP2/RESP3 protocol adapter over `yasql-ir` and `yasql-storage-api`.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -8,7 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use yasql_core::types::SqlResult;
-use yasql_ir::{IrRuntime, KvCommand, KvEntry, KvStore, RespValue};
+use yasql_ir::{IrRuntime, KvCommand, KvEntry, KvRawOp, KvStore, RespValue};
 use yasql_storage_api::{KvStorage, Storage};
 
 use crate::commands::{handle_framework, resolve_command, validate_arity, ConnState, WatchEntry};
@@ -30,19 +31,69 @@ impl StorageKvStore {
 
 impl KvStore for StorageKvStore {
     fn get_raw(&mut self, key: &[u8]) -> SqlResult<Option<KvEntry>> {
-        let Some(e) = self.storage.kv_get(self.namespace, key)? else {
+        self.get_in(self.namespace, key)
+    }
+
+    fn get_in(&mut self, db: u32, key: &[u8]) -> SqlResult<Option<KvEntry>> {
+        let Some(e) = self.storage.kv_get(db, key)? else {
+            crate::stats::miss();
             return Ok(None);
         };
+        crate::stats::hit();
+        if e.expire_at_ms.is_some_and(|t| t <= now_ms()) {
+            self.storage.kv_delete(db, key)?;
+            crate::watch::bump(db, key);
+            crate::stats::expired();
+            return Ok(None);
+        }
         Ok(Some(KvEntry { value: e.value, expire_at_ms: e.expire_at_ms }))
     }
 
     fn set_raw(&mut self, key: &[u8], value: Vec<u8>, expire_at_ms: Option<i64>) -> SqlResult<()> {
         self.storage.kv_set(self.namespace, key, &value, expire_at_ms)?;
+        crate::watch::bump(self.namespace, key);
+        Ok(())
+    }
+
+    fn set_in(&mut self, db: u32, key: &[u8], value: Vec<u8>, expire_at_ms: Option<i64>) -> SqlResult<()> {
+        self.storage.kv_set(db, key, &value, expire_at_ms)?;
+        crate::watch::bump(db, key);
         Ok(())
     }
 
     fn del_raw(&mut self, key: &[u8]) -> SqlResult<bool> {
-        self.storage.kv_delete(self.namespace, key)
+        self.del_in(self.namespace, key)
+    }
+
+    fn del_in(&mut self, db: u32, key: &[u8]) -> SqlResult<bool> {
+        let r = self.storage.kv_delete(db, key)?;
+        if r { crate::watch::bump(db, key); }
+        Ok(r)
+    }
+
+    fn apply_raw(&mut self, ops: &[yasql_ir::KvRawOp]) -> SqlResult<Vec<bool>> {
+        let mut batch = Vec::with_capacity(ops.len());
+        for op in ops {
+            match op {
+                yasql_ir::KvRawOp::Put { db, key, value, expire_at_ms } => batch.push(yasql_storage_api::KvBatchOp::Put {
+                    namespace: *db,
+                    key: key.clone(),
+                    value: value.clone(),
+                    expire_at_ms: *expire_at_ms,
+                    condition: yasql_storage_api::KvCondition::Always,
+                }),
+                yasql_ir::KvRawOp::Del { db, key } => batch.push(yasql_storage_api::KvBatchOp::Del { namespace: *db, key: key.clone() }),
+            }
+        }
+        let out = self.storage.kv_apply(&batch)?;
+        for (op, ok) in ops.iter().zip(out.iter()) {
+            if *ok {
+                match op {
+                    yasql_ir::KvRawOp::Put { db, key, .. } | yasql_ir::KvRawOp::Del { db, key } => crate::watch::bump(*db, key),
+                }
+            }
+        }
+        Ok(out)
     }
 
     fn scan_raw(&mut self, cursor: u64, count: usize) -> SqlResult<yasql_ir::KvScanResult> {
@@ -58,6 +109,34 @@ impl KvStore for StorageKvStore {
 
     fn flush_db(&mut self) -> SqlResult<()> {
         self.storage.kv_flush(self.namespace)?;
+        crate::watch::bump_db(self.namespace);
+        Ok(())
+    }
+
+    fn db(&self) -> u32 { self.namespace }
+
+    fn swap_db(&mut self, a: u32, b: u32) -> SqlResult<()> {
+        if a == b { return Ok(()); }
+        let ra = self.storage.kv_all(a)?;
+        let rb = self.storage.kv_all(b)?;
+        let mut ops = Vec::with_capacity(2 * (ra.len() + rb.len()));
+        for r in &ra {
+            ops.push(yasql_storage_api::KvBatchOp::Del { namespace: a, key: r.key.clone() });
+            ops.push(yasql_storage_api::KvBatchOp::Put {
+                namespace: b, key: r.key.clone(), value: r.entry.value.clone(),
+                expire_at_ms: r.entry.expire_at_ms, condition: yasql_storage_api::KvCondition::Always,
+            });
+        }
+        for r in &rb {
+            ops.push(yasql_storage_api::KvBatchOp::Del { namespace: b, key: r.key.clone() });
+            ops.push(yasql_storage_api::KvBatchOp::Put {
+                namespace: a, key: r.key.clone(), value: r.entry.value.clone(),
+                expire_at_ms: r.entry.expire_at_ms, condition: yasql_storage_api::KvCondition::Always,
+            });
+        }
+        if !ops.is_empty() { self.storage.kv_apply(&ops)?; }
+        crate::watch::bump_db(a);
+        crate::watch::bump_db(b);
         Ok(())
     }
 }
@@ -138,10 +217,182 @@ fn snapshot_key(storage: &Arc<dyn Storage>, db: u32, key: &[u8]) -> Option<(Vec<
 }
 
 fn watch_dirty(watch: &[WatchEntry], storage: &Arc<dyn Storage>) -> bool {
-    watch.iter().any(|w| snapshot_key(storage, w.db, &w.key) != w.snapshot)
+    watch.iter().any(|w| crate::watch::snapshot(w.db, &w.key) != w.version || snapshot_key(storage, w.db, &w.key) != w.snapshot)
 }
 
-fn run_exec(client: &mut ConnState, cfg: &RedisConfig, storage: &Arc<dyn Storage>) -> RespValue {
+struct OverlayKvStore {
+    base: StorageKvStore,
+    current_db: u32,
+    map: BTreeMap<(u32, Vec<u8>), Option<KvEntry>>,
+    flushed: BTreeSet<u32>,
+}
+impl OverlayKvStore {
+    fn new(base: StorageKvStore, current_db: u32) -> Self {
+        OverlayKvStore { base, current_db, map: BTreeMap::new(), flushed: BTreeSet::new() }
+    }
+    fn commit(self) -> SqlResult<()> {
+        let OverlayKvStore { mut base, map, flushed, .. } = self;
+        let mut ops = Vec::new();
+        for db in flushed {
+            if let Ok(rows) = base.storage.kv_all(db) {
+                for r in rows { ops.push(KvRawOp::Del { db, key: r.key }); }
+            }
+        }
+        for ((db, key), v) in map {
+            match v {
+                Some(e) => ops.push(KvRawOp::Put { db, key, value: e.value, expire_at_ms: e.expire_at_ms }),
+                None => ops.push(KvRawOp::Del { db, key }),
+            }
+        }
+        if !ops.is_empty() { base.apply_raw(&ops)?; }
+        Ok(())
+    }
+}
+impl KvStore for OverlayKvStore {
+    fn db(&self) -> u32 { self.current_db }
+    fn get_raw(&mut self, key: &[u8]) -> SqlResult<Option<KvEntry>> { self.get_in(self.current_db, key) }
+    fn get_in(&mut self, db: u32, key: &[u8]) -> SqlResult<Option<KvEntry>> {
+        if let Some(v) = self.map.get(&(db, key.to_vec())) { return Ok(v.clone()); }
+        if self.flushed.contains(&db) { return Ok(None); }
+        self.base.get_in(db, key)
+    }
+    fn set_raw(&mut self, key: &[u8], value: Vec<u8>, expire_at_ms: Option<i64>) -> SqlResult<()> {
+        self.set_in(self.current_db, key, value, expire_at_ms)
+    }
+    fn set_in(&mut self, db: u32, key: &[u8], value: Vec<u8>, expire_at_ms: Option<i64>) -> SqlResult<()> {
+        self.map.insert((db, key.to_vec()), Some(KvEntry { value, expire_at_ms }));
+        Ok(())
+    }
+    fn del_raw(&mut self, key: &[u8]) -> SqlResult<bool> { self.del_in(self.current_db, key) }
+    fn del_in(&mut self, db: u32, key: &[u8]) -> SqlResult<bool> {
+        let existed = self.get_in(db, key)?.is_some();
+        self.map.insert((db, key.to_vec()), None);
+        Ok(existed)
+    }
+    fn apply_raw(&mut self, ops: &[KvRawOp]) -> SqlResult<Vec<bool>> {
+        let mut out = Vec::with_capacity(ops.len());
+        for op in ops {
+            match op {
+                KvRawOp::Put { db, key, value, expire_at_ms } => {
+                    self.set_in(*db, key, value.clone(), *expire_at_ms)?;
+                    out.push(true);
+                }
+                KvRawOp::Del { db, key } => out.push(self.del_in(*db, key)?),
+            }
+        }
+        Ok(out)
+    }
+    fn scan_raw(&mut self, cursor: u64, count: usize) -> SqlResult<yasql_ir::KvScanResult> {
+        let db = self.current_db;
+        let mut all: BTreeMap<Vec<u8>, KvEntry> = BTreeMap::new();
+        if !self.flushed.contains(&db) {
+            let mut c = 0u64;
+            loop {
+                let (n, page) = self.base.scan_raw(c, 256)?;
+                for (k, e) in page { all.insert(k, e); }
+                if n == 0 || n == c { break; }
+                c = n;
+            }
+        }
+        for ((d, k), v) in &self.map {
+            if *d != db { continue; }
+            match v { Some(e) => { all.insert(k.clone(), e.clone()); } None => { all.remove(k); } }
+        }
+        let items: Vec<(Vec<u8>, KvEntry)> = all.into_iter().collect();
+        let start = cursor as usize;
+        if start >= items.len() { return Ok((0, Vec::new())); }
+        let end = (start + count.max(1)).min(items.len());
+        let next = if end < items.len() { end as u64 } else { 0 };
+        Ok((next, items[start..end].to_vec()))
+    }
+    fn flush_db(&mut self) -> SqlResult<()> {
+        let db = self.current_db;
+        self.flushed.insert(db);
+        self.map.retain(|(d, _), _| *d != db);
+        Ok(())
+    }
+    fn swap_db(&mut self, a: u32, b: u32) -> SqlResult<()> {
+        if a == b { return Ok(()); }
+        let mut keys_a = std::collections::BTreeSet::new();
+        let mut keys_b = std::collections::BTreeSet::new();
+        for r in self.base.storage.kv_all(a)? { keys_a.insert(r.key); }
+        for r in self.base.storage.kv_all(b)? { keys_b.insert(r.key); }
+        for (db, key) in self.map.keys() {
+            if *db == a { keys_a.insert(key.clone()); }
+            if *db == b { keys_b.insert(key.clone()); }
+        }
+        let mut ea = BTreeMap::new();
+        let mut eb = BTreeMap::new();
+        for k in keys_a { ea.insert(k.clone(), self.get_in(a, &k)?); }
+        for k in keys_b { eb.insert(k.clone(), self.get_in(b, &k)?); }
+        self.map.retain(|(d, _), _| *d != a && *d != b);
+        self.flushed.remove(&a);
+        self.flushed.remove(&b);
+        for (k, v) in ea {
+            self.map.insert((b, k.clone()), v);
+            if !eb.contains_key(&k) { self.map.insert((a, k), None); }
+        }
+        for (k, v) in eb {
+            self.map.insert((a, k.clone()), v);
+            if !self.map.contains_key(&(b, k.clone())) { self.map.insert((b, k), None); }
+        }
+        Ok(())
+    }
+}
+
+fn execute_on_store(cfg: &RedisConfig, store: &mut dyn KvStore, cmd: KvCommand) -> RespValue {
+    match cfg.ir_runtime.execute_kv(store, cmd) {
+        Ok(v) => v,
+        Err(e) => {
+            let msg = if e.msg.starts_with("WRONGTYPE") || e.msg.starts_with("ERR ") { e.msg } else { format!("ERR {}", e.msg) };
+            RespValue::Error(msg)
+        }
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn collect_usage(storage: &Arc<dyn Storage>, now: i64) -> (usize, Vec<(u32, Vec<u8>, usize, Option<i64>)>) {
+    let mut total = 0usize;
+    let mut items = Vec::new();
+    for db in 0..16u32 {
+        let Ok(rows) = storage.kv_all(db) else { continue };
+        for r in rows {
+            if r.entry.expire_at_ms.is_some_and(|t| t <= now) {
+                let _ = storage.kv_delete(db, &r.key);
+                crate::watch::bump(db, &r.key);
+                continue;
+            }
+            let sz = r.key.len() + r.entry.value.len() + 64;
+            total += sz;
+            items.push((db, r.key, sz, r.entry.expire_at_ms));
+        }
+    }
+    (total, items)
+}
+
+fn evict_if_needed(storage: &Arc<dyn Storage>) {
+    let max = crate::config::maxmemory() as usize;
+    if max == 0 { return; }
+    let policy = crate::config::policy();
+    if policy == "noeviction" { return; }
+    let now = now_ms();
+    loop {
+        let (total, items) = collect_usage(storage, now);
+        if total <= max || items.is_empty() { break; }
+        let idx = match policy.as_str() {
+            "volatile-ttl" => items.iter().enumerate().filter(|(_, x)| x.3.is_some()).min_by_key(|(_, x)| x.3).map(|(i, _)| i),
+            p if p.starts_with("volatile-") => items.iter().position(|x| x.3.is_some()),
+            _ => Some((now.unsigned_abs() as usize + total) % items.len()),
+        };
+        let Some(idx) = idx else { break; };
+        let (db, key, _, _) = &items[idx];
+        if storage.kv_delete(*db, key).ok() != Some(true) { break; }
+        crate::watch::bump(*db, key);
+        crate::stats::evicted(1);
+    }
+}
+
+fn run_exec_with_overlay(client: &mut ConnState, cfg: &RedisConfig, storage: &Arc<dyn Storage>) -> RespValue {
     let Some(queue) = client.multi.take() else {
         return RespValue::Error("ERR EXEC without MULTI".into());
     };
@@ -153,21 +404,40 @@ fn run_exec(client: &mut ConnState, cfg: &RedisConfig, storage: &Arc<dyn Storage
     let _guard = cfg.ir_runtime.kv_lock_handle().lock().unwrap_or_else(|e| e.into_inner());
     let dirty = watch_dirty(&client.watch, storage);
     client.watch.clear();
-    if dirty {
-        return RespValue::Array(None);
-    }
+    if dirty { return RespValue::Array(None); }
+    let base = match StorageKvStore::new(storage.clone(), client.db) {
+        Ok(b) => b,
+        Err(e) => return RespValue::Error(format!("ERR storage: {}", e.msg)),
+    };
+    let mut overlay = OverlayKvStore::new(base, client.db);
     let mut replies = Vec::with_capacity(queue.len());
     for argv in queue {
-        replies.push(execute_inner(&argv, client, cfg, storage));
+        replies.push(execute_inner_with(&argv, client, cfg, storage, Some(&mut overlay)));
     }
+    if let Err(e) = overlay.commit() {
+        return RespValue::Error(format!("ERR {}", e.msg));
+    }
+    evict_if_needed(storage);
     RespValue::Array(Some(replies))
 }
+
+fn run_exec(client: &mut ConnState, cfg: &RedisConfig, storage: &Arc<dyn Storage>) -> RespValue { run_exec_with_overlay(client, cfg, storage) }
 
 fn execute_inner(
     args: &[Vec<u8>],
     client: &mut ConnState,
     cfg: &RedisConfig,
     storage: &Arc<dyn Storage>,
+) -> RespValue {
+    execute_inner_with(args, client, cfg, storage, None)
+}
+
+fn execute_inner_with(
+    args: &[Vec<u8>],
+    client: &mut ConnState,
+    cfg: &RedisConfig,
+    storage: &Arc<dyn Storage>,
+    overlay: Option<&mut dyn KvStore>,
 ) -> RespValue {
     let resolved = match resolve_command(args) {
         Ok(r) => r,
@@ -183,6 +453,16 @@ fn execute_inner(
     }
     if let Some(reply) = handle_framework(args, &resolved, client, cfg, storage) {
         return reply;
+    }
+    if top == "SCRIPT" && args.get(1).is_some_and(|a| a.eq_ignore_ascii_case(b"HELP")) {
+        return RespValue::Array(Some(vec![
+            RespValue::Bulk(Some(b"SCRIPT DEBUG (YES|NO|SYNC)".to_vec())),
+            RespValue::Bulk(Some(b"SCRIPT EXISTS sha1 [sha1 ...]".to_vec())),
+            RespValue::Bulk(Some(b"SCRIPT FLUSH [ASYNC|SYNC]".to_vec())),
+            RespValue::Bulk(Some(b"SCRIPT KILL".to_vec())),
+            RespValue::Bulk(Some(b"SCRIPT LOAD script".to_vec())),
+            RespValue::Bulk(Some(b"SCRIPT HELP".to_vec())),
+        ]));
     }
     if matches!(top, "PUBLISH" | "SPUBLISH" | "PUBSUB") {
         return pubsub_admin(args, top);
@@ -201,20 +481,16 @@ fn execute_inner(
         | KvCommand::ScriptDebug(_) => {
             crate::script::execute_script_command(&cfg.ir_runtime, storage, client.db, &cmd)
         }
-        _ => match StorageKvStore::new(storage.clone(), client.db) {
-            Ok(mut store) => match cfg.ir_runtime.execute_kv(&mut store, cmd) {
-                Ok(v) => v,
-                Err(e) => {
-                    let msg = if e.msg.starts_with("WRONGTYPE") || e.msg.starts_with("ERR ") {
-                        e.msg
-                    } else {
-                        format!("ERR {}", e.msg)
-                    };
-                    RespValue::Error(msg)
+        _ => {
+            if let Some(store) = overlay {
+                execute_on_store(cfg, store, cmd)
+            } else {
+                match StorageKvStore::new(storage.clone(), client.db) {
+                    Ok(mut store) => execute_on_store(cfg, &mut store, cmd),
+                    Err(e) => RespValue::Error(format!("ERR storage: {}", e.msg)),
                 }
-            },
-            Err(e) => RespValue::Error(format!("ERR storage: {}", e.msg)),
-        },
+            }
+        }
     }
 }
 
@@ -228,6 +504,10 @@ fn handle_connection(
     let laddr = stream.local_addr().map(|a| a.to_string()).unwrap_or_default();
     let writer = Arc::new(Mutex::new(stream.try_clone()?));
     let mut reader = BufReader::new(stream);
+    crate::stats::connection_open();
+    struct StatsGuard;
+    impl Drop for StatsGuard { fn drop(&mut self) { crate::stats::connection_close(); } }
+    let _stats_guard = StatsGuard;
     let mut client = ConnState::new(conn_id as u64, &cfg.password, addr, laddr);
     let _pubsub_guard = PubSubGuard::new(client.id);
     loop {
@@ -257,6 +537,7 @@ fn handle_connection(
         }
         client.last_interaction = Instant::now();
         client.last_cmd = resolved.display_lower.clone();
+        crate::stats::command();
         let top = resolved.top;
         if !client.authenticated && !matches!(top, "AUTH" | "HELLO" | "QUIT" | "RESET") {
             write_reply(&writer, &RespValue::Error("NOAUTH Authentication required.".into()), client.proto)?;
@@ -293,7 +574,8 @@ fn handle_connection(
                 }
                 for key in &args[1..] {
                     let snapshot = snapshot_key(&storage, client.db, key);
-                    client.watch.push(WatchEntry { db: client.db, key: key.clone(), snapshot });
+                    let version = crate::watch::snapshot(client.db, key);
+                    client.watch.push(WatchEntry { db: client.db, key: key.clone(), snapshot, version });
                 }
                 write_reply(&writer, &RespValue::Simple("OK".into()), client.proto)?;
                 continue;
@@ -330,9 +612,19 @@ fn handle_connection(
             write_reply(&writer, &reply, client.proto)?;
             continue;
         }
+        if crate::config::maxmemory() > 0
+            && crate::config::policy() == "noeviction"
+            && resolved.spec.flag_list().contains(&"write")
+            && collect_usage(&storage, now_ms()).0 > crate::config::maxmemory() as usize
+        {
+            write_reply(&writer, &RespValue::Error("OOM command not allowed when used memory > 'maxmemory'.".into()), client.proto)?;
+            continue;
+        }
         let reply = {
             let _guard = cfg.ir_runtime.kv_lock_handle().lock().unwrap_or_else(|e| e.into_inner());
-            execute_inner(&args, &mut client, &cfg, &storage)
+            let r = execute_inner(&args, &mut client, &cfg, &storage);
+            evict_if_needed(&storage);
+            r
         };
         write_reply(&writer, &reply, client.proto)?;
         if top == "QUIT" {
@@ -493,7 +785,9 @@ fn handle_blocking(
     loop {
         let reply = {
             let _guard = cfg.ir_runtime.kv_lock_handle().lock().unwrap_or_else(|e| e.into_inner());
-            execute_inner(&attempt_args, client, cfg, storage)
+            let r = execute_inner(&attempt_args, client, cfg, storage);
+            evict_if_needed(storage);
+            r
         };
         let waiting = matches!(reply, RespValue::Array(None) | RespValue::Bulk(None));
         if !waiting {

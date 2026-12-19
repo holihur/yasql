@@ -130,7 +130,7 @@ cargo build --release
 
 ## IR 与多协议入口
 
-`crates/yasql-ir` 提供协议无关 IR、IR→字节码/可执行计划的安全 JIT 编译缓存（零 `unsafe`、Lua 仅 `mlua` 白名单依赖）与 VM；`crates/yasql-sql` 提供 lexer/parser/AST，`crates/yasql-exec` 提供 Session/事务/执行器，`crates/yasql-protocol-{mysql,pg,redis}` 提供独立协议适配，`crates/yasql-error-analysis` 管理编译期错误分析。MySQL、PostgreSQL（`--pg-port`，默认 0=禁用）和 Redis（`--redis-port`，默认 0=禁用）统一经 IR 分发，由现有存储层处理数据与持久化；每个 server 实例持有独立 `IrRuntime`（计划缓存/指标/KV 锁）与有界 FIFO 淘汰。详见 [`docs/architecture.md`](docs/architecture.md) 与 [`docs/operations.md`](docs/operations.md)。
+`crates/yasql-ir` 提供协议无关 IR、IR→字节码/可执行计划的安全 JIT 编译缓存（零 `unsafe`、Lua 仅 `mlua` 白名单依赖）与 VM；`crates/yasql-sql` 提供 lexer/parser/AST，`crates/yasql-exec` 提供 Session/事务/执行器，`crates/yasql-protocol-{mysql,pg,redis}` 提供独立协议适配，`crates/yasql-error-analysis` 管理编译期错误分析。MySQL、PostgreSQL（`--pg-port`，默认 0=禁用）和 Redis（`--redis-port`，默认 0=禁用）统一经 IR 分发，由现有存储层处理数据与持久化；每个 server 实例持有独立 `IrRuntime`（计划缓存/指标/KV 锁）与有界 FIFO 淘汰。Redis 8.0 standalone 兼容经 `yasql-storage-api` 通用 KV 接口在 `memory`/`wal`/`wal-fast` 上提供 RESP2/RESP3、核心数据类型、事务/PubSub/阻塞/过期淘汰与 Lua 5.1/`FUNCTION`，完整范围、门禁与已知边界见 [`docs/redis_compat.md`](docs/redis_compat.md)。详见 [`docs/architecture.md`](docs/architecture.md) 与 [`docs/operations.md`](docs/operations.md)。
 
 ## 存储层 Workspace 结构
 

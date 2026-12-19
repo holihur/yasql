@@ -16,7 +16,11 @@ pub enum RespValue {
     Integer(i64),
     Bulk(Option<Vec<u8>>),
     Array(Option<Vec<RespValue>>),
+    ScorePairs(Vec<(Vec<u8>, f64)>),
+    FieldPairs(Vec<(Vec<u8>, Vec<u8>)>),
     Map(Vec<(RespValue, RespValue)>),
+    /// RESP3 map / RESP2 array of two-element arrays (stream read replies).
+    PairMap(Vec<(RespValue, RespValue)>),
     Set(Vec<RespValue>),
     Bool(bool),
     Double(f64),
@@ -120,7 +124,7 @@ pub enum KvValue {
     List(Vec<Vec<u8>>),
     ZSet(Vec<(Vec<u8>, f64)>),
     Stream(StreamData),
-    Hll(Vec<Vec<u8>>),
+    Hll(Vec<u8>),
 }
 
 pub fn now_ms() -> i64 {
@@ -128,6 +132,12 @@ pub fn now_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+#[derive(Debug, Clone)]
+pub enum KvRawOp {
+    Put { db: u32, key: Vec<u8>, value: Vec<u8>, expire_at_ms: Option<i64> },
+    Del { db: u32, key: Vec<u8> },
 }
 
 /// Raw byte-oriented backend contract implemented by the Redis protocol server
@@ -138,6 +148,33 @@ pub trait KvStore {
     fn del_raw(&mut self, key: &[u8]) -> SqlResult<bool>;
     fn scan_raw(&mut self, cursor: u64, count: usize) -> SqlResult<KvScanResult>;
     fn flush_db(&mut self) -> SqlResult<()>;
+    fn db(&self) -> u32 { 0 }
+    fn get_in(&mut self, db: u32, key: &[u8]) -> SqlResult<Option<KvEntry>> {
+        if db == self.db() || db == 0 { self.get_raw(key) } else { Err(MysqlError::new(1105, "HY000", "ERR DB index is out of range")) }
+    }
+    fn set_in(&mut self, db: u32, key: &[u8], value: Vec<u8>, exp: Option<i64>) -> SqlResult<()> {
+        if db == self.db() || db == 0 { self.set_raw(key, value, exp) } else { Err(MysqlError::new(1105, "HY000", "ERR DB index is out of range")) }
+    }
+    fn del_in(&mut self, db: u32, key: &[u8]) -> SqlResult<bool> {
+        if db == self.db() || db == 0 { self.del_raw(key) } else { Err(MysqlError::new(1105, "HY000", "ERR DB index is out of range")) }
+    }
+    fn apply_raw(&mut self, ops: &[KvRawOp]) -> SqlResult<Vec<bool>> {
+        let mut out = Vec::with_capacity(ops.len());
+        for op in ops {
+            match op {
+                KvRawOp::Put { db, key, value, expire_at_ms } => {
+                    self.set_in(*db, key, value.clone(), *expire_at_ms)?;
+                    out.push(true);
+                }
+                KvRawOp::Del { db, key } => out.push(self.del_in(*db, key)?),
+            }
+        }
+        Ok(out)
+    }
+    fn swap_db(&mut self, a: u32, b: u32) -> SqlResult<()> {
+        let _ = (a, b);
+        Err(MysqlError::new(1105, "HY000", "ERR SWAPDB requires storage namespaces"))
+    }
 }
 
 fn utf8(bytes: &[u8]) -> String {
@@ -487,10 +524,7 @@ pub fn encode_value(v: &KvValue) -> Vec<u8> {
         }
         KvValue::Hll(h) => {
             out.push(6);
-            put_u32(&mut out, h.len());
-            for m in h {
-                put_bytes(&mut out, m);
-            }
+            put_bytes(&mut out, h);
         }
     }
     out
@@ -592,14 +626,7 @@ pub fn decode_value(data: &[u8]) -> SqlResult<KvValue> {
             }
             Ok(KvValue::Stream(StreamData { entries, last_id, entries_added, groups }))
         }
-        6 => {
-            let n = get_u32(data, &mut pos)?;
-            let mut h = Vec::with_capacity(n);
-            for _ in 0..n {
-                h.push(get_bytes(data, &mut pos)?);
-            }
-            Ok(KvValue::Hll(h))
-        }
+        6 => Ok(KvValue::Hll(get_bytes(data, &mut pos)?)),
         _ => Err(corrupt()),
     }
 }
@@ -653,7 +680,7 @@ mod tests {
             KvValue::Set(vec![b"a".to_vec(), b"b".to_vec()]),
             KvValue::List(vec![b"l1".to_vec(), vec![0, 9]]),
             KvValue::ZSet(vec![(b"m".to_vec(), 1.5), (b"n".to_vec(), f64::INFINITY)]),
-            KvValue::Hll(vec![b"h1".to_vec(), b"h2".to_vec()]),
+            KvValue::Hll(vec![1, 2, 3, 4]),
             KvValue::Stream(StreamData {
                 entries: vec![StreamEntry { id: (1, 2), fields: vec![(b"f".to_vec(), b"v".to_vec())] }],
                 last_id: (1, 2),

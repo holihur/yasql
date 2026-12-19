@@ -90,7 +90,7 @@ rollback policy.
 
 ## IR and multi-protocol entry points
 
-`crates/yasql-ir` provides a protocol-independent IR, safe JIT-style plan compilation/cache (no `unsafe`, no new external dependencies) and VM. MySQL, PostgreSQL (`--pg-port`, default 0=disabled) and Redis (`--redis-port`, default 0=disabled) all execute through the IR layer while the storage layer owns data and persistence. See `docs/architecture.md` and `docs/operations.md`.
+`crates/yasql-ir` provides a protocol-independent IR, safe JIT-style plan compilation/cache (no `unsafe`, no new external dependencies) and VM. MySQL, PostgreSQL (`--pg-port`, default 0=disabled) and Redis (`--redis-port`, default 0=disabled) all execute through the IR layer while the storage layer owns data and persistence. The Redis 8.0 standalone compatibility layer runs over the generic `yasql-storage-api` KV interface on `memory`/`wal`/`wal-fast`, covering RESP2/RESP3, core data types, transactions/Pub/Sub/blocking, expiry/eviction and Lua 5.1/`FUNCTION`; scope, compatibility gates and explicit boundaries are documented in [`docs/redis_compat.md`](docs/redis_compat.md). See `docs/architecture.md` and `docs/operations.md`.
 
 ## Storage workspace layout
 

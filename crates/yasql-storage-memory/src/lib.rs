@@ -416,6 +416,12 @@ impl Storage for MemoryStorage {
         self.read().list_routines()
     }
 
+    fn scan_from(&self, table: &str, start: RowId, limit: usize) -> SqlResult<Vec<StoredRow>> {
+        let rows = self.read().scan_from(table, start, limit)?;
+        self.scanned.fetch_add(rows.len() as u64, Ordering::Relaxed);
+        Ok(rows)
+    }
+
     fn insert_with_ids(&self, table: &str, rows: Vec<(RowId, Vec<Value>)>) -> SqlResult<u64> {
         let count = rows.len() as u64;
         self.write().insert_with_ids(table, rows)?;

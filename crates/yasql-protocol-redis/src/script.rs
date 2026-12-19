@@ -4,7 +4,10 @@
 //! commands are executed through the `yasql-ir` KV VM just like top-level
 //! commands.
 
-use std::sync::Arc;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use mlua::{Lua, LuaOptions, MultiValue, StdLib, Table, Value as LuaValue};
 use yasql_ir::{IrRuntime, KvCommand, RespValue};
@@ -75,6 +78,25 @@ fn lua_to_resp(v: &LuaValue) -> Result<RespValue, String> {
             if let Ok(LuaValue::String(ok)) = t.raw_get::<LuaValue>("ok") {
                 return Ok(RespValue::Simple(String::from_utf8_lossy(&ok.as_bytes()).into_owned()));
             }
+            if let Some(mt) = t.metatable() {
+                if mt.raw_get::<bool>("__yasql_map").unwrap_or(false) {
+                    let mut pairs = Vec::new();
+                    for pair in t.pairs::<LuaValue, LuaValue>() {
+                        let (k, v) = pair.map_err(|e| format!("ERR failed to convert map: {}", e))?;
+                        pairs.push((lua_to_resp(&k)?, lua_to_resp(&v)?));
+                    }
+                    return Ok(RespValue::Map(pairs));
+                }
+                if mt.raw_get::<bool>("__yasql_pair").unwrap_or(false) {
+                    let k: LuaValue = t.raw_get(1).map_err(|e| format!("ERR failed to convert pair: {}", e))?;
+                    let v: LuaValue = t.raw_get(2).map_err(|e| format!("ERR failed to convert pair: {}", e))?;
+                    let second = match v {
+                        LuaValue::Number(n) => RespValue::Double(n),
+                        _ => lua_to_resp(&v)?,
+                    };
+                    return Ok(RespValue::Array(Some(vec![lua_to_resp(&k)?, second])));
+                }
+            }
             let len = t.raw_len();
             let mut items = Vec::with_capacity(len);
             for i in 1..=len {
@@ -97,7 +119,14 @@ fn lua_to_resp(v: &LuaValue) -> Result<RespValue, String> {
     }
 }
 
-fn resp_to_lua(lua: &Lua, reply: &RespValue) -> mlua::Result<LuaValue> {
+fn score_string(n: f64) -> String {
+    if n.is_nan() { "nan".into() }
+    else if n == f64::INFINITY { "inf".into() }
+    else if n == f64::NEG_INFINITY { "-inf".into() }
+    else { format!("{}", n) }
+}
+
+fn resp_to_lua(lua: &Lua, reply: &RespValue, mode: i64) -> mlua::Result<LuaValue> {
     Ok(match reply {
         RespValue::Simple(s) => {
             let t = lua.create_table()?;
@@ -112,27 +141,111 @@ fn resp_to_lua(lua: &Lua, reply: &RespValue) -> mlua::Result<LuaValue> {
         RespValue::Integer(n) => LuaValue::Integer(*n),
         RespValue::Bulk(Some(b)) => LuaValue::String(lua.create_string(b)?),
         RespValue::Bulk(None) | RespValue::Array(None) | RespValue::Null => LuaValue::Boolean(false),
+        RespValue::FieldPairs(items) => {
+            if mode >= 3 {
+                let t = lua.create_table_with_capacity(items.len(), 0)?;
+                for (i, (f, v)) in items.iter().enumerate() {
+                    let pair = lua.create_table_with_capacity(2, 0)?;
+                    pair.set(1, lua.create_string(f)?)?;
+                    pair.set(2, lua.create_string(v)?)?;
+                    t.set(i + 1, pair)?;
+                }
+                LuaValue::Table(t)
+            } else {
+                let t = lua.create_table_with_capacity(items.len() * 2, 0)?;
+                for (i, (f, v)) in items.iter().enumerate() {
+                    t.set(i * 2 + 1, lua.create_string(f)?)?;
+                    t.set(i * 2 + 2, lua.create_string(v)?)?;
+                }
+                LuaValue::Table(t)
+            }
+        }
+        RespValue::ScorePairs(items) => {
+            if mode >= 3 {
+                let t = lua.create_table_with_capacity(items.len(), 0)?;
+                for (i, (m, sc)) in items.iter().enumerate() {
+                    let pair = lua.create_table_with_capacity(2, 0)?;
+                    pair.set(1, lua.create_string(m)?)?;
+                    pair.set(2, LuaValue::Number(*sc))?;
+                    let mt = lua.create_table()?;
+                    mt.set("__yasql_pair", true)?;
+                    pair.set_metatable(Some(mt))?;
+                    t.set(i + 1, pair)?;
+                }
+                LuaValue::Table(t)
+            } else {
+                let t = lua.create_table_with_capacity(items.len() * 2, 0)?;
+                for (i, (m, sc)) in items.iter().enumerate() {
+                    t.set(i * 2 + 1, lua.create_string(m)?)?;
+                    t.set(i * 2 + 2, lua.create_string(score_string(*sc))?)?;
+                }
+                LuaValue::Table(t)
+            }
+        }
         RespValue::Array(Some(items)) | RespValue::Set(items) | RespValue::Push(items) => {
             let t = lua.create_table_with_capacity(items.len(), 0)?;
             for (i, item) in items.iter().enumerate() {
-                t.set(i + 1, resp_to_lua(lua, item)?)?;
+                t.set(i + 1, resp_to_lua(lua, item, mode)?)?;
             }
             LuaValue::Table(t)
         }
-        RespValue::Map(pairs) => {
-            let t = lua.create_table_with_capacity(0, pairs.len())?;
-            for (k, v) in pairs {
-                match resp_to_lua(lua, k)? {
-                    LuaValue::String(s) => t.set(s, resp_to_lua(lua, v)?)?,
-                    LuaValue::Integer(i) => t.set(i, resp_to_lua(lua, v)?)?,
-                    _ => {
-                        return Err(mlua::Error::RuntimeError(
+        RespValue::PairMap(pairs) => {
+            if mode >= 3 {
+                let t = lua.create_table_with_capacity(0, pairs.len())?;
+                for (k, v) in pairs {
+                    let kv = resp_to_lua(lua, k, mode)?;
+                    let vv = resp_to_lua(lua, v, mode)?;
+                    match kv {
+                        LuaValue::String(s) => t.set(s, vv)?,
+                        LuaValue::Integer(i) => t.set(i, vv)?,
+                        LuaValue::Number(n) => t.set(n, vv)?,
+                        _ => return Err(mlua::Error::RuntimeError(
                             "ERR unsupported RESP3 map key for Lua conversion".into(),
-                        ))
+                        )),
                     }
                 }
+                let mt = lua.create_table()?;
+                mt.set("__yasql_map", true)?;
+                t.set_metatable(Some(mt))?;
+                LuaValue::Table(t)
+            } else {
+                let t = lua.create_table_with_capacity(pairs.len(), 0)?;
+                for (i, (k, v)) in pairs.iter().enumerate() {
+                    let pair = lua.create_table_with_capacity(2, 0)?;
+                    pair.set(1, resp_to_lua(lua, k, mode)?)?;
+                    pair.set(2, resp_to_lua(lua, v, mode)?)?;
+                    t.set(i + 1, pair)?;
+                }
+                LuaValue::Table(t)
             }
-            LuaValue::Table(t)
+        }
+        RespValue::Map(pairs) => {
+            if mode >= 3 {
+                let t = lua.create_table_with_capacity(0, pairs.len())?;
+                for (k, v) in pairs {
+                    let kv = resp_to_lua(lua, k, mode)?;
+                    let vv = resp_to_lua(lua, v, mode)?;
+                    match kv {
+                        LuaValue::String(s) => t.set(s, vv)?,
+                        LuaValue::Integer(i) => t.set(i, vv)?,
+                        LuaValue::Number(n) => t.set(n, vv)?,
+                        _ => return Err(mlua::Error::RuntimeError(
+                            "ERR unsupported RESP3 map key for Lua conversion".into(),
+                        )),
+                    }
+                }
+                let mt = lua.create_table()?;
+                mt.set("__yasql_map", true)?;
+                t.set_metatable(Some(mt))?;
+                LuaValue::Table(t)
+            } else {
+                let t = lua.create_table_with_capacity(pairs.len() * 2, 0)?;
+                for (i, (k, v)) in pairs.iter().enumerate() {
+                    t.set(i * 2 + 1, resp_to_lua(lua, k, mode)?)?;
+                    t.set(i * 2 + 2, resp_to_lua(lua, v, mode)?)?;
+                }
+                LuaValue::Table(t)
+            }
         }
         RespValue::Bool(b) => LuaValue::Boolean(*b),
         RespValue::Double(n) => LuaValue::Number(*n),
@@ -243,6 +356,246 @@ fn lua_u32(v: &LuaValue) -> mlua::Result<u32> {
     }
 }
 
+
+fn mp_write_int(n: i64, out: &mut Vec<u8>) {
+    if n >= 0 {
+        let u = n as u64;
+        if u <= 0x7f { out.push(u as u8); }
+        else if u <= 0xff { out.push(0xcc); out.push(u as u8); }
+        else if u <= 0xffff { out.push(0xcd); out.extend_from_slice(&(u as u16).to_be_bytes()); }
+        else if u <= 0xffff_ffff { out.push(0xce); out.extend_from_slice(&(u as u32).to_be_bytes()); }
+        else { out.push(0xcf); out.extend_from_slice(&u.to_be_bytes()); }
+    } else if n >= -32 { out.push((n as i8) as u8); }
+    else if n >= i8::MIN as i64 { out.push(0xd0); out.push(n as i8 as u8); }
+    else if n >= i16::MIN as i64 { out.push(0xd1); out.extend_from_slice(&(n as i16).to_be_bytes()); }
+    else if n >= i32::MIN as i64 { out.push(0xd2); out.extend_from_slice(&(n as i32).to_be_bytes()); }
+    else { out.push(0xd3); out.extend_from_slice(&n.to_be_bytes()); }
+}
+
+fn mp_encode(v: &LuaValue, out: &mut Vec<u8>, depth: usize) -> mlua::Result<()> {
+    if depth > 128 { return Err(mlua::Error::RuntimeError("ERR cmsgpack nesting too deep".into())); }
+    match v {
+        LuaValue::Nil => out.push(0xc0),
+        LuaValue::Boolean(b) => out.push(if *b { 0xc3 } else { 0xc2 }),
+        LuaValue::Integer(i) => mp_write_int(*i, out),
+        LuaValue::Number(n) => {
+            if n.is_finite() && n.fract() == 0.0 && *n >= i64::MIN as f64 && *n < 9223372036854775808.0 {
+                mp_write_int(*n as i64, out);
+            } else {
+                out.push(0xcb);
+                out.extend_from_slice(&n.to_be_bytes());
+            }
+        }
+        LuaValue::String(s) => {
+            let b = s.as_bytes();
+            let len = b.len();
+            if len <= 31 { out.push(0xa0 | len as u8); }
+            else if len <= 0xff { out.push(0xd9); out.push(len as u8); }
+            else if len <= 0xffff { out.push(0xda); out.extend_from_slice(&(len as u16).to_be_bytes()); }
+            else { out.push(0xdb); out.extend_from_slice(&(len as u32).to_be_bytes()); }
+            out.extend_from_slice(&b);
+        }
+        LuaValue::Table(t) => {
+            let pairs: Vec<(LuaValue, LuaValue)> = t.pairs::<LuaValue, LuaValue>().filter_map(|r| r.ok()).collect();
+            let is_arr = pairs.iter().enumerate().all(|(i, (k, _))| matches!(k, LuaValue::Integer(n) if *n == (i + 1) as i64 || matches!(k, LuaValue::Number(n) if *n == (i + 1) as f64)));
+            let len = pairs.len();
+            if is_arr {
+                if len <= 15 { out.push(0x90 | len as u8); }
+                else if len <= 0xffff { out.push(0xdc); out.extend_from_slice(&(len as u16).to_be_bytes()); }
+                else { out.push(0xdd); out.extend_from_slice(&(len as u32).to_be_bytes()); }
+                let mut sorted = pairs;
+                sorted.sort_by_key(|(k, _)| match k { LuaValue::Integer(i) => *i, LuaValue::Number(n) => *n as i64, _ => 0 });
+                for (_, val) in sorted { mp_encode(&val, out, depth + 1)?; }
+            } else {
+                if len <= 15 { out.push(0x80 | len as u8); }
+                else if len <= 0xffff { out.push(0xde); out.extend_from_slice(&(len as u16).to_be_bytes()); }
+                else { out.push(0xdf); out.extend_from_slice(&(len as u32).to_be_bytes()); }
+                for (k, val) in pairs { mp_encode(&k, out, depth + 1)?; mp_encode(&val, out, depth + 1)?; }
+            }
+        }
+        _ => return Err(mlua::Error::RuntimeError("ERR cmsgpack cannot pack this type".into())),
+    }
+    Ok(())
+}
+fn mp_take<'a>(data: &'a [u8], pos: &mut usize, n: usize) -> mlua::Result<&'a [u8]> {
+    if *pos + n > data.len() { return Err(mlua::Error::RuntimeError("ERR cmsgpack truncated input".into())); }
+    let s = &data[*pos..*pos + n]; *pos += n; Ok(s)
+}
+fn mp_decode(lua: &Lua, data: &[u8], pos: &mut usize, depth: usize) -> mlua::Result<LuaValue> {
+    if depth > 128 { return Err(mlua::Error::RuntimeError("ERR cmsgpack nesting too deep".into())); }
+    let tag = mp_take(data, pos, 1)?[0];
+    Ok(match tag {
+        0x00..=0x7f => LuaValue::Integer(tag as i64),
+        0xe0..=0xff => LuaValue::Integer((tag as i8) as i64),
+        0xc0 => LuaValue::Nil,
+        0xc2 => LuaValue::Boolean(false),
+        0xc3 => LuaValue::Boolean(true),
+        0xca => { let b = mp_take(data, pos, 4)?; LuaValue::Number(f32::from_be_bytes([b[0],b[1],b[2],b[3]]) as f64) }
+        0xcb => { let b = mp_take(data, pos, 8)?; LuaValue::Number(f64::from_be_bytes(b.try_into().unwrap())) }
+        0xcc => LuaValue::Integer(mp_take(data, pos, 1)?[0] as i64),
+        0xcd => { let b = mp_take(data, pos, 2)?; LuaValue::Integer(u16::from_be_bytes([b[0],b[1]]) as i64) }
+        0xce => { let b = mp_take(data, pos, 4)?; LuaValue::Integer(u32::from_be_bytes(b.try_into().unwrap()) as i64) }
+        0xcf => { let b = mp_take(data, pos, 8)?; LuaValue::Integer(u64::from_be_bytes(b.try_into().unwrap()) as i64) }
+        0xd0 => LuaValue::Integer(mp_take(data, pos, 1)?[0] as i8 as i64),
+        0xd1 => { let b = mp_take(data, pos, 2)?; LuaValue::Integer(i16::from_be_bytes(b.try_into().unwrap()) as i64) }
+        0xd2 => { let b = mp_take(data, pos, 4)?; LuaValue::Integer(i32::from_be_bytes(b.try_into().unwrap()) as i64) }
+        0xd3 => { let b = mp_take(data, pos, 8)?; LuaValue::Integer(i64::from_be_bytes(b.try_into().unwrap())) }
+        0xa0..=0xbf => { let n = (tag & 0x1f) as usize; LuaValue::String(lua.create_string(mp_take(data, pos, n)?)?) }
+        0xd9 => { let n = mp_take(data, pos, 1)?[0] as usize; LuaValue::String(lua.create_string(mp_take(data, pos, n)?)?) }
+        0xda => { let b = mp_take(data, pos, 2)?; let n = u16::from_be_bytes(b.try_into().unwrap()) as usize; LuaValue::String(lua.create_string(mp_take(data, pos, n)?)?) }
+        0xdb => { let b = mp_take(data, pos, 4)?; let n = u32::from_be_bytes(b.try_into().unwrap()) as usize; LuaValue::String(lua.create_string(mp_take(data, pos, n)?)?) }
+        0xc4 => { let n = mp_take(data, pos, 1)?[0] as usize; LuaValue::String(lua.create_string(mp_take(data, pos, n)?)?) }
+        0xc5 => { let b = mp_take(data, pos, 2)?; let n = u16::from_be_bytes(b.try_into().unwrap()) as usize; LuaValue::String(lua.create_string(mp_take(data, pos, n)?)?) }
+        0xc6 => { let b = mp_take(data, pos, 4)?; let n = u32::from_be_bytes(b.try_into().unwrap()) as usize; LuaValue::String(lua.create_string(mp_take(data, pos, n)?)?) }
+        0x90..=0x9f => {
+            let n = (tag & 0x0f) as usize;
+            let t = lua.create_table_with_capacity(n, 0)?;
+            for i in 1..=n { t.set(i, mp_decode(lua, data, pos, depth + 1)?)?; }
+            LuaValue::Table(t)
+        }
+        0xdc | 0xdd => {
+            let n = if tag == 0xdc { let b = mp_take(data, pos, 2)?; u16::from_be_bytes(b.try_into().unwrap()) as usize }
+                else { let b = mp_take(data, pos, 4)?; u32::from_be_bytes(b.try_into().unwrap()) as usize };
+            let t = lua.create_table_with_capacity(n, 0)?;
+            for i in 1..=n { t.set(i, mp_decode(lua, data, pos, depth + 1)?)?; }
+            LuaValue::Table(t)
+        }
+        0x80..=0x8f => {
+            let n = (tag & 0x0f) as usize;
+            let t = lua.create_table_with_capacity(0, n)?;
+            for _ in 0..n { let k = mp_decode(lua, data, pos, depth + 1)?; let v = mp_decode(lua, data, pos, depth + 1)?; t.set(k, v)?; }
+            LuaValue::Table(t)
+        }
+        0xde | 0xdf => {
+            let n = if tag == 0xde { let b = mp_take(data, pos, 2)?; u16::from_be_bytes(b.try_into().unwrap()) as usize }
+                else { let b = mp_take(data, pos, 4)?; u32::from_be_bytes(b.try_into().unwrap()) as usize };
+            let t = lua.create_table_with_capacity(0, n)?;
+            for _ in 0..n { let k = mp_decode(lua, data, pos, depth + 1)?; let v = mp_decode(lua, data, pos, depth + 1)?; t.set(k, v)?; }
+            LuaValue::Table(t)
+        }
+        _ => return Err(mlua::Error::RuntimeError("ERR cmsgpack unsupported type".into())),
+    })
+}
+type StructItems = Vec<(char, usize)>;
+fn parse_struct_fmt(fmt: &str) -> Result<(bool, bool, StructItems), String> {
+    let mut big = false;
+    let mut little = true;
+    let mut i = 0usize;
+    let bytes = fmt.as_bytes();
+    let mut items = Vec::new();
+    while i < bytes.len() {
+        match bytes[i] as char {
+            '>' => { big = true; little = false; i += 1; }
+            '<' => { big = false; little = true; i += 1; }
+            '=' | '!' => { i += 1; }
+            c if c == 'x' => { i += 1; let mut n = String::new(); while i < bytes.len() && (bytes[i] as char).is_ascii_digit() { n.push(bytes[i] as char); i += 1; } let w = n.parse().unwrap_or(1); items.push((c, w)); }
+            c if c.is_ascii_alphabetic() => {
+                i += 1;
+                let mut n = String::new();
+                while i < bytes.len() && (bytes[i] as char).is_ascii_digit() { n.push(bytes[i] as char); i += 1; }
+                let default = match c { 'b'|'B'|'c' => 1, 'h'|'H' => 2, 'i'|'I'|'l'|'L'|'f' => 4, 'q'|'Q'|'d' => 8, 's' => 1, _ => return Err(format!("ERR invalid struct format '{}'", c)) };
+                let width = if n.is_empty() { default } else { n.parse::<usize>().map_err(|_| "ERR invalid struct format width")? };
+                items.push((c, width));
+            }
+            c if c.is_ascii_digit() => { i += 1; }
+            _ => return Err("ERR invalid struct format".into()),
+        }
+    }
+    let big = if little { false } else { big };
+    Ok((big, little, items))
+}
+fn struct_pack(args: &[LuaValue]) -> Result<Vec<u8>, String> {
+    if args.is_empty() { return Err("ERR struct.pack requires format".into()); }
+    let fmt = match &args[0] { LuaValue::String(s) => String::from_utf8_lossy(&s.as_bytes()).into_owned(), _ => return Err("ERR struct format must be string".into()) };
+    let (big, _little, items) = parse_struct_fmt(&fmt)?;
+    let mut out = Vec::new();
+    let mut ai = 1usize;
+    for (c, width) in items {
+        if c == 'x' { out.extend(std::iter::repeat_n(0u8, width)); continue; }
+        let val = args.get(ai).ok_or_else(|| "ERR struct.pack missing argument".to_string())?;
+        ai += 1;
+        let as_i64 = || -> Result<i64, String> {
+            match val { LuaValue::Integer(i) => Ok(*i), LuaValue::Number(n) => Ok(*n as i64), _ => Err("ERR struct expects number".into()) }
+        };
+        match c {
+            'b'|'B'|'h'|'H'|'i'|'I'|'l'|'L'|'q'|'Q' => {
+                let v = as_i64()? as u64;
+                let mut b = v.to_be_bytes().to_vec();
+                if width <= 8 { b = b[8 - width..].to_vec(); } else { b.resize(width, 0); }
+                if !big { b.reverse(); }
+                out.extend_from_slice(&b);
+            }
+            'f'|'d' => {
+                let n = match val { LuaValue::Integer(i) => *i as f64, LuaValue::Number(n) => *n, _ => return Err("ERR struct expects number".into()) };
+                if c == 'f' && width == 4 {
+                    let mut b = (n as f32).to_be_bytes().to_vec(); if !big { b.reverse(); } out.extend_from_slice(&b);
+                } else {
+                    let mut b = n.to_be_bytes().to_vec(); if !big { b.reverse(); } out.extend_from_slice(&b);
+                }
+            }
+            'c' => {
+                let mut b = match val { LuaValue::String(s) => s.as_bytes().to_vec(), _ => return Err("ERR struct expects string".into()) };
+                if b.len() > width { b.truncate(width); } else { b.resize(width, 0); }
+                out.extend_from_slice(&b);
+            }
+            's' => {
+                let s = match val { LuaValue::String(s) => s.as_bytes().to_vec(), _ => return Err("ERR struct expects string".into()) };
+                let mut len = s.len().to_be_bytes().to_vec();
+                let w = width.clamp(1, 8);
+                len = len[8 - w..].to_vec();
+                if !big { len.reverse(); }
+                out.extend_from_slice(&len); out.extend_from_slice(&s);
+            }
+            _ => return Err("ERR unsupported struct format".into()),
+        }
+    }
+    Ok(out)
+}
+fn struct_unpack(lua: &Lua, fmt: &str, data: &[u8]) -> Result<Vec<LuaValue>, String> {
+    let (big, _, items) = parse_struct_fmt(fmt)?;
+    let mut pos = 0usize;
+    let mut out = Vec::new();
+    for (c, width) in items {
+        if c == 'x' { if pos + width > data.len() { return Err("ERR struct buffer too short".into()); } pos += width; continue; }
+        match c {
+            'b'|'B'|'h'|'H'|'i'|'I'|'l'|'L'|'q'|'Q' => {
+                if pos + width > data.len() { return Err("ERR struct buffer too short".into()); }
+                let mut b = data[pos..pos + width].to_vec(); pos += width;
+                if !big { b.reverse(); }
+                if width <= 8 {
+                    let mut val: u64 = if big {
+                        let mut v = 0u64;
+                        for &x in &b { v = (v << 8) | x as u64; }
+                        if c.is_ascii_lowercase() && width < 8 && b[0] & 0x80 != 0 { v |= u64::MAX << (width * 8); }
+                        v
+                    } else {
+                        let mut v = 0u64;
+                        for &x in b.iter().rev() { v = (v << 8) | x as u64; }
+                        if c.is_ascii_lowercase() && width < 8 && b[width - 1] & 0x80 != 0 { v |= u64::MAX << (width * 8); }
+                        v
+                    };
+                    let _ = &mut val;
+                    out.push(LuaValue::Integer(val as i64));
+                } else { return Err("ERR struct width too large".into()); }
+            }
+            'f'|'d' => {
+                if pos + width > data.len() { return Err("ERR struct buffer too short".into()); }
+                let mut b = data[pos..pos + width].to_vec(); pos += width; if !big { b.reverse(); }
+                let n = if c == 'f' && width == 4 { f32::from_be_bytes(b.try_into().unwrap()) as f64 } else { f64::from_be_bytes(b.try_into().unwrap()) };
+                out.push(LuaValue::Number(n));
+            }
+            'c' => {
+                if pos + width > data.len() { return Err("ERR struct buffer too short".into()); }
+                out.push(LuaValue::String(lua.create_string(&data[pos..pos + width]).map_err(|e| e.to_string())?));
+                pos += width;
+            }
+            _ => return Err("ERR unsupported struct format".into()),
+        }
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn eval_lua(
     runtime: &Arc<IrRuntime>,
     storage: &Arc<dyn Storage>,
@@ -251,6 +604,7 @@ fn eval_lua(
     keys: &[Vec<u8>],
     args: &[Vec<u8>],
     read_only: bool,
+    function_name: Option<&str>,
 ) -> RespValue {
     let lua = match Lua::new_with(StdLib::ALL_SAFE, LuaOptions::default()) {
         Ok(l) => l,
@@ -284,9 +638,11 @@ fn eval_lua(
     let _ = globals.set("KEYS", keys_tbl);
     let _ = globals.set("ARGV", argv_tbl);
 
+    let resp_mode = Rc::new(Cell::new(2i64));
     let make_call = |pcall: bool| {
         let rt = runtime.clone();
         let st = storage.clone();
+        let mode_cell = resp_mode.clone();
         lua.create_function(move |lua, args: MultiValue| -> mlua::Result<LuaValue> {
             let mut argv = Vec::with_capacity(args.len());
             for a in args {
@@ -301,7 +657,7 @@ fn eval_lua(
                 }
             }
             match call_redis(&rt, &st, namespace, &argv, read_only) {
-                Ok(reply) => resp_to_lua(lua, &reply),
+                Ok(reply) => resp_to_lua(lua, &reply, mode_cell.get()),
                 Err(msg) => {
                     if pcall {
                         error_table(lua, &msg)
@@ -348,7 +704,6 @@ fn eval_lua(
         lua.create_string(yasql_ir::sha1_hex(&bytes))
     });
     let log_fn = lua.create_function(|_, _args: MultiValue| Ok(()));
-    let setresp = lua.create_function(|_, _args: MultiValue| Ok(()));
     if let Ok(f) = error_reply {
         let _ = redis_tbl.set("error_reply", f);
     }
@@ -361,9 +716,60 @@ fn eval_lua(
     if let Ok(f) = log_fn {
         let _ = redis_tbl.set("log", f);
     }
-    if let Ok(f) = setresp {
-        let _ = redis_tbl.set("setresp", f);
+    let mut registered: Option<Table> = None;
+    if function_name.is_some() {
+        if let Ok(reg_tbl) = lua.create_table() {
+            let reg_handle = reg_tbl.clone();
+            if let Ok(reg_fn) = lua.create_function(move |_, args: MultiValue| -> mlua::Result<()> {
+                let vals: Vec<LuaValue> = args.into_iter().collect();
+                let (name, cb): (LuaValue, LuaValue) = match vals.first() {
+                    Some(LuaValue::String(s)) if vals.len() >= 2 => (LuaValue::String(s.clone()), vals[1].clone()),
+                    Some(LuaValue::Table(t)) => {
+                        let name: LuaValue = t.raw_get("function_name")?;
+                        let cb: LuaValue = t.raw_get("callback")?;
+                        (name, cb)
+                    }
+                    _ => return Err(mlua::Error::RuntimeError("ERR invalid redis.register_function call".into())),
+                };
+                if !matches!(cb, LuaValue::Function(_)) {
+                    return Err(mlua::Error::RuntimeError("ERR callback is not a function".into()));
+                }
+                reg_handle.set(name, cb)?;
+                Ok(())
+            }) {
+                let _ = redis_tbl.set("register_function", reg_fn);
+            }
+            registered = Some(reg_tbl);
+        }
     }
+    let set_repl = lua.create_function(|_, val: LuaValue| {
+        let n = match val { LuaValue::Integer(i) => i, LuaValue::Number(n) => n as i64, _ => return Ok(LuaValue::Nil) };
+        if !(0..=3).contains(&n) { return Err(mlua::Error::RuntimeError("ERR repl flags out of range".into())); }
+        Ok(LuaValue::Nil)
+    });
+    let repl_commands = lua.create_function(|_, _args: MultiValue| Ok(LuaValue::Boolean(true)));
+    if let Ok(f) = set_repl { let _ = redis_tbl.set("set_repl", f); }
+    if let Ok(f) = repl_commands { let _ = redis_tbl.set("replicate_commands", f); }
+    let setresp_mode = resp_mode.clone();
+    let setresp_fn = lua.create_function(move |_, args: MultiValue| {
+        let first = args.into_iter().next().unwrap_or(LuaValue::Nil);
+        match first {
+            LuaValue::Integer(2) | LuaValue::Integer(3) => {
+                setresp_mode.set(match first { LuaValue::Integer(v) => v, _ => 2 });
+                Ok(LuaValue::Nil)
+            }
+            _ => Err(mlua::Error::RuntimeError("ERR RESP version must be 2 or 3".into())),
+        }
+    });
+    if let Ok(f) = setresp_fn { let _ = redis_tbl.set("setresp", f); }
+    let log_real = lua.create_function(|_, args: MultiValue| {
+        let mut vals = args.into_iter();
+        let Some(_lvl) = vals.next() else { return Err(mlua::Error::RuntimeError("ERR redis.log requires level and message".into())); };
+        let Some(msg) = vals.next() else { return Err(mlua::Error::RuntimeError("ERR redis.log requires level and message".into())); };
+        let _ = lua_arg_bytes(&msg).map_err(mlua::Error::RuntimeError)?;
+        Ok(())
+    });
+    if let Ok(f) = log_real { let _ = redis_tbl.set("log", f); }
     let _ = globals.set("redis", redis_tbl);
 
     // cjson library (Redis scripting compatibility subset).
@@ -438,8 +844,66 @@ fn eval_lua(
         let _ = globals.set("bit", bit);
     }
 
+    if let Ok(mp) = lua.create_table() {
+        if let Ok(pack) = lua.create_function(|lua, args: MultiValue| {
+            let mut out = Vec::new();
+            for v in args { mp_encode(&v, &mut out, 0)?; }
+            lua.create_string(&out)
+        }) { let _ = mp.set("pack", pack); }
+        if let Ok(unpack) = lua.create_function(|lua, s: mlua::String| {
+            let data = s.as_bytes().to_vec();
+            let mut pos = 0usize;
+            let mut vals = Vec::new();
+            while pos < data.len() { vals.push(mp_decode(lua, &data, &mut pos, 0)?); }
+            Ok(MultiValue::from(vals))
+        }) { let _ = mp.set("unpack", unpack); }
+        let _ = globals.set("cmsgpack", mp);
+    }
+    if let Ok(st) = lua.create_table() {
+        if let Ok(pack) = lua.create_function(|lua, args: MultiValue| {
+            let vals: Vec<LuaValue> = args.into_iter().collect();
+            let bytes = struct_pack(&vals).map_err(mlua::Error::RuntimeError)?;
+            lua.create_string(&bytes)
+        }) { let _ = st.set("pack", pack); }
+        if let Ok(unpack) = lua.create_function(|lua, (fmt, s): (mlua::String, mlua::String)| {
+            let f = String::from_utf8_lossy(&fmt.as_bytes()).into_owned();
+            let data = s.as_bytes().to_vec();
+            let vals = struct_unpack(lua, &f, &data).map_err(mlua::Error::RuntimeError)?;
+            Ok(MultiValue::from(vals))
+        }) { let _ = st.set("unpack", unpack); }
+        if let Ok(sizeof) = lua.create_function(|_, fmt: mlua::String| {
+            let f = String::from_utf8_lossy(&fmt.as_bytes()).into_owned();
+            let (_, _, items) = parse_struct_fmt(&f).map_err(mlua::Error::RuntimeError)?;
+            let n: usize = items.iter().map(|(c, w)| if *c == 's' { *w + 4 } else { *w }).sum();
+            Ok(LuaValue::Integer(n as i64))
+        }) { let _ = st.set("sizeof", sizeof); }
+        let _ = globals.set("struct", st);
+    }
+
     let source = String::from_utf8_lossy(script);
-    let result = lua.load(source.as_ref()).set_name("@user_script").eval::<LuaValue>();
+    let source = if let Some(rest) = source.strip_prefix("#!") {
+        match rest.find('\n') { Some(pos) => &source[source.len() - (rest.len() - pos - 1)..], None => "" }
+    } else { source.as_ref() };
+    if let Some(fname) = function_name {
+        if let Err(e) = lua.load(source).set_name("@user_function").exec() {
+            return RespValue::Error(error_msg(format!("ERR Error compiling function: {}", e)));
+        }
+        let Some(reg) = registered else { return RespValue::Error("ERR Function not found".into()); };
+        let cb: LuaValue = reg.raw_get(fname).unwrap_or(LuaValue::Nil);
+        let LuaValue::Function(cb) = cb else { return RespValue::Error("ERR Function not found".into()); };
+        let kt = match lua.create_table() { Ok(t) => t, Err(e) => return RespValue::Error(format!("ERR {}", e)) };
+        for (i, k) in keys.iter().enumerate() { if let Ok(v) = lua.create_string(k) { let _ = kt.set(i + 1, v); } }
+        let at = match lua.create_table() { Ok(t) => t, Err(e) => return RespValue::Error(format!("ERR {}", e)) };
+        for (i, a) in args.iter().enumerate() { if let Ok(v) = lua.create_string(a) { let _ = at.set(i + 1, v); } }
+        return match cb.call::<LuaValue>((kt, at)) {
+            Ok(value) => match lua_to_resp(&value) {
+                Ok(reply) => reply,
+                Err(msg) => RespValue::Error(error_msg(msg)),
+            },
+            Err(e) => RespValue::Error(error_msg(format!("{}", e))),
+        };
+    }
+    let result = lua.load(source).set_name("@user_script").eval::<LuaValue>();
     match result {
         Ok(value) => match lua_to_resp(&value) {
             Ok(reply) => reply,
@@ -480,14 +944,260 @@ pub fn execute_script_command(
         KvCommand::ScriptDebug(_) => RespValue::ok(),
         KvCommand::Eval { script, keys, args, read_only } => {
             runtime.script_load(script);
-            eval_lua(runtime, storage, namespace, script, keys, args, *read_only)
+            eval_lua(runtime, storage, namespace, script, keys, args, *read_only, None)
         }
         KvCommand::EvalSha { sha, keys, args, read_only } => {
             match runtime.script_get(sha) {
-                Some(script) => eval_lua(runtime, storage, namespace, &script, keys, args, *read_only),
+                Some(script) => eval_lua(runtime, storage, namespace, &script, keys, args, *read_only, None),
                 None => RespValue::Error("NOSCRIPT No matching script. Please use EVAL.".into()),
             }
         }
         _ => RespValue::Error("ERR not a script command".into()),
     }
+}
+
+
+#[derive(Default)]
+struct FunctionStore {
+    libs: HashMap<String, (Vec<u8>, Vec<String>)>,
+    funcs: HashMap<String, String>,
+}
+fn function_store() -> &'static Mutex<FunctionStore> {
+    static S: OnceLock<Mutex<FunctionStore>> = OnceLock::new();
+    S.get_or_init(|| Mutex::new(FunctionStore::default()))
+}
+fn library_name(code: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(code);
+    let first = text.lines().next().unwrap_or("");
+    let rest = first.strip_prefix("#!")?;
+    for tok in rest.split_whitespace() {
+        if let Some(name) = tok.strip_prefix("name=") {
+            if !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                return Some(name.to_string());
+            }
+        }
+    }
+    None
+}
+fn strip_shebang(code: &[u8]) -> String {
+    let text = String::from_utf8_lossy(code);
+    if let Some(rest) = text.strip_prefix("#!") {
+        if let Some(pos) = rest.find('\n') { return rest[pos + 1..].to_string(); }
+        return String::new();
+    }
+    text.into_owned()
+}
+fn discover_functions(code: &[u8]) -> Result<Vec<String>, String> {
+    let lua = Lua::new_with(StdLib::ALL_SAFE, LuaOptions::default()).map_err(|e| e.to_string())?;
+    let globals = lua.globals();
+    for n in ["os", "io", "package", "debug", "dofile", "loadfile", "require"] { let _ = globals.set(n, LuaValue::Nil); }
+    let names: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    let names_reg = names.clone();
+    let reg_fn = lua.create_function(move |_, args: MultiValue| -> mlua::Result<()> {
+        let vals: Vec<LuaValue> = args.into_iter().collect();
+        let n = match vals.first() {
+            Some(LuaValue::String(s)) if vals.len() >= 2 && matches!(vals[1], LuaValue::Function(_)) => s.clone(),
+            Some(LuaValue::Table(t)) => {
+                let name: LuaValue = t.raw_get("function_name")?;
+                let cb: LuaValue = t.raw_get("callback")?;
+                if !matches!(cb, LuaValue::Function(_)) { return Err(mlua::Error::RuntimeError("ERR callback is not a function".into())); }
+                match name { LuaValue::String(s) => s, _ => return Err(mlua::Error::RuntimeError("ERR invalid function name".into())) }
+            }
+            _ => return Err(mlua::Error::RuntimeError("ERR invalid redis.register_function call".into())),
+        };
+        names_reg.borrow_mut().push(String::from_utf8_lossy(&n.as_bytes()).into_owned());
+        Ok(())
+    }).map_err(|e| e.to_string())?;
+    let redis = lua.create_table().map_err(|e| e.to_string())?;
+    let _ = redis.set("register_function", reg_fn);
+    let _ = globals.set("redis", redis);
+    let src = strip_shebang(code);
+    lua.load(src.as_str()).set_name("@user_function").exec().map_err(|e| e.to_string())?;
+    let out = names.borrow().clone();
+    if out.is_empty() { return Err("ERR No functions registered".into()); }
+    Ok(out)
+}
+
+pub fn handle_function(
+    _runtime: &Arc<IrRuntime>,
+    _storage: &Arc<dyn Storage>,
+    _namespace: u32,
+    args: &[Vec<u8>],
+    resolved: &crate::commands::Resolved,
+) -> RespValue {
+    use crate::commands::glob_match;
+    let sub = resolved.sub.unwrap_or("");
+    match sub {
+        "LOAD" => {
+            let (replace, code) = if args.len() == 3 {
+                (false, &args[2])
+            } else if args.len() == 4 && args[2].eq_ignore_ascii_case(b"REPLACE") {
+                (true, &args[3])
+            } else {
+                return RespValue::Error("ERR wrong number of arguments for 'function|load' command".into());
+            };
+            let Some(lib) = library_name(code) else {
+                return RespValue::Error("ERR Missing library metadata".into());
+            };
+            let names = match discover_functions(code) {
+                Ok(n) => n,
+                Err(e) => return RespValue::Error(format!("ERR Error compiling function: {}", e)),
+            };
+            let mut st = function_store().lock().unwrap_or_else(|e| e.into_inner());
+            if st.libs.contains_key(&lib) && !replace {
+                return RespValue::Error(format!("ERR Library '{}' already exists", lib));
+            }
+            if let Some((_, old_names)) = st.libs.remove(&lib) {
+                for n in old_names { st.funcs.remove(&n); }
+            }
+            for n in &names { st.funcs.insert(n.clone(), lib.clone()); }
+            st.libs.insert(lib.clone(), (code.clone(), names));
+            RespValue::Bulk(Some(lib.into_bytes()))
+        }
+        "LIST" => {
+            let mut pattern: Option<Vec<u8>> = None;
+            let mut withcode = false;
+            let mut i = 2;
+            while i < args.len() {
+                match String::from_utf8_lossy(&args[i]).to_ascii_uppercase().as_str() {
+                    "LIBRARYNAME" => {
+                        if i + 1 >= args.len() { return RespValue::Error("ERR syntax error".into()); }
+                        pattern = Some(args[i + 1].clone());
+                        i += 2;
+                    }
+                    "WITHCODE" => { withcode = true; i += 1; }
+                    _ => return RespValue::Error("ERR syntax error".into()),
+                }
+            }
+            let st = function_store().lock().unwrap_or_else(|e| e.into_inner());
+            let mut keys: Vec<&String> = st.libs.keys().filter(|k| pattern.as_ref().is_none_or(|p| glob_match(p, k.as_bytes()))).collect();
+            keys.sort();
+            let mut out = Vec::new();
+            for k in keys {
+                let (code, names) = &st.libs[k];
+                let funcs: Vec<RespValue> = names.iter().map(|n| RespValue::Array(Some(vec![
+                    RespValue::Bulk(Some(n.clone().into_bytes())),
+                    RespValue::Bulk(Some(Vec::new())),
+                    RespValue::Array(Some(Vec::new())),
+                ]))).collect();
+                let mut entry = vec![
+                    RespValue::Bulk(Some(k.clone().into_bytes())),
+                    RespValue::Bulk(Some(b"LUA".to_vec())),
+                    RespValue::Array(Some(funcs)),
+                ];
+                if withcode { entry.push(RespValue::Bulk(Some(code.clone()))); }
+                out.push(RespValue::Array(Some(entry)));
+            }
+            RespValue::Array(Some(out))
+        }
+        "DELETE" => {
+            if args.len() != 3 { return RespValue::Error("ERR wrong number of arguments for 'function|delete' command".into()); }
+            let lib = String::from_utf8_lossy(&args[2]).into_owned();
+            let mut st = function_store().lock().unwrap_or_else(|e| e.into_inner());
+            let Some((_, names)) = st.libs.remove(&lib) else {
+                return RespValue::Error(format!("ERR Library '{}' not found", lib));
+            };
+            for n in names { st.funcs.remove(&n); }
+            crate::resp::RespValue::ok()
+        }
+        "FLUSH" => {
+            if args.len() > 3 { return RespValue::Error("ERR wrong number of arguments for 'function|flush' command".into()); }
+            let mut st = function_store().lock().unwrap_or_else(|e| e.into_inner());
+            st.libs.clear();
+            st.funcs.clear();
+            crate::resp::RespValue::ok()
+        }
+        "STATS" => {
+            let st = function_store().lock().unwrap_or_else(|e| e.into_inner());
+            let engines = RespValue::Map(vec![
+                (RespValue::Bulk(Some(b"LUA".to_vec())), RespValue::Map(vec![
+                    (RespValue::Bulk(Some(b"libraries_count".to_vec())), RespValue::Integer(st.libs.len() as i64)),
+                    (RespValue::Bulk(Some(b"functions_count".to_vec())), RespValue::Integer(st.funcs.len() as i64)),
+                ])),
+            ]);
+            RespValue::Map(vec![
+                (RespValue::Bulk(Some(b"running_script".to_vec())), RespValue::Bulk(None)),
+                (RespValue::Bulk(Some(b"engines".to_vec())), engines),
+            ])
+        }
+        "DUMP" => {
+            let st = function_store().lock().unwrap_or_else(|e| e.into_inner());
+            let mut out = b"YASQLFUNC1\n".to_vec();
+            let mut keys: Vec<&String> = st.libs.keys().collect();
+            keys.sort();
+            for k in keys {
+                let (code, _) = &st.libs[k];
+                out.extend_from_slice(k.as_bytes());
+                out.push(b'\n');
+                out.extend_from_slice(&(code.len() as u64).to_le_bytes());
+                out.extend_from_slice(code);
+            }
+            RespValue::Bulk(Some(out))
+        }
+        "RESTORE" => {
+            if args.len() < 3 { return RespValue::Error("ERR wrong number of arguments for 'function|restore' command".into()); }
+            let data = &args[2];
+            if !data.starts_with(b"YASQLFUNC1\n") { return RespValue::Error("ERR DUMP payload version or checksum are wrong".into()); }
+            let mut pos = b"YASQLFUNC1\n".len();
+            let mut loaded = Vec::new();
+            while pos < data.len() {
+                let nl = match data[pos..].iter().position(|b| *b == b'\n') { Some(i) => pos + i, None => break };
+                let lib = String::from_utf8_lossy(&data[pos..nl]).into_owned();
+                pos = nl + 1;
+                if pos + 8 > data.len() { break; }
+                let len = u64::from_le_bytes(data[pos..pos + 8].try_into().unwrap()) as usize;
+                pos += 8;
+                if pos + len > data.len() { break; }
+                let code = data[pos..pos + len].to_vec();
+                pos += len;
+                loaded.push((lib, code));
+            }
+            let mut st = function_store().lock().unwrap_or_else(|e| e.into_inner());
+            for (lib, code) in loaded {
+                let names = discover_functions(&code).unwrap_or_default();
+                for n in &names { st.funcs.insert(n.clone(), lib.clone()); }
+                st.libs.insert(lib, (code, names));
+            }
+            crate::resp::RespValue::ok()
+        }
+        "KILL" => RespValue::Error("NOTBUSY No scripts in execution right now.".into()),
+        "HELP" => RespValue::Array(Some(vec![
+            RespValue::Bulk(Some(b"FUNCTION LOAD [REPLACE] <code>".to_vec())),
+            RespValue::Bulk(Some(b"FUNCTION LIST [LIBRARYNAME <pattern>] [WITHCODE]".to_vec())),
+            RespValue::Bulk(Some(b"FUNCTION DELETE <library>".to_vec())),
+            RespValue::Bulk(Some(b"FUNCTION FLUSH".to_vec())),
+            RespValue::Bulk(Some(b"FUNCTION STATS".to_vec())),
+        ])),
+        _ => RespValue::Error(format!("ERR Unknown subcommand '{}'", sub)),
+    }
+}
+
+pub fn handle_fcall(
+    runtime: &Arc<IrRuntime>,
+    storage: &Arc<dyn Storage>,
+    namespace: u32,
+    args: &[Vec<u8>],
+) -> RespValue {
+    if args.len() < 3 { return RespValue::Error("ERR wrong number of arguments for 'fcall' command".into()); }
+    let name = String::from_utf8_lossy(&args[1]).into_owned();
+    let numkeys = match std::str::from_utf8(&args[2]).ok().and_then(|s| s.parse::<i64>().ok()) {
+        Some(n) if n >= 0 => n as usize,
+        _ => return RespValue::Error("ERR value is not an integer or out of range".into()),
+    };
+    if args.len() < 3 + numkeys { return RespValue::Error("ERR Number of keys can't be greater than number of args".into()); }
+    let keys = args[3..3 + numkeys].to_vec();
+    let fargs = args[3 + numkeys..].to_vec();
+    let (lib, code) = {
+        let st = function_store().lock().unwrap_or_else(|e| e.into_inner());
+        let Some(lib) = st.funcs.get(&name).cloned() else {
+            return RespValue::Error("ERR Function not found".into());
+        };
+        let Some((code, _)) = st.libs.get(&lib) else {
+            return RespValue::Error("ERR Function not found".into());
+        };
+        (lib, code.clone())
+    };
+    let _ = lib;
+    let read_only = args[0].eq_ignore_ascii_case(b"FCALL_RO");
+    eval_lua(runtime, storage, namespace, &code, &keys, &fargs, read_only, Some(&name))
 }

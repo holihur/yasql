@@ -449,6 +449,12 @@ impl Storage for WalStorage {
             .auto_counter(table)
     }
 
+    fn scan_from(&self, table: &str, start: RowId, limit: usize) -> SqlResult<Vec<StoredRow>> {
+        let rows = self.inner.state.read().unwrap_or_else(|e| e.into_inner()).scan_from(table, start, limit)?;
+        self.inner.scanned.fetch_add(rows.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        Ok(rows)
+    }
+
     fn insert_with_ids(&self, table: &str, rows: Vec<(RowId, Vec<Value>)>) -> SqlResult<u64> {
         self.submit_op(WalRecord::Insert {
             table: table.to_string(),

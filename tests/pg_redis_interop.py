@@ -406,7 +406,9 @@ def main():
             redis_checks(rp)
             from redis_data_interop import redis_data_checks, redis_verify_persist
             from redis_tx_pubsub_interop import redis_tx_pubsub_checks
+            from redis_behavior_interop import redis_behavior_checks
             redis_tx_pubsub_checks(rp)
+            redis_behavior_checks(rp)
             redis_data_checks(rp)
             pg_checks(pgp)
             concurrency_checks(rp, pgp)
@@ -415,6 +417,11 @@ def main():
             if storage != "memory":
                 r = Resp(rp)
                 assert r.cmd("SET", "persist", "yes") == ("+", "OK")
+                assert r.cmd("MULTI") == ("+", "OK")
+                assert r.cmd("SET", "tx_persist", "atomic") == ("+", "QUEUED")
+                assert r.cmd("HSET", "tx_hash", "field", "value") == ("+", "QUEUED")
+                ex = r.cmd("EXEC")
+                assert ex == ("*", [("+", "OK"), (":", "1")]), ex
                 r.close()
                 proc.send_signal(signal.SIGKILL)
                 proc.wait(timeout=5)
@@ -422,6 +429,8 @@ def main():
                 proc, mp, pgp, rp = mk_server(storage, d)
                 r = Resp(rp)
                 assert r.cmd("GET", "persist") == ("$", b"yes"), f"{storage} lost KV data"
+                assert r.cmd("GET", "tx_persist") == ("$", b"atomic"), f"{storage} lost MULTI/EXEC transaction"
+                assert r.cmd("HGET", "tx_hash", "field") == ("$", b"value"), f"{storage} lost MULTI/EXEC hash"
                 r.close()
                 p = Pg(pgp)
                 assert pg_rows(p.query("SELECT id, v FROM pg_t WHERE id = 1")) == [["1", "hello"]]

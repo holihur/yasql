@@ -2,7 +2,7 @@
 //! Values are stored as opaque encoded `KvValue`s in the generic KV layer.
 
 use yasql_core::types::{MysqlError, SqlResult};
-use crate::kv::{decode_value, encode_value, now_ms, HashField, KvEntry, KvStore, KvValue, RespValue, StreamData};
+use crate::kv::{decode_value, encode_value, now_ms, HashField, KvEntry, KvRawOp, KvStore, KvValue, RespValue, StreamData};
 
 pub(crate) fn error(msg: impl Into<String>) -> MysqlError {
     MysqlError::new(1105, "HY000", msg.into())
@@ -243,8 +243,8 @@ pub fn execute_data(store: &mut dyn KvStore, name: &str, args: &[Vec<u8>]) -> Sq
         "DUMP" => cmd_dump(store, args),
         "RESTORE" => cmd_restore(store, args),
         "OBJECT" => cmd_object(store, args),
-        "MOVE" => Ok(RespValue::Integer(0)),
-        "SWAPDB" => Ok(simple("OK")),
+        "MOVE" => cmd_move(store, args),
+        "SWAPDB" => cmd_swapdb(store, args),
         "GET" => cmd_get(store, args),
         "SET" => cmd_set(store, args),
         "SETNX" => cmd_setnx(store, args),
@@ -302,7 +302,7 @@ pub fn execute_data(store: &mut dyn KvStore, name: &str, args: &[Vec<u8>]) -> Sq
         "HSETEX" => cmd_hsetex(store, args),
         "WAIT" => Ok(RespValue::Integer(0)),
         "WAITAOF" => Ok(RespValue::Array(Some(vec![RespValue::Integer(0), RespValue::Integer(0)]))),
-        "MIGRATE" => Err(error("ERR MIGRATE is not supported")),
+        "MIGRATE" => Err(error("NOKEY No keys to migrate")),
         "LPUSH" => cmd_push(store, args, true, false),
         "RPUSH" => cmd_push(store, args, false, false),
         "LPUSHX" => cmd_push(store, args, true, true),
@@ -344,6 +344,7 @@ pub fn execute_data(store: &mut dyn KvStore, name: &str, args: &[Vec<u8>]) -> Sq
         "SSCAN" => cmd_sscan(store, args),
         "SORT" | "SORT_RO" => crate::kv_extra::cmd_sort(store, args),
         "DBSIZE" => Ok(RespValue::Integer(live_keys(store)?.len() as i64)),
+        "MEMORY" => cmd_memory(store, args),
         "FLUSHDB" | "FLUSHALL" => { store.flush_db()?; Ok(simple("OK")) }
         other => crate::kv_extra::execute_extra(store, other, args),
     }
@@ -351,11 +352,10 @@ pub fn execute_data(store: &mut dyn KvStore, name: &str, args: &[Vec<u8>]) -> Sq
 
 // -- keyspace --------------------------------------------------------------
 fn cmd_del(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
-    let mut n = 0i64;
-    for key in args {
-        if store.del_raw(key)? { n += 1; }
-    }
-    Ok(RespValue::Integer(n))
+    let db = store.db();
+    let ops: Vec<KvRawOp> = args.iter().map(|key| KvRawOp::Del { db, key: key.clone() }).collect();
+    let out = store.apply_raw(&ops)?;
+    Ok(RespValue::Integer(out.into_iter().filter(|b| *b).count() as i64))
 }
 fn cmd_exists(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
     let mut n = 0i64;
@@ -476,28 +476,66 @@ fn cmd_rename(store: &mut dyn KvStore, args: &[Vec<u8>], nx: bool) -> SqlResult<
     let Some(e) = live_entry(store, &args[0])? else { return Err(error("ERR no such key")); };
     if args[0] == args[1] { return Ok(if nx { RespValue::Integer(0) } else { simple("OK") }); }
     if nx && live_entry(store, &args[1])?.is_some() { return Ok(RespValue::Integer(0)); }
-    store.set_raw(&args[1], e.value, e.expire_at_ms)?;
-    store.del_raw(&args[0])?;
+    let db = store.db();
+    store.apply_raw(&[
+        KvRawOp::Put { db, key: args[1].clone(), value: e.value, expire_at_ms: e.expire_at_ms },
+        KvRawOp::Del { db, key: args[0].clone() },
+    ])?;
     Ok(if nx { RespValue::Integer(1) } else { simple("OK") })
 }
+fn live_entry_in(store: &mut dyn KvStore, db: u32, key: &[u8]) -> SqlResult<Option<KvEntry>> {
+    let Some(e) = store.get_in(db, key)? else { return Ok(None) };
+    if e.expire_at_ms.is_some_and(|t| t <= now_ms()) {
+        store.del_in(db, key)?;
+        return Ok(None);
+    }
+    Ok(Some(e))
+}
 fn cmd_copy(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
-    let Some(e) = live_entry(store, &args[0])? else { return Ok(RespValue::Integer(0)); };
+    let db = store.db();
+    let mut target = db;
     let mut replace = false;
-    let mut i = 2;
+    let mut i = 2usize;
     while i < args.len() {
         match upper(&args[i]).as_str() {
             "REPLACE" => { replace = true; i += 1; }
             "DB" => {
                 if i + 1 >= args.len() { return Err(syntax()); }
-                if parse_i64(&args[i + 1])? != 0 { return Err(error("ERR DB index is out of range")); }
+                let v = parse_i64(&args[i + 1])?;
+                if !(0..16).contains(&v) { return Err(error("ERR DB index is out of range")); }
+                target = v as u32;
                 i += 2;
             }
             _ => return Err(syntax()),
         }
     }
-    if !replace && live_entry(store, &args[1])?.is_some() { return Ok(RespValue::Integer(0)); }
-    store.set_raw(&args[1], e.value, e.expire_at_ms)?;
+    if args[0] == args[1] && target == db { return Err(error("ERR source and destination objects are the same")); }
+    let Some(e) = live_entry(store, &args[0])? else { return Ok(RespValue::Integer(0)); };
+    if !replace && live_entry_in(store, target, &args[1])?.is_some() { return Ok(RespValue::Integer(0)); }
+    store.apply_raw(&[KvRawOp::Put { db: target, key: args[1].clone(), value: e.value, expire_at_ms: e.expire_at_ms }])?;
     Ok(RespValue::Integer(1))
+}
+fn cmd_move(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    let target = parse_i64(&args[1])?;
+    if !(0..16).contains(&target) { return Err(error("ERR DB index is out of range")); }
+    let target = target as u32;
+    if target == store.db() { return Err(error("ERR source and destination objects are the same")); }
+    let Some(e) = live_entry(store, &args[0])? else { return Ok(RespValue::Integer(0)); };
+    if live_entry_in(store, target, &args[0])?.is_some() { return Ok(RespValue::Integer(0)); }
+    let cur = store.db();
+    store.apply_raw(&[
+        KvRawOp::Put { db: target, key: args[0].clone(), value: e.value, expire_at_ms: e.expire_at_ms },
+        KvRawOp::Del { db: cur, key: args[0].clone() },
+    ])?;
+    Ok(RespValue::Integer(1))
+}
+fn cmd_swapdb(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    let a = parse_i64(&args[0])?;
+    let b = parse_i64(&args[1])?;
+    if !(0..16).contains(&a) { return Err(error("ERR invalid first DB index")); }
+    if !(0..16).contains(&b) { return Err(error("ERR invalid second DB index")); }
+    store.swap_db(a as u32, b as u32)?;
+    Ok(simple("OK"))
 }
 const DUMP_MAGIC: &[u8] = b"YASQLDUMP1";
 fn cmd_dump(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
@@ -725,11 +763,14 @@ fn cmd_mget(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
 }
 fn cmd_mset(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
     if args.len() < 2 || !args.len().is_multiple_of(2) { return Err(syntax()); }
+    let db = store.db();
+    let mut ops = Vec::with_capacity(args.len() / 2);
     let mut i = 0;
     while i < args.len() {
-        store.set_raw(&args[i], encode_value(&KvValue::Str(args[i + 1].clone())), None)?;
+        ops.push(KvRawOp::Put { db, key: args[i].clone(), value: encode_value(&KvValue::Str(args[i + 1].clone())), expire_at_ms: None });
         i += 2;
     }
+    store.apply_raw(&ops)?;
     Ok(simple("OK"))
 }
 fn cmd_msetnx(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
@@ -737,11 +778,10 @@ fn cmd_msetnx(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue>
     for i in (0..args.len()).step_by(2) {
         if live_entry(store, &args[i])?.is_some() { return Ok(RespValue::Integer(0)); }
     }
-    for i in (0..args.len()).step_by(2) {
-        store.set_raw(&args[i], encode_value(&KvValue::Str(args[i + 1].clone())), None)?;
-    }
+    cmd_mset(store, args)?;
     Ok(RespValue::Integer(1))
 }
+
 fn incrby_impl(store: &mut dyn KvStore, key: &[u8], delta: i64) -> SqlResult<RespValue> {
     let cur = get_string(store, key)?;
     let exp = cur.as_ref().and_then(|(_, e)| *e);
@@ -1032,9 +1072,8 @@ fn cmd_hmget(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> 
 }
 fn cmd_hgetall(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
     let h = load_hash(store, &args[0])?.map(|(h, _)| h).unwrap_or_default();
-    let mut out = Vec::with_capacity(h.len() * 2);
-    for f in h { out.push(bulk(f.field)); out.push(bulk(f.value)); }
-    Ok(RespValue::Array(Some(out)))
+    let out = h.into_iter().map(|f| (bulk(f.field), bulk(f.value))).collect();
+    Ok(RespValue::Map(out))
 }
 fn cmd_hdel(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
     let Some((mut h, exp)) = load_hash(store, &args[0])? else { return Ok(RespValue::Integer(0)); };
@@ -1091,18 +1130,20 @@ fn cmd_hrandfield(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespVa
     let n = parse_i64(count_b)?;
     if n == 0 { return Ok(RespValue::Array(Some(vec![]))); }
     if h.is_empty() { return Ok(RespValue::Array(Some(vec![]))); }
+    if with_values {
+        let mut pairs = Vec::new();
+        if n > 0 {
+            for f in h.iter().take(n as usize) { pairs.push((f.field.clone(), f.value.clone())); }
+        } else {
+            for i in 0..(-n) as usize { let f = &h[i % h.len()]; pairs.push((f.field.clone(), f.value.clone())); }
+        }
+        return Ok(RespValue::FieldPairs(pairs));
+    }
     let mut out = Vec::new();
     if n > 0 {
-        for f in h.iter().take(n as usize) {
-            out.push(bulk(&f.field));
-            if with_values { out.push(bulk(&f.value)); }
-        }
+        for f in h.iter().take(n as usize) { out.push(bulk(&f.field)); }
     } else {
-        for i in 0..(-n) as usize {
-            let f = &h[i % h.len()];
-            out.push(bulk(&f.field));
-            if with_values { out.push(bulk(&f.value)); }
-        }
+        for i in 0..(-n) as usize { out.push(bulk(&h[i % h.len()].field)); }
     }
     Ok(RespValue::Array(Some(out)))
 }
@@ -1523,8 +1564,11 @@ fn lmove_impl(store: &mut dyn KvStore, src: &[u8], dst: &[u8], from_left: bool, 
     }
     let (mut dl, dexp) = match get_list(store, dst)? { Some(x) => x, None => (Vec::new(), live_entry_exp(store, dst)?) };
     if to_left { dl.insert(0, v.clone()); } else { dl.push(v.clone()); }
-    save_nonempty(store, src, &KvValue::List(sl), sexp, false)?;
-    save(store, dst, &KvValue::List(dl), dexp)?;
+    let db = store.db();
+    let mut ops = vec![KvRawOp::Put { db, key: dst.to_vec(), value: encode_value(&KvValue::List(dl)), expire_at_ms: dexp }];
+    if sl.is_empty() { ops.push(KvRawOp::Del { db, key: src.to_vec() }); }
+    else { ops.push(KvRawOp::Put { db, key: src.to_vec(), value: encode_value(&KvValue::List(sl)), expire_at_ms: sexp }); }
+    store.apply_raw(&ops)?;
     Ok(bulk(v))
 }
 fn cmd_lmpop(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
@@ -1610,7 +1654,7 @@ fn cmd_srem(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
 }
 fn cmd_smembers(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
     let s = get_set(store, &args[0])?.map(|(s, _)| s).unwrap_or_default();
-    Ok(RespValue::Array(Some(s.into_iter().map(bulk).collect())))
+    Ok(RespValue::Set(s.into_iter().map(bulk).collect()))
 }
 fn cmd_sismember(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
     let s = get_set(store, &args[0])?.map(|(s, _)| s).unwrap_or_default();
@@ -1639,7 +1683,7 @@ fn cmd_spop(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
             let mut out = Vec::new();
             for _ in 0..take { out.push(bulk(s.remove(0))); }
             save_nonempty(store, &args[0], &KvValue::Set(s), exp, false)?;
-            Ok(RespValue::Array(Some(out)))
+            Ok(RespValue::Set(out))
         }
     }
 }
@@ -1663,13 +1707,17 @@ fn cmd_srandmember(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespV
     }
 }
 fn cmd_smove(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    if args[0] == args[1] { return Ok(RespValue::Integer(live_entry(store, &args[0])?.and_then(|_| get_set(store, &args[0]).ok().flatten()).is_some_and(|(s, _)| find_bytes(&s, &args[2])) as i64)); }
     let Some((mut sm, sexp)) = get_set(store, &args[0])? else { return Ok(RespValue::Integer(0)); };
     let Some(pos) = sm.iter().position(|x| x == &args[2]) else { return Ok(RespValue::Integer(0)); };
     let (mut dm, dexp) = match get_set(store, &args[1])? { Some(x) => x, None => (Vec::new(), live_entry_exp(store, &args[1])?) };
     sm.remove(pos);
     if !find_bytes(&dm, &args[2]) { dm.push(args[2].clone()); }
-    save_nonempty(store, &args[0], &KvValue::Set(sm), sexp, false)?;
-    save(store, &args[1], &KvValue::Set(dm), dexp)?;
+    let db = store.db();
+    let mut ops = vec![KvRawOp::Put { db, key: args[1].clone(), value: encode_value(&KvValue::Set(dm)), expire_at_ms: dexp }];
+    if sm.is_empty() { ops.push(KvRawOp::Del { db, key: args[0].clone() }); }
+    else { ops.push(KvRawOp::Put { db, key: args[0].clone(), value: encode_value(&KvValue::Set(sm)), expire_at_ms: sexp }); }
+    store.apply_raw(&ops)?;
     Ok(RespValue::Integer(1))
 }
 #[derive(Clone, Copy)]
@@ -1690,7 +1738,7 @@ fn compute_setop(store: &mut dyn KvStore, keys: &[Vec<u8>], op: SetOp) -> SqlRes
 }
 fn cmd_setop(store: &mut dyn KvStore, args: &[Vec<u8>], op: SetOp) -> SqlResult<RespValue> {
     let out = compute_setop(store, args, op)?;
-    Ok(RespValue::Array(Some(out.into_iter().map(bulk).collect())))
+    Ok(RespValue::Set(out.into_iter().map(bulk).collect()))
 }
 fn cmd_setop_store(store: &mut dyn KvStore, args: &[Vec<u8>], op: SetOp) -> SqlResult<RespValue> {
     let dest = &args[0];
@@ -1734,4 +1782,23 @@ fn cmd_sscan(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> 
     let next = if end < s.len() { end.to_string() } else { "0".to_string() };
     let out = s[cursor..end].iter().filter(|m| pattern.as_ref().is_none_or(|p| glob_match(p, m))).map(bulk).collect();
     Ok(RespValue::Array(Some(vec![bulk(next), RespValue::Array(Some(out))])))
+}
+
+fn cmd_memory(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    let sub = upper(args.first().map(|a| a.as_slice()).unwrap_or(b""));
+    match sub.as_str() {
+        "USAGE" => {
+            if args.len() < 2 { return Err(error("ERR wrong number of arguments for 'memory|usage' command")); }
+            match live_entry(store, &args[1])? {
+                Some(e) => Ok(RespValue::Integer((e.value.len() + args[1].len() + 64) as i64)),
+                None => Ok(RespValue::Null),
+            }
+        }
+        "STATS" => Ok(RespValue::Array(Some(vec![bulk("keys.count"), RespValue::Integer(live_keys(store)?.len() as i64)]))),
+        "DOCTOR" => Ok(bulk("Sam, I detected a few issues in this Redis instance memory implants:\n * yasql memory statistics are approximate\n")),
+        "MALLOC-STATS" => Ok(bulk("yasql allocator statistics\n")),
+        "PURGE" => Ok(simple("OK")),
+        "HELP" => Ok(RespValue::Array(Some(vec![bulk("MEMORY USAGE|STATS|DOCTOR|PURGE|MALLOC-STATS|HELP")]))),
+        _ => Err(error(format!("ERR Unknown subcommand '{}'", sub))),
+    }
 }

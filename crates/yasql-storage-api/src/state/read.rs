@@ -16,6 +16,20 @@ impl State {
         self.scan_at(table, self.commit_ts)
     }
 
+    /// Range scan starting at row id for incremental cursors.
+    pub fn scan_from(&self, table: &str, start: RowId, limit: usize) -> SqlResult<Vec<StoredRow>> {
+        let t = self.table(table)?;
+        let snap = self.commit_ts;
+        let mut out = Vec::new();
+        for (&id, _) in t.rows.range(start..) {
+            if out.len() >= limit { break; }
+            if let Some(values) = t.visible_at(id, snap) {
+                out.push(StoredRow::new(id, values.clone()));
+            }
+        }
+        Ok(out)
+    }
+
     /// Like `scan_at`, but only clones rows accepted by `pred`, so callers can
     /// filter a large table without copying every row out of the engine.
     /// Returns the matching rows plus the number of rows examined (used for

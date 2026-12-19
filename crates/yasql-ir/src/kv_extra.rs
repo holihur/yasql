@@ -4,8 +4,9 @@ use crate::kv::{
     now_ms, KvStore, KvValue, PendingEntry, RespValue, StreamConsumer, StreamData, StreamEntry, StreamGroup,
 };
 use crate::kv_data::{
-    bulk, eqi, error, find_bytes, fmt_f64, get_stream, get_zset, glob_match, live_entry_exp,
-    load, parse_f64, parse_i64, parse_u64, save, save_nonempty, simple, syntax, upper, wrongtype,
+    bulk, eqi, error, fmt_f64, get_hash_field, get_stream, get_string, get_zset, glob_match,
+    live_entry_exp, load, load_hash, parse_f64, parse_i64, parse_u64, save, save_nonempty,
+    simple, syntax, upper, wrongtype,
 };
 
 fn parse_score(b: &[u8]) -> SqlResult<f64> {
@@ -61,7 +62,7 @@ pub(crate) fn execute_extra(store: &mut dyn KvStore, name: &str, args: &[Vec<u8>
         "PFADD" => cmd_pfadd(store, args),
         "PFCOUNT" => cmd_pfcount(store, args),
         "PFMERGE" => cmd_pfmerge(store, args),
-        "PFDEBUG" => Err(error("ERR PFDEBUG is not supported")),
+        "PFDEBUG" => cmd_pfdebug(store, args),
         "PFSELFTEST" => Ok(simple("OK")),
         "GEOADD" => cmd_geoadd(store, args),
         "GEOPOS" => cmd_geopos(store, args),
@@ -150,7 +151,7 @@ fn cmd_zadd(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
     zsort(&mut z);
     save(store, &args[0], &KvValue::ZSet(z), exp)?;
     if incr {
-        Ok(incr_reply.map(|v| bulk(fmt_f64(v))).unwrap_or(RespValue::Bulk(None)))
+        Ok(incr_reply.map(RespValue::Double).unwrap_or(RespValue::Null))
     } else {
         Ok(RespValue::Integer(if ch { changed } else { added }))
     }
@@ -165,11 +166,11 @@ fn cmd_zrem(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
 }
 fn cmd_zscore(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
     let z = get_zset(store, &args[0])?.map(|(z, _)| z).unwrap_or_default();
-    Ok(zscore_val(&z, &args[1]).map(|s| bulk(fmt_f64(s))).unwrap_or(RespValue::Bulk(None)))
+    Ok(zscore_val(&z, &args[1]).map(RespValue::Double).unwrap_or(RespValue::Null))
 }
 fn cmd_zmscore(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
     let z = get_zset(store, &args[0])?.map(|(z, _)| z).unwrap_or_default();
-    Ok(RespValue::Array(Some(args[1..].iter().map(|m| zscore_val(&z, m).map(|s| bulk(fmt_f64(s))).unwrap_or(RespValue::Bulk(None))).collect())))
+    Ok(RespValue::Array(Some(args[1..].iter().map(|m| zscore_val(&z, m).map(RespValue::Double).unwrap_or(RespValue::Null)).collect())))
 }
 fn cmd_zcard(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
     Ok(RespValue::Integer(get_zset(store, &args[0])?.map(|(z, _)| z.len() as i64).unwrap_or(0)))
@@ -222,7 +223,7 @@ fn cmd_zincrby(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue
     if let Some((_, s)) = z.iter_mut().find(|(m, _)| m == &args[2]) { *s = new; } else { z.push((args[2].clone(), new)); }
     zsort(&mut z);
     save(store, &args[0], &KvValue::ZSet(z), exp)?;
-    Ok(bulk(fmt_f64(new)))
+    Ok(RespValue::Double(new))
 }
 fn zrange_collect(z: &[(Vec<u8>, f64)], args: &[Vec<u8>], mode: &str, rev: bool, start: usize, limit: Option<(usize, usize)>) -> SqlResult<Vec<(Vec<u8>, f64)>> {
     let mut items = z.to_vec();
@@ -284,18 +285,16 @@ fn cmd_zrange(store: &mut dyn KvStore, args: &[Vec<u8>], rev_default: bool) -> S
     if limit.is_some() && mode == "RANK" { return Err(error("ERR syntax error, LIMIT is only supported in combination with either BYSCORE or BYLEX")); }
     let z = get_zset(store, &args[0])?.map(|(z, _)| z).unwrap_or_default();
     let items = zrange_collect(&z, args, &mode, rev, 1, limit)?;
-    let mut out = Vec::new();
-    for (m, s) in items { out.push(bulk(m)); if withscores { out.push(bulk(fmt_f64(s))); } }
-    Ok(RespValue::Array(Some(out)))
+    if withscores { return Ok(RespValue::ScorePairs(items)); }
+    Ok(RespValue::Array(Some(items.into_iter().map(|(m, _)| bulk(m)).collect())))
 }
 fn cmd_zrange_rank(store: &mut dyn KvStore, args: &[Vec<u8>], rev: bool) -> SqlResult<RespValue> {
     let withscores = args.get(3).is_some_and(|a| eqi(a, "WITHSCORES"));
     if args.len() > 4 || (args.len() == 4 && !withscores) { return Err(syntax()); }
     let z = get_zset(store, &args[0])?.map(|(z, _)| z).unwrap_or_default();
     let items = zrange_collect(&z, args, "RANK", rev, 1, None)?;
-    let mut out = Vec::new();
-    for (m, s) in items { out.push(bulk(m)); if withscores { out.push(bulk(fmt_f64(s))); } }
-    Ok(RespValue::Array(Some(out)))
+    if withscores { return Ok(RespValue::ScorePairs(items)); }
+    Ok(RespValue::Array(Some(items.into_iter().map(|(m, _)| bulk(m)).collect())))
 }
 fn cmd_zrangebyscore(store: &mut dyn KvStore, args: &[Vec<u8>], rev: bool) -> SqlResult<RespValue> {
     let (mut withscores, mut limit) = (false, None);
@@ -326,9 +325,8 @@ fn cmd_zrangebyscore(store: &mut dyn KvStore, args: &[Vec<u8>], rev: bool) -> Sq
         z.into_iter().filter(|(_, s)| score_in_range(*s, min, max)).collect()
     };
     if let Some((off, cnt)) = limit { items = items.into_iter().skip(off).take(cnt).collect(); }
-    let mut out = Vec::new();
-    for (m, s) in items { out.push(bulk(m)); if withscores { out.push(bulk(fmt_f64(s))); } }
-    Ok(RespValue::Array(Some(out)))
+    if withscores { return Ok(RespValue::ScorePairs(items)); }
+    Ok(RespValue::Array(Some(items.into_iter().map(|(m, _)| bulk(m)).collect())))
 }
 fn cmd_zrangebylex(store: &mut dyn KvStore, args: &[Vec<u8>], rev: bool) -> SqlResult<RespValue> {
     let mut limit = None;
@@ -376,9 +374,10 @@ fn cmd_zrank(store: &mut dyn KvStore, args: &[Vec<u8>], rev: bool) -> SqlResult<
     let z = get_zset(store, &args[0])?.map(|(z, _)| z).unwrap_or_default();
     let Some(idx) = z.iter().position(|(m, _)| m == &args[1]) else { return Ok(RespValue::Bulk(None)); };
     let rank = if rev { z.len() - 1 - idx } else { idx } as i64;
-    if withscore { Ok(RespValue::Array(Some(vec![RespValue::Integer(rank), bulk(fmt_f64(z[idx].1))]))) } else { Ok(RespValue::Integer(rank)) }
+    if withscore { Ok(RespValue::Array(Some(vec![RespValue::Integer(rank), RespValue::Double(z[idx].1)]))) } else { Ok(RespValue::Integer(rank)) }
 }
 fn cmd_zpop(store: &mut dyn KvStore, args: &[Vec<u8>], min: bool) -> SqlResult<RespValue> {
+    let explicit_count = args.get(1).is_some();
     let count = args.get(1).map(|a| parse_i64(a)).transpose()?.unwrap_or(1);
     if count < 0 { return Err(error("ERR value is out of range, must be positive")); }
     let Some((mut z, exp)) = get_zset(store, &args[0])? else { return Ok(RespValue::Array(Some(vec![]))); };
@@ -386,11 +385,17 @@ fn cmd_zpop(store: &mut dyn KvStore, args: &[Vec<u8>], min: bool) -> SqlResult<R
     let mut out = Vec::new();
     for _ in 0..take {
         let idx = if min { 0 } else { z.len() - 1 };
-        let (m, s) = z.remove(idx);
-        out.push(bulk(m)); out.push(bulk(fmt_f64(s)));
+        out.push(z.remove(idx));
     }
     save_nonempty(store, &args[0], &KvValue::ZSet(z), exp, false)?;
-    Ok(RespValue::Array(Some(out)))
+    if !explicit_count {
+        // Redis returns [member, score] (flat) when no COUNT argument is given,
+        // but an array of [member, score] pairs when COUNT is explicit.
+        if let Some((m, sc)) = out.first().cloned() {
+            return Ok(RespValue::Array(Some(vec![bulk(m), RespValue::Double(sc)])));
+        }
+    }
+    Ok(RespValue::ScorePairs(out))
 }
 fn cmd_zrandmember(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
     let withscores = args.get(2).is_some_and(|a| eqi(a, "WITHSCORES"));
@@ -399,20 +404,24 @@ fn cmd_zrandmember(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespV
     let Some(count_b) = args.get(1) else {
         if z.is_empty() { return Ok(RespValue::Bulk(None)); }
         let (m, s) = &z[(now_ms().unsigned_abs() as usize) % z.len()];
-        return Ok(if withscores { RespValue::Array(Some(vec![bulk(m), bulk(fmt_f64(*s))])) } else { bulk(m) });
+        return Ok(if withscores { RespValue::ScorePairs(vec![(m.clone(), *s)]) } else { bulk(m) });
     };
     let n = parse_i64(count_b)?;
     if n == 0 || z.is_empty() { return Ok(RespValue::Array(Some(vec![]))); }
+    if withscores {
+        let mut pairs = Vec::new();
+        if n > 0 {
+            for (m, s) in z.iter().take(n as usize) { pairs.push((m.clone(), *s)); }
+        } else {
+            for i in 0..(-n) as usize { let (m, s) = &z[i % z.len()]; pairs.push((m.clone(), *s)); }
+        }
+        return Ok(RespValue::ScorePairs(pairs));
+    }
     let mut out = Vec::new();
     if n > 0 {
-        for (m, s) in z.iter().take(n as usize) {
-            out.push(bulk(m)); if withscores { out.push(bulk(fmt_f64(*s))); }
-        }
+        for (m, _) in z.iter().take(n as usize) { out.push(bulk(m)); }
     } else {
-        for i in 0..(-n) as usize {
-            let (m, s) = &z[i % z.len()];
-            out.push(bulk(m)); if withscores { out.push(bulk(fmt_f64(*s))); }
-        }
+        for i in 0..(-n) as usize { let (m, _) = &z[i % z.len()]; out.push(bulk(m)); }
     }
     Ok(RespValue::Array(Some(out)))
 }
@@ -521,9 +530,8 @@ fn zsetop(store: &mut dyn KvStore, args: &[Vec<u8>], op: ZSetOp, start: usize) -
 fn cmd_zsetop(store: &mut dyn KvStore, args: &[Vec<u8>], op: ZSetOp) -> SqlResult<RespValue> {
     let withscores = args.iter().any(|a| eqi(a, "WITHSCORES"));
     let out = zsetop(store, args, op, 0)?;
-    let mut items = Vec::new();
-    for (m, s) in out { items.push(bulk(m)); if withscores { items.push(bulk(fmt_f64(s))); } }
-    Ok(RespValue::Array(Some(items)))
+    if withscores { return Ok(RespValue::ScorePairs(out)); }
+    Ok(RespValue::Array(Some(out.into_iter().map(|(m, _)| bulk(m)).collect())))
 }
 fn cmd_zsetop_store(store: &mut dyn KvStore, args: &[Vec<u8>], op: ZSetOp) -> SqlResult<RespValue> {
     let out = zsetop(store, args, op, 1)?;
@@ -567,11 +575,10 @@ fn cmd_zmpop(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> 
         let mut out = Vec::new();
         for _ in 0..take {
             let idx = if min { 0 } else { z.len() - 1 };
-            let (m, s) = z.remove(idx);
-            out.push(RespValue::Array(Some(vec![bulk(m), bulk(fmt_f64(s))])));
+            out.push(z.remove(idx));
         }
         save_nonempty(store, k, &KvValue::ZSet(z), exp, false)?;
-        return Ok(RespValue::Array(Some(vec![bulk(k), RespValue::Array(Some(out))])));
+        return Ok(RespValue::Array(Some(vec![bulk(k), RespValue::ScorePairs(out)])));
     }
     Ok(RespValue::Array(None))
 }
@@ -600,49 +607,96 @@ fn cmd_zscan(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> 
 }
 
 // -- hyperloglog -----------------------------------------------------------
+const HLL_M: usize = 16384;
+fn hll_hash(bytes: &[u8]) -> (usize, u8) {
+    let d = crate::sha1::sha1(bytes);
+    let h = u64::from_le_bytes(d[..8].try_into().unwrap());
+    let idx = (h & (HLL_M as u64 - 1)) as usize;
+    let rest = h >> 14;
+    let rank = if rest == 0 { 51 } else { (rest.leading_zeros() as u8 - 13).min(51) };
+    (idx, rank.max(1))
+}
+
+fn hll_estimate(regs: &[u8]) -> i64 {
+    let m = HLL_M as f64;
+    let zeros = regs.iter().filter(|&&r| r == 0).count();
+    if zeros > 0 {
+        let linear = m * (m / zeros as f64).ln();
+        if linear <= 2.5 * m { return linear.round() as i64; }
+    }
+    let sum: f64 = regs.iter().map(|&r| 2f64.powi(-(r as i32))).sum();
+    let alpha = 0.7213 / (1.0 + 1.079 / m);
+    (alpha * m * m / sum).round() as i64
+}
 fn cmd_pfadd(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
-    let (mut h, exp) = match load(store, &args[0])? {
-        None => (Vec::new(), live_entry_exp(store, &args[0])?),
-        Some((KvValue::Hll(h), exp)) => (h, exp),
-        Some((KvValue::Str(_), exp)) => (Vec::new(), exp),
+    let loaded = load(store, &args[0])?;
+    let exp = match &loaded { Some((_, e)) => *e, None => live_entry_exp(store, &args[0])? };
+    let mut regs = match &loaded {
+        None => vec![0u8; HLL_M],
+        Some((KvValue::Hll(r), _)) if r.len() == HLL_M => r.clone(),
+        Some((KvValue::Str(_), _)) => return Err(error("WRONGTYPE Key is not a valid HyperLogLog string value.")),
         Some(_) => return Err(wrongtype()),
     };
     let mut changed = false;
     for v in &args[1..] {
-        if !find_bytes(&h, v) { h.push(v.clone()); changed = true; }
+        let (idx, rank) = hll_hash(v);
+        if rank > regs[idx] { regs[idx] = rank; changed = true; }
     }
-    save(store, &args[0], &KvValue::Hll(h), exp)?;
+    save(store, &args[0], &KvValue::Hll(regs), exp)?;
     Ok(RespValue::Integer(changed as i64))
 }
 fn cmd_pfcount(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
-    let mut all: Vec<Vec<u8>> = Vec::new();
+    if args.is_empty() { return Err(error("ERR wrong number of arguments for 'pfcount' command")); }
+    let mut merged = vec![0u8; HLL_M];
     for k in args {
         match load(store, k)? {
             None => {}
-            Some((KvValue::Hll(h), _)) => {
-                for v in h { if !find_bytes(&all, &v) { all.push(v); } }
+            Some((KvValue::Hll(r), _)) if r.len() == HLL_M => {
+                for (a, b) in merged.iter_mut().zip(r) { if b > *a { *a = b; } }
             }
-            Some((KvValue::Str(_), _)) => {}
+            Some((KvValue::Str(_), _)) => return Err(error("WRONGTYPE Key is not a valid HyperLogLog string value.")),
             Some(_) => return Err(wrongtype()),
         }
     }
-    Ok(RespValue::Integer(all.len() as i64))
+    Ok(RespValue::Integer(hll_estimate(&merged)))
 }
 fn cmd_pfmerge(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
     let dest = &args[0];
-    let mut all: Vec<Vec<u8>> = Vec::new();
+    let mut merged = vec![0u8; HLL_M];
     for k in &args[1..] {
         match load(store, k)? {
             None => {}
-            Some((KvValue::Hll(h), _)) => {
-                for v in h { if !find_bytes(&all, &v) { all.push(v); } }
+            Some((KvValue::Hll(r), _)) if r.len() == HLL_M => {
+                for (a, b) in merged.iter_mut().zip(r) { if b > *a { *a = b; } }
             }
-            Some((KvValue::Str(_), _)) => {}
+            Some((KvValue::Str(_), _)) => return Err(error("WRONGTYPE Key is not a valid HyperLogLog string value.")),
             Some(_) => return Err(wrongtype()),
         }
     }
-    save(store, dest, &KvValue::Hll(all), None)?;
+    save(store, dest, &KvValue::Hll(merged), None)?;
     Ok(simple("OK"))
+}
+fn cmd_pfdebug(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    if args.len() != 2 {
+        return Err(error("ERR wrong number of arguments for 'pfdebug' command"));
+    }
+    let sub = upper(&args[0]);
+    let key = &args[1];
+    let loaded = load(store, key)?;
+    let Some((KvValue::Hll(regs), _)) = loaded else {
+        return match loaded {
+            None => Err(error("ERR The specified key does not exist")),
+            Some((KvValue::Str(_), _)) => Err(error("WRONGTYPE Key is not a valid HyperLogLog string value.")),
+            Some(_) => Err(wrongtype()),
+        };
+    };
+    match sub.as_str() {
+        "GETREG" => Ok(RespValue::Array(Some(regs.into_iter().map(|r| RespValue::Integer(r as i64)).collect()))),
+        "ENCODING" => Ok(bulk("dense")),
+        "TODENSE" => Ok(RespValue::Integer(0)),
+        "DECODE" => Err(error("ERR HLL encoding is not sparse")),
+        _ => Err(error("ERR Unknown PFDEBUG subcommand or wrong number of arguments for 'PFDEBUG'")),
+    }
 }
 
 // -- geo -------------------------------------------------------------------
@@ -973,12 +1027,16 @@ pub(crate) fn cmd_sort(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<R
     let mut alpha = false;
     let mut limit: Option<(usize, usize)> = None;
     let mut store_dest: Option<Vec<u8>> = None;
+    let mut by: Option<Vec<u8>> = None;
+    let mut gets: Vec<Vec<u8>> = Vec::new();
     let mut i = 1;
     while i < args.len() {
         match upper(&args[i]).as_str() {
             "ALPHA" => { alpha = true; i += 1; }
             "ASC" => { desc = false; i += 1; }
             "DESC" => { desc = true; i += 1; }
+            "BY" => { if i + 1 >= args.len() { return Err(syntax()); } by = Some(args[i + 1].clone()); i += 2; }
+            "GET" => { if i + 1 >= args.len() { return Err(syntax()); } gets.push(args[i + 1].clone()); i += 2; }
             "LIMIT" => {
                 if i + 2 >= args.len() { return Err(syntax()); }
                 let off = parse_i64(&args[i + 1])?.max(0) as usize;
@@ -986,12 +1044,7 @@ pub(crate) fn cmd_sort(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<R
                 limit = Some((off, if cnt < 0 { usize::MAX } else { cnt as usize }));
                 i += 3;
             }
-            "STORE" => {
-                if i + 1 >= args.len() { return Err(syntax()); }
-                store_dest = Some(args[i + 1].clone());
-                i += 2;
-            }
-            "BY" | "GET" => return Err(error("ERR SORT BY/GET not implemented")),
+            "STORE" => { if i + 1 >= args.len() { return Err(syntax()); } store_dest = Some(args[i + 1].clone()); i += 2; }
             _ => return Err(syntax()),
         }
     }
@@ -1002,26 +1055,67 @@ pub(crate) fn cmd_sort(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<R
         Some((KvValue::ZSet(z), _)) => z.into_iter().map(|(m, _)| m).collect(),
         Some(_) => return Err(wrongtype()),
     };
-    if alpha {
-        vals.sort();
-    } else {
-        let mut keyed = Vec::new();
-        for v in vals {
-            let num = std::str::from_utf8(&v).ok().and_then(|s| s.parse::<f64>().ok())
-                .ok_or_else(|| error("ERR One or more scores can't be converted into double"))?;
-            keyed.push((num, v));
+    let subst = |pat: &[u8], elem: &[u8], store: &mut dyn KvStore| -> SqlResult<Option<Vec<u8>>> {
+        if pat == b"#" { return Ok(Some(elem.to_vec())); }
+        let mut out = Vec::with_capacity(pat.len() + elem.len());
+        for &c in pat { if c == b'*' { out.extend_from_slice(elem); } else { out.push(c); } }
+        if let Some(pos) = out.windows(2).position(|w| w == b"->") {
+            let key = out[..pos].to_vec();
+            let field = out[pos + 2..].to_vec();
+            if let Some((h, _)) = load_hash(store, &key)? { return Ok(get_hash_field(&h, &field)); }
+            return Ok(None);
         }
-        keyed.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        vals = keyed.into_iter().map(|(_, v)| v).collect();
+        Ok(get_string(store, &out)?.map(|(s, _)| s))
+    };
+    let sort_by = by.as_ref().filter(|p| !p.eq_ignore_ascii_case(b"nosort") && (p.contains(&b'*') || p.as_slice() == b"#"));
+    if let Some(pat) = sort_by {
+        let mut keyed = Vec::with_capacity(vals.len());
+        for v in vals {
+            let w = if pat.as_slice() == b"#" { Some(v.clone()) } else { subst(pat, &v, store)? };
+            let num = if alpha { 0.0 } else {
+                match &w {
+                    None => 0.0,
+                    Some(bytes) if bytes.is_empty() => 0.0,
+                    Some(bytes) => std::str::from_utf8(bytes).ok().and_then(|s| s.parse::<f64>().ok())
+                        .ok_or_else(|| error("ERR One or more scores can't be converted into double"))?,
+                }
+            };
+            keyed.push((v, w.unwrap_or_default(), num));
+        }
+        keyed.sort_by(|a, b| {
+            let ord = if alpha { a.1.cmp(&b.1) } else { a.2.total_cmp(&b.2) };
+            ord.then_with(|| a.0.cmp(&b.0))
+        });
+        vals = keyed.into_iter().map(|(v, _, _)| v).collect();
+    } else if by.is_none() {
+        vals.sort_by(|a, b| {
+            if alpha { a.cmp(b) } else {
+                let an = std::str::from_utf8(a).ok().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+                let bn = std::str::from_utf8(b).ok().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+                an.total_cmp(&bn).then_with(|| a.cmp(b))
+            }
+        });
     }
     if desc { vals.reverse(); }
     if let Some((off, cnt)) = limit { vals = vals.into_iter().skip(off).take(cnt).collect(); }
+    let mut output: Vec<Option<Vec<u8>>> = Vec::new();
+    if gets.is_empty() {
+        for v in &vals { output.push(Some(v.clone())); }
+    } else {
+        for v in &vals {
+            for pat in &gets {
+                if pat.as_slice() == b"#" { output.push(Some(v.clone())); }
+                else { output.push(subst(pat, v, store)?); }
+            }
+        }
+    }
     if let Some(dest) = store_dest {
-        let n = vals.len() as i64;
-        if vals.is_empty() { store.del_raw(&dest)?; } else { save(store, &dest, &KvValue::List(vals), None)?; }
+        let n = output.len() as i64;
+        let list: Vec<Vec<u8>> = output.into_iter().map(|x| x.unwrap_or_default()).collect();
+        if list.is_empty() { store.del_raw(&dest)?; } else { save(store, &dest, &KvValue::List(list), None)?; }
         Ok(RespValue::Integer(n))
     } else {
-        Ok(RespValue::Array(Some(vals.into_iter().map(bulk).collect())))
+        Ok(RespValue::Array(Some(output.into_iter().map(|v| match v { Some(b) => bulk(b), None => RespValue::Null }).collect())))
     }
 }
 
@@ -1038,7 +1132,7 @@ fn cmd_bzpop(store: &mut dyn KvStore, args: &[Vec<u8>], min: bool) -> SqlResult<
         return Ok(RespValue::Array(Some(vec![
             bulk(key),
             bulk(m),
-            bulk(fmt_f64(s)),
+            RespValue::Double(s),
         ])));
     }
     Ok(RespValue::Array(None))
@@ -1255,10 +1349,10 @@ fn cmd_xread(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> 
         let start = if idb == b"$" { s.last_id } else { parse_xrange_id(idb, false)?.0 };
         let entries: Vec<RespValue> = s.entries.iter().filter(|e| e.id > start).take(count.unwrap_or(usize::MAX)).map(stream_entry_resp).collect();
         if !entries.is_empty() {
-            out.push(RespValue::Array(Some(vec![bulk(k), RespValue::Array(Some(entries))])));
+            out.push((bulk(k), RespValue::Array(Some(entries))));
         }
     }
-    if out.is_empty() { Ok(RespValue::Array(None)) } else { Ok(RespValue::Array(Some(out))) }
+    if out.is_empty() { Ok(RespValue::Array(None)) } else { Ok(RespValue::PairMap(out)) }
 }
 fn stream_consumer_mut<'a>(g: &'a mut StreamGroup, name: &[u8]) -> &'a mut StreamConsumer {
     if let Some(pos) = g.consumers.iter().position(|c| c.name == name) {
@@ -1405,9 +1499,9 @@ fn cmd_xreadgroup(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespVa
             c.seen_time_ms = now;
         }
         save(store, k, &KvValue::Stream(s), exp)?;
-        out.push(RespValue::Array(Some(vec![bulk(k), RespValue::Array(Some(entries_resp))])));
+        out.push((bulk(k), RespValue::Array(Some(entries_resp))));
     }
-    if out.is_empty() { Ok(RespValue::Array(None)) } else { Ok(RespValue::Array(Some(out))) }
+    if out.is_empty() { Ok(RespValue::Array(None)) } else { Ok(RespValue::PairMap(out)) }
 }
 fn cmd_xack(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
     if args.len() < 3 { return Err(syntax()); }
@@ -1543,42 +1637,51 @@ fn cmd_xautoclaim(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespVa
     ])))
 }
 fn cmd_xinfo(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    let sub = upper(args.first().map(|a| a.as_slice()).unwrap_or(b""));
+    if sub == "HELP" {
+        return Ok(RespValue::Array(Some(vec![
+            bulk("XINFO <subcommand> [<arg> [value] [opt] ...]. Subcommands are:"),
+            bulk("CONSUMERS <key> <groupname>"),
+            bulk("GROUPS <key>"),
+            bulk("STREAM <key> [FULL [COUNT <count>]"),
+            bulk("HELP"),
+        ])));
+    }
     if args.len() < 2 { return Err(syntax()); }
-    let sub = upper(&args[0]);
     let Some((s, _)) = get_stream(store, &args[1])? else { return Err(error("ERR no such key")); };
     match sub.as_str() {
-        "STREAM" => Ok(RespValue::Array(Some(vec![
-            bulk("length"), RespValue::Integer(s.entries.len() as i64),
-            bulk("radix-tree-keys"), RespValue::Integer(s.entries.len() as i64),
-            bulk("radix-tree-nodes"), RespValue::Integer(s.entries.len() as i64),
-            bulk("last-generated-id"), bulk(format!("{}-{}", s.last_id.0, s.last_id.1)),
-            bulk("max-deleted-entry-id"), bulk("0-0"),
-            bulk("entries-added"), RespValue::Integer(s.entries_added as i64),
-            bulk("recorded-first-entry-id"), bulk(s.entries.first().map(|e| format!("{}-{}", e.id.0, e.id.1)).unwrap_or_else(|| "0-0".into())),
-            bulk("groups"), RespValue::Integer(s.groups.len() as i64),
-            bulk("first-entry"), s.entries.first().map(stream_entry_resp).unwrap_or(RespValue::Null),
-            bulk("last-entry"), s.entries.last().map(stream_entry_resp).unwrap_or(RespValue::Null),
-        ]))),
+        "STREAM" => Ok(RespValue::Map(vec![
+            (bulk("length"), RespValue::Integer(s.entries.len() as i64)),
+            (bulk("radix-tree-keys"), RespValue::Integer(s.entries.len() as i64)),
+            (bulk("radix-tree-nodes"), RespValue::Integer(s.entries.len() as i64)),
+            (bulk("last-generated-id"), bulk(format!("{}-{}", s.last_id.0, s.last_id.1))),
+            (bulk("max-deleted-entry-id"), bulk("0-0")),
+            (bulk("entries-added"), RespValue::Integer(s.entries_added as i64)),
+            (bulk("recorded-first-entry-id"), bulk(s.entries.first().map(|e| format!("{}-{}", e.id.0, e.id.1)).unwrap_or_else(|| "0-0".into()))),
+            (bulk("groups"), RespValue::Integer(s.groups.len() as i64)),
+            (bulk("first-entry"), s.entries.first().map(stream_entry_resp).unwrap_or(RespValue::Null)),
+            (bulk("last-entry"), s.entries.last().map(stream_entry_resp).unwrap_or(RespValue::Null)),
+        ])),
         "GROUPS" => {
-            let out: Vec<RespValue> = s.groups.iter().map(|g| RespValue::Array(Some(vec![
-                bulk("name"), bulk(&g.name),
-                bulk("consumers"), RespValue::Integer(g.consumers.len() as i64),
-                bulk("pending"), RespValue::Integer(g.pending.len() as i64),
-                bulk("last-delivered-id"), bulk(format!("{}-{}", g.last_id.0, g.last_id.1)),
-                bulk("entries-read"), g.entries_read.map(|n| RespValue::Integer(n as i64)).unwrap_or(RespValue::Null),
-                bulk("lag"), RespValue::Integer(0),
-            ]))).collect();
+            let out: Vec<RespValue> = s.groups.iter().map(|g| RespValue::Map(vec![
+                (bulk("name"), bulk(&g.name)),
+                (bulk("consumers"), RespValue::Integer(g.consumers.len() as i64)),
+                (bulk("pending"), RespValue::Integer(g.pending.len() as i64)),
+                (bulk("last-delivered-id"), bulk(format!("{}-{}", g.last_id.0, g.last_id.1))),
+                (bulk("entries-read"), g.entries_read.map(|n| RespValue::Integer(n as i64)).unwrap_or(RespValue::Null)),
+                (bulk("lag"), RespValue::Integer(0)),
+            ])).collect();
             Ok(RespValue::Array(Some(out)))
         }
         "CONSUMERS" => {
             if args.len() < 3 { return Err(syntax()); }
             let Some(g) = s.groups.iter().find(|g| g.name == args[2]) else { return Err(error("NOGROUP No such consumer group")); };
-            let out: Vec<RespValue> = g.consumers.iter().map(|c| RespValue::Array(Some(vec![
-                bulk("name"), bulk(&c.name),
-                bulk("pending"), RespValue::Integer(g.pending.iter().filter(|p| p.consumer == c.name).count() as i64),
-                bulk("idle"), RespValue::Integer(0),
-                bulk("inactive"), RespValue::Integer(0),
-            ]))).collect();
+            let out: Vec<RespValue> = g.consumers.iter().map(|c| RespValue::Map(vec![
+                (bulk("name"), bulk(&c.name)),
+                (bulk("pending"), RespValue::Integer(g.pending.iter().filter(|p| p.consumer == c.name).count() as i64)),
+                (bulk("idle"), RespValue::Integer(0)),
+                (bulk("inactive"), RespValue::Integer(0)),
+            ])).collect();
             Ok(RespValue::Array(Some(out)))
         }
         "HELP" => Ok(RespValue::Array(Some(vec![bulk("XINFO STREAM|GROUPS|CONSUMERS key [group]")]))),

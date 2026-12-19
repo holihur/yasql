@@ -151,6 +151,29 @@ pub trait KvStorage: Storage {
     fn kv_flush(&self, namespace: u32) -> SqlResult<u64>;
     fn kv_clear(&self) -> SqlResult<u64>;
     fn kv_purge_expired(&self, now_ms: i64) -> SqlResult<u64>;
+    /// Capture a namespace checkpoint (generic savepoint primitive).
+    fn kv_savepoint(&self, namespace: u32) -> SqlResult<Vec<KvRecord>> {
+        self.kv_all(namespace)
+    }
+    /// Atomically restore a namespace checkpoint in one storage batch.
+    fn kv_restore_savepoint(&self, namespace: u32, records: &[KvRecord]) -> SqlResult<()> {
+        let current = self.kv_all(namespace)?;
+        let mut ops = Vec::new();
+        for r in current {
+            ops.push(KvBatchOp::Del { namespace, key: r.key });
+        }
+        for r in records {
+            ops.push(KvBatchOp::Put {
+                namespace,
+                key: r.key.clone(),
+                value: r.entry.value.clone(),
+                expire_at_ms: r.entry.expire_at_ms,
+                condition: KvCondition::Always,
+            });
+        }
+        if !ops.is_empty() { self.kv_apply(&ops)?; }
+        Ok(())
+    }
 }
 
 fn kv_err(msg: impl Into<String>) -> MysqlError {
@@ -349,15 +372,36 @@ impl<T: Storage + ?Sized> KvStorage for T {
     }
 
     fn kv_scan(&self, namespace: u32, cursor: u64, count: usize) -> SqlResult<KvScanPage> {
-        let all = self.kv_all(namespace)?;
-        let start = cursor as usize;
-        if start >= all.len() {
+        if self.schema(KV_STORAGE_TABLE).is_none() {
             return Ok(KvScanPage { cursor: 0, records: Vec::new() });
         }
         let take = count.max(1);
-        let end = (start + take).min(all.len());
-        let next = if end < all.len() { end as u64 } else { 0 };
-        Ok(KvScanPage { cursor: next, records: all[start..end].to_vec() })
+        let mut start = if cursor == 0 { 1 } else { cursor };
+        let chunk = (take * 2).max(32);
+        let mut records = Vec::new();
+        loop {
+            let rows = self.scan_from(KV_STORAGE_TABLE, start, chunk)?;
+            if rows.is_empty() {
+                return Ok(KvScanPage { cursor: 0, records });
+            }
+            let full = rows.len() >= chunk;
+            let last_id = rows.last().map(|r| r.id).unwrap_or(start);
+            for row in rows {
+                if let Some((ns, key, entry)) = row_parts(&row) {
+                    if ns == namespace {
+                        records.push(KvRecord { key, entry });
+                        if records.len() >= take {
+                            let next = if !full && row.id == last_id { 0 } else { row.id.saturating_add(1) };
+                            return Ok(KvScanPage { cursor: next, records });
+                        }
+                    }
+                }
+            }
+            if !full {
+                return Ok(KvScanPage { cursor: 0, records });
+            }
+            start = last_id.saturating_add(1);
+        }
     }
 
     fn kv_flush(&self, namespace: u32) -> SqlResult<u64> {
@@ -466,12 +510,16 @@ pub fn run_kv_conformance(storage: &(impl Storage + ?Sized)) {
     assert!(storage.kv_set(2, b"c", b"3", None).unwrap());
     assert!(storage.kv_set(2, b"a", b"1", None).unwrap());
     assert!(storage.kv_set(2, b"b", b"2", None).unwrap());
-    let page1 = storage.kv_scan(2, 0, 2).unwrap();
-    assert_eq!(page1.cursor, 2);
-    assert_eq!(page1.records.iter().map(|r| r.key.as_slice()).collect::<Vec<_>>(), vec![b"a".as_slice(), b"b".as_slice()]);
-    let page2 = storage.kv_scan(2, page1.cursor, 2).unwrap();
-    assert_eq!(page2.cursor, 0);
-    assert_eq!(page2.records.iter().map(|r| r.key.as_slice()).collect::<Vec<_>>(), vec![b"c".as_slice()]);
+    let mut keys = Vec::new();
+    let mut cursor = 0u64;
+    for _ in 0..10 {
+        let page = storage.kv_scan(2, cursor, 2).unwrap();
+        keys.extend(page.records.iter().map(|r| r.key.clone()));
+        cursor = page.cursor;
+        if cursor == 0 { break; }
+    }
+    keys.sort();
+    assert_eq!(keys, vec![b"a".to_vec(), b"b".to_vec(), b"c".to_vec()]);
 
     // Expiry metadata purge is generic storage cleanup.
     assert!(storage.kv_set(0, b"expired", b"x", Some(100)).unwrap());
@@ -479,6 +527,17 @@ pub fn run_kv_conformance(storage: &(impl Storage + ?Sized)) {
     assert_eq!(storage.kv_purge_expired(500).unwrap(), 1);
     assert_eq!(storage.kv_get(0, b"expired").unwrap(), None);
     assert!(storage.kv_get(0, b"live").unwrap().is_some());
+
+    // Generic transaction/savepoint snapshot and atomic restore.
+    assert!(storage.kv_set(3, b"sp", b"before", None).unwrap());
+    let snap = storage.kv_savepoint(3).unwrap();
+    assert_eq!(storage.kv_all(3).unwrap().len(), 1);
+    assert!(storage.kv_set(3, b"sp", b"after", None).unwrap());
+    assert!(storage.kv_set(3, b"extra", b"x", None).unwrap());
+    storage.kv_restore_savepoint(3, &snap).unwrap();
+    let restored = storage.kv_all(3).unwrap();
+    assert_eq!(restored.len(), 1);
+    assert_eq!(restored[0].entry.value, b"before");
 
     // Flush only target namespace; full clear removes all namespaces.
     assert!(storage.kv_set(0, b"ns0", b"0", None).unwrap());

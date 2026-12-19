@@ -10,6 +10,10 @@ pub fn encode_reply(value: &RespValue, out: &mut Vec<u8>) {
     encode_reply_proto(value, 2, out);
 }
 
+fn fmt_plain(n: f64) -> String {
+    if n == 0.0 { "0".to_string() } else if n.is_infinite() { if n > 0.0 { "inf".into() } else { "-inf".into() } } else { format!("{}", n) }
+}
+
 fn format_double(n: f64) -> String {
     if n.is_nan() {
         "nan".to_string()
@@ -18,12 +22,7 @@ fn format_double(n: f64) -> String {
     } else if n == f64::NEG_INFINITY {
         "-inf".to_string()
     } else {
-        let s = format!("{}", n);
-        if s.contains('.') || s.contains('e') || s.contains('E') {
-            s
-        } else {
-            format!("{}.0", s)
-        }
+        format!("{}", n)
     }
 }
 
@@ -77,6 +76,68 @@ pub fn encode_reply_proto(value: &RespValue, proto: u8, out: &mut Vec<u8>) {
                 out.extend_from_slice(b"_\r\n");
             } else {
                 out.extend_from_slice(b"*-1\r\n");
+            }
+        }
+        RespValue::ScorePairs(items) => {
+            if r3 {
+                out.push(b'*');
+                out.extend_from_slice(items.len().to_string().as_bytes());
+                out.extend_from_slice(b"\r\n");
+                for (m, s) in items {
+                    out.extend_from_slice(b"*2\r\n");
+                    encode_bulk(m, out);
+                    out.push(b',');
+                    out.extend_from_slice(format_double(*s).as_bytes());
+                    out.extend_from_slice(b"\r\n");
+                }
+            } else {
+                out.push(b'*');
+                out.extend_from_slice((items.len() * 2).to_string().as_bytes());
+                out.extend_from_slice(b"\r\n");
+                for (m, s) in items {
+                    encode_bulk(m, out);
+                    encode_bulk(fmt_plain(*s).as_bytes(), out);
+                }
+            }
+        }
+        RespValue::FieldPairs(items) => {
+            if r3 {
+                out.push(b'*');
+                out.extend_from_slice(items.len().to_string().as_bytes());
+                out.extend_from_slice(b"\r\n");
+                for (f, v) in items {
+                    out.extend_from_slice(b"*2\r\n");
+                    encode_bulk(f, out);
+                    encode_bulk(v, out);
+                }
+            } else {
+                out.push(b'*');
+                out.extend_from_slice((items.len() * 2).to_string().as_bytes());
+                out.extend_from_slice(b"\r\n");
+                for (f, v) in items {
+                    encode_bulk(f, out);
+                    encode_bulk(v, out);
+                }
+            }
+        }
+        RespValue::PairMap(pairs) => {
+            if r3 {
+                out.push(b'%');
+                out.extend_from_slice(pairs.len().to_string().as_bytes());
+                out.extend_from_slice(b"\r\n");
+                for (k, v) in pairs {
+                    encode_reply_proto(k, proto, out);
+                    encode_reply_proto(v, proto, out);
+                }
+            } else {
+                out.push(b'*');
+                out.extend_from_slice(pairs.len().to_string().as_bytes());
+                out.extend_from_slice(b"\r\n");
+                for (k, v) in pairs {
+                    out.extend_from_slice(b"*2\r\n");
+                    encode_reply_proto(k, proto, out);
+                    encode_reply_proto(v, proto, out);
+                }
             }
         }
         RespValue::Map(pairs) => {

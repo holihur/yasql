@@ -2,51 +2,133 @@
 
 ## 验收基线
 
-- 上游版本：`redis/redis` tag **8.0.0**（命令元数据 `src/commands/*.json` 与官方
-  `tests/` 中客户端可观察语义作为兼容基线）。
+- 上游版本：`redis/redis` tag **8.0.0**（commit `e91a340e241cf0abe3c6a0c254214fbe4aa1d95f`），
+  命令事实清单取自其 `src/commands/*.json`（`tests/redis/commands_8.0.tsv`，405 行，含顶层命令与子命令）。
 - 纳入：Redis 8.0 standalone 核心 server 命令、RESP2/RESP3、Lua 5.1
-  `EVAL`/`EVALSHA`/`FUNCTION` 脚本、事务 `MULTI/EXEC/WATCH`、Pub/Sub、阻塞命令、
+  `EVAL`/`EVALSHA`/`SCRIPT`/`FUNCTION`、事务 `MULTI/EXEC/WATCH`、Pub/Sub、阻塞命令、
   核心数据类型（String/Bitmap/HLL、Key/Expire、Hash、List、Set、ZSet、Geo、Stream）、
-  WAL 持久化（`wal`/`wal-fast`）与重启恢复。
-- 不纳入：Redis 8.0 内置模块命令（JSON/Query/TimeSeries/概率结构等）、
-  `MODULE LOAD`、Cluster/Sentinel/主从复制多节点协议；客户端连接 standalone 时对
-  相关命令按官方未启用语义返回错误。
-- 依赖：经用户批准引入纯 Rust 侧白名单依赖 `mlua`（vendored Lua 5.1），用于 Redis
-  脚本；仓库自有代码继续保持零 `unsafe`。
+  过期/`maxmemory` 淘汰、`wal`/`wal-fast` 持久化与 `kill -9` 恢复。
+- 不纳入：Redis 8.0 内置模块命令（JSON/Query/TimeSeries/概率结构等）、动态
+  `MODULE LOAD`、Cluster/Sentinel/主从复制数据同步协议；客户端连接 standalone 时，
+  相关命令返回未启用/不支持错误。
+- 依赖：经用户批准引入纯 Rust 侧白名单依赖 `mlua`（vendored Lua 5.1）；仓库自有代码
+  继续保持零 `unsafe`，协议入口继续经 `yasql-ir`。
 
-## 当前已实现（持续迭代中）
+## 当前实现
 
-- 事务/PubSub/阻塞/过期与 Lua：`MULTI`/`EXEC`/`DISCARD`/`WATCH`/`UNWATCH`；
-  `SUBSCRIBE`/`PSUBSCRIBE`/`SSUBSCRIBE`/`PUBLISH`/`SPUBLISH`/`PUBSUB` 与跨连接消息
-  推送；`BLPOP`/`BRPOP`/`BLMOVE`/`BRPOPLPUSH`/`BLMPOP`/`BZPOPMIN`/`BZPOPMAX`/
-  `BZMPOP`/`XREAD`/`XREADGROUP BLOCK`；100ms 后台主动过期与惰性过期；Lua 5.1
-  `EVAL`/`EVALSHA`/`SCRIPT` + `cjson`/`bit`、`redis.call/pcall/error_reply/status_reply/sha1hex`。
-- 协议/命令框架：RESP2 + RESP3 编解码（Map/Set/Bool/Double/Null/Push/BigNumber）、
-  `HELLO 2|3`、全 405 条 Redis 8.0 命令元数据注册表与 arity/未知命令/子命令错误、
-  `COMMAND`/`COUNT`/`INFO`/`DOCS`/`LIST`/`GETKEYS`、`CLIENT` 常用子命令、
-  `INFO` 分节、`CONFIG GET/SET`、`MODULE LIST`、`TIME`、`RESET`、多 DB `SELECT`
-  （0..15）与 `FLUSHDB/FLUSHALL` 选项校验；基础数据命令：
-  `PING/ECHO/SET/GET/DEL/EXISTS/TTL/EXPIRE/INCR/DECR`、Hash/Set/List 基础操作、
-  `TYPE/KEYS/SCAN/DBSIZE` 等。
-- Lua 脚本：`EVAL`/`EVAL_RO`/`EVALSHA`/`EVALSHA_RO`、
-  `SCRIPT LOAD/EXISTS/FLUSH/KILL/DEBUG`；`redis.call`/`redis.pcall`/
-  `error_reply`/`status_reply`/`sha1hex`/`log`、`KEYS`/`ARGV`；嵌套命令经
-  `yasql-ir` KV VM 执行，脚本缓存（SHA-1）按 `IrRuntime` 生命周期管理。
-- 存储：Redis 适配器只依赖 `yasql-storage-api` 的通用 KV 接口（`KvStorage`）：
-  隐藏表 `yasql.__yasql_kv_v2` 以复合主键 `(ns,k)` 保存二进制键/值与可空绝对过期
-  时间；`kv_apply` 通过 `Storage::commit_txn` 提交原子多键批次，`kv_scan` 提供有序
-  游标分页，`kv_flush/kv_clear/kv_purge_expired` 提供命名空间清理与过期回收。
-  `memory`/`wal`/`wal-fast` 共用 conformance 与重开测试，`kill -9` 后 KV 恢复由
-  `tests/pg_redis_test.sh` 覆盖；Redis 协议 crate 不依赖具体存储引擎实现。
+### 1. 通用存储接口（不绑定 WAL/具体引擎）
 
-## 待补齐（按里程碑）
+- Redis 适配器只依赖 `yasql-storage-api` 的 `KvStorage` 通用接口，隐藏表
+  `yasql.__yasql_kv_v2` 以复合主键 `(ns, k)` 保存二进制键、值与可空绝对过期毫秒时间。
+- `kv_apply` 将条件/批量写合并为一次 `Storage::commit_txn`，提供跨键原子提交；
+  `kv_scan` 按存储行游标增量分页；`kv_savepoint`/`kv_restore_savepoint` 提供命名空间
+  检查点与原子恢复；`kv_flush`/`kv_clear`/`kv_purge_expired` 提供清理与主动过期。
+- 多键命令（`MSET`/`DEL`/`RENAME`/`COPY`/`MOVE`/`SWAPDB`/`SMOVE`/`LMOVE` 等）以及
+  `MULTI/EXEC` overlay 提交使用批量操作；`memory`/`wal`/`wal-fast` 运行同一
+  conformance 与三引擎协议/重启恢复回归。
+- `cargo tree -p yasql-protocol-redis` 确认 Redis 协议 crate 不依赖任何具体存储引擎实现。
 
-1. 协议/命令框架：RESP3、`HELLO`、完整 arity/子命令/错误文本、`CLIENT/COMMAND/INFO`、
-   多 DB `SELECT`、真游标 `SCAN`、主动过期。
-2. 全部核心类型命令与高效数据结构编码（当前集合整值重写，需改为增量持久化模型）。
-3. 事务、Pub/Sub、阻塞命令、过期/淘汰策略、监控/运维命令。
-4. 官方测试集客户端可观察子集 + 真实客户端（redis-py/go-redis/node-redis/Jedis 等）
-   + 官方 `redis-server 8.0` 协议差分门禁。
+### 2. 协议与命令框架
+
+- RESP2 与 RESP3 编解码：Simple/Error/Integer/Bulk/Array、Map、Set、Bool、Double、
+  Null、Push、BigNumber，以及 `HGETALL`（RESP3 map）、`SMEMBERS`（RESP3 set）、
+  `ZRANGE ... WITHSCORES`（RESP3 嵌套 `[member, double]`）、`ZPOPMIN` 有/无 COUNT
+  形状、`XREAD`/`XREADGROUP`（RESP2 数组对 / RESP3 map）等客户端可观察类型。
+- `HELLO 2|3`、inline/管道命令、多 DB `SELECT 0..15`、`RESET`。
+- 405 条官方命令元数据：`COMMAND`/`COUNT`/`INFO`/`DOCS`/`LIST`/`GETKEYS`/
+  `GETKEYSANDFLAGS` 与完整 arity/flags/未知命令/未知子命令错误。
+- 客户端/运维命令：`CLIENT`（ID/GETNAME/SETNAME/SETINFO/INFO/LIST/GETREDIR/
+  TRACKINGINFO/KILL/REPLY 等）、`CONFIG GET/SET/RESETSTAT`（真实可变 `maxmemory`/
+  `maxmemory-policy` 等）、`INFO` 实时统计/内存/keyspace、`MEMORY USAGE/STATS/DOCTOR/
+  PURGE/MALLOC-STATS/HELP`、`ACL` 用户/密码/元数据与 `AUTH`、`SLOWLOG`、`LATENCY`、
+  `DEBUG`、`MODULE LIST`、`TIME`、`LASTSAVE`、`LOLWUT`、`PFDEBUG`、`ROLE`、`SAVE`/
+  `BGSAVE`/`BGREWRITEAOF`、`SCRIPT`/`FUNCTION` 帮助与状态等。
+- 多库键空间：`MOVE key db`、`COPY src dst [DB n] [REPLACE]`、`SWAPDB`、`FLUSHDB`/
+  `FLUSHALL` 的异步/同步选项校验。
+
+### 3. 核心数据类型与语义
+
+- 数据类型：String/Bitmap/Bitfield/LCS、Key/Expire/TTL 条件（NX/XX/GT/LT）、SCAN
+  MATCH/COUNT/TYPE、Hash（含字段级 TTL 与 Redis 8 `HGETEX`/`HSETEX`、
+  `HEXPIRE`/`HTTL`/`HPERSIST`/`HGETDEL`）、List（含 `LMOVE`/`LMPOP`/`LPOS`）、
+  Set、ZSet（范围/字典序/集合运算/`ZRANGE ... WITHSCORES`/`ZMPOP`）、Geo
+  （52-bit geohash、`GEOPOS`/`GEOSEARCH`）、Stream（`XADD`/`XRANGE`/`XGROUP`/
+  `XREADGROUP`/`XACK`/`XPENDING`/`XCLAIM`/`XAUTOCLAIM`/`XINFO`）、`SORT BY/GET/STORE`、
+  `DUMP`/`RESTORE`。
+- HLL 使用 16384 寄存器 dense HyperLogLog 与独立 64-bit hash，`PFADD`/`PFCOUNT`/
+  `PFMERGE` 具备实际基数估计收敛性（非成员列表），`PFDEBUG GETREG` 返回完整寄存器数组。
+- 过期：访问时惰性过期 + 100ms 后台主动 `kv_purge_expired`；`maxmemory`：
+  `noeviction` 超限写命令返回官方 OOM 错误，`allkeys-*`/`volatile-*` 策略执行近似内存
+  统计下的回收，`CONFIG GET/SET` 可观察真实配置值。
+
+### 4. 事务、Pub/Sub、阻塞、过期淘汰与 Lua
+
+- `MULTI`/`EXEC`/`DISCARD`/`WATCH`/`UNWATCH`：`EXEC` 在进程内 KV 锁内以
+  overlay 执行并通过一次 `kv_apply` 原子提交；`WATCH` 同时校验每键版本号与键快照，
+  对修改后恢复原值的场景也会中止（返回 nil 数组）；队列语法错误触发 `EXECABORT`。
+- Pub/Sub：`SUBSCRIBE`/`PSUBSCRIBE`/`SSUBSCRIBE`、`UNSUBSCRIBE`/`PUNSUBSCRIBE`/
+  `SUNSUBSCRIBE`、`PUBLISH`/`SPUBLISH`、`PUBSUB CHANNELS/NUMSUB/NUMPAT/SHARD*`，
+  RESP3 Push 帧与断连清理。
+- 阻塞命令：`BLPOP`/`BRPOP`/`BLMOVE`/`BRPOPLPUSH`/`BLMPOP`/`BZPOPMIN`/`BZPOPMAX`/
+  `BZMPOP`/`XREAD`/`XREADGROUP` 的 `BLOCK` 轮询等待与超时回复。
+- Lua 5.1：`EVAL`/`EVAL_RO`/`EVALSHA`/`EVALSHA_RO`、`SCRIPT LOAD/EXISTS/FLUSH/KILL/
+  DEBUG/HELP`、`FUNCTION LOAD/LIST/DELETE/FLUSH/STATS/DUMP/RESTORE/KILL/HELP` 与
+  `FCALL`/`FCALL_RO`；Lua 环境内置 `cjson`、`bit`、`cmsgpack`、`struct`、`redis.call`/
+  `pcall`/`error_reply`/`status_reply`/`sha1hex`/`log`/`setresp`/`set_repl`/
+  `replicate_commands`；沙箱移除 `os/io/package/debug/dofile/loadfile/require`；
+  `redis.setresp(3)` 按协议返回 map/嵌套 pair 并在 Lua 中以 map 表访问。
+- 脚本缓存与 SHA-1 由 `IrRuntime` 管理；脚本/函数嵌套命令仍经 `yasql-ir` KV VM。
+
+### 5. 持久化与恢复
+
+- `memory`/`wal`/`wal-fast` 使用同一套通用 KV 接口与行为回归；WAL 保持
+  `fdatasync` before ACK。
+- `tests/pg_redis_test.sh` 在三引擎执行数据/事务/PubSub/阻塞/Lua/行为回归；
+  `wal`/`wal-fast` 在 `kill -9` 后验证基础键、全数据类型、`MULTI/EXEC` 多键事务与
+  PG 表数据恢复。
+
+### 6. 兼容门禁与真实客户端
+
+- `tests/redis_compat_test.sh` 总门禁：
+  1. `tests/redis_command_probe.py`：对 405 条元数据中 391 条安全命令/子命令逐条真实调用，
+     断言没有任何 `not implemented`/`unknown command` 回退（其余 14 条危险、阻塞、
+     流式或状态类命令由行为/事务/PubSub/阻塞套件覆盖）；`COMMAND` 系列元数据 100% 对比 TSV。
+  2. `tests/redis_official_subset.py`：适配自 Redis 8.0.0 官方
+     `tests/unit/type/*.tcl`、`expire.tcl`、`script.tcl`、`multi.tcl`、`protocol.tcl` 的
+     客户端可观察子集。
+  3. `tests/redis_differential.py`：启动真实本地 `redis-server`，在 RESP2 与 RESP3 下
+     逐命令比较值、错误与聚合类型（Map/Set/Double/PairMap/Lua setresp 等）。
+  4. 真实客户端：`redis-cli`（RESP2/RESP3/`--pipe`）、`redis-benchmark`。
+  5. `tests/pg_redis_interop.py`：三引擎协议/行为/持久化回归。
+  6. `tests/redis_asynq_test.sh`：外部 asynq v0.25.1（commit
+     `489e21920b92ae6acfc19c54de91166e56817620`）Go 测试套件，真实 go-redis/v9 客户端
+     执行队列 Lua 脚本、事务、阻塞弹出与调度回归。
+- Python 回归模块：`tests/redis_behavior_interop.py`（键空间/RESP3/WATCH/MULTI/驱逐/
+  Lua/FUNCTION/HLL/SORT/SCAN/CLIENT/COMMAND/ACL/管理命令）、`tests/redis_data_interop.py`、
+  `tests/redis_tx_pubsub_interop.py`、`tests/redis_compat_gate.py`。
+- Rust 回归：`tests/redis_storage_interface_it.rs` 与 `yasql-protocol-redis` 单测覆盖
+  通用存储接口、框架命令、RESP3 类型转换与 Lua；`cargo test --workspace` 共 241 项。
+
+## 已知边界
+
+- 不包含 Redis 内置模块命令（JSON/Query/TimeSeries/概率结构等）和动态 `MODULE LOAD`；
+  Cluster/Sentinel/主从复制同步协议不实现，相关命令返回明确未启用/不支持错误。
+- `ACL` 提供用户/密码/元数据（`SETUSER`/`GETUSER`/`LIST`/`USERS`/`DELUSER`/`DRYRUN`
+  等）与 `AUTH` 认证，但尚未对每条命令执行完整的 key/channel/command ACL 过滤。
+- `FUNCTION` 库/函数注册表为进程内状态，不跨进程重启持久化；数据键、事务与脚本缓存
+  不依赖该注册表。
+- `SLOWLOG`/`LATENCY` 提供空历史/重置/查询接口，尚未记录完整慢日志或延迟事件分布；
+  `INFO`/`CLIENT LIST` 的部分进程内存/连接字段为近似或当前连接视图。
+- 集合/哈希/流等复合值当前以整值编码写入通用 KV 接口（非 Redis 内部 listpack/quicklist/
+  skiplist 增量结构）；大集合单键反复改写会重写整值，`asynq` 内部 `internal/rdb`
+  的超大 `TestArchiveTrim` 种子测试因此耗时较长，默认门禁运行 asynq 根包全量 123/123（含子测试）与
+  `x/rate` 17/17（均通过）。
+- `DUMP`/`RESTORE` 使用 yasql 自身带 magic 的序列化格式（同实例/同实现间往返），
+  不承诺与官方 Redis RDB/DUMP 字节跨实现互换；`HLL` 亦为独立 dense 实现。
+- 阻塞命令采用短间隔轮询（约 10ms）而非事件驱动唤醒；`maxmemory` 采用近似键内存统计
+  与简化 LRU/LFU 策略选择，不追求官方 Redis 精确内存分配器计数。
+- 性能、持久化与主门禁仍以 `cargo test --workspace`、`tests/pg_redis_test.sh`、
+  `tests/redis_compat_test.sh`、Go/MySQL 与 ORM 门禁为准。
 
 ## 验证命令
 

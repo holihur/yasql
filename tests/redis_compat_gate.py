@@ -9,6 +9,9 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tests"))
 from pg_redis_interop import Resp, mk_server  # noqa: E402
+from redis_command_probe import probe_commands  # noqa: E402
+from redis_differential import differential_checks  # noqa: E402
+from redis_official_subset import official_subset_checks  # noqa: E402
 
 
 def metadata_rows():
@@ -67,6 +70,23 @@ def main():
             check(docs[0] == "*" and docs[1][0][1] == b"client|id", "COMMAND DOCS subcommand")
         finally:
             r.close()
+
+        # Every metadata command/subcommand must have an executable handler;
+        # safe probe argv may legitimately return syntax/type errors, but never
+        # an unimplemented/unknown-command fallback.
+        tested, total, bad = probe_commands(rp)
+        check(not bad, f"executable command probe ({tested}/{total} rows; dangerous/stateful rows covered by behavior suites)", bad[:5])
+        r = Resp(rp)
+        try:
+            r.cmd("FLUSHALL")
+            r.cmd("FUNCTION", "FLUSH")
+            r.cmd("CONFIG", "SET", "maxmemory", "0", "maxmemory-policy", "noeviction")
+        finally:
+            r.close()
+        official_subset_checks(rp)
+        print("  ok   official Redis 8.0 client-observable test subset")
+        differential_checks(rp)
+        print("  ok   RESP2/RESP3 protocol/value differential vs real redis-server")
 
         # Real official Redis CLI client (RESP2, RESP3, pipe mode).
         check(run_cli(rp, "PING") == "PONG", "redis-cli RESP2 PING")
