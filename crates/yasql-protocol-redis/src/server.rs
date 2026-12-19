@@ -8,115 +8,52 @@ use std::sync::Arc;
 use std::thread;
 
 use yasql_ir::{IrRuntime, KvCommand, KvEntry, KvStore, RespValue};
+use yasql_storage_api::{KvStorage, Storage};
+use yasql_core::types::SqlResult;
 use crate::resp::{encode_reply, read_command};
 
-use yasql_storage_api::{Storage, StoredRow, TableSchema};
-use yasql_core::types::{Column, DataType, SqlResult, Value};
-
-const KV_TABLE: &str = "yasql.__yasql_kv";
-
-pub(crate) struct StorageKvStore {
+pub struct StorageKvStore {
     storage: Arc<dyn Storage>,
+    namespace: u32,
 }
 
 impl StorageKvStore {
-    pub(crate) fn new(storage: Arc<dyn Storage>) -> SqlResult<StorageKvStore> {
-        let store = StorageKvStore { storage };
-        store.ensure_table()?;
+    pub fn new(storage: Arc<dyn Storage>, namespace: u32) -> SqlResult<StorageKvStore> {
+        let store = StorageKvStore { storage, namespace };
+        store.storage.kv_ensure_table()?;
         Ok(store)
-    }
-
-    fn ensure_table(&self) -> SqlResult<()> {
-        if self.storage.schema(KV_TABLE).is_some() {
-            return Ok(());
-        }
-        let mut k = Column::new("k", DataType::VarChar(512));
-        k.primary_key = true;
-        k.nullable = false;
-        let v = Column::new("v", DataType::Blob);
-        let mut exp = Column::new("exp", DataType::BigInt);
-        exp.nullable = true;
-        let schema = TableSchema::new(KV_TABLE, vec![k, v, exp]);
-        match self.storage.create_table(schema) {
-            Ok(()) => Ok(()),
-            Err(_e) if self.storage.schema(KV_TABLE).is_some() => Ok(()),
-            Err(e) => Err(e),
-        }
-    }
-
-    fn row_to_entry(row: &StoredRow) -> SqlResult<KvEntry> {
-        let value = match row.values.get(1) {
-            Some(Value::Bytes(b)) => b.clone(),
-            Some(Value::Str(s)) => s.as_bytes().to_vec(),
-            Some(Value::Null) | None => Vec::new(),
-            Some(v) => v.to_text().unwrap_or_default().into_bytes(),
-        };
-        let expire_at_ms = match row.values.get(2) {
-            Some(Value::Int(n)) => Some(*n),
-            _ => None,
-        };
-        Ok(KvEntry { value, expire_at_ms })
-    }
-
-    fn find_id(&self, key: &str) -> SqlResult<Option<u64>> {
-        self.storage
-            .lookup_unique(KV_TABLE, &[0], &[Value::Str(key.to_string())])
     }
 }
 
 impl KvStore for StorageKvStore {
     fn get_entry(&mut self, key: &str) -> SqlResult<Option<KvEntry>> {
-        let Some(id) = self.find_id(key)? else {
+        let Some(e) = self.storage.kv_get(self.namespace, key.as_bytes())? else {
             return Ok(None);
         };
-        match self.storage.get_row(KV_TABLE, id)? {
-            Some(row) => Ok(Some(Self::row_to_entry(&row)?)),
-            None => Ok(None),
-        }
+        Ok(Some(KvEntry { value: e.value, expire_at_ms: e.expire_at_ms }))
     }
 
     fn set_entry(&mut self, key: &str, value: Vec<u8>, expire_at_ms: Option<i64>) -> SqlResult<()> {
-        let exp = expire_at_ms.map(Value::Int).unwrap_or(Value::Null);
-        if let Some(id) = self.find_id(key)? {
-            self.storage.update(
-                KV_TABLE,
-                &[(id, vec![(1, Value::Bytes(value)), (2, exp)])],
-            )?;
-        } else {
-            self.storage.insert(
-                KV_TABLE,
-                vec![vec![Value::Str(key.to_string()), Value::Bytes(value), exp]],
-            )?;
-        }
+        self.storage
+            .kv_set(self.namespace, key.as_bytes(), &value, expire_at_ms)?;
         Ok(())
     }
 
     fn del_key(&mut self, key: &str) -> SqlResult<bool> {
-        let Some(id) = self.find_id(key)? else {
-            return Ok(false);
-        };
-        Ok(self.storage.delete(KV_TABLE, &[id])? > 0)
+        self.storage.kv_delete(self.namespace, key.as_bytes())
     }
 
     fn list_keys(&mut self) -> SqlResult<Vec<String>> {
-        let rows = self.storage.scan(KV_TABLE)?;
-        let mut keys = Vec::with_capacity(rows.len());
-        for row in rows {
-            if let Some(k) = row.values.first() {
-                if let Some(s) = k.to_text() {
-                    keys.push(s);
-                }
-            }
+        let records = self.storage.kv_all(self.namespace)?;
+        let mut keys = Vec::with_capacity(records.len());
+        for r in records {
+            keys.push(String::from_utf8_lossy(&r.key).into_owned());
         }
         Ok(keys)
     }
 
     fn flush_db(&mut self) -> SqlResult<()> {
-        let rows = self.storage.scan(KV_TABLE)?;
-        let ids: Vec<u64> = rows.iter().map(|r| r.id).collect();
-        if !ids.is_empty() {
-            self.storage.delete(KV_TABLE, &ids)?;
-        }
+        self.storage.kv_flush(self.namespace)?;
         Ok(())
     }
 }
@@ -169,6 +106,7 @@ fn handle_connection(
     let mut writer = stream.try_clone()?;
     let mut reader = BufReader::new(stream);
     let mut authed = cfg.password.is_empty();
+    let mut namespace = 0u32;
     loop {
         let args = match read_command(&mut reader)? {
             Some(a) => a,
@@ -208,6 +146,9 @@ fn handle_connection(
         }
         let reply = {
             let _guard = cfg.ir_runtime.kv_lock_handle().lock().unwrap_or_else(|e| e.into_inner());
+            if let KvCommand::Select(db) = &cmd {
+                namespace = (*db).min(u32::MAX as u64) as u32;
+            }
             match &cmd {
                 KvCommand::Eval { .. }
                 | KvCommand::EvalSha { .. }
@@ -216,9 +157,9 @@ fn handle_connection(
                 | KvCommand::ScriptFlush
                 | KvCommand::ScriptKill
                 | KvCommand::ScriptDebug(_) => {
-                    crate::script::execute_script_command(&cfg.ir_runtime, &storage, &cmd)
+                    crate::script::execute_script_command(&cfg.ir_runtime, &storage, namespace, &cmd)
                 }
-                _ => match StorageKvStore::new(storage.clone()) {
+                _ => match StorageKvStore::new(storage.clone(), namespace) {
                     Ok(mut store) => match cfg.ir_runtime.execute_kv(&mut store, cmd.clone()) {
                         Ok(v) => v,
                         Err(e) => {
@@ -247,21 +188,4 @@ fn write_reply(writer: &mut TcpStream, reply: &RespValue) -> std::io::Result<()>
     encode_reply(reply, &mut out);
     writer.write_all(&out)?;
     writer.flush()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn storage_kv_backend_is_usable_from_memory_storage() {
-        let storage: Arc<dyn Storage> = Arc::new(yasql_storage_memory::MemoryStorage::new());
-        let mut store = StorageKvStore::new(storage).unwrap();
-        assert!(store.get_entry("k").unwrap().is_none());
-        store.set_entry("k", b"v".to_vec(), None).unwrap();
-        assert_eq!(store.get_entry("k").unwrap().unwrap().value, b"v");
-        assert_eq!(store.list_keys().unwrap(), vec!["k".to_string()]);
-        assert!(store.del_key("k").unwrap());
-        assert!(store.list_keys().unwrap().is_empty());
-    }
 }

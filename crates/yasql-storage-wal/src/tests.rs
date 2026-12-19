@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use yasql_storage_api::record::KIND_DROP;
 use yasql_core::types::{Column, DataType};
+use yasql_storage_api::KvStorage;
 
 
 static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
@@ -454,4 +455,45 @@ fn wal_gap_lock_and_read_view_pool_reopen_consistency() {
         Value::Str("changed".into())
     );
     assert_eq!(reopened.active_read_view_count(), 0);
+}
+
+
+#[test]
+fn wal_kv_storage_interface_conformance_and_replay() {
+    let dir = TempDir::new("kv-api");
+    {
+        let storage = open(&dir);
+        yasql_storage_api::kv::run_kv_conformance(&storage);
+        let results = storage
+            .kv_apply(&[
+                yasql_storage_api::KvBatchOp::Put {
+                    namespace: 0,
+                    key: b"persist-a".to_vec(),
+                    value: b"va".to_vec(),
+                    expire_at_ms: Some(9_999_999),
+                    condition: yasql_storage_api::KvCondition::Always,
+                },
+                yasql_storage_api::KvBatchOp::Put {
+                    namespace: 0,
+                    key: b"persist-b".to_vec(),
+                    value: b"vb".to_vec(),
+                    expire_at_ms: None,
+                    condition: yasql_storage_api::KvCondition::Always,
+                },
+            ])
+            .unwrap();
+        assert_eq!(results, vec![true, true]);
+        std::mem::forget(storage);
+    }
+    let reopened = open(&dir);
+    assert_eq!(
+        reopened.kv_get(0, b"persist-a").unwrap(),
+        Some(yasql_storage_api::KvEntry { value: b"va".to_vec(), expire_at_ms: Some(9_999_999) })
+    );
+    assert_eq!(
+        reopened.kv_get(0, b"persist-b").unwrap(),
+        Some(yasql_storage_api::KvEntry { value: b"vb".to_vec(), expire_at_ms: None })
+    );
+    assert!(reopened.kv_all(0).unwrap().iter().any(|r| r.key == b"persist-a"));
+    std::mem::forget(reopened);
 }

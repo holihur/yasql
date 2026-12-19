@@ -1,7 +1,8 @@
 # Changelog
 ## 2026-02-22
 
-- 新增 Redis Lua 5.1 脚本支持：引入经用户批准的白名单依赖 `mlua`（vendored Lua 5.1），实现 `EVAL`/`EVAL_RO`/`EVALSHA`/`EVALSHA_RO`、`SCRIPT LOAD/EXISTS/FLUSH/KILL/DEBUG`、`redis.call`/`redis.pcall`/`error_reply`/`status_reply`/`sha1hex`/`log` 与 `KEYS`/`ARGV` 环境；嵌套命令经 `yasql-ir` KV VM 执行并带脚本禁用/只读写命令校验；脚本缓存随 `IrRuntime` 生命周期管理，`EVAL` 自动缓存（SHA-1）。新增 `yasql-ir` SHA-1 测试与 2 项 Redis 脚本单测，`cargo test --workspace` 共 232 项；`Cargo.lock` 73 包。
+- 新增 Redis Lua 5.1 脚本支持：引入经用户批准的白名单依赖 `mlua`（vendored Lua 5.1），实现 `EVAL`/`EVAL_RO`/`EVALSHA`/`EVALSHA_RO`、`SCRIPT LOAD/EXISTS/FLUSH/KILL/DEBUG`、`redis.call`/`redis.pcall`/`error_reply`/`status_reply`/`sha1hex`/`log` 与 `KEYS`/`ARGV` 环境；嵌套命令经 `yasql-ir` KV VM 执行并带脚本禁用/只读写命令校验；脚本缓存随 `IrRuntime` 生命周期管理，`EVAL` 自动缓存（SHA-1）。新增 `yasql-ir` SHA-1 测试与 2 项 Redis 脚本单测，`cargo test --workspace` 共 236 项；`Cargo.lock` 73 包。
+- 新增通用 KV 存储接口：`yasql-storage-api` 扩展 `KvStorage`/`KvEntry`/`KvRecord`/`KvScanPage`/`KvBatchOp`/`KvCondition` 与 `Storage::allocate_row_ids`，底层隐藏表 `yasql.__yasql_kv_v2` 使用二进制键与复合主键 `(ns,k)`；`kv_get/kv_set/kv_delete/kv_apply/kv_scan/kv_all/kv_flush/kv_clear/kv_purge_expired` 全部经通用 `Storage` 行与 `commit_txn` 接口实现，提供原子多键批次、命名空间隔离、游标扫描与过期清理；`memory`/`wal`/`wal-fast` 通过同一 conformance 及重开恢复测试，Redis 适配器移除具体存储引擎依赖，`tests/pg_redis_test.sh` 三引擎及 kill-9 持久化继续通过；`cargo test --workspace` 共 236 项。
 
 ## 实现 next-key/gap 锁与完整 MVCC 读视图池
 

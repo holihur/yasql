@@ -22,10 +22,12 @@ use yasql_core::types::{parse_i64, Column, ForeignKey, IsolationLevel, MysqlErro
 
 pub mod locks;
 pub mod conformance;
+pub mod kv;
 pub mod state;
 pub mod record;
 
 pub use locks::{DbLockMode, GapBound};
+pub use kv::{KvBatchOp, KvCondition, KvEntry, KvRecord, KvScanPage, KvStorage, KV_STORAGE_TABLE};
 
 thread_local! {
     static DIRTY_VIEW_CONN: Cell<Option<u32>> = const { Cell::new(None) };
@@ -743,6 +745,22 @@ pub trait Storage: Send + Sync {
 
     /// Reserve `count` consecutive auto-increment values for `table`.
     fn allocate_auto_ids(&self, table: &str, count: usize) -> SqlResult<Vec<i64>>;
+    /// Reserve `count` fresh row ids for a table. Engines override this with
+    /// their atomic row-id allocator; the default is a best-effort fallback
+    /// for custom test backends.
+    fn allocate_row_ids(&self, table: &str, count: usize) -> SqlResult<Vec<RowId>> {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let start = self
+            .scan(table)?
+            .into_iter()
+            .map(|r| r.id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        Ok((start..start.saturating_add(count as u64)).collect())
+    }
     /// Current next auto-increment value for a table (used when loading a
     /// transaction snapshot so deleted high ids are not reused).
     fn auto_counter(&self, table: &str) -> Option<i64> {

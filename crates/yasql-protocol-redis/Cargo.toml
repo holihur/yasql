@@ -10,6 +10,3 @@ yasql-core = { path = "../yasql-core" }
 yasql-ir = { path = "../yasql-ir" }
 yasql-storage-api = { path = "../yasql-storage-api" }
 mlua = { version = "0.11.4", default-features = false, features = ["lua51", "vendored"] }
-
-[dev-dependencies]
-yasql-storage-memory = { path = "../yasql-storage-memory" }

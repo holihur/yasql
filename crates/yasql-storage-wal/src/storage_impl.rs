@@ -395,6 +395,10 @@ impl Storage for WalStorage {
         })
     }
 
+    fn allocate_row_ids(&self, table: &str, count: usize) -> SqlResult<Vec<RowId>> {
+        self.reserve_row_ids(table, count)
+    }
+
     fn allocate_auto_ids(&self, table: &str, count: usize) -> SqlResult<Vec<i64>> {
         if count == 0 {
             return Ok(Vec::new());

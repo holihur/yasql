@@ -573,7 +573,6 @@ dependencies = [
  "yasql-core",
  "yasql-ir",
  "yasql-storage-api",
- "yasql-storage-memory",
 ]
 
 [[package]]

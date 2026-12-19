@@ -23,8 +23,12 @@
   `SCRIPT LOAD/EXISTS/FLUSH/KILL/DEBUG`；`redis.call`/`redis.pcall`/
   `error_reply`/`status_reply`/`sha1hex`/`log`、`KEYS`/`ARGV`；嵌套命令经
   `yasql-ir` KV VM 执行，脚本缓存（SHA-1）按 `IrRuntime` 生命周期管理。
-- 存储：`memory`/`wal`/`wal-fast` 复用 `yasql.__yasql_kv` 隐藏表与 WAL/checkpoint/
-  snapshot；`kill -9` 后 KV 恢复由 `tests/pg_redis_test.sh` 覆盖。
+- 存储：Redis 适配器只依赖 `yasql-storage-api` 的通用 KV 接口（`KvStorage`）：
+  隐藏表 `yasql.__yasql_kv_v2` 以复合主键 `(ns,k)` 保存二进制键/值与可空绝对过期
+  时间；`kv_apply` 通过 `Storage::commit_txn` 提交原子多键批次，`kv_scan` 提供有序
+  游标分页，`kv_flush/kv_clear/kv_purge_expired` 提供命名空间清理与过期回收。
+  `memory`/`wal`/`wal-fast` 共用 conformance 与重开测试，`kill -9` 后 KV 恢复由
+  `tests/pg_redis_test.sh` 覆盖；Redis 协议 crate 不依赖具体存储引擎实现。
 
 ## 待补齐（按里程碑）
 

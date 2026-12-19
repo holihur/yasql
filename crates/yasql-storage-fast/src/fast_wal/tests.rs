@@ -4,6 +4,7 @@ use super::engine_core::*;
 
 use yasql_storage_api::{IndexDef, Storage, StorageKind, TableSchema};
 use yasql_core::types::{Column, DataType};
+use yasql_storage_api::KvStorage;
 
 fn temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -334,5 +335,47 @@ fn fast_wal_gap_lock_and_read_view_pool_reopen_consistency() {
         Value::Int(11)
     );
     assert_eq!(reopened.active_read_view_count(), 0);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+
+#[test]
+fn fast_wal_kv_storage_interface_conformance_and_replay() {
+    let dir = temp_dir("kv-api");
+    {
+        let storage = FastWalStorage::open(&dir).expect("open");
+        yasql_storage_api::kv::run_kv_conformance(&storage);
+        let results = storage
+            .kv_apply(&[
+                yasql_storage_api::KvBatchOp::Put {
+                    namespace: 0,
+                    key: b"persist-a".to_vec(),
+                    value: b"va".to_vec(),
+                    expire_at_ms: Some(9_999_999),
+                    condition: yasql_storage_api::KvCondition::Always,
+                },
+                yasql_storage_api::KvBatchOp::Put {
+                    namespace: 0,
+                    key: b"persist-b".to_vec(),
+                    value: b"vb".to_vec(),
+                    expire_at_ms: None,
+                    condition: yasql_storage_api::KvCondition::Always,
+                },
+            ])
+            .unwrap();
+        assert_eq!(results, vec![true, true]);
+        std::mem::forget(storage);
+    }
+    let reopened = FastWalStorage::open(&dir).expect("reopen");
+    assert_eq!(
+        reopened.kv_get(0, b"persist-a").unwrap(),
+        Some(yasql_storage_api::KvEntry { value: b"va".to_vec(), expire_at_ms: Some(9_999_999) })
+    );
+    assert_eq!(
+        reopened.kv_get(0, b"persist-b").unwrap(),
+        Some(yasql_storage_api::KvEntry { value: b"vb".to_vec(), expire_at_ms: None })
+    );
+    assert!(reopened.kv_all(0).unwrap().iter().any(|r| r.key == b"persist-a"));
+    std::mem::forget(reopened);
     let _ = fs::remove_dir_all(&dir);
 }

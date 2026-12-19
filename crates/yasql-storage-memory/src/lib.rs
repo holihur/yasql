@@ -340,6 +340,10 @@ impl Storage for MemoryStorage {
         self.write().delete(table, ids)
     }
 
+    fn allocate_row_ids(&self, table: &str, count: usize) -> SqlResult<Vec<RowId>> {
+        self.write().reserve_row_ids(table, count)
+    }
+
     fn allocate_auto_ids(&self, table: &str, count: usize) -> SqlResult<Vec<i64>> {
         self.write().allocate_auto_ids(table, count)
     }
@@ -542,6 +546,12 @@ mod tests {
     fn conformance() {
         let storage = MemoryStorage::new();
         yasql_storage_api::conformance::run_conformance(&storage);
+    }
+
+    #[test]
+    fn kv_storage_interface_conformance() {
+        let storage = MemoryStorage::new();
+        yasql_storage_api::kv::run_kv_conformance(&storage);
     }
 
     #[test]

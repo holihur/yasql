@@ -547,6 +547,17 @@ impl State {
         self.tables.get(&key_dir(table)).map(|t| t.next_row_id)
     }
 
+    /// Reserve a contiguous row-id range for a table.
+    pub fn reserve_row_ids(&mut self, table: &str, count: usize) -> SqlResult<Vec<RowId>> {
+        let t = self
+            .tables
+            .get_mut(&key_dir(table))
+            .ok_or_else(|| table_not_found("yasql", table))?;
+        let start = t.next_row_id;
+        t.next_row_id = start.saturating_add(count as u64);
+        Ok((start..start.saturating_add(count as u64)).collect())
+    }
+
     /// Latest visible rows as a map (used by unique validation at commit).
     pub fn visible_rows_map(&self, table: &str) -> BTreeMap<RowId, Vec<Value>> {
         let mut out = BTreeMap::new();

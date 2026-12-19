@@ -130,6 +130,7 @@ fn error_table(lua: &Lua, msg: &str) -> mlua::Result<LuaValue> {
 fn call_redis(
     runtime: &IrRuntime,
     storage: &Arc<dyn Storage>,
+    namespace: u32,
     argv: &[Vec<u8>],
     read_only: bool,
 ) -> Result<RespValue, String> {
@@ -144,7 +145,7 @@ fn call_redis(
         return Err(format!("ERR Write commands are not allowed in read-only script: {}", name));
     }
     let cmd = KvCommand::from_args(argv)?;
-    let mut store = StorageKvStore::new(storage.clone())
+    let mut store = StorageKvStore::new(storage.clone(), namespace)
         .map_err(|e| format!("ERR storage: {}", e.msg))?;
     match runtime.execute_kv(&mut store, cmd) {
         Ok(RespValue::Error(e)) => Err(error_msg(e)),
@@ -156,6 +157,7 @@ fn call_redis(
 fn eval_lua(
     runtime: &Arc<IrRuntime>,
     storage: &Arc<dyn Storage>,
+    namespace: u32,
     script: &[u8],
     keys: &[Vec<u8>],
     args: &[Vec<u8>],
@@ -209,7 +211,7 @@ fn eval_lua(
                     }
                 }
             }
-            match call_redis(&rt, &st, &argv, read_only) {
+            match call_redis(&rt, &st, namespace, &argv, read_only) {
                 Ok(reply) => resp_to_lua(lua, &reply),
                 Err(msg) => {
                     if pcall {
@@ -289,9 +291,10 @@ fn eval_lua(
     }
 }
 
-pub(crate) fn execute_script_command(
+pub fn execute_script_command(
     runtime: &Arc<IrRuntime>,
     storage: &Arc<dyn Storage>,
+    namespace: u32,
     cmd: &KvCommand,
 ) -> RespValue {
     match cmd {
@@ -316,91 +319,14 @@ pub(crate) fn execute_script_command(
         KvCommand::ScriptDebug(_) => RespValue::ok(),
         KvCommand::Eval { script, keys, args, read_only } => {
             runtime.script_load(script);
-            eval_lua(runtime, storage, script, keys, args, *read_only)
+            eval_lua(runtime, storage, namespace, script, keys, args, *read_only)
         }
         KvCommand::EvalSha { sha, keys, args, read_only } => {
             match runtime.script_get(sha) {
-                Some(script) => eval_lua(runtime, storage, &script, keys, args, *read_only),
+                Some(script) => eval_lua(runtime, storage, namespace, &script, keys, args, *read_only),
                 None => RespValue::Error("NOSCRIPT No matching script. Please use EVAL.".into()),
             }
         }
         _ => RespValue::Error("ERR not a script command".into()),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use yasql_ir::IrRuntime;
-    use yasql_storage_memory::MemoryStorage;
-
-    fn run(rt: &Arc<IrRuntime>, st: &Arc<dyn Storage>, argv: &[&[u8]]) -> RespValue {
-        let args: Vec<Vec<u8>> = argv.iter().map(|a| a.to_vec()).collect();
-        let cmd = KvCommand::from_args(&args).unwrap();
-        match &cmd {
-            KvCommand::Eval { .. }
-            | KvCommand::EvalSha { .. }
-            | KvCommand::ScriptLoad(_)
-            | KvCommand::ScriptExists(_)
-            | KvCommand::ScriptFlush
-            | KvCommand::ScriptKill
-            | KvCommand::ScriptDebug(_) => execute_script_command(rt, st, &cmd),
-            _ => {
-                let mut store = StorageKvStore::new(st.clone()).unwrap();
-                rt.execute_kv(&mut store, cmd).unwrap_or_else(|e| RespValue::Error(e.msg))
-            }
-        }
-    }
-
-    #[test]
-    fn eval_set_get_and_script_cache() {
-        let rt = Arc::new(IrRuntime::new());
-        let st: Arc<dyn Storage> = Arc::new(MemoryStorage::new());
-        let script = b"return redis.call('set', KEYS[1], ARGV[1])";
-        let r = run(
-            &rt,
-            &st,
-            &[b"EVAL", script, b"1", b"sk", b"sv"],
-        );
-        assert_eq!(r, RespValue::Simple("OK".into()));
-        let sha = yasql_ir::sha1_hex(script);
-        let r = run(&rt, &st, &[b"EVALSHA", sha.as_bytes(), b"1", b"sk", b"sv"]);
-        assert_eq!(r, RespValue::Simple("OK".into()));
-        let r = run(&rt, &st, &[b"GET", b"sk"]);
-        assert_eq!(r, RespValue::Bulk(Some(b"sv".to_vec())));
-        let r = run(&rt, &st, &[b"SCRIPT", b"EXISTS", sha.as_bytes(), b"0000000000000000000000000000000000000000"]);
-        assert_eq!(r, RespValue::Array(Some(vec![RespValue::Integer(1), RespValue::Integer(0)])));
-        let r = run(&rt, &st, &[b"SCRIPT", b"FLUSH"]);
-        assert_eq!(r, RespValue::ok());
-        let r = run(&rt, &st, &[b"EVALSHA", sha.as_bytes(), b"0"]);
-        assert!(matches!(r, RespValue::Error(e) if e.starts_with("NOSCRIPT")));
-    }
-
-    #[test]
-    fn eval_type_conversion_and_pcall() {
-        let rt = Arc::new(IrRuntime::new());
-        let st: Arc<dyn Storage> = Arc::new(MemoryStorage::new());
-        let r = run(&rt, &st, &[b"EVAL", b"return {1, 'two', false, true}", b"0"]);
-        assert_eq!(
-            r,
-            RespValue::Array(Some(vec![
-                RespValue::Integer(1),
-                RespValue::Bulk(Some(b"two".to_vec())),
-                RespValue::Bulk(None),
-                RespValue::Integer(1),
-            ]))
-        );
-        let r = run(
-            &rt,
-            &st,
-            &[b"EVAL", b"return redis.status_reply('HI')", b"0"],
-        );
-        assert_eq!(r, RespValue::Simple("HI".into()));
-        let r = run(
-            &rt,
-            &st,
-            &[b"EVAL", b"local e = redis.pcall('nope'); return type(e) .. ':' .. e.err", b"0"],
-        );
-        assert_eq!(r, RespValue::Bulk(Some(b"table:ERR unknown command 'nope'".to_vec())));
     }
 }
