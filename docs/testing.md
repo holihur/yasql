@@ -2,7 +2,7 @@
 
 ## 测试清单
 
-`cargo test --workspace` 共 **227** 项（含 next-key/gap 锁、插入意向锁与 ReadViewPool/GC 新增回归；当前按 workspace crate 分布）：
+`cargo test --workspace` 共 **229** 项（含 next-key/gap 锁、插入意向锁与 ReadViewPool/GC 新增回归；当前按 workspace crate 分布）：
 
 | 测试 | 内容 |
 | --- | --- |
@@ -18,7 +18,7 @@
 | `crates/yasql-storage-fast`（10） | FastWal 日志/恢复/状态索引/快照/持久化/并发 ACK 基础测试 |
 | `crates/yasql-storage-memory`（3） | Memory 引擎接口与事务/元数据一致性 |
 | `crates/yasql-storage-wal`（16） | WAL 引擎恢复/重放/checkpoint/撕裂尾部/外键/索引/数据库权限/隔离/记录兼容 |
-| `tests/wire_it.rs`（29） | 手写 std 客户端的协议级集成测试：握手、查询、错误、预处理、`autocommit=0` 回滚、多语句、集合运算/CTE/窗口、视图/触发器/存储过程、RIGHT/NATURAL/USING JOIN 与相关子查询、外键约束/级联/ALTER/元数据、显式索引/优化器/EXPLAIN/ONLY_FULL_GROUP_BY、多库/用户认证/GRANT/REVOKE/SHOW GRANTS、SHOW TABLES FROM、集合运算类型提升与括号分支 ORDER/LIMIT、隔离级别/行锁/超时/死锁/并发 FOR UPDATE 递增、未配置 TLS 时 SSLRequest 拒绝路径、专用 `wal-fast` 引擎快速 INSERT/索引 Top-K/增量 UPDATE、视图/触发器/存储程序/唯一约束/外键级联/显式事务回滚提交，以及 `USE`/`COM_INIT_DB` 切换同名表跨库缓存隔离、并行 ACK worker 并发读写、同一连接流水线请求 FIFO 响应顺序回归等 |
+| `tests/wire_it.rs`（30） | 手写 std 客户端的协议级集成测试：握手、查询、错误、预处理、`autocommit=0` 回滚、多语句、集合运算/CTE/窗口、视图/触发器/存储过程、RIGHT/NATURAL/USING JOIN 与相关子查询、外键约束/级联/ALTER/元数据、显式索引/优化器/EXPLAIN/ONLY_FULL_GROUP_BY、多库/用户认证/GRANT/REVOKE/SHOW GRANTS、SHOW TABLES FROM、集合运算类型提升与括号分支 ORDER/LIMIT、隔离级别/行锁/超时/死锁/并发 FOR UPDATE 递增、未配置 TLS 时 SSLRequest 拒绝路径、专用 `wal-fast` 引擎快速 INSERT/索引 Top-K/增量 UPDATE、视图/触发器/存储程序/唯一约束/外键级联/显式事务回滚提交，以及 `USE`/`COM_INIT_DB` 切换同名表跨库缓存隔离、并行 ACK worker 并发读写、同一连接流水线请求 FIFO 响应顺序回归等 |
 | `tests/concurrency_it.rs`（7） | 并发不变量：唯一键唯一赢家、自增唯一、读一致、并发 UPDATE 无丢失更新（内存 + WAL + `wal-fast`）、WAL 多写者 leader 组提交（4 表并发 160 提交共享 fsync、`wal_batches` 计数、恢复完整）、`wal-fast` 多写者组提交与重放状态一致（6 线程并发自增、8 线程并发 UPDATE、恢复后计数/行数完整） |
 | `tests/fuzz_it.rs`（17） | 确定性 fuzz 目标（解析/绑定/二进制参数/协议/WAL 解码等，种子可复现） |
 
@@ -38,12 +38,12 @@ multidb/shutdown 门禁，确保 10k 门禁采用的专用引擎同样通过真�
 | `tests/foreign_keys_test.sh 3387` | 真实 mysql-connector 验证外键 DDL（CREATE/ALTER/内联/复合/唯一列）、四种动作与多级/自引用级联、1451/1452/3730 等错误码、information_schema/SHOW CREATE 元数据；WAL `kill -9` 重启后约束与级联恢复 | 32 + 12 checks |
 | `tests/indexes_test.sh 3388` | 真实 mysql-connector 验证 CREATE [UNIQUE] INDEX/DROP INDEX、普通/唯一/复合索引查询与 DML 维护、EXPLAIN 访问类型/命中/估计、覆盖索引 `Using index`、真实 ICP、索引序扫描 `Using index for order by`、JOIN 逐表 EXPLAIN 与内表索引查找、rows_scanned 精确口径、ONLY_FULL_GROUP_BY 默认与关闭、索引相关错误码、预处理查询 | 73 checks |
 | `tests/multidb_permissions_test.sh 3389` | 真实 mysql-connector + SQLAlchemy 验证 CREATE/DROP DATABASE（含非空库清理与 IF 规则）、库隔离、`SHOW TABLES FROM/IN db`（列名、库不存在 1049、按库过滤）、information_schema 元数据、CREATE USER/GRANT/REVOKE/SHOW GRANTS、1045/1044/1142/1227/1396 等错误码；WAL `kill -9` 重启后数据库/用户/授权恢复 | 53 + 20 checks |
-| `tests/isolation_locks_test.sh 3390` | 真实 mysql-connector 多连接/多线程：四种隔离级别可观察差异（RU 脏读/RC 不可重复读/RR 快照/SERIALIZABLE 阻写）、FOR UPDATE/FOR SHARE、1205 超时、1213/40001 死锁牺牲者回滚、并发 FOR UPDATE 递增与并行不同行更新、全局隔离级别 WAL `kill -9` 重启恢复 | 34 + 2 checks |
-| `STORAGE=wal-fast tests/schema_objects_test.sh 3394` 等 | 同一组真实客户端崩溃恢复/并发/约束/权限/优雅关闭门禁在专用 `wal-fast` 引擎上运行（schema_objects 29+15、recovery 12/12、kill9 7/7、isolation 34+2、foreign_keys 32+12、multidb 53+20、shutdown 13/13） | 全过 |
+| `tests/isolation_locks_test.sh 3390` | 真实 mysql-connector 多连接/多线程：四种隔离级别可观察差异（RU 脏读/RC 不可重复读/RR 快照/SERIALIZABLE 阻写）、FOR UPDATE/FOR SHARE、gap/next-key/二级索引/无索引表锁、SAVEPOINT 锁回滚、RR DML 快照与范围当前读、1205 超时、1213/40001 死锁牺牲者回滚、并发 FOR UPDATE 递增与并行不同行更新、全局隔离级别 WAL `kill -9` 重启恢复 | 66 + 2 checks |
+| `STORAGE=wal-fast tests/schema_objects_test.sh 3394` 等 | 同一组真实客户端崩溃恢复/并发/约束/权限/优雅关闭门禁在专用 `wal-fast` 引擎上运行（schema_objects 29+15、recovery 12/12、kill9 7/7、isolation 66+2、foreign_keys 32+12、multidb 53+20、shutdown 13/13） | 全过 |
 | `tests/fast_wal_cross_db_test.sh 3401` | 真实 mysql-connector：同一连接 `USE a/b` 与握手指定库切换同名表、相同 SQL 文本的读/写隔离（`wal-fast` 与 `wal` 均运行） | 9 checks |
 | `docs/protocol/pg_redis_interop.log` | PG/Redis 协议脚本原始输出归档（可复现命令见 docs/protocol/README.md） | PASS |
 | `tests/pg_redis_test.sh`（含 PG/Redis 协议验收）与 `tests/charset_test.sh`（mysql-connector 真实客户端字符集/重启持久化验收） | 真实协议脚本：Redis RESP2 首批命令/AUTH/TTL、PG v3 Simple+Extended Query/错误与认证；memory/wal/wal-fast 及 WAL kill -9 后 KV/表数据恢复 | PASS |
-| `tests/fast_wal_parallel_ack_test.sh 3403` | 真实 mysql-connector 并发读写 + 并行 ACK worker/FIFO/增量 apply、CPU 亲和默认与 opt-out、taskset/SCHED_RR 回退路径 | 6+6 checks + fallback |
+| `tests/fast_wal_parallel_ack_test.sh 3403` | 真实 mysql-connector 并发读写 + 并行 ACK worker/FIFO/增量 apply、reactor 延迟移交断连锁/读视图清理、CPU 亲和默认与 opt-out、taskset/SCHED_RR 回退路径 | 6+6 checks + fallback |
 | `tests/mtr_subset.sh 3340` | 自撰 mtr 形态套件（34 例）+ **官方 MySQL mysql-test 子集**（33 例，diff 官方 `.result`） | 34/34；官方 30/30 通过 + 3 skip（9%） |
 | `tests/go_mysql_server_test.sh 3391` | vendor 自 dolthub/go-mysql-server 固定 commit 的 `enginetest/queries` 6201 条候选（真实 mysql-connector 严格比较；结构化 manifest 逐条 skip/xfail 原因；enabled 用例 0 失败） | 3445 enabled 全过，2756 逐条分类 skip/xfail |
 | `tests/orm/run_{gorm,xorm,gomysql_driver,sqlalchemy,prisma,hibernate,laravel}.sh` | 七套真实 MySQL 协议客户端门禁：GORM/XORM 上游全量、go-sql-driver/mysql 上游全量（含 TLS/LOAD DATA/存储过程/BIT/时间精度）、SQLAlchemy、Prisma、Hibernate ORM、Laravel Eloquent；全部连接 `--storage memory` 临时实例，依赖/源码/缓存位于临时目录 | 全过，报告见 `docs/orm_compatibility.md` |

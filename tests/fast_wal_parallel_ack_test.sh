@@ -95,6 +95,14 @@ fi
 python3 "$ROOT/tests/fast_wal_parallel_ack_interop.py" "$PORT" || exit 1
 stop_server
 
+echo "== reactor handoff disconnect cleanup =="
+rm -rf "$DATA"; DATA="$(mktemp -d -t yasql-p-ack.XXXXXX)"
+YASQL_WRITER_REACTOR=1 "$BIN" --host "$HOST" --port "$PORT" --storage wal-fast --data-dir "$DATA" >>"$LOG" 2>&1 &
+SRV=$!
+wait_ready || exit 1
+python3 "$ROOT/tests/reactor_cleanup_interop.py" "$PORT" || exit 1
+stop_server
+
 echo "== scheduler wrapper fallback =="
 YASQL_FORCE_NO_SCHED=1 "$ROOT/scripts/sched_exec.sh" /bin/sh -c 'exit 0' || { echo "  FAIL forced fallback"; exit 1; }
 FAKEBIN="$(mktemp -d)"

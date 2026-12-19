@@ -698,6 +698,19 @@ struct ReactorConn {
     read_buf: Vec<u8>,
 }
 
+impl Drop for ReactorConn {
+    fn drop(&mut self) {
+        let storage = self.storage.as_ref();
+        self.session.close_savepoints(storage);
+        if let Some(txn) = self.session.txn.take() {
+            txn.close_views(storage);
+            txn.rollback();
+        }
+        storage.clear_uncommitted(self.conn_id);
+        storage.release_locks(self.conn_id);
+    }
+}
+
 struct ReactorHub {
     queue: Vec<ReactorConn>,
     acks: Vec<(Arc<std::net::TcpStream>, Vec<u8>)>,
