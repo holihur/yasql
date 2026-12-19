@@ -2,7 +2,7 @@
 
 ## 测试清单
 
-`cargo test --workspace` 共 **240** 项（含 next-key/gap 锁、插入意向锁与 ReadViewPool/GC 新增回归；当前按 workspace crate 分布）：
+`cargo test --workspace` 共 **241** 项（含 next-key/gap 锁、插入意向锁与 ReadViewPool/GC 新增回归；当前按 workspace crate 分布）：
 
 | 测试 | 内容 |
 | --- | --- |
@@ -11,7 +11,7 @@
 | `crates/yasql-exec`（80） | Session/事务/MVCC/隔离锁/DDL/DML/查询/表达式/存储层错误与 SQL 执行回归（原 engine 单测迁入） |
 | `crates/yasql-sql`（15） | 词法/解析器/AST 语法与类型解析回归（原 parser 测试迁入） |
 | `crates/yasql-core`（5） | 字符集/collation 目录、38 字符集矩阵 roundtrip/非法输入、binary 无损、主流 collation 比较/LIKE 核心规则 |
-| `crates/yasql-ir`（5） | IR lowering/校验/常量折叠、SQL 形状缓存与错误传播、KV VM 命令与形状缓存、SHA-1 向量 |
+| `crates/yasql-ir`（6） | IR lowering/校验/常量折叠、SQL 形状缓存与错误传播、KV VM 命令与形状缓存、SHA-1 向量、全数据类型 KV 编解码往返 |
 | `crates/yasql-protocol-mysql`（10） | MySQL wire 包编解码/握手/类型/错误/握手认证 |
 | `crates/yasql-protocol-redis`（4） | RESP2/RESP3 编解码、Redis 8.0 命令元数据注册表（405 条）、arity/子命令/错误解析、HELLO/CLIENT/COMMAND/INFO/CONFIG/模块等框架命令、RESP3 类型转换；数据命令与 Lua 回归在 `tests/redis_storage_interface_it.rs` |
 | `crates/yasql-storage-api`（15） | Storage trait/MVCC State/索引/唯一键/collation 键/记录编解码/schema 字符集旧记录兼容 |
@@ -43,7 +43,7 @@ multidb/shutdown 门禁，确保 10k 门禁采用的专用引擎同样通过真�
 | `STORAGE=wal-fast tests/schema_objects_test.sh 3394` 等 | 同一组真实客户端崩溃恢复/并发/约束/权限/优雅关闭门禁在专用 `wal-fast` 引擎上运行（schema_objects 29+15、recovery 12/12、kill9 7/7、isolation 66+2、foreign_keys 32+12、multidb 53+20、shutdown 13/13） | 全过 |
 | `tests/fast_wal_cross_db_test.sh 3401` | 真实 mysql-connector：同一连接 `USE a/b` 与握手指定库切换同名表、相同 SQL 文本的读/写隔离（`wal-fast` 与 `wal` 均运行） | 9 checks |
 | `docs/protocol/pg_redis_interop.log` | PG/Redis 协议脚本原始输出归档（可复现命令见 docs/protocol/README.md） | PASS |
-| `tests/pg_redis_test.sh`（含 PG/Redis 协议验收与通用 KV 存储接口三引擎/过期/重启回归）与 `tests/charset_test.sh`（mysql-connector 真实客户端字符集/重启持久化验收） | 真实协议脚本：Redis RESP2 首批命令/AUTH/TTL、PG v3 Simple+Extended Query/错误与认证；memory/wal/wal-fast 及 WAL kill -9 后 KV/表数据恢复 | PASS |
+| `tests/pg_redis_test.sh`（含 PG/Redis 协议验收、通用 KV 存储接口与全数据类型命令/字段过期/三引擎重启回归）与 `tests/charset_test.sh`（mysql-connector 真实客户端字符集/重启持久化验收） | 真实协议脚本：Redis RESP2 首批命令/AUTH/TTL、PG v3 Simple+Extended Query/错误与认证；memory/wal/wal-fast 及 WAL kill -9 后 KV/表数据恢复 | PASS |
 | `tests/fast_wal_parallel_ack_test.sh 3403` | 真实 mysql-connector 并发读写 + 并行 ACK worker/FIFO/增量 apply、reactor 延迟移交断连锁/读视图清理、CPU 亲和默认与 opt-out、taskset/SCHED_RR 回退路径 | 6+6 checks + fallback |
 | `tests/mtr_subset.sh 3340` | 自撰 mtr 形态套件（34 例）+ **官方 MySQL mysql-test 子集**（33 例，diff 官方 `.result`） | 34/34；官方 30/30 通过 + 3 skip（9%） |
 | `tests/go_mysql_server_test.sh 3391` | vendor 自 dolthub/go-mysql-server 固定 commit 的 `enginetest/queries` 6201 条候选（真实 mysql-connector 严格比较；结构化 manifest 逐条 skip/xfail 原因；enabled 用例 0 失败） | 3445 enabled 全过，2756 逐条分类 skip/xfail |
@@ -62,7 +62,7 @@ multidb/shutdown 门禁，确保 10k 门禁采用的专用引擎同样通过真�
 
 ```bash
 cargo bench                             # 协议编解码 / 词法语法 / 引擎 / 存储原语
-cargo test --workspace                  # 全部 workspace crate 测试（240 项）
+cargo test --workspace                  # 全部 workspace crate 测试（241 项）
 YASQL_FUZZ_ITERS=200000 cargo test --workspace --test fuzz_it   # 放大 fuzz 轮次
 cargo llvm-cov --lib --tests            # 覆盖率（需 cargo-llvm-cov）
 ```
@@ -178,7 +178,7 @@ cargo llvm-cov --lib --tests            # 覆盖率（需 cargo-llvm-cov）
 ## 原 143 项测试保留与断言迁移说明（t8 验收）
 
 新目标开始前（旧里程碑 HEAD `d856145`）的 **143 项测试用例全部保留**（测试函数名与
-覆盖点均在当前 `cargo test` 的 240 项中，未删除、未改名；新增 36 项）。仅因补齐
+覆盖点均在当前 `cargo test` 的 241 项中，未删除、未改名；新增 36 项）。仅因补齐
 此前"未支持/限制"能力而按 MySQL 语义更新了以下断言，并在对应里程碑的 CHANGELOG
 与新增回归中重复覆盖：
 

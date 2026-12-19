@@ -1,0 +1,1698 @@
+//! Redis data-command execution over the byte-oriented `KvStore` trait.
+//! Values are stored as opaque encoded `KvValue`s in the generic KV layer.
+
+use yasql_core::types::{MysqlError, SqlResult};
+use crate::kv::{decode_value, encode_value, now_ms, HashField, KvEntry, KvStore, KvValue, RespValue, StreamData};
+
+pub(crate) fn error(msg: impl Into<String>) -> MysqlError {
+    MysqlError::new(1105, "HY000", msg.into())
+}
+pub(crate) fn wrongtype() -> MysqlError {
+    error("WRONGTYPE Operation against a key holding the wrong kind of value")
+}
+pub(crate) fn syntax() -> MysqlError {
+    error("ERR syntax error")
+}
+pub(crate) fn not_int() -> MysqlError {
+    error("ERR value is not an integer or out of range")
+}
+pub(crate) fn parse_i64(b: &[u8]) -> SqlResult<i64> {
+    std::str::from_utf8(b)
+        .ok()
+        .and_then(|s| s.parse::<i64>().ok())
+        .ok_or_else(not_int)
+}
+pub(crate) fn parse_u64(b: &[u8]) -> SqlResult<u64> {
+    std::str::from_utf8(b)
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .ok_or_else(not_int)
+}
+pub(crate) fn parse_f64(b: &[u8]) -> SqlResult<f64> {
+    let s = std::str::from_utf8(b).map_err(|_| error("ERR value is not a valid float"))?;
+    let v = s.parse::<f64>().map_err(|_| error("ERR value is not a valid float"))?;
+    if v.is_nan() || v.is_infinite() {
+        return Err(error("ERR increment would produce NaN or Infinity"));
+    }
+    Ok(v)
+}
+pub(crate) fn fmt_f64(v: f64) -> String {
+    if v == 0.0 {
+        "0".to_string()
+    } else if v.is_infinite() {
+        if v > 0.0 { "inf".into() } else { "-inf".into() }
+    } else {
+        format!("{}", v)
+    }
+}
+pub(crate) fn bulk(b: impl AsRef<[u8]>) -> RespValue {
+    RespValue::Bulk(Some(b.as_ref().to_vec()))
+}
+pub(crate) fn simple(s: &str) -> RespValue {
+    RespValue::Simple(s.to_string())
+}
+pub(crate) fn upper(b: &[u8]) -> String {
+    String::from_utf8_lossy(b).to_ascii_uppercase()
+}
+pub(crate) fn eqi(b: &[u8], s: &str) -> bool {
+    b.eq_ignore_ascii_case(s.as_bytes())
+}
+
+pub(crate) fn live_entry(store: &mut dyn KvStore, key: &[u8]) -> SqlResult<Option<KvEntry>> {
+    let Some(e) = store.get_raw(key)? else { return Ok(None) };
+    if e.expire_at_ms.is_some_and(|t| t <= now_ms()) {
+        store.del_raw(key)?;
+        return Ok(None);
+    }
+    Ok(Some(e))
+}
+pub(crate) fn load(store: &mut dyn KvStore, key: &[u8]) -> SqlResult<Option<(KvValue, Option<i64>)>> {
+    match live_entry(store, key)? {
+        Some(e) => Ok(Some((decode_value(&e.value)?, e.expire_at_ms))),
+        None => Ok(None),
+    }
+}
+pub(crate) fn save(store: &mut dyn KvStore, key: &[u8], value: &KvValue, exp: Option<i64>) -> SqlResult<()> {
+    store.set_raw(key, encode_value(value), exp)
+}
+pub(crate) fn save_nonempty(store: &mut dyn KvStore, key: &[u8], value: &KvValue, exp: Option<i64>, empty: bool) -> SqlResult<()> {
+    if empty { store.del_raw(key)?; } else { save(store, key, value, exp)?; }
+    Ok(())
+}
+pub(crate) fn type_name(v: &KvValue) -> &'static str {
+    match v {
+        KvValue::Str(_) | KvValue::Hll(_) => "string",
+        KvValue::Hash(_) => "hash",
+        KvValue::Set(_) => "set",
+        KvValue::List(_) => "list",
+        KvValue::ZSet(_) => "zset",
+        KvValue::Stream(_) => "stream",
+    }
+}
+pub(crate) fn live_entry_exp(store: &mut dyn KvStore, key: &[u8]) -> SqlResult<Option<i64>> {
+    Ok(live_entry(store, key)?.and_then(|e| e.expire_at_ms))
+}
+pub(crate) fn find_bytes(v: &[Vec<u8>], x: &[u8]) -> bool {
+    v.iter().any(|m| m == x)
+}
+
+pub(crate) fn glob_match(pat: &[u8], s: &[u8]) -> bool {
+    fn go(p: &[u8], s: &[u8]) -> bool {
+        if p.is_empty() { return s.is_empty(); }
+        match p[0] {
+            b'*' => {
+                if p.len() == 1 { return true; }
+                (0..=s.len()).any(|i| go(&p[1..], &s[i..]))
+            }
+            b'?' => !s.is_empty() && go(&p[1..], &s[1..]),
+            b'[' => {
+                if s.is_empty() { return false; }
+                let mut i = 1usize;
+                let neg = i < p.len() && (p[i] == b'^' || p[i] == b'!');
+                if neg { i += 1; }
+                let mut matched = false;
+                while i < p.len() && p[i] != b']' {
+                    if i + 2 < p.len() && p[i + 1] == b'-' && p[i + 2] != b']' {
+                        if p[i] <= s[0] && s[0] <= p[i + 2] { matched = true; }
+                        i += 3;
+                    } else {
+                        if p[i] == s[0] { matched = true; }
+                        i += 1;
+                    }
+                }
+                if i >= p.len() || matched == neg { return false; }
+                go(&p[i + 1..], &s[1..])
+            }
+            b'\\' if p.len() > 1 => !s.is_empty() && p[1] == s[0] && go(&p[2..], &s[1..]),
+            c => !s.is_empty() && c == s[0] && go(&p[1..], &s[1..]),
+        }
+    }
+    go(pat, s)
+}
+
+pub(crate) fn all_entries(store: &mut dyn KvStore) -> SqlResult<Vec<(Vec<u8>, KvEntry)>> {
+    let mut out = Vec::new();
+    let mut cursor = 0u64;
+    loop {
+        let (next, page) = store.scan_raw(cursor, 512)?;
+        out.extend(page);
+        if next == 0 || next == cursor { break; }
+        cursor = next;
+    }
+    Ok(out)
+}
+
+pub(crate) fn live_keys(store: &mut dyn KvStore) -> SqlResult<Vec<Vec<u8>>> {
+    let now = now_ms();
+    let entries = all_entries(store)?;
+    let mut keys = Vec::new();
+    let mut expired = Vec::new();
+    for (k, e) in entries {
+        if e.expire_at_ms.is_some_and(|t| t <= now) {
+            expired.push(k);
+        } else {
+            keys.push(k);
+        }
+    }
+    for k in expired { store.del_raw(&k)?; }
+    Ok(keys)
+}
+
+fn pruning_hash(mut h: Vec<HashField>) -> Vec<HashField> {
+    let now = now_ms();
+    h.retain(|f| f.expire_at_ms.is_none_or(|t| t > now));
+    h
+}
+pub(crate) fn load_hash(store: &mut dyn KvStore, key: &[u8]) -> SqlResult<Option<(Vec<HashField>, Option<i64>)>> {
+    let Some((v, exp)) = load(store, key)? else { return Ok(None) };
+    let KvValue::Hash(h) = v else { return Err(wrongtype()) };
+    let h = pruning_hash(h);
+    if h.is_empty() {
+        store.del_raw(key)?;
+        return Ok(None);
+    }
+    Ok(Some((h, exp)))
+}
+pub(crate) fn get_hash_field(h: &[HashField], field: &[u8]) -> Option<Vec<u8>> {
+    h.iter().find(|f| f.field == field).map(|f| f.value.clone())
+}
+pub(crate) type ListValue = Option<(Vec<Vec<u8>>, Option<i64>)>;
+pub(crate) fn get_list(store: &mut dyn KvStore, key: &[u8]) -> SqlResult<ListValue> {
+    match load(store, key)? {
+        None => Ok(None),
+        Some((KvValue::List(l), exp)) => Ok(Some((l, exp))),
+        Some(_) => Err(wrongtype()),
+    }
+}
+pub(crate) type SetValue = Option<(Vec<Vec<u8>>, Option<i64>)>;
+pub(crate) fn get_set(store: &mut dyn KvStore, key: &[u8]) -> SqlResult<SetValue> {
+    match load(store, key)? {
+        None => Ok(None),
+        Some((KvValue::Set(s), exp)) => Ok(Some((s, exp))),
+        Some(_) => Err(wrongtype()),
+    }
+}
+pub(crate) type ZSetValue = Option<(Vec<(Vec<u8>, f64)>, Option<i64>)>;
+pub(crate) fn get_zset(store: &mut dyn KvStore, key: &[u8]) -> SqlResult<ZSetValue> {
+    match load(store, key)? {
+        None => Ok(None),
+        Some((KvValue::ZSet(z), exp)) => Ok(Some((z, exp))),
+        Some(_) => Err(wrongtype()),
+    }
+}
+pub(crate) type StreamValue = Option<(StreamData, Option<i64>)>;
+pub(crate) fn get_stream(store: &mut dyn KvStore, key: &[u8]) -> SqlResult<StreamValue> {
+    match load(store, key)? {
+        None => Ok(None),
+        Some((KvValue::Stream(s), exp)) => Ok(Some((s, exp))),
+        Some(_) => Err(wrongtype()),
+    }
+}
+pub(crate) fn get_string(store: &mut dyn KvStore, key: &[u8]) -> SqlResult<Option<(Vec<u8>, Option<i64>)>> {
+    match load(store, key)? {
+        None => Ok(None),
+        Some((KvValue::Str(s), exp)) => Ok(Some((s, exp))),
+        Some(_) => Err(wrongtype()),
+    }
+}
+
+pub fn execute_data(store: &mut dyn KvStore, name: &str, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    match name {
+        "PING" => Ok(match args.first() { Some(v) => bulk(v), None => simple("PONG") }),
+        "ECHO" => Ok(bulk(&args[0])),
+        "SELECT" | "AUTH" => Ok(simple("OK")),
+        "DEL" | "UNLINK" => cmd_del(store, args),
+        "EXISTS" => cmd_exists(store, args),
+        "TYPE" => cmd_type(store, args),
+        "TTL" => cmd_ttl(store, args, false),
+        "PTTL" => cmd_ttl(store, args, true),
+        "EXPIRE" => cmd_expire(store, args, false, false),
+        "PEXPIRE" => cmd_expire(store, args, true, false),
+        "EXPIREAT" => cmd_expire(store, args, false, true),
+        "PEXPIREAT" => cmd_expire(store, args, true, true),
+        "EXPIRETIME" => cmd_expiretime(store, args, false),
+        "PEXPIRETIME" => cmd_expiretime(store, args, true),
+        "PERSIST" => cmd_persist(store, args),
+        "TOUCH" => cmd_touch(store, args),
+        "KEYS" => cmd_keys(store, args),
+        "SCAN" => cmd_scan(store, args),
+        "RANDOMKEY" => cmd_randomkey(store),
+        "RENAME" => cmd_rename(store, args, false),
+        "RENAMENX" => cmd_rename(store, args, true),
+        "COPY" => cmd_copy(store, args),
+        "DUMP" => cmd_dump(store, args),
+        "RESTORE" => cmd_restore(store, args),
+        "OBJECT" => cmd_object(store, args),
+        "MOVE" => Ok(RespValue::Integer(0)),
+        "SWAPDB" => Ok(simple("OK")),
+        "GET" => cmd_get(store, args),
+        "SET" => cmd_set(store, args),
+        "SETNX" => cmd_setnx(store, args),
+        "SETEX" => cmd_setex(store, args, false),
+        "PSETEX" => cmd_setex(store, args, true),
+        "GETSET" => cmd_getset(store, args),
+        "GETDEL" => cmd_getdel(store, args),
+        "GETEX" => cmd_getex(store, args),
+        "APPEND" => cmd_append(store, args),
+        "STRLEN" => cmd_strlen(store, args),
+        "GETRANGE" | "SUBSTR" => cmd_getrange(store, args),
+        "SETRANGE" => cmd_setrange(store, args),
+        "MGET" => cmd_mget(store, args),
+        "MSET" => cmd_mset(store, args),
+        "MSETNX" => cmd_msetnx(store, args),
+        "INCR" => incrby_impl(store, &args[0], 1),
+        "DECR" => incrby_impl(store, &args[0], -1),
+        "INCRBY" => cmd_incrby_arg(store, args, 1),
+        "DECRBY" => cmd_incrby_arg(store, args, -1),
+        "INCRBYFLOAT" => cmd_incrbyfloat(store, args),
+        "GETBIT" => cmd_getbit(store, args),
+        "SETBIT" => cmd_setbit(store, args),
+        "BITCOUNT" => cmd_bitcount(store, args),
+        "BITPOS" => cmd_bitpos(store, args),
+        "BITOP" => cmd_bitop(store, args),
+        "BITFIELD" | "BITFIELD_RO" => cmd_bitfield(store, args),
+        "LCS" => cmd_lcs(store, args),
+        "HSET" => cmd_hset(store, args, false),
+        "HMSET" => cmd_hset(store, args, true),
+        "HSETNX" => cmd_hsetnx(store, args),
+        "HGET" => cmd_hget(store, args),
+        "HMGET" => cmd_hmget(store, args),
+        "HGETALL" => cmd_hgetall(store, args),
+        "HDEL" => cmd_hdel(store, args),
+        "HEXISTS" => cmd_hexists(store, args),
+        "HLEN" => cmd_hlen(store, args),
+        "HKEYS" => cmd_hkeys(store, args, true),
+        "HVALS" => cmd_hkeys(store, args, false),
+        "HINCRBY" => cmd_hincrby(store, args),
+        "HINCRBYFLOAT" => cmd_hincrbyfloat(store, args),
+        "HSTRLEN" => cmd_hstrlen(store, args),
+        "HRANDFIELD" => cmd_hrandfield(store, args),
+        "HSCAN" => cmd_hscan(store, args),
+        "HEXPIRE" => cmd_hexpire(store, args, false, false),
+        "HPEXPIRE" => cmd_hexpire(store, args, true, false),
+        "HEXPIREAT" => cmd_hexpire(store, args, false, true),
+        "HPEXPIREAT" => cmd_hexpire(store, args, true, true),
+        "HTTL" => cmd_httl(store, args, false, false),
+        "HPTTL" => cmd_httl(store, args, true, false),
+        "HEXPIRETIME" => cmd_httl(store, args, false, true),
+        "HPEXPIRETIME" => cmd_httl(store, args, true, true),
+        "HPERSIST" => cmd_hpersist(store, args),
+        "HGETDEL" => cmd_hgetdel(store, args),
+        "HGETEX" => cmd_hgetex(store, args),
+        "HSETEX" => cmd_hsetex(store, args),
+        "WAIT" => Ok(RespValue::Integer(0)),
+        "WAITAOF" => Ok(RespValue::Array(Some(vec![RespValue::Integer(0), RespValue::Integer(0)]))),
+        "MIGRATE" => Err(error("ERR MIGRATE is not supported")),
+        "LPUSH" => cmd_push(store, args, true, false),
+        "RPUSH" => cmd_push(store, args, false, false),
+        "LPUSHX" => cmd_push(store, args, true, true),
+        "RPUSHX" => cmd_push(store, args, false, true),
+        "LPOP" => cmd_pop(store, args, true),
+        "RPOP" => cmd_pop(store, args, false),
+        "LLEN" => cmd_llen(store, args),
+        "LRANGE" => cmd_lrange(store, args),
+        "LINDEX" => cmd_lindex(store, args),
+        "LSET" => cmd_lset(store, args),
+        "LREM" => cmd_lrem(store, args),
+        "LTRIM" => cmd_ltrim(store, args),
+        "LINSERT" => cmd_linsert(store, args),
+        "LPOS" => cmd_lpos(store, args),
+        "LMOVE" => cmd_lmove(store, args),
+        "RPOPLPUSH" => cmd_rpoplpush(store, args),
+        "LMPOP" => cmd_lmpop(store, args),
+        "SADD" => cmd_sadd(store, args),
+        "SREM" => cmd_srem(store, args),
+        "SMEMBERS" => cmd_smembers(store, args),
+        "SISMEMBER" => cmd_sismember(store, args),
+        "SMISMEMBER" => cmd_smismember(store, args),
+        "SCARD" => cmd_scard(store, args),
+        "SPOP" => cmd_spop(store, args),
+        "SRANDMEMBER" => cmd_srandmember(store, args),
+        "SMOVE" => cmd_smove(store, args),
+        "SDIFF" => cmd_setop(store, args, SetOp::Diff),
+        "SDIFFSTORE" => cmd_setop_store(store, args, SetOp::Diff),
+        "SINTER" => cmd_setop(store, args, SetOp::Inter),
+        "SINTERSTORE" => cmd_setop_store(store, args, SetOp::Inter),
+        "SINTERCARD" => cmd_sintercard(store, args),
+        "SUNION" => cmd_setop(store, args, SetOp::Union),
+        "SUNIONSTORE" => cmd_setop_store(store, args, SetOp::Union),
+        "SSCAN" => cmd_sscan(store, args),
+        "SORT" | "SORT_RO" => crate::kv_extra::cmd_sort(store, args),
+        "DBSIZE" => Ok(RespValue::Integer(live_keys(store)?.len() as i64)),
+        "FLUSHDB" | "FLUSHALL" => { store.flush_db()?; Ok(simple("OK")) }
+        other => crate::kv_extra::execute_extra(store, other, args),
+    }
+}
+
+// -- keyspace --------------------------------------------------------------
+fn cmd_del(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    let mut n = 0i64;
+    for key in args {
+        if store.del_raw(key)? { n += 1; }
+    }
+    Ok(RespValue::Integer(n))
+}
+fn cmd_exists(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    let mut n = 0i64;
+    for key in args {
+        if live_entry(store, key)?.is_some() { n += 1; }
+    }
+    Ok(RespValue::Integer(n))
+}
+fn cmd_type(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    match load(store, &args[0])? {
+        None => Ok(simple("none")),
+        Some((v, _)) => Ok(simple(type_name(&v))),
+    }
+}
+fn cmd_ttl(store: &mut dyn KvStore, args: &[Vec<u8>], ms: bool) -> SqlResult<RespValue> {
+    let Some(e) = live_entry(store, &args[0])? else { return Ok(RespValue::Integer(-2)) };
+    let Some(exp) = e.expire_at_ms else { return Ok(RespValue::Integer(-1)) };
+    let remain = (exp - now_ms()).max(0);
+    Ok(RespValue::Integer(if ms { remain } else { (remain + 500) / 1000 }))
+}
+fn cmd_expire(store: &mut dyn KvStore, args: &[Vec<u8>], ms_unit: bool, absolute: bool) -> SqlResult<RespValue> {
+    let Some(e) = live_entry(store, &args[0])? else { return Ok(RespValue::Integer(0)) };
+    let n = parse_i64(&args[1])?;
+    let (mut nx, mut xx, mut gt, mut lt) = (false, false, false, false);
+    for a in args.iter().skip(2) {
+        match upper(a).as_str() {
+            "NX" => nx = true,
+            "XX" => xx = true,
+            "GT" => gt = true,
+            "LT" => lt = true,
+            _ => return Err(syntax()),
+        }
+    }
+    if (nx && (xx || gt || lt)) || (gt && lt) {
+        return Err(error("ERR NX and XX, GT or LT options at the same time are not compatible"));
+    }
+    let now = now_ms();
+    let when = if absolute {
+        if ms_unit { n } else { n.checked_mul(1000).ok_or_else(not_int)? }
+    } else if ms_unit {
+        now.checked_add(n).ok_or_else(not_int)?
+    } else {
+        now.checked_add(n.checked_mul(1000).ok_or_else(not_int)?).ok_or_else(not_int)?
+    };
+    let cur = e.expire_at_ms;
+    let ok = if nx { cur.is_none() }
+        else if xx { cur.is_some() }
+        else if gt { cur.is_some_and(|c| when > c) }
+        else if lt { cur.is_none_or(|c| when < c) }
+        else { true };
+    if !ok { return Ok(RespValue::Integer(0)); }
+    if when <= now { store.del_raw(&args[0])?; } else { store.set_raw(&args[0], e.value, Some(when))?; }
+    Ok(RespValue::Integer(1))
+}
+fn cmd_expiretime(store: &mut dyn KvStore, args: &[Vec<u8>], ms: bool) -> SqlResult<RespValue> {
+    let Some(e) = live_entry(store, &args[0])? else { return Ok(RespValue::Integer(-2)) };
+    let Some(exp) = e.expire_at_ms else { return Ok(RespValue::Integer(-1)) };
+    Ok(RespValue::Integer(if ms { exp } else { exp / 1000 }))
+}
+fn cmd_persist(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    let Some(e) = live_entry(store, &args[0])? else { return Ok(RespValue::Integer(0)) };
+    if e.expire_at_ms.is_none() { return Ok(RespValue::Integer(0)); }
+    store.set_raw(&args[0], e.value, None)?;
+    Ok(RespValue::Integer(1))
+}
+fn cmd_touch(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    let mut n = 0i64;
+    for k in args { if live_entry(store, k)?.is_some() { n += 1; } }
+    Ok(RespValue::Integer(n))
+}
+fn cmd_keys(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    let keys = live_keys(store)?;
+    Ok(RespValue::Array(Some(keys.into_iter().filter(|k| glob_match(&args[0], k)).map(bulk).collect())))
+}
+fn cmd_scan(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    let cursor = parse_u64(&args[0])?;
+    let mut pattern: Option<Vec<u8>> = None;
+    let mut count = 10usize;
+    let mut ty: Option<String> = None;
+    let mut i = 1;
+    while i < args.len() {
+        match upper(&args[i]).as_str() {
+            "MATCH" => { if i + 1 >= args.len() { return Err(syntax()); } pattern = Some(args[i + 1].clone()); i += 2; }
+            "COUNT" => {
+                if i + 1 >= args.len() { return Err(syntax()); }
+                let n = parse_i64(&args[i + 1])?;
+                if n < 1 { return Err(syntax()); }
+                count = n as usize;
+                i += 2;
+            }
+            "TYPE" => { if i + 1 >= args.len() { return Err(syntax()); } ty = Some(String::from_utf8_lossy(&args[i + 1]).to_ascii_lowercase()); i += 2; }
+            _ => return Err(syntax()),
+        }
+    }
+    let (next, page) = store.scan_raw(cursor, count)?;
+    let now = now_ms();
+    let mut out = Vec::new();
+    for (k, e) in page {
+        if e.expire_at_ms.is_some_and(|t| t <= now) {
+            store.del_raw(&k)?;
+            continue;
+        }
+        if let Some(p) = &pattern { if !glob_match(p, &k) { continue; } }
+        if let Some(t) = &ty {
+            let Some((v, _)) = load(store, &k)? else { continue; };
+            if type_name(&v) != t { continue; }
+        }
+        out.push(bulk(k));
+    }
+    Ok(RespValue::Array(Some(vec![bulk(next.to_string()), RespValue::Array(Some(out))])))
+}
+fn cmd_randomkey(store: &mut dyn KvStore) -> SqlResult<RespValue> {
+    let keys = live_keys(store)?;
+    if keys.is_empty() { return Ok(RespValue::Bulk(None)); }
+    Ok(bulk(&keys[(now_ms().unsigned_abs() as usize) % keys.len()]))
+}
+fn cmd_rename(store: &mut dyn KvStore, args: &[Vec<u8>], nx: bool) -> SqlResult<RespValue> {
+    let Some(e) = live_entry(store, &args[0])? else { return Err(error("ERR no such key")); };
+    if args[0] == args[1] { return Ok(if nx { RespValue::Integer(0) } else { simple("OK") }); }
+    if nx && live_entry(store, &args[1])?.is_some() { return Ok(RespValue::Integer(0)); }
+    store.set_raw(&args[1], e.value, e.expire_at_ms)?;
+    store.del_raw(&args[0])?;
+    Ok(if nx { RespValue::Integer(1) } else { simple("OK") })
+}
+fn cmd_copy(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    let Some(e) = live_entry(store, &args[0])? else { return Ok(RespValue::Integer(0)); };
+    let mut replace = false;
+    let mut i = 2;
+    while i < args.len() {
+        match upper(&args[i]).as_str() {
+            "REPLACE" => { replace = true; i += 1; }
+            "DB" => {
+                if i + 1 >= args.len() { return Err(syntax()); }
+                if parse_i64(&args[i + 1])? != 0 { return Err(error("ERR DB index is out of range")); }
+                i += 2;
+            }
+            _ => return Err(syntax()),
+        }
+    }
+    if !replace && live_entry(store, &args[1])?.is_some() { return Ok(RespValue::Integer(0)); }
+    store.set_raw(&args[1], e.value, e.expire_at_ms)?;
+    Ok(RespValue::Integer(1))
+}
+const DUMP_MAGIC: &[u8] = b"YASQLDUMP1";
+fn cmd_dump(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    let Some(e) = live_entry(store, &args[0])? else { return Ok(RespValue::Bulk(None)); };
+    let mut out = DUMP_MAGIC.to_vec();
+    out.extend_from_slice(&(e.value.len() as u64).to_le_bytes());
+    out.extend_from_slice(&e.value);
+    Ok(RespValue::Bulk(Some(out)))
+}
+fn cmd_restore(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    let ttl = parse_i64(&args[1])?;
+    if ttl < 0 { return Err(error("ERR Invalid TTL value, must be >= 0")); }
+    let mut replace = false;
+    let mut absttl = false;
+    for a in args.iter().skip(3) {
+        match upper(a).as_str() {
+            "REPLACE" => replace = true,
+            "ABSTTL" => absttl = true,
+            _ => return Err(syntax()),
+        }
+    }
+    if !replace && live_entry(store, &args[0])?.is_some() {
+        return Err(error("BUSYKEY Target key name already exists."));
+    }
+    let data = &args[2];
+    if !data.starts_with(DUMP_MAGIC) || data.len() < DUMP_MAGIC.len() + 8 {
+        return Err(error("ERR DUMP payload version or checksum are wrong"));
+    }
+    let p = DUMP_MAGIC.len();
+    let len = u64::from_le_bytes(data[p..p + 8].try_into().unwrap()) as usize;
+    if p + 8 + len != data.len() { return Err(error("ERR DUMP payload version or checksum are wrong")); }
+    let raw = data[p + 8..].to_vec();
+    decode_value(&raw)?;
+    let exp = if ttl == 0 { None } else if absttl { Some(ttl) } else { Some(now_ms().saturating_add(ttl)) };
+    store.set_raw(&args[0], raw, exp)?;
+    Ok(simple("OK"))
+}
+fn cmd_object(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    let sub = upper(&args[0]);
+    match sub.as_str() {
+        "HELP" => Ok(RespValue::Array(Some(vec![bulk("OBJECT ENCODING|REFCOUNT|IDLETIME|FREQ key")]))),
+        "ENCODING" | "REFCOUNT" | "IDLETIME" | "FREQ" => {
+            if args.len() != 2 { return Err(error("ERR wrong number of arguments for 'object|encoding' command")); }
+            let Some((v, _)) = load(store, &args[1])? else { return Err(error("ERR no such key")); };
+            match sub.as_str() {
+                "ENCODING" => Ok(bulk(match v {
+                    KvValue::Str(_) | KvValue::Hll(_) => "embstr",
+                    KvValue::Hash(_) => "listpack",
+                    KvValue::Set(_) => "listpack",
+                    KvValue::List(_) => "quicklist",
+                    KvValue::ZSet(_) => "listpack",
+                    KvValue::Stream(_) => "stream",
+                })),
+                "REFCOUNT" => Ok(RespValue::Integer(1)),
+                _ => Ok(RespValue::Integer(0)),
+            }
+        }
+        _ => Err(error(format!("ERR Unknown subcommand or wrong number of arguments for '{}'. Try OBJECT HELP.", sub))),
+    }
+}
+
+// -- strings ---------------------------------------------------------------
+fn cmd_get(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    Ok(match get_string(store, &args[0])? { Some((s, _)) => bulk(s), None => RespValue::Bulk(None) })
+}
+fn cmd_set(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    let key = &args[0];
+    let value = args[1].clone();
+    let (mut nx, mut xx, mut get_old, mut keepttl) = (false, false, false, false);
+    let mut expire_at: Option<i64> = None;
+    let mut i = 2;
+    while i < args.len() {
+        match upper(&args[i]).as_str() {
+            "NX" => { nx = true; i += 1; }
+            "XX" => { xx = true; i += 1; }
+            "GET" => { get_old = true; i += 1; }
+            "KEEPTTL" => { keepttl = true; i += 1; }
+            o @ ("EX" | "PX" | "EXAT" | "PXAT") => {
+                if i + 1 >= args.len() { return Err(syntax()); }
+                let n = parse_i64(&args[i + 1])?;
+                if n <= 0 { return Err(error("ERR invalid expire time in 'set' command")); }
+                let now = now_ms();
+                expire_at = Some(match o {
+                    "EX" => now.saturating_add(n.saturating_mul(1000)),
+                    "PX" => now.saturating_add(n),
+                    "EXAT" => n.saturating_mul(1000),
+                    _ => n,
+                });
+                i += 2;
+            }
+            _ => return Err(syntax()),
+        }
+    }
+    if nx && xx { return Err(syntax()); }
+    if keepttl && expire_at.is_some() { return Err(syntax()); }
+    let old = live_entry(store, key)?;
+    let old_reply = if get_old {
+        match old.as_ref() {
+            Some(e) => match decode_value(&e.value)? {
+                KvValue::Str(s) => bulk(s),
+                _ => return Err(wrongtype()),
+            },
+            None => RespValue::Bulk(None),
+        }
+    } else { simple("OK") };
+    let exists = old.is_some();
+    if (nx && exists) || (xx && !exists) {
+        return Ok(if get_old { old_reply } else { RespValue::Bulk(None) });
+    }
+    let exp = if keepttl { old.as_ref().and_then(|e| e.expire_at_ms) } else { expire_at };
+    store.set_raw(key, encode_value(&KvValue::Str(value)), exp)?;
+    Ok(old_reply)
+}
+fn cmd_setnx(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    if live_entry(store, &args[0])?.is_some() { return Ok(RespValue::Integer(0)); }
+    store.set_raw(&args[0], encode_value(&KvValue::Str(args[1].clone())), None)?;
+    Ok(RespValue::Integer(1))
+}
+fn cmd_setex(store: &mut dyn KvStore, args: &[Vec<u8>], ms: bool) -> SqlResult<RespValue> {
+    let n = parse_i64(&args[1])?;
+    if n <= 0 { return Err(error("ERR invalid expire time in 'setex' command")); }
+    let exp = now_ms().saturating_add(if ms { n } else { n.saturating_mul(1000) });
+    store.set_raw(&args[0], encode_value(&KvValue::Str(args[2].clone())), Some(exp))?;
+    Ok(simple("OK"))
+}
+fn cmd_getset(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    let old = match get_string(store, &args[0])? {
+        Some((s, _)) => RespValue::Bulk(Some(s)),
+        None => RespValue::Bulk(None),
+    };
+    store.set_raw(&args[0], encode_value(&KvValue::Str(args[1].clone())), None)?;
+    Ok(old)
+}
+fn cmd_getdel(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    let v = match get_string(store, &args[0])? {
+        Some((s, _)) => RespValue::Bulk(Some(s)),
+        None => return Ok(RespValue::Bulk(None)),
+    };
+    store.del_raw(&args[0])?;
+    Ok(v)
+}
+fn cmd_getex(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    let mut exp: Option<Option<i64>> = None;
+    let mut i = 1;
+    while i < args.len() {
+        match upper(&args[i]).as_str() {
+            "PERSIST" => { exp = Some(None); i += 1; }
+            o @ ("EX" | "PX" | "EXAT" | "PXAT") => {
+                if i + 1 >= args.len() { return Err(syntax()); }
+                let n = parse_i64(&args[i + 1])?;
+                if n <= 0 { return Err(error("ERR invalid expire time in 'getex' command")); }
+                let now = now_ms();
+                let when = match o {
+                    "EX" => now.saturating_add(n.saturating_mul(1000)),
+                    "PX" => now.saturating_add(n),
+                    "EXAT" => n.saturating_mul(1000),
+                    _ => n,
+                };
+                exp = Some(Some(when));
+                i += 2;
+            }
+            _ => return Err(syntax()),
+        }
+    }
+    let Some(e) = live_entry(store, &args[0])? else { return Ok(RespValue::Bulk(None)); };
+    let KvValue::Str(s) = decode_value(&e.value)? else { return Err(wrongtype()); };
+    if let Some(new_exp) = exp {
+        if let Some(when) = new_exp {
+            if when <= now_ms() { store.del_raw(&args[0])?; } else { store.set_raw(&args[0], e.value, Some(when))?; }
+        } else if e.expire_at_ms.is_some() {
+            store.set_raw(&args[0], e.value, None)?;
+        }
+    }
+    Ok(RespValue::Bulk(Some(s)))
+}
+fn cmd_append(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    let cur = get_string(store, &args[0])?;
+    let exp = cur.as_ref().and_then(|(_, e)| *e);
+    let mut s = cur.map(|(s, _)| s).unwrap_or_default();
+    s.extend_from_slice(&args[1]);
+    let len = s.len() as i64;
+    store.set_raw(&args[0], encode_value(&KvValue::Str(s)), exp)?;
+    Ok(RespValue::Integer(len))
+}
+fn cmd_strlen(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    Ok(RespValue::Integer(get_string(store, &args[0])?.map(|(s, _)| s.len() as i64).unwrap_or(0)))
+}
+fn cmd_getrange(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    let start = parse_i64(&args[1])?;
+    let end = parse_i64(&args[2])?;
+    let s = match get_string(store, &args[0])? { Some((s, _)) => s, None => return Ok(bulk("")) };
+    let len = s.len() as i64;
+    let mut a = if start < 0 { len + start } else { start };
+    let mut b = if end < 0 { len + end } else { end };
+    if a < 0 { a = 0; }
+    if b >= len { b = len - 1; }
+    if a > b || a >= len || b < 0 { return Ok(bulk("")); }
+    Ok(RespValue::Bulk(Some(s[a as usize..=b as usize].to_vec())))
+}
+fn cmd_setrange(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    let off = parse_i64(&args[1])?;
+    if off < 0 { return Err(error("ERR offset is out of range")); }
+    let off = off as usize;
+    if off + args[2].len() > 512 * 1024 * 1024 { return Err(error("ERR string exceeds maximum allowed size (proto-max-bulk-len)")); }
+    let cur = get_string(store, &args[0])?;
+    let exp = cur.as_ref().and_then(|(_, e)| *e);
+    let mut s = cur.map(|(s, _)| s).unwrap_or_default();
+    if args[2].is_empty() { return Ok(RespValue::Integer(s.len() as i64)); }
+    if s.len() < off + args[2].len() { s.resize(off + args[2].len(), 0); }
+    s[off..off + args[2].len()].copy_from_slice(&args[2]);
+    let n = s.len() as i64;
+    store.set_raw(&args[0], encode_value(&KvValue::Str(s)), exp)?;
+    Ok(RespValue::Integer(n))
+}
+fn cmd_mget(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    let mut out = Vec::new();
+    for k in args {
+        let r = match load(store, k)? {
+            Some((KvValue::Str(s), _)) => RespValue::Bulk(Some(s)),
+            _ => RespValue::Bulk(None),
+        };
+        out.push(r);
+    }
+    Ok(RespValue::Array(Some(out)))
+}
+fn cmd_mset(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    if args.len() < 2 || !args.len().is_multiple_of(2) { return Err(syntax()); }
+    let mut i = 0;
+    while i < args.len() {
+        store.set_raw(&args[i], encode_value(&KvValue::Str(args[i + 1].clone())), None)?;
+        i += 2;
+    }
+    Ok(simple("OK"))
+}
+fn cmd_msetnx(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    if args.len() < 2 || !args.len().is_multiple_of(2) { return Err(syntax()); }
+    for i in (0..args.len()).step_by(2) {
+        if live_entry(store, &args[i])?.is_some() { return Ok(RespValue::Integer(0)); }
+    }
+    for i in (0..args.len()).step_by(2) {
+        store.set_raw(&args[i], encode_value(&KvValue::Str(args[i + 1].clone())), None)?;
+    }
+    Ok(RespValue::Integer(1))
+}
+fn incrby_impl(store: &mut dyn KvStore, key: &[u8], delta: i64) -> SqlResult<RespValue> {
+    let cur = get_string(store, key)?;
+    let exp = cur.as_ref().and_then(|(_, e)| *e);
+    let old = match cur { None => 0i64, Some((s, _)) => parse_i64(&s)? };
+    let new = old.checked_add(delta).ok_or_else(|| error("ERR increment or decrement would overflow"))?;
+    store.set_raw(key, encode_value(&KvValue::Str(new.to_string().into_bytes())), exp)?;
+    Ok(RespValue::Integer(new))
+}
+fn cmd_incrby_arg(store: &mut dyn KvStore, args: &[Vec<u8>], sign: i64) -> SqlResult<RespValue> {
+    let delta = parse_i64(&args[1])?;
+    let d = delta.checked_mul(sign).ok_or_else(|| error("ERR decrement would overflow"))?;
+    incrby_impl(store, &args[0], d)
+}
+fn cmd_incrbyfloat(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    let delta = parse_f64(&args[1])?;
+    let cur = get_string(store, &args[0])?;
+    let exp = cur.as_ref().and_then(|(_, e)| *e);
+    let old = match cur { None => 0.0, Some((s, _)) => parse_f64(&s)? };
+    let new = old + delta;
+    if !new.is_finite() { return Err(error("ERR increment would produce NaN or Infinity")); }
+    let text = fmt_f64(new);
+    store.set_raw(&args[0], encode_value(&KvValue::Str(text.clone().into_bytes())), exp)?;
+    Ok(bulk(text))
+}
+fn cmd_getbit(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    let off = parse_i64(&args[1])?;
+    if off < 0 { return Err(error("ERR bit offset is not an integer or out of range")); }
+    let s = get_string(store, &args[0])?.map(|(s, _)| s).unwrap_or_default();
+    let byte = (off / 8) as usize;
+    let bit = (off % 8) as u32;
+    Ok(RespValue::Integer(if byte < s.len() { ((s[byte] >> (7 - bit)) & 1) as i64 } else { 0 }))
+}
+fn cmd_setbit(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    let off = parse_i64(&args[1])?;
+    if off < 0 { return Err(error("ERR bit offset is not an integer or out of range")); }
+    let bit = parse_i64(&args[2])?;
+    if bit != 0 && bit != 1 { return Err(error("ERR bit is not an integer or out of range")); }
+    let off = off as usize;
+    let byte = off / 8;
+    if byte >= 512 * 1024 * 1024 { return Err(error("ERR bit offset is not an integer or out of range")); }
+    let exp = live_entry_exp(store, &args[0])?;
+    let mut s = get_string(store, &args[0])?.map(|(s, _)| s).unwrap_or_default();
+    if s.len() <= byte { s.resize(byte + 1, 0); }
+    let shift = 7 - (off % 8) as u32;
+    let old = (s[byte] >> shift) & 1;
+    if bit == 1 { s[byte] |= 1 << shift; } else { s[byte] &= !(1 << shift); }
+    store.set_raw(&args[0], encode_value(&KvValue::Str(s)), exp)?;
+    Ok(RespValue::Integer(old as i64))
+}
+
+fn cmd_bitcount(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    if args.len() == 2 || args.len() > 5 { return Err(syntax()); }
+    let s = get_string(store, &args[0])?.map(|(s, _)| s).unwrap_or_default();
+    if args.len() == 1 {
+        return Ok(RespValue::Integer(s.iter().map(|b| b.count_ones() as i64).sum()));
+    }
+    let bit_mode = args.len() == 5 && eqi(&args[4], "BIT");
+    if args.len() == 5 && !bit_mode && !eqi(&args[4], "BYTE") { return Err(syntax()); }
+    let total = if bit_mode { s.len() * 8 } else { s.len() };
+    let st = parse_i64(&args[1])?;
+    let en = parse_i64(&args[2])?;
+    let mut a = if st < 0 { total as i64 + st } else { st };
+    let mut b = if en < 0 { total as i64 + en } else { en };
+    if a < 0 { a = 0; }
+    if b >= total as i64 { b = total as i64 - 1; }
+    if a > b || a >= total as i64 || b < 0 { return Ok(RespValue::Integer(0)); }
+    let mut count = 0i64;
+    for idx in a as usize..(b as usize + 1) {
+        if bit_mode {
+            if (s[idx / 8] >> (7 - (idx % 8))) & 1 == 1 { count += 1; }
+        } else {
+            count += s[idx].count_ones() as i64;
+        }
+    }
+    Ok(RespValue::Integer(count))
+}
+fn cmd_bitpos(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    let bit = parse_i64(&args[1])?;
+    if bit != 0 && bit != 1 { return Err(error("ERR The bit argument must be 1 or 0.")); }
+    let s = get_string(store, &args[0])?.map(|(s, _)| s).unwrap_or_default();
+    let bit_mode = args.len() >= 5 && eqi(&args[4], "BIT");
+    if args.len() >= 5 && !bit_mode && !eqi(&args[4], "BYTE") { return Err(syntax()); }
+    let total = if bit_mode { s.len() * 8 } else { s.len() };
+    let mut start = if let Some(a) = args.get(2) { let v = parse_i64(a)?; if v < 0 { total as i64 + v } else { v } } else { 0 };
+    let end_given = args.get(3).is_some();
+    let mut end = if let Some(a) = args.get(3) { let v = parse_i64(a)?; if v < 0 { total as i64 + v } else { v } } else { total as i64 - 1 };
+    if start < 0 { start = 0; }
+    if end >= total as i64 { end = total as i64 - 1; }
+    if args.len() > 5 { return Err(syntax()); }
+    if start > end || end < 0 { return Ok(RespValue::Integer(-1)); }
+    let (bs, be) = if bit_mode { (start as usize, (end + 1) as usize) } else { (start as usize * 8, (end as usize + 1) * 8) };
+    for idx in bs..be {
+        let v = (s[idx / 8] >> (7 - (idx % 8))) & 1;
+        if v as i64 == bit { return Ok(RespValue::Integer(idx as i64)); }
+    }
+    if bit == 0 && !end_given { return Ok(RespValue::Integer((s.len() * 8) as i64)); }
+    Ok(RespValue::Integer(-1))
+}
+fn cmd_bitop(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    let op = upper(&args[0]);
+    let dest = args[1].clone();
+    let keys = &args[2..];
+    if op == "NOT" && keys.len() != 1 { return Err(error("ERR BITOP NOT must be called with a single source key.")); }
+    if keys.is_empty() { return Err(syntax()); }
+    let mut srcs = Vec::new();
+    for k in keys {
+        srcs.push(match load(store, k)? { None => Vec::new(), Some((KvValue::Str(s), _)) => s, Some(_) => return Err(wrongtype()) });
+    }
+    if op == "NOT" {
+        let mut out = srcs[0].clone();
+        for b in &mut out { *b = !*b; }
+        if out.is_empty() { store.del_raw(&dest)?; } else { store.set_raw(&dest, encode_value(&KvValue::Str(out.clone())), None)?; }
+        return Ok(RespValue::Integer(out.len() as i64));
+    }
+    let maxlen = srcs.iter().map(|s| s.len()).max().unwrap_or(0);
+    let mut out = vec![0u8; maxlen];
+    for (i, dst) in out.iter_mut().enumerate() {
+        let mut acc = if op == "AND" { 0xff } else { 0 };
+        for s in &srcs {
+            let v = *s.get(i).unwrap_or(&0);
+            match op.as_str() {
+                "AND" => acc &= v,
+                "OR" => acc |= v,
+                "XOR" => acc ^= v,
+                _ => return Err(syntax()),
+            }
+        }
+        *dst = acc;
+    }
+    if out.is_empty() { store.del_raw(&dest)?; } else { store.set_raw(&dest, encode_value(&KvValue::Str(out.clone())), None)?; }
+    Ok(RespValue::Integer(out.len() as i64))
+}
+fn cmd_bitfield(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    let mut s = get_string(store, &args[0])?.map(|(s, _)| s).unwrap_or_default();
+    let exp = live_entry_exp(store, &args[0])?;
+    let mut out = Vec::new();
+    let mut i = 1;
+    let mut dirty = false;
+    let mut overflow = "WRAP".to_string();
+    while i < args.len() {
+        let op = upper(&args[i]);
+        i += 1;
+        if op == "OVERFLOW" {
+            if i >= args.len() { return Err(syntax()); }
+            overflow = upper(&args[i]);
+            if !matches!(overflow.as_str(), "WRAP" | "SAT" | "FAIL") { return Err(syntax()); }
+            i += 1;
+            continue;
+        }
+        if i + 1 >= args.len() { return Err(syntax()); }
+        let ty = String::from_utf8_lossy(&args[i]).to_string();
+        let offset_arg = String::from_utf8_lossy(&args[i + 1]).to_string();
+        i += 2;
+        let signed = ty.starts_with('i');
+        let width: u32 = ty[1..].parse().map_err(|_| syntax())?;
+        if width == 0 || width > 64 { return Err(error("ERR Invalid bitfield type")); }
+        let offset = if let Some(rest) = offset_arg.strip_prefix('#') {
+            let n = rest.parse::<i64>().map_err(|_| error("ERR bit offset is not an integer or out of range"))?;
+            if n < 0 { return Err(error("ERR bit offset is not an integer or out of range")); }
+            n as usize * width as usize
+        } else {
+            let n = parse_i64(offset_arg.as_bytes())?;
+            if n < 0 { return Err(error("ERR bit offset is not an integer or out of range")); }
+            n as usize
+        };
+        let read_bits = |s: &[u8]| -> u64 {
+            let mut v = 0u64;
+            for k in 0..width as usize {
+                let idx = offset + k;
+                let b = if idx / 8 < s.len() { (s[idx / 8] >> (7 - (idx % 8))) & 1 } else { 0 };
+                v = (v << 1) | b as u64;
+            }
+            v
+        };
+        let write_bits = |s: &mut Vec<u8>, val: u64| {
+            let need = (offset + width as usize).div_ceil(8);
+            if s.len() < need { s.resize(need, 0); }
+            for k in 0..width as usize {
+                let idx = offset + k;
+                let shift = 7 - (idx % 8);
+                let bit = ((val >> (width as usize - 1 - k)) & 1) as u8;
+                if bit == 1 { s[idx / 8] |= 1 << shift; } else { s[idx / 8] &= !(1 << shift); }
+            }
+        };
+        let as_signed = |raw: u64| -> i64 {
+            if signed && width < 64 && (raw & (1u64 << (width - 1))) != 0 {
+                (raw | (!0u64 << width)) as i64
+            } else { raw as i64 }
+        };
+        let wrap = |val: i64| -> Result<u64, MysqlError> {
+            let min = if signed { -(1i128 << (width - 1)) } else { 0 };
+            let max = if signed { (1i128 << (width - 1)) - 1 } else { (1i128 << width) - 1 };
+            let v = val as i128;
+            if v >= min && v <= max { Ok((v as u64) & if width == 64 { u64::MAX } else { (1u64 << width) - 1 }) }
+            else {
+                match overflow.as_str() {
+                    "SAT" => Ok(if v < min { (min as i64) as u64 } else { (max as i64) as u64 }),
+                    "FAIL" => Err(error("ERR Overflow in bitfield")),
+                    _ => {
+                        let mask = if width == 64 { u64::MAX } else { (1u64 << width) - 1 };
+                        Ok((v as u64) & mask)
+                    }
+                }
+            }
+        };
+        match op.as_str() {
+            "GET" => out.push(RespValue::Integer(as_signed(read_bits(&s)))),
+            "SET" => {
+                if i >= args.len() { return Err(syntax()); }
+                let val = parse_i64(&args[i])?;
+                i += 1;
+                let old = as_signed(read_bits(&s));
+                write_bits(&mut s, wrap(val)?);
+                dirty = true;
+                out.push(RespValue::Integer(old));
+            }
+            "INCRBY" => {
+                if i >= args.len() { return Err(syntax()); }
+                let delta = parse_i64(&args[i])?;
+                i += 1;
+                let old = as_signed(read_bits(&s));
+                let new = old.checked_add(delta).ok_or_else(|| error("ERR increment would overflow"))?;
+                write_bits(&mut s, wrap(new)?);
+                dirty = true;
+                out.push(RespValue::Integer(new));
+            }
+            _ => return Err(syntax()),
+        }
+    }
+    if dirty { store.set_raw(&args[0], encode_value(&KvValue::Str(s)), exp)?; }
+    Ok(RespValue::Array(Some(out)))
+}
+fn cmd_lcs(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    let a = get_string(store, &args[0])?.map(|(s, _)| s).unwrap_or_default();
+    let b = get_string(store, &args[1])?.map(|(s, _)| s).unwrap_or_default();
+    let mut dp = vec![vec![0usize; b.len() + 1]; a.len() + 1];
+    for i in 0..a.len() {
+        for j in 0..b.len() {
+            dp[i + 1][j + 1] = if a[i] == b[j] { dp[i][j] + 1 } else { dp[i][j + 1].max(dp[i + 1][j]) };
+        }
+    }
+    if args.iter().skip(2).any(|x| eqi(x, "LEN")) { return Ok(RespValue::Integer(dp[a.len()][b.len()] as i64)); }
+    let mut out = Vec::with_capacity(dp[a.len()][b.len()]);
+    let (mut i, mut j) = (a.len(), b.len());
+    while i > 0 && j > 0 {
+        if a[i - 1] == b[j - 1] { out.push(a[i - 1]); i -= 1; j -= 1; }
+        else if dp[i - 1][j] >= dp[i][j - 1] { i -= 1; } else { j -= 1; }
+    }
+    out.reverse();
+    Ok(RespValue::Bulk(Some(out)))
+}
+
+// -- hashes ----------------------------------------------------------------
+fn cmd_hset(store: &mut dyn KvStore, args: &[Vec<u8>], is_hmset: bool) -> SqlResult<RespValue> {
+    if args.len() < 3 || !(args.len() - 1).is_multiple_of(2) { return Err(error("ERR wrong number of arguments for 'hset' command")); }
+    let (mut h, exp) = load_hash(store, &args[0])?.unwrap_or((Vec::new(), live_entry_exp(store, &args[0])?));
+    let mut added = 0i64;
+    let mut i = 1;
+    while i < args.len() {
+        if let Some(f) = h.iter_mut().find(|f| f.field == args[i]) {
+            f.value = args[i + 1].clone();
+            f.expire_at_ms = None;
+        } else {
+            h.push(HashField { field: args[i].clone(), value: args[i + 1].clone(), expire_at_ms: None });
+            added += 1;
+        }
+        i += 2;
+    }
+    save(store, &args[0], &KvValue::Hash(h), exp)?;
+    Ok(if is_hmset { simple("OK") } else { RespValue::Integer(added) })
+}
+fn cmd_hsetnx(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    let (mut h, exp) = load_hash(store, &args[0])?.unwrap_or((Vec::new(), live_entry_exp(store, &args[0])?));
+    if h.iter().any(|f| f.field == args[1]) { return Ok(RespValue::Integer(0)); }
+    h.push(HashField { field: args[1].clone(), value: args[2].clone(), expire_at_ms: None });
+    save(store, &args[0], &KvValue::Hash(h), exp)?;
+    Ok(RespValue::Integer(1))
+}
+fn cmd_hget(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    Ok(match load_hash(store, &args[0])? {
+        Some((h, _)) => get_hash_field(&h, &args[1]).map(bulk).unwrap_or(RespValue::Bulk(None)),
+        None => RespValue::Bulk(None),
+    })
+}
+fn cmd_hmget(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    let h = load_hash(store, &args[0])?.map(|(h, _)| h).unwrap_or_default();
+    Ok(RespValue::Array(Some(args[1..].iter().map(|f| get_hash_field(&h, f).map(bulk).unwrap_or(RespValue::Bulk(None))).collect())))
+}
+fn cmd_hgetall(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    let h = load_hash(store, &args[0])?.map(|(h, _)| h).unwrap_or_default();
+    let mut out = Vec::with_capacity(h.len() * 2);
+    for f in h { out.push(bulk(f.field)); out.push(bulk(f.value)); }
+    Ok(RespValue::Array(Some(out)))
+}
+fn cmd_hdel(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    let Some((mut h, exp)) = load_hash(store, &args[0])? else { return Ok(RespValue::Integer(0)); };
+    let before = h.len();
+    h.retain(|f| !args[1..].iter().any(|x| x == &f.field));
+    let removed = (before - h.len()) as i64;
+    save_nonempty(store, &args[0], &KvValue::Hash(h), exp, false)?;
+    Ok(RespValue::Integer(removed))
+}
+fn cmd_hexists(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    Ok(RespValue::Integer(load_hash(store, &args[0])?.is_some_and(|(h, _)| h.iter().any(|f| f.field == args[1])) as i64))
+}
+fn cmd_hlen(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    Ok(RespValue::Integer(load_hash(store, &args[0])?.map(|(h, _)| h.len() as i64).unwrap_or(0)))
+}
+fn cmd_hkeys(store: &mut dyn KvStore, args: &[Vec<u8>], keys: bool) -> SqlResult<RespValue> {
+    let h = load_hash(store, &args[0])?.map(|(h, _)| h).unwrap_or_default();
+    Ok(RespValue::Array(Some(h.into_iter().map(|f| bulk(if keys { f.field } else { f.value })).collect())))
+}
+fn cmd_hincrby(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    let delta = parse_i64(&args[2])?;
+    let (mut h, exp) = load_hash(store, &args[0])?.unwrap_or((Vec::new(), live_entry_exp(store, &args[0])?));
+    let old = match h.iter().find(|f| f.field == args[1]) { Some(f) => parse_i64(&f.value)?, None => 0 };
+    let new = old.checked_add(delta).ok_or_else(|| error("ERR increment or decrement would overflow"))?;
+    let val = new.to_string().into_bytes();
+    if let Some(f) = h.iter_mut().find(|f| f.field == args[1]) { f.value = val; f.expire_at_ms = None; }
+    else { h.push(HashField { field: args[1].clone(), value: val, expire_at_ms: None }); }
+    save(store, &args[0], &KvValue::Hash(h), exp)?;
+    Ok(RespValue::Integer(new))
+}
+fn cmd_hincrbyfloat(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    let delta = parse_f64(&args[2])?;
+    let (mut h, exp) = load_hash(store, &args[0])?.unwrap_or((Vec::new(), live_entry_exp(store, &args[0])?));
+    let old = match h.iter().find(|f| f.field == args[1]) { Some(f) => parse_f64(&f.value)?, None => 0.0 };
+    let new = old + delta;
+    if !new.is_finite() { return Err(error("ERR increment would produce NaN or Infinity")); }
+    let val = fmt_f64(new).into_bytes();
+    if let Some(f) = h.iter_mut().find(|f| f.field == args[1]) { f.value = val; f.expire_at_ms = None; }
+    else { h.push(HashField { field: args[1].clone(), value: val, expire_at_ms: None }); }
+    save(store, &args[0], &KvValue::Hash(h), exp)?;
+    Ok(bulk(fmt_f64(new)))
+}
+fn cmd_hstrlen(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    Ok(RespValue::Integer(load_hash(store, &args[0])?.and_then(|(h, _)| get_hash_field(&h, &args[1])).map(|v| v.len() as i64).unwrap_or(0)))
+}
+fn cmd_hrandfield(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    let h = load_hash(store, &args[0])?.map(|(h, _)| h).unwrap_or_default();
+    if args.len() > 3 || (args.len() == 3 && !eqi(&args[2], "WITHVALUES")) { return Err(syntax()); }
+    let with_values = args.get(2).is_some_and(|a| eqi(a, "WITHVALUES"));
+    let Some(count_b) = args.get(1) else {
+        if h.is_empty() { return Ok(RespValue::Bulk(None)); }
+        return Ok(bulk(&h[(now_ms().unsigned_abs() as usize) % h.len()].field));
+    };
+    let n = parse_i64(count_b)?;
+    if n == 0 { return Ok(RespValue::Array(Some(vec![]))); }
+    if h.is_empty() { return Ok(RespValue::Array(Some(vec![]))); }
+    let mut out = Vec::new();
+    if n > 0 {
+        for f in h.iter().take(n as usize) {
+            out.push(bulk(&f.field));
+            if with_values { out.push(bulk(&f.value)); }
+        }
+    } else {
+        for i in 0..(-n) as usize {
+            let f = &h[i % h.len()];
+            out.push(bulk(&f.field));
+            if with_values { out.push(bulk(&f.value)); }
+        }
+    }
+    Ok(RespValue::Array(Some(out)))
+}
+fn cmd_hscan(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    let cursor = parse_u64(&args[1])? as usize;
+    let mut pattern: Option<Vec<u8>> = None;
+    let mut count = 10usize;
+    let mut i = 2;
+    while i < args.len() {
+        match upper(&args[i]).as_str() {
+            "MATCH" => { if i + 1 >= args.len() { return Err(syntax()); } pattern = Some(args[i + 1].clone()); i += 2; }
+            "COUNT" => { if i + 1 >= args.len() { return Err(syntax()); } count = parse_i64(&args[i + 1])?.max(1) as usize; i += 2; }
+            _ => return Err(syntax()),
+        }
+    }
+    let h = load_hash(store, &args[0])?.map(|(h, _)| h).unwrap_or_default();
+    if cursor >= h.len() { return Ok(RespValue::Array(Some(vec![bulk("0"), RespValue::Array(Some(vec![]))]))); }
+    let end = (cursor + count).min(h.len());
+    let next = if end < h.len() { end.to_string() } else { "0".to_string() };
+    let mut out = Vec::new();
+    for f in &h[cursor..end] {
+        if let Some(p) = &pattern { if !glob_match(p, &f.field) { continue; } }
+        out.push(bulk(&f.field));
+        out.push(bulk(&f.value));
+    }
+    Ok(RespValue::Array(Some(vec![bulk(next), RespValue::Array(Some(out))])))
+}
+fn parse_fields_clause(args: &[Vec<u8>], start: usize) -> SqlResult<Vec<Vec<u8>>> {
+    if start >= args.len() || !eqi(&args[start], "FIELDS") || start + 2 > args.len() {
+        return Err(syntax());
+    }
+    let n = parse_i64(&args[start + 1])?;
+    if n < 1 { return Err(error("ERR Parameter `numfields` should be greater than 0")); }
+    let fields = args.get(start + 2..start + 2 + n as usize).ok_or_else(syntax)?.to_vec();
+    if start + 2 + n as usize != args.len() { return Err(syntax()); }
+    Ok(fields)
+}
+fn cmd_hexpire(store: &mut dyn KvStore, args: &[Vec<u8>], ms: bool, absolute: bool) -> SqlResult<RespValue> {
+    if args.len() < 5 { return Err(syntax()); }
+    let time = parse_i64(&args[1])?;
+    if time <= 0 { return Err(error("ERR invalid expire time in 'hexpire' command")); }
+    let mut cond: Option<String> = None;
+    let mut i = 2;
+    while i < args.len() && !eqi(&args[i], "FIELDS") {
+        let o = upper(&args[i]);
+        if !matches!(o.as_str(), "NX" | "XX" | "GT" | "LT") { return Err(syntax()); }
+        if cond.is_some() { return Err(error("ERR NX and XX, GT or LT options at the same time are not compatible")); }
+        cond = Some(o);
+        i += 1;
+    }
+    let fields = parse_fields_clause(args, i)?;
+    let Some((mut h, exp)) = load_hash(store, &args[0])? else {
+        return Ok(RespValue::Array(Some(fields.iter().map(|_| RespValue::Integer(-2)).collect())));
+    };
+    let now = now_ms();
+    let when = if absolute { if ms { time } else { time.saturating_mul(1000) } }
+        else if ms { now.saturating_add(time) } else { now.saturating_add(time.saturating_mul(1000)) };
+    let mut out = Vec::new();
+    for f in &fields {
+        match h.iter_mut().find(|x| x.field == *f) {
+            None => out.push(RespValue::Integer(-2)),
+            Some(x) => {
+                let ok = match cond.as_deref() {
+                    None => true,
+                    Some("NX") => x.expire_at_ms.is_none(),
+                    Some("XX") => x.expire_at_ms.is_some(),
+                    Some("GT") => x.expire_at_ms.is_some_and(|c| when > c),
+                    Some("LT") => x.expire_at_ms.is_none_or(|c| when < c),
+                    _ => false,
+                };
+                if !ok { out.push(RespValue::Integer(0)); }
+                else if when <= now { x.expire_at_ms = Some(0); out.push(RespValue::Integer(1)); }
+                else { x.expire_at_ms = Some(when); out.push(RespValue::Integer(1)); }
+            }
+        }
+    }
+    save_nonempty(store, &args[0], &KvValue::Hash(h), exp, false)?;
+    Ok(RespValue::Array(Some(out)))
+}
+fn cmd_httl(store: &mut dyn KvStore, args: &[Vec<u8>], ms: bool, absolute: bool) -> SqlResult<RespValue> {
+    let fields = parse_fields_clause(args, 1)?;
+    let Some((h, _)) = load_hash(store, &args[0])? else {
+        return Ok(RespValue::Array(Some(fields.iter().map(|_| RespValue::Integer(-2)).collect())));
+    };
+    let now = now_ms();
+    Ok(RespValue::Array(Some(fields.iter().map(|f| match h.iter().find(|x| x.field == *f) {
+        None => RespValue::Integer(-2),
+        Some(x) => match x.expire_at_ms {
+            None => RespValue::Integer(-1),
+            Some(e) => {
+                if absolute { RespValue::Integer(if ms { e } else { e / 1000 }) }
+                else if ms { RespValue::Integer((e - now).max(0)) }
+                else { RespValue::Integer(((e - now).max(0) + 500) / 1000) }
+            }
+        },
+    }).collect())))
+}
+fn cmd_hpersist(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    let fields = parse_fields_clause(args, 1)?;
+    let Some((mut h, exp)) = load_hash(store, &args[0])? else {
+        return Ok(RespValue::Array(Some(fields.iter().map(|_| RespValue::Integer(-2)).collect())));
+    };
+    let mut out = Vec::new();
+    for f in &fields {
+        out.push(match h.iter_mut().find(|x| x.field == *f) {
+            None => RespValue::Integer(-2),
+            Some(x) => if x.expire_at_ms.take().is_some() { RespValue::Integer(1) } else { RespValue::Integer(-1) },
+        });
+    }
+    save(store, &args[0], &KvValue::Hash(h), exp)?;
+    Ok(RespValue::Array(Some(out)))
+}
+fn cmd_hgetdel(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    let fields = parse_fields_clause(args, 1)?;
+    let Some((mut h, exp)) = load_hash(store, &args[0])? else {
+        return Ok(RespValue::Array(Some(fields.iter().map(|_| RespValue::Bulk(None)).collect())));
+    };
+    let mut out = Vec::new();
+    for f in &fields {
+        if let Some(pos) = h.iter().position(|x| x.field == *f) {
+            out.push(RespValue::Bulk(Some(h.remove(pos).value)));
+        } else { out.push(RespValue::Bulk(None)); }
+    }
+    save_nonempty(store, &args[0], &KvValue::Hash(h), exp, false)?;
+    Ok(RespValue::Array(Some(out)))
+}
+
+fn cmd_hgetex(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    if args.len() < 4 { return Err(syntax()); }
+    let mut exp: Option<Option<i64>> = None;
+    let mut i = 1usize;
+    while i < args.len() && !eqi(&args[i], "FIELDS") {
+        match upper(&args[i]).as_str() {
+            "PERSIST" => { exp = Some(None); i += 1; }
+            o @ ("EX" | "PX" | "EXAT" | "PXAT") => {
+                if i + 1 >= args.len() { return Err(syntax()); }
+                let n = parse_i64(&args[i + 1])?;
+                if n <= 0 { return Err(error("ERR invalid expire time in 'hgetex' command")); }
+                let now = now_ms();
+                let when = match o {
+                    "EX" => now.saturating_add(n.saturating_mul(1000)),
+                    "PX" => now.saturating_add(n),
+                    "EXAT" => n.saturating_mul(1000),
+                    _ => n,
+                };
+                exp = Some(Some(when));
+                i += 2;
+            }
+            _ => return Err(syntax()),
+        }
+    }
+    let fields = parse_fields_clause(args, i)?;
+    let Some((mut h, key_exp)) = load_hash(store, &args[0])? else {
+        return Ok(RespValue::Array(Some(fields.iter().map(|_| RespValue::Bulk(None)).collect())));
+    };
+    let mut out = Vec::with_capacity(fields.len());
+    for f in &fields {
+        let value = h.iter().find(|x| x.field == *f).map(|x| x.value.clone());
+        out.push(match value { Some(v) => RespValue::Bulk(Some(v)), None => RespValue::Bulk(None) });
+        if let Some(new_exp) = &exp {
+            if let Some(x) = h.iter_mut().find(|x| x.field == *f) {
+                x.expire_at_ms = *new_exp;
+            }
+        }
+    }
+    if exp.is_some() {
+        let h = pruning_hash(h);
+        save_nonempty(store, &args[0], &KvValue::Hash(h), key_exp, false)?;
+    }
+    Ok(RespValue::Array(Some(out)))
+}
+fn cmd_hsetex(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    if args.len() < 5 { return Err(syntax()); }
+    let (mut fnx, mut fxx, mut keepttl) = (false, false, false);
+    let mut exp: Option<i64> = None;
+    let mut i = 1usize;
+    while i < args.len() && !eqi(&args[i], "FIELDS") {
+        match upper(&args[i]).as_str() {
+            "FNX" => { if fxx { return Err(error("ERR Only one of FXX or FNX arguments can be specified")); } fnx = true; i += 1; }
+            "FXX" => { if fnx { return Err(error("ERR Only one of FXX or FNX arguments can be specified")); } fxx = true; i += 1; }
+            "KEEPTTL" => { keepttl = true; i += 1; }
+            o @ ("EX" | "PX" | "EXAT" | "PXAT") => {
+                if i + 1 >= args.len() { return Err(syntax()); }
+                let n = parse_i64(&args[i + 1])?;
+                if n <= 0 { return Err(error("ERR invalid expire time in 'hsetex' command")); }
+                let now = now_ms();
+                exp = Some(match o {
+                    "EX" => now.saturating_add(n.saturating_mul(1000)),
+                    "PX" => now.saturating_add(n),
+                    "EXAT" => n.saturating_mul(1000),
+                    _ => n,
+                });
+                i += 2;
+            }
+            _ => return Err(syntax()),
+        }
+    }
+    if i + 2 > args.len() || !eqi(&args[i], "FIELDS") { return Err(syntax()); }
+    let n = parse_i64(&args[i + 1])?;
+    if n < 1 { return Err(error("ERR Parameter `numfields` should be greater than 0")); }
+    let n = n as usize;
+    if args.len() != i + 2 + n * 2 { return Err(syntax()); }
+    let pairs: Vec<(Vec<u8>, Vec<u8>)> = args[i + 2..].as_chunks::<2>().0.iter().map(|p| (p[0].clone(), p[1].clone())).collect();
+    let loaded = load_hash(store, &args[0])?;
+    if loaded.is_none() && fxx { return Ok(RespValue::Integer(0)); }
+    let (mut h, key_exp) = match loaded { Some(x) => x, None => (Vec::new(), live_entry_exp(store, &args[0])?) };
+    if fnx || fxx {
+        let mut found = 0usize;
+        for (name, _) in &pairs {
+            if h.iter().any(|x| x.field == *name) { found += 1; }
+        }
+        let all_exist = found == pairs.len();
+        let none_exist = found == 0;
+        if (fnx && !none_exist) || (fxx && !all_exist) {
+            return Ok(RespValue::Integer(0));
+        }
+    }
+    let now = now_ms();
+    for (field, value) in pairs {
+        if let Some(x) = h.iter_mut().find(|x| x.field == field) {
+            x.value = value;
+            if let Some(when) = exp {
+                x.expire_at_ms = Some(when);
+            } else if !keepttl {
+                x.expire_at_ms = None;
+            }
+        } else {
+            h.push(HashField { field, value, expire_at_ms: exp });
+        }
+    }
+    let h = if exp.is_some_and(|w| w <= now) {
+        // Expiration in the past: values are stored but immediately pruned.
+        pruning_hash(h)
+    } else { h };
+    save_nonempty(store, &args[0], &KvValue::Hash(h), key_exp, false)?;
+    Ok(RespValue::Integer(1))
+}
+
+// -- lists -----------------------------------------------------------------
+fn cmd_push(store: &mut dyn KvStore, args: &[Vec<u8>], left: bool, only_exists: bool) -> SqlResult<RespValue> {
+    let cur = get_list(store, &args[0])?;
+    if only_exists && cur.is_none() { return Ok(RespValue::Integer(0)); }
+    let (mut l, exp) = match cur {
+        Some(x) => x,
+        None => (Vec::new(), live_entry_exp(store, &args[0])?),
+    };
+    for v in &args[1..] {
+        if left { l.insert(0, v.clone()); } else { l.push(v.clone()); }
+    }
+    let len = l.len() as i64;
+    save(store, &args[0], &KvValue::List(l), exp)?;
+    Ok(RespValue::Integer(len))
+}
+fn cmd_pop(store: &mut dyn KvStore, args: &[Vec<u8>], left: bool) -> SqlResult<RespValue> {
+    let count = args.get(1).map(|a| parse_i64(a)).transpose()?;
+    if let Some(c) = count { if c < 0 { return Err(error("ERR value is out of range, must be positive")); } }
+    let Some((mut l, exp)) = get_list(store, &args[0])? else { return Ok(RespValue::Bulk(None)); };
+    if l.is_empty() { store.del_raw(&args[0])?; return Ok(RespValue::Bulk(None)); }
+    match count {
+        None => {
+            let v = if left { l.remove(0) } else { l.pop().unwrap() };
+            save_nonempty(store, &args[0], &KvValue::List(l), exp, false)?;
+            Ok(bulk(v))
+        }
+        Some(c) => {
+            let take = (c as usize).min(l.len());
+            let mut out = Vec::new();
+            for _ in 0..take {
+                out.push(bulk(if left { l.remove(0) } else { l.pop().unwrap() }));
+            }
+            save_nonempty(store, &args[0], &KvValue::List(l), exp, false)?;
+            Ok(RespValue::Array(Some(out)))
+        }
+    }
+}
+fn cmd_llen(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    Ok(RespValue::Integer(get_list(store, &args[0])?.map(|(l, _)| l.len() as i64).unwrap_or(0)))
+}
+fn norm_idx(i: i64, len: usize) -> i64 {
+    if i < 0 { len as i64 + i } else { i }
+}
+fn cmd_lrange(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    let start = parse_i64(&args[1])?;
+    let stop = parse_i64(&args[2])?;
+    let Some((l, _)) = get_list(store, &args[0])? else { return Ok(RespValue::Array(Some(vec![]))); };
+    let len = l.len() as i64;
+    let mut s = norm_idx(start, l.len());
+    let mut e = norm_idx(stop, l.len());
+    if s < 0 { s = 0; }
+    if e >= len { e = len - 1; }
+    if s > e || s >= len || e < 0 { return Ok(RespValue::Array(Some(vec![]))); }
+    Ok(RespValue::Array(Some(l[s as usize..=e as usize].iter().map(bulk).collect())))
+}
+fn cmd_lindex(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    let idx = parse_i64(&args[1])?;
+    let Some((l, _)) = get_list(store, &args[0])? else { return Ok(RespValue::Bulk(None)); };
+    let i = norm_idx(idx, l.len());
+    if i < 0 || i >= l.len() as i64 { Ok(RespValue::Bulk(None)) } else { Ok(bulk(&l[i as usize])) }
+}
+fn cmd_lset(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    let idx = parse_i64(&args[1])?;
+    let Some((mut l, exp)) = get_list(store, &args[0])? else { return Err(error("ERR no such key")); };
+    let i = norm_idx(idx, l.len());
+    if i < 0 || i >= l.len() as i64 { return Err(error("ERR index out of range")); }
+    l[i as usize] = args[2].clone();
+    save(store, &args[0], &KvValue::List(l), exp)?;
+    Ok(simple("OK"))
+}
+fn cmd_lrem(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    let cnt = parse_i64(&args[1])?;
+    let Some((mut l, exp)) = get_list(store, &args[0])? else { return Ok(RespValue::Integer(0)); };
+    let mut removed = 0i64;
+    if cnt >= 0 {
+        let mut i = 0;
+        while i < l.len() && (cnt == 0 || removed < cnt) {
+            if l[i] == args[2] { l.remove(i); removed += 1; } else { i += 1; }
+        }
+    } else {
+        let mut i = l.len();
+        while i > 0 && removed < -cnt {
+            i -= 1;
+            if l[i] == args[2] { l.remove(i); removed += 1; }
+        }
+    }
+    save_nonempty(store, &args[0], &KvValue::List(l), exp, false)?;
+    Ok(RespValue::Integer(removed))
+}
+fn cmd_ltrim(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    let start = parse_i64(&args[1])?;
+    let stop = parse_i64(&args[2])?;
+    let Some((l, exp)) = get_list(store, &args[0])? else { return Ok(simple("OK")); };
+    let len = l.len() as i64;
+    let mut s = norm_idx(start, l.len());
+    let mut e = norm_idx(stop, l.len());
+    if s < 0 { s = 0; }
+    if e >= len { e = len - 1; }
+    if s > e || s >= len || e < 0 {
+        store.del_raw(&args[0])?;
+    } else {
+        save(store, &args[0], &KvValue::List(l[s as usize..=e as usize].to_vec()), exp)?;
+    }
+    Ok(simple("OK"))
+}
+fn cmd_linsert(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    let dir = upper(&args[1]);
+    if dir != "BEFORE" && dir != "AFTER" { return Err(syntax()); }
+    let Some((mut l, exp)) = get_list(store, &args[0])? else { return Ok(RespValue::Integer(0)); };
+    let Some(pos) = l.iter().position(|x| x == &args[2]) else { return Ok(RespValue::Integer(-1)); };
+    l.insert(if dir == "BEFORE" { pos } else { pos + 1 }, args[3].clone());
+    let n = l.len() as i64;
+    save(store, &args[0], &KvValue::List(l), exp)?;
+    Ok(RespValue::Integer(n))
+}
+fn cmd_lpos(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    let (mut rank, mut count, mut maxlen) = (1i64, None::<usize>, 0usize);
+    let mut i = 2;
+    while i < args.len() {
+        match upper(&args[i]).as_str() {
+            "RANK" => { if i + 1 >= args.len() { return Err(syntax()); } rank = parse_i64(&args[i + 1])?; if rank == 0 { return Err(error("ERR RANK can't be zero")); } i += 2; }
+            "COUNT" => { if i + 1 >= args.len() { return Err(syntax()); } count = Some(parse_i64(&args[i + 1])?.max(0) as usize); i += 2; }
+            "MAXLEN" => { if i + 1 >= args.len() { return Err(syntax()); } maxlen = parse_i64(&args[i + 1])?.max(0) as usize; i += 2; }
+            _ => return Err(syntax()),
+        }
+    }
+    let Some((l, _)) = get_list(store, &args[0])? else {
+        return Ok(if count.is_some() { RespValue::Array(Some(vec![])) } else { RespValue::Bulk(None) });
+    };
+    let mut found = Vec::new();
+    let limit = if maxlen == 0 { l.len() } else { maxlen.min(l.len()) };
+    if rank > 0 {
+        let mut skip = rank - 1;
+        for (idx, v) in l.iter().enumerate().take(limit) {
+            if v == &args[1] {
+                if skip > 0 { skip -= 1; continue; }
+                found.push(idx as i64);
+                if count.is_none() { break; }
+                if let Some(c) = count { if c > 0 && found.len() >= c { break; } }
+            }
+        }
+    } else {
+        let mut skip = -rank - 1;
+        for (idx, v) in l.iter().enumerate().rev().take(limit) {
+            if v == &args[1] {
+                if skip > 0 { skip -= 1; continue; }
+                found.push(idx as i64);
+                if count.is_none() { break; }
+                if let Some(c) = count { if c > 0 && found.len() >= c { break; } }
+            }
+        }
+    }
+    match count {
+        None => Ok(found.first().map(|i| RespValue::Integer(*i)).unwrap_or(RespValue::Bulk(None))),
+        Some(c) => {
+            if c > 0 { found.truncate(c); }
+            Ok(RespValue::Array(Some(found.into_iter().map(RespValue::Integer).collect())))
+        }
+    }
+}
+fn list_pop(l: &mut Vec<Vec<u8>>, left: bool) -> Option<Vec<u8>> {
+    if l.is_empty() { return None; }
+    Some(if left { l.remove(0) } else { l.pop().unwrap() })
+}
+fn cmd_lmove(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    let from_left = match upper(&args[2]).as_str() { "LEFT" => true, "RIGHT" => false, _ => return Err(syntax()) };
+    let to_left = match upper(&args[3]).as_str() { "LEFT" => true, "RIGHT" => false, _ => return Err(syntax()) };
+    lmove_impl(store, &args[0], &args[1], from_left, to_left)
+}
+fn cmd_rpoplpush(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    lmove_impl(store, &args[0], &args[1], false, true)
+}
+fn lmove_impl(store: &mut dyn KvStore, src: &[u8], dst: &[u8], from_left: bool, to_left: bool) -> SqlResult<RespValue> {
+    let Some((mut sl, sexp)) = get_list(store, src)? else { return Ok(RespValue::Bulk(None)); };
+    let Some(v) = list_pop(sl.as_mut(), from_left) else { return Ok(RespValue::Bulk(None)); };
+    if src == dst {
+        if to_left { sl.insert(0, v.clone()); } else { sl.push(v.clone()); }
+        save(store, src, &KvValue::List(sl), sexp)?;
+        return Ok(bulk(v));
+    }
+    let (mut dl, dexp) = match get_list(store, dst)? { Some(x) => x, None => (Vec::new(), live_entry_exp(store, dst)?) };
+    if to_left { dl.insert(0, v.clone()); } else { dl.push(v.clone()); }
+    save_nonempty(store, src, &KvValue::List(sl), sexp, false)?;
+    save(store, dst, &KvValue::List(dl), dexp)?;
+    Ok(bulk(v))
+}
+fn cmd_lmpop(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    let numkeys = parse_i64(&args[0])?;
+    if numkeys <= 0 { return Err(error("ERR numkeys should be greater than 0")); }
+    let n = numkeys as usize;
+    let keys = args.get(1..1 + n).ok_or_else(syntax)?;
+    let mut i = 1 + n;
+    if i >= args.len() { return Err(syntax()); }
+    let left = match upper(&args[i]).as_str() { "LEFT" => true, "RIGHT" => false, _ => return Err(syntax()) };
+    i += 1;
+    let mut count = 1usize;
+    if i < args.len() {
+        if !eqi(&args[i], "COUNT") || i + 1 >= args.len() { return Err(syntax()); }
+        count = parse_i64(&args[i + 1])?.max(1) as usize;
+    }
+    for k in keys {
+        let Some((mut l, exp)) = get_list(store, k)? else { continue; };
+        if l.is_empty() { continue; }
+        let take = count.min(l.len());
+        let mut out = Vec::new();
+        for _ in 0..take { if let Some(v) = list_pop(&mut l, left) { out.push(bulk(v)); } }
+        save_nonempty(store, k, &KvValue::List(l), exp, false)?;
+        return Ok(RespValue::Array(Some(vec![bulk(k), RespValue::Array(Some(out))])));
+    }
+    Ok(RespValue::Array(None))
+}
+
+// -- sets ------------------------------------------------------------------
+fn cmd_sadd(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    let (mut s, exp) = match get_set(store, &args[0])? {
+        Some(x) => x,
+        None => (Vec::new(), live_entry_exp(store, &args[0])?),
+    };
+    let mut added = 0i64;
+    for m in &args[1..] {
+        if !find_bytes(&s, m) { s.push(m.clone()); added += 1; }
+    }
+    save(store, &args[0], &KvValue::Set(s), exp)?;
+    Ok(RespValue::Integer(added))
+}
+fn cmd_srem(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    let Some((mut s, exp)) = get_set(store, &args[0])? else { return Ok(RespValue::Integer(0)); };
+    let before = s.len();
+    s.retain(|m| !args[1..].iter().any(|x| x == m));
+    let n = (before - s.len()) as i64;
+    save_nonempty(store, &args[0], &KvValue::Set(s), exp, false)?;
+    Ok(RespValue::Integer(n))
+}
+fn cmd_smembers(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    let s = get_set(store, &args[0])?.map(|(s, _)| s).unwrap_or_default();
+    Ok(RespValue::Array(Some(s.into_iter().map(bulk).collect())))
+}
+fn cmd_sismember(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    let s = get_set(store, &args[0])?.map(|(s, _)| s).unwrap_or_default();
+    Ok(RespValue::Integer(find_bytes(&s, &args[1]) as i64))
+}
+fn cmd_smismember(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    let s = get_set(store, &args[0])?.map(|(s, _)| s).unwrap_or_default();
+    Ok(RespValue::Array(Some(args[1..].iter().map(|m| RespValue::Integer(find_bytes(&s, m) as i64)).collect())))
+}
+fn cmd_scard(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    Ok(RespValue::Integer(get_set(store, &args[0])?.map(|(s, _)| s.len() as i64).unwrap_or(0)))
+}
+fn cmd_spop(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    let count = args.get(1).map(|a| parse_i64(a)).transpose()?;
+    if let Some(c) = count { if c < 0 { return Err(error("ERR value is out of range, must be positive")); } }
+    let Some((mut s, exp)) = get_set(store, &args[0])? else { return Ok(RespValue::Bulk(None)); };
+    if s.is_empty() { store.del_raw(&args[0])?; return Ok(RespValue::Bulk(None)); }
+    match count {
+        None => {
+            let m = s.remove((now_ms().unsigned_abs() as usize) % s.len());
+            save_nonempty(store, &args[0], &KvValue::Set(s), exp, false)?;
+            Ok(bulk(m))
+        }
+        Some(c) => {
+            let take = (c as usize).min(s.len());
+            let mut out = Vec::new();
+            for _ in 0..take { out.push(bulk(s.remove(0))); }
+            save_nonempty(store, &args[0], &KvValue::Set(s), exp, false)?;
+            Ok(RespValue::Array(Some(out)))
+        }
+    }
+}
+fn cmd_srandmember(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    let s = get_set(store, &args[0])?.map(|(s, _)| s).unwrap_or_default();
+    let count = args.get(1).map(|a| parse_i64(a)).transpose()?;
+    match count {
+        None => {
+            if s.is_empty() { Ok(RespValue::Bulk(None)) } else { Ok(bulk(&s[(now_ms().unsigned_abs() as usize) % s.len()])) }
+        }
+        Some(c) => {
+            if s.is_empty() { return Ok(RespValue::Array(Some(vec![]))); }
+            let mut out = Vec::new();
+            if c >= 0 {
+                for m in s.iter().take(c as usize) { out.push(bulk(m)); }
+            } else {
+                for i in 0..(-c) as usize { out.push(bulk(&s[i % s.len()])); }
+            }
+            Ok(RespValue::Array(Some(out)))
+        }
+    }
+}
+fn cmd_smove(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    let Some((mut sm, sexp)) = get_set(store, &args[0])? else { return Ok(RespValue::Integer(0)); };
+    let Some(pos) = sm.iter().position(|x| x == &args[2]) else { return Ok(RespValue::Integer(0)); };
+    let (mut dm, dexp) = match get_set(store, &args[1])? { Some(x) => x, None => (Vec::new(), live_entry_exp(store, &args[1])?) };
+    sm.remove(pos);
+    if !find_bytes(&dm, &args[2]) { dm.push(args[2].clone()); }
+    save_nonempty(store, &args[0], &KvValue::Set(sm), sexp, false)?;
+    save(store, &args[1], &KvValue::Set(dm), dexp)?;
+    Ok(RespValue::Integer(1))
+}
+#[derive(Clone, Copy)]
+enum SetOp { Diff, Inter, Union }
+fn compute_setop(store: &mut dyn KvStore, keys: &[Vec<u8>], op: SetOp) -> SqlResult<Vec<Vec<u8>>> {
+    let mut sets = Vec::new();
+    for k in keys { sets.push(get_set(store, k)?.map(|(s, _)| s).unwrap_or_default()); }
+    if sets.is_empty() { return Ok(Vec::new()); }
+    let mut out = sets[0].clone();
+    match op {
+        SetOp::Diff => { for s in &sets[1..] { out.retain(|m| !find_bytes(s, m)); } }
+        SetOp::Inter => { for s in &sets[1..] { out.retain(|m| find_bytes(s, m)); } }
+        SetOp::Union => {
+            for s in &sets[1..] { for m in s { if !find_bytes(&out, m) { out.push(m.clone()); } } }
+        }
+    }
+    Ok(out)
+}
+fn cmd_setop(store: &mut dyn KvStore, args: &[Vec<u8>], op: SetOp) -> SqlResult<RespValue> {
+    let out = compute_setop(store, args, op)?;
+    Ok(RespValue::Array(Some(out.into_iter().map(bulk).collect())))
+}
+fn cmd_setop_store(store: &mut dyn KvStore, args: &[Vec<u8>], op: SetOp) -> SqlResult<RespValue> {
+    let dest = &args[0];
+    let out = compute_setop(store, &args[1..], op)?;
+    let n = out.len() as i64;
+    if out.is_empty() { store.del_raw(dest)?; } else { save(store, dest, &KvValue::Set(out), None)?; }
+    Ok(RespValue::Integer(n))
+}
+fn cmd_sintercard(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    let n = parse_i64(&args[0])?;
+    if n <= 0 { return Err(error("ERR numkeys should be greater than 0")); }
+    let keys = args.get(1..1 + n as usize).ok_or_else(syntax)?;
+    let mut limit = 0usize;
+    let mut i = 1 + n as usize;
+    while i < args.len() {
+        if eqi(&args[i], "LIMIT") && i + 1 < args.len() {
+            let l = parse_i64(&args[i + 1])?;
+            if l < 0 { return Err(error("ERR LIMIT can't be negative")); }
+            limit = l as usize;
+            i += 2;
+        } else { return Err(syntax()); }
+    }
+    let out = compute_setop(store, keys, SetOp::Inter)?;
+    Ok(RespValue::Integer(if limit > 0 { out.len().min(limit) as i64 } else { out.len() as i64 }))
+}
+fn cmd_sscan(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    let cursor = parse_u64(&args[1])? as usize;
+    let mut pattern: Option<Vec<u8>> = None;
+    let mut count = 10usize;
+    let mut i = 2;
+    while i < args.len() {
+        match upper(&args[i]).as_str() {
+            "MATCH" => { if i + 1 >= args.len() { return Err(syntax()); } pattern = Some(args[i + 1].clone()); i += 2; }
+            "COUNT" => { if i + 1 >= args.len() { return Err(syntax()); } count = parse_i64(&args[i + 1])?.max(1) as usize; i += 2; }
+            _ => return Err(syntax()),
+        }
+    }
+    let s = get_set(store, &args[0])?.map(|(s, _)| s).unwrap_or_default();
+    if cursor >= s.len() { return Ok(RespValue::Array(Some(vec![bulk("0"), RespValue::Array(Some(vec![]))]))); }
+    let end = (cursor + count).min(s.len());
+    let next = if end < s.len() { end.to_string() } else { "0".to_string() };
+    let out = s[cursor..end].iter().filter(|m| pattern.as_ref().is_none_or(|p| glob_match(p, m))).map(bulk).collect();
+    Ok(RespValue::Array(Some(vec![bulk(next), RespValue::Array(Some(out))])))
+}

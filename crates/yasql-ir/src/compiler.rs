@@ -218,7 +218,7 @@ thread_local! {
 static NEXT_RUNTIME_ID: AtomicU64 = AtomicU64::new(1);
 
 fn kv_cache_key(cmd: &KvCommand) -> u64 {
-    let shape = format!("{:?}:{}", cmd.opcode(), cmd.arity());
+    let shape = cmd.shape_key();
     fnv1a(&[b"kv", shape.as_bytes()])
 }
 
@@ -521,18 +521,30 @@ mod tests {
     }
 
     impl KvStore for MemKv {
-        fn get_entry(&mut self, key: &str) -> SqlResult<Option<KvEntry>> {
-            Ok(self.map.get(key).cloned())
+        fn get_raw(&mut self, key: &[u8]) -> SqlResult<Option<KvEntry>> {
+            Ok(self.map.get(&String::from_utf8_lossy(key).into_owned()).cloned())
         }
-        fn set_entry(&mut self, key: &str, value: Vec<u8>, expire_at_ms: Option<i64>) -> SqlResult<()> {
-            self.map.insert(key.to_string(), KvEntry { value, expire_at_ms });
+        fn set_raw(&mut self, key: &[u8], value: Vec<u8>, expire_at_ms: Option<i64>) -> SqlResult<()> {
+            self.map.insert(String::from_utf8_lossy(key).into_owned(), KvEntry { value, expire_at_ms });
             Ok(())
         }
-        fn del_key(&mut self, key: &str) -> SqlResult<bool> {
-            Ok(self.map.remove(key).is_some())
+        fn del_raw(&mut self, key: &[u8]) -> SqlResult<bool> {
+            Ok(self.map.remove(&String::from_utf8_lossy(key).into_owned()).is_some())
         }
-        fn list_keys(&mut self) -> SqlResult<Vec<String>> {
-            Ok(self.map.keys().cloned().collect())
+        fn scan_raw(&mut self, cursor: u64, count: usize) -> SqlResult<crate::KvScanResult> {
+            let mut keys: Vec<_> = self.map.keys().cloned().collect();
+            keys.sort();
+            let start = cursor as usize;
+            if start >= keys.len() {
+                return Ok((0, Vec::new()));
+            }
+            let end = (start + count.max(1)).min(keys.len());
+            let next = if end < keys.len() { end as u64 } else { 0 };
+            let items = keys[start..end]
+                .iter()
+                .map(|k| (k.as_bytes().to_vec(), self.map[k].clone()))
+                .collect();
+            Ok((next, items))
         }
         fn flush_db(&mut self) -> SqlResult<()> {
             self.map.clear();

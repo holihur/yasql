@@ -401,6 +401,8 @@ def main():
         try:
             proc, mp, pgp, rp = mk_server(storage, d)
             redis_checks(rp)
+            from redis_data_interop import redis_data_checks, redis_verify_persist
+            redis_data_checks(rp)
             pg_checks(pgp)
             concurrency_checks(rp, pgp)
             pg_extended_error_and_type_checks(pgp)
@@ -419,6 +421,7 @@ def main():
                 p = Pg(pgp)
                 assert pg_rows(p.query("SELECT id, v FROM pg_t WHERE id = 1")) == [["1", "hello"]]
                 p.close()
+                redis_verify_persist(rp)
             print(f"ok {storage}: redis resp + pg wire + concurrency + persistence")
         finally:
             if proc is not None:

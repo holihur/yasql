@@ -27,30 +27,31 @@ impl StorageKvStore {
 }
 
 impl KvStore for StorageKvStore {
-    fn get_entry(&mut self, key: &str) -> SqlResult<Option<KvEntry>> {
-        let Some(e) = self.storage.kv_get(self.namespace, key.as_bytes())? else {
+    fn get_raw(&mut self, key: &[u8]) -> SqlResult<Option<KvEntry>> {
+        let Some(e) = self.storage.kv_get(self.namespace, key)? else {
             return Ok(None);
         };
         Ok(Some(KvEntry { value: e.value, expire_at_ms: e.expire_at_ms }))
     }
 
-    fn set_entry(&mut self, key: &str, value: Vec<u8>, expire_at_ms: Option<i64>) -> SqlResult<()> {
-        self.storage
-            .kv_set(self.namespace, key.as_bytes(), &value, expire_at_ms)?;
+    fn set_raw(&mut self, key: &[u8], value: Vec<u8>, expire_at_ms: Option<i64>) -> SqlResult<()> {
+        self.storage.kv_set(self.namespace, key, &value, expire_at_ms)?;
         Ok(())
     }
 
-    fn del_key(&mut self, key: &str) -> SqlResult<bool> {
-        self.storage.kv_delete(self.namespace, key.as_bytes())
+    fn del_raw(&mut self, key: &[u8]) -> SqlResult<bool> {
+        self.storage.kv_delete(self.namespace, key)
     }
 
-    fn list_keys(&mut self) -> SqlResult<Vec<String>> {
-        let records = self.storage.kv_all(self.namespace)?;
-        let mut keys = Vec::with_capacity(records.len());
-        for r in records {
-            keys.push(String::from_utf8_lossy(&r.key).into_owned());
-        }
-        Ok(keys)
+    fn scan_raw(&mut self, cursor: u64, count: usize) -> SqlResult<yasql_ir::KvScanResult> {
+        let page = self.storage.kv_scan(self.namespace, cursor, count)?;
+        Ok((
+            page.cursor,
+            page.records
+                .into_iter()
+                .map(|r| (r.key, KvEntry { value: r.entry.value, expire_at_ms: r.entry.expire_at_ms }))
+                .collect(),
+        ))
     }
 
     fn flush_db(&mut self) -> SqlResult<()> {
