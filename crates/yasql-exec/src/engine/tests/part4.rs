@@ -447,6 +447,97 @@ use super::*;
     }
 
     #[test]
+    fn rebase_preserves_local_dml_changes_across_commits() {
+        let storage = MemoryStorage::new();
+        let mut a = Session::new(1, "root");
+        let mut b = Session::new(2, "root");
+        let run = |s: &dyn Storage, sess: &mut Session, sql: &str| execute_sql(s, sess, sql);
+        let vals = |s: &dyn Storage, sess: &mut Session, sql: &str| match run(s, sess, sql).unwrap() {
+            Outcome::Rows { rows, .. } => rows,
+            other => panic!("unexpected {:?}", other),
+        };
+        run(&storage, &mut a, "CREATE TABLE rx (id INT PRIMARY KEY, v INT)").unwrap();
+        run(&storage, &mut a, "INSERT INTO rx VALUES (1, 1), (2, 2)").unwrap();
+        run(&storage, &mut a, "CREATE TABLE ry (id INT PRIMARY KEY, v INT)").unwrap();
+        run(&storage, &mut a, "INSERT INTO ry VALUES (1, 1)").unwrap();
+
+        // RR: local UPDATE before a rebase survives a second current-read DML.
+        run(&storage, &mut a, "BEGIN").unwrap();
+        run(&storage, &mut a, "UPDATE rx SET v = 11 WHERE id = 1").unwrap();
+        run(&storage, &mut b, "UPDATE rx SET v = 22 WHERE id = 2").unwrap();
+        run(&storage, &mut a, "UPDATE rx SET v = 111 WHERE id = 2").unwrap();
+        assert_eq!(
+            vals(&storage, &mut a, "SELECT id, v FROM rx ORDER BY id"),
+            vec![
+                vec![Value::Int(1), Value::Int(11)],
+                vec![Value::Int(2), Value::Int(111)],
+            ]
+        );
+        run(&storage, &mut a, "COMMIT").unwrap();
+        assert_eq!(
+            vals(&storage, &mut b, "SELECT v FROM rx ORDER BY id"),
+            vec![vec![Value::Int(11)], vec![Value::Int(111)]]
+        );
+
+        // RR: local INSERT survives a rebase on another table.
+        run(&storage, &mut a, "BEGIN").unwrap();
+        run(&storage, &mut a, "INSERT INTO rx VALUES (10, 10)").unwrap();
+        run(&storage, &mut b, "UPDATE ry SET v = 2 WHERE id = 1").unwrap();
+        run(&storage, &mut a, "UPDATE rx SET v = 112 WHERE id = 1").unwrap();
+        assert_eq!(
+            vals(&storage, &mut a, "SELECT v FROM rx WHERE id = 10"),
+            vec![vec![Value::Int(10)]]
+        );
+        run(&storage, &mut a, "COMMIT").unwrap();
+        assert_eq!(
+            vals(&storage, &mut b, "SELECT v FROM rx WHERE id = 10"),
+            vec![vec![Value::Int(10)]]
+        );
+
+        // RR: local DELETE and cross-table UPDATE survive a rebase.
+        run(&storage, &mut a, "BEGIN").unwrap();
+        run(&storage, &mut a, "DELETE FROM rx WHERE id = 2").unwrap();
+        run(&storage, &mut a, "UPDATE rx SET v = 50 WHERE id = 1").unwrap();
+        run(&storage, &mut b, "UPDATE ry SET v = 3 WHERE id = 1").unwrap();
+        run(&storage, &mut a, "UPDATE ry SET v = 99 WHERE id = 1").unwrap();
+        run(&storage, &mut a, "COMMIT").unwrap();
+        assert_eq!(
+            vals(&storage, &mut b, "SELECT id, v FROM rx ORDER BY id"),
+            vec![
+                vec![Value::Int(1), Value::Int(50)],
+                vec![Value::Int(10), Value::Int(10)],
+            ]
+        );
+        assert_eq!(
+            vals(&storage, &mut b, "SELECT v FROM ry WHERE id = 1"),
+            vec![vec![Value::Int(99)]]
+        );
+
+        // READ COMMITTED per-statement rebase also keeps local writes/commits.
+        let mut c = Session::new(3, "root");
+        run(&storage, &mut c, "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED").unwrap();
+        run(&storage, &mut c, "BEGIN").unwrap();
+        run(&storage, &mut c, "UPDATE rx SET v = 60 WHERE id = 1").unwrap();
+        run(&storage, &mut b, "UPDATE ry SET v = 4 WHERE id = 1").unwrap();
+        assert_eq!(
+            vals(&storage, &mut c, "SELECT v FROM rx WHERE id = 1"),
+            vec![vec![Value::Int(60)]]
+        );
+        run(&storage, &mut c, "INSERT INTO rx VALUES (20, 20)").unwrap();
+        run(&storage, &mut b, "UPDATE ry SET v = 5 WHERE id = 1").unwrap();
+        let _ = vals(&storage, &mut c, "SELECT v FROM ry WHERE id = 1");
+        run(&storage, &mut c, "COMMIT").unwrap();
+        assert_eq!(
+            vals(&storage, &mut b, "SELECT v FROM rx WHERE id = 1"),
+            vec![vec![Value::Int(60)]]
+        );
+        assert_eq!(
+            vals(&storage, &mut b, "SELECT v FROM rx WHERE id = 20"),
+            vec![vec![Value::Int(20)]]
+        );
+    }
+
+    #[test]
     fn deadlock_rollback_releases_read_view() {
         use std::sync::{mpsc, Arc};
         let storage = Arc::new(MemoryStorage::new());

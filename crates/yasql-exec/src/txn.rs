@@ -294,10 +294,14 @@ impl Txn {
                 continue;
             };
             let latest_rows = storage.scan_at(&name, new_snapshot)?;
-            let mut merged: BTreeMap<RowId, Vec<Value>> = latest_rows
+            // `committed` is the new baseline for this write snapshot; `merged`
+            // additionally keeps the transaction's local (uncommitted) diffs
+            // against the old baseline so COMMIT can still emit them.
+            let committed: BTreeMap<RowId, Vec<Value>> = latest_rows
                 .into_iter()
                 .map(|r| (r.id, r.values))
                 .collect();
+            let mut merged = committed.clone();
             let base = self.base.get(&k).cloned().unwrap_or_default();
             let current: BTreeMap<RowId, Vec<Value>> = self
                 .state
@@ -334,8 +338,7 @@ impl Txn {
             let rows: Vec<(RowId, Vec<Value>)> = merged.into_iter().collect();
             self.state.drop_table(&name)?;
             self.state.create_table(schema)?;
-            self.base
-                .insert(k.clone(), rows.iter().cloned().collect());
+            self.base.insert(k.clone(), committed);
             self.state.insert_with_ids_unchecked(&name, rows)?;
         }
         self.snapshot_ts = new_snapshot;
