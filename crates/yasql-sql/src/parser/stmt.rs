@@ -86,8 +86,21 @@ impl Parser {
                 self.parse_grant(false)
             }
             "START" => {
-                self.drain();
-                Ok(Stmt::Begin)
+                self.advance();
+                self.eat_word("TRANSACTION");
+                let mut read_only = false;
+                while !self.at_end() && !self.at_sym(";") {
+                    if self.eat_word("READ") {
+                        if self.eat_word("ONLY") {
+                            read_only = true;
+                        } else if self.eat_word("WRITE") {
+                            read_only = false;
+                        }
+                    } else {
+                        self.advance();
+                    }
+                }
+                Ok(Stmt::Begin { read_only })
             }
             "BEGIN" => {
                 self.advance();
@@ -96,8 +109,9 @@ impl Parser {
                     self.expect_word("END")?;
                     Ok(Stmt::Block { label: None, stmts })
                 } else {
+                    self.eat_word("WORK");
                     self.drain();
-                    Ok(Stmt::Begin)
+                    Ok(Stmt::Begin { read_only: false })
                 }
             }
             "DECLARE" => {
@@ -172,6 +186,61 @@ impl Parser {
                 self.advance();
                 Ok(Stmt::Return(self.parse_expr()?))
             }
+            "SIGNAL" => {
+                self.advance();
+                let mut sqlstate = "45000".to_string();
+                let mut message = String::new();
+                let mut errno: Option<u16> = None;
+                if self.eat_word("SQLSTATE") {
+                    sqlstate = match self.advance() {
+                        Some(Tok::Str(s)) => s,
+                        Some(Tok::Word(w)) => w,
+                        _ => return Err(self.syntax_near("a SQLSTATE value")),
+                    };
+                }
+                if self.eat_word("SET") {
+                    loop {
+                        if self.at_end() || self.at_sym(";") {
+                            break;
+                        }
+                        let name = match self.advance() {
+                            Some(Tok::Word(w)) => w.to_ascii_uppercase(),
+                            Some(Tok::QuotedIdent(w)) => w.to_ascii_uppercase(),
+                            _ => return Err(self.syntax_near("a condition item")),
+                        };
+                        if !self.eat_sym("=") {
+                            return Err(self.syntax_near("="));
+                        }
+                        let expr = self.parse_expr()?;
+                        let val = match expr {
+                            Expr::Lit(Value::Str(s)) => Some(Value::Str(s)),
+                            Expr::Lit(v) => Some(v),
+                            _ => None,
+                        };
+                        match name.as_str() {
+                            "MESSAGE_TEXT" => {
+                                if let Some(v) = val {
+                                    message = v.to_text().unwrap_or_default();
+                                }
+                            }
+                            "MYSQL_ERRNO" => {
+                                if let Some(v) = val {
+                                    errno = v.as_i64().map(|n| n.clamp(0, 65535) as u16);
+                                }
+                            }
+                            _ => {}
+                        }
+                        if !self.eat_sym(",") {
+                            break;
+                        }
+                    }
+                }
+                Ok(Stmt::Signal {
+                    sqlstate,
+                    message,
+                    errno,
+                })
+            }
             "PREPARE" => {
                 self.advance();
                 let name = self.ident()?.to_ascii_lowercase();
@@ -230,6 +299,71 @@ impl Parser {
                     self.expect_sym(")")?;
                 }
                 Ok(Stmt::Call { name, args })
+            }
+            "LOAD" => {
+                self.advance();
+                self.eat_word("DATA");
+                let local = self.eat_word("LOCAL");
+                if !local {
+                    return Err(self.syntax_near("LOAD DATA LOCAL INFILE"));
+                }
+                self.expect_word("INFILE")?;
+                let infile = match self.advance() {
+                    Some(Tok::Str(s)) => s,
+                    _ => return Err(self.syntax_near("an infile path")),
+                };
+                self.expect_word("INTO")?;
+                self.eat_word("TABLE");
+                let table = self.parse_column_name()?;
+                let mut fields_terminated = "\t".to_string();
+                let mut lines_terminated = "\n".to_string();
+                let mut ignore_lines = 0usize;
+                while !self.at_end() && !self.at_sym(";") {
+                    if self.eat_word("FIELDS") || self.eat_word("COLUMNS") {
+                        if self.eat_word("TERMINATED") {
+                            self.expect_word("BY")?;
+                            fields_terminated = match self.advance() {
+                                Some(Tok::Str(s)) => s,
+                                _ => return Err(self.syntax_near("a field delimiter")),
+                            };
+                        } else if self.eat_word("ENCLOSED") || self.eat_word("OPTIONALLY") {
+                            self.eat_word("BY");
+                            let _ = self.advance();
+                        } else if self.eat_word("ESCAPED") {
+                            self.expect_word("BY")?;
+                            let _ = self.advance();
+                        }
+                    } else if self.eat_word("LINES") {
+                        if self.eat_word("TERMINATED") {
+                            self.expect_word("BY")?;
+                            lines_terminated = match self.advance() {
+                                Some(Tok::Str(s)) => s,
+                                _ => return Err(self.syntax_near("a line delimiter")),
+                            };
+                        } else if self.eat_word("STARTING") {
+                            self.eat_word("BY");
+                            let _ = self.advance();
+                        }
+                    } else if self.eat_word("IGNORE") {
+                        if let Some(Tok::Num(n)) = self.advance() {
+                            ignore_lines = n.parse().unwrap_or(0);
+                        }
+                        self.eat_word("LINES");
+                        self.eat_word("ROWS");
+                    } else if self.eat_word("CHARACTER") {
+                        self.eat_word("SET");
+                        let _ = self.advance();
+                    } else {
+                        self.advance();
+                    }
+                }
+                Ok(Stmt::LoadData {
+                    infile,
+                    table,
+                    fields_terminated,
+                    lines_terminated,
+                    ignore_lines,
+                })
             }
             "COMMIT" => {
                 self.drain();

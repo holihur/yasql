@@ -143,6 +143,7 @@ pub fn infer_type(e: &Expr, cols: &[Column]) -> DataType {
                 }
                 "DATE" => return DataType::Date,
                 "__CAST_TIME_FSP" => return DataType::Time,
+                "__CAST_DATETIME_FSP" => return DataType::DateTime,
                 "__CAST_BINARY_LEN" => return DataType::Blob,
                 "__CAST_UNSIGNED" => return DataType::Decimal { precision: 20, scale: 0 },
                 "JSON_TYPE" | "JSON_EXTRACT" | "JSON_UNQUOTE" | "JSON_QUOTE" | "JSON_OBJECT"

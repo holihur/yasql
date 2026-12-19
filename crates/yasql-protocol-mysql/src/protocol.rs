@@ -33,6 +33,7 @@ pub const CAP_DEPRECATE_EOF: u32 = 0x0100_0000;
 /// What we advertise. Deliberately never SSL and never DEPRECATE_EOF so the
 /// classic (EOF-terminated) resultset flow is used by every client.
 pub const SERVER_CAPS: u32 = CAP_LONG_PASSWORD
+    | CAP_LOCAL_FILES
     | CAP_FOUND_ROWS
     | CAP_LONG_FLAG
     | CAP_CONNECT_WITH_DB
@@ -99,18 +100,55 @@ pub use yasql_core::types::{
     MYSQL_TYPE_BLOB,
     MYSQL_TYPE_VAR_STRING,
     MYSQL_TYPE_STRING,
+    MYSQL_TYPE_BIT,
 };
 
 // -- column flags -----------------------------------------------------------
 pub const NOT_NULL_FLAG: u16 = 0x0001;
 pub const PRI_KEY_FLAG: u16 = 0x0002;
+pub const BLOB_FLAG: u16 = 0x0010;
 pub const UNSIGNED_FLAG: u16 = 0x0020;
 pub const BINARY_FLAG: u16 = 0x0080;
+pub const ENUM_FLAG: u16 = 0x0100;
 pub const AUTO_INCREMENT_FLAG: u16 = 0x0200;
+pub const SET_FLAG: u16 = 0x0800;
 
 /// utf8_general_ci, understood by every client.
 pub const CHARSET_UTF8: u8 = 33;
 pub const CHARSET_BINARY: u8 = 63;
+
+fn bit_value_bytes(v: &Value, width: usize) -> Vec<u8> {
+    let mut full = Vec::new();
+    match v {
+        Value::Bytes(b) => full.extend_from_slice(b),
+        Value::Str(s) => {
+            if let Some(hex) = s.trim().strip_prefix("0x").or_else(|| s.trim().strip_prefix("0X")) {
+                let mut h = hex.to_string();
+                if h.len() % 2 == 1 { h.insert(0, '0'); }
+                for i in (0..h.len()).step_by(2) {
+                    if let Ok(b) = u8::from_str_radix(&h[i..i + 2], 16) {
+                        full.push(b);
+                    }
+                }
+            } else if let Ok(n) = s.trim().parse::<u128>() {
+                full.extend_from_slice(&n.to_be_bytes());
+            }
+        }
+        other => {
+            let n = other.as_i64().unwrap_or(0) as i128 as u128;
+            full.extend_from_slice(&n.to_be_bytes());
+        }
+    }
+    let mut out = vec![0u8; width];
+    let src = if full.len() > width {
+        &full[full.len() - width..]
+    } else {
+        &full[..]
+    };
+    let off = width - src.len();
+    out[off..].copy_from_slice(src);
+    out
+}
 
 fn push_text_value(p: &mut Vec<u8>, v: &Value) {
     match v {
@@ -158,6 +196,9 @@ pub struct PacketIo {
     rpos: usize,
     rlen: usize,
     wbuf: Vec<u8>,
+    /// During the pre-TLS handshake reads are exact so a coalesced
+    /// ClientHello is never consumed into the plaintext read buffer.
+    exact_reads: bool,
 }
 
 const IO_BUF: usize = 16 * 1024;
@@ -172,6 +213,7 @@ impl PacketIo {
             rpos: 0,
             rlen: 0,
             wbuf: Vec::with_capacity(1024),
+            exact_reads: false,
         }
     }
 
@@ -196,6 +238,14 @@ impl PacketIo {
 
     pub fn is_tls(&self) -> bool {
         self.stream.as_ref().map(|s| s.is_tls()).unwrap_or(false)
+    }
+
+    pub fn set_exact_reads(&mut self, exact: bool) {
+        if exact {
+            self.rpos = 0;
+            self.rlen = 0;
+        }
+        self.exact_reads = exact;
     }
 
     pub fn reset_seq(&mut self) {
@@ -305,6 +355,20 @@ impl PacketIo {
     fn read_exact_buffered(&mut self, mut out: &mut [u8]) -> io::Result<()> {
         while !out.is_empty() {
             if self.rpos >= self.rlen {
+                if self.exact_reads {
+                    let stream = self.stream.as_mut().ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::NotConnected, "connection closed")
+                    })?;
+                    let n = stream.read(out)?;
+                    if n == 0 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "connection closed by peer",
+                        ));
+                    }
+                    out = &mut out[n..];
+                    continue;
+                }
                 self.fill_read()?;
             }
             let avail = self.rlen - self.rpos;
@@ -424,7 +488,14 @@ impl PacketIo {
             let p = &mut self.wbuf;
             let charset = field_charset_id(col, default_charset);
             let meta_charset = default_charset.unwrap_or(charset);
-            let table_b = encode_meta_text(table, meta_charset);
+            let table_name = if !table.is_empty() {
+                table
+            } else if !col.qualifier.is_empty() {
+                col.qualifier.as_ref()
+            } else {
+                ""
+            };
+            let table_b = encode_meta_text(table_name, meta_charset);
             let name_b = encode_meta_text(&col.name, meta_charset);
             push_lenenc_bytes(p, b"def");
             push_lenenc_bytes(p, b"");
@@ -434,24 +505,60 @@ impl PacketIo {
             push_lenenc_bytes(p, &name_b);
             p.push(0x0c);
             p.extend_from_slice(&charset.to_le_bytes());
-            p.extend_from_slice(&col.ty.column_length().to_le_bytes());
-            p.push(col.ty.mysql_type());
-            let mut flags = 0u16;
-            if !col.nullable {
-                flags |= NOT_NULL_FLAG;
-            }
-            if col.primary_key {
-                flags |= PRI_KEY_FLAG;
-            }
-            if col.auto_increment {
-                flags |= AUTO_INCREMENT_FLAG;
-            }
-            if matches!(col.ty, DataType::Text | DataType::Blob) {
-                flags |= BINARY_FLAG;
-            }
-            p.extend_from_slice(&flags.to_le_bytes());
-            p.push(col.ty.decimals());
+            p.extend_from_slice(&col.mysql_column_length().to_le_bytes());
+            p.push(col.mysql_field_type());
+            p.extend_from_slice(&column_field_flags(col).to_le_bytes());
+            p.push(col.mysql_decimals());
             p.extend_from_slice(&[0u8, 0u8]);
+        }
+        self.finish_packet(start)
+    }
+
+    pub fn write_text_row_cols(
+        &mut self,
+        cols: &[Column],
+        values: &[Value],
+    ) -> io::Result<()> {
+        let start = self.begin_packet();
+        {
+            let p = &mut self.wbuf;
+            for (i, v) in values.iter().enumerate() {
+                if let Some(c) = cols.get(i) {
+                    if c.mysql_field_type() == MYSQL_TYPE_BIT && !v.is_null() {
+                        let width = (c.mysql_column_length().max(1) as usize).div_ceil(8);
+                        let bytes = bit_value_bytes(v, width);
+                        push_lenenc_bytes(p, &bytes);
+                        continue;
+                    }
+                }
+                push_text_value(p, v);
+            }
+        }
+        self.finish_packet(start)
+    }
+
+    pub fn write_text_row_projected_cols(
+        &mut self,
+        values: &[Value],
+        indices: &[usize],
+        cols: &[Column],
+    ) -> io::Result<()> {
+        let start = self.begin_packet();
+        {
+            let p = &mut self.wbuf;
+            for (ci, idx) in indices.iter().enumerate() {
+                let v = values.get(*idx).unwrap_or(&Value::Null);
+                let col = cols.get(ci);
+                if let Some(c) = col {
+                    if c.mysql_field_type() == MYSQL_TYPE_BIT && !v.is_null() {
+                        let width = (c.mysql_column_length().max(1) as usize).div_ceil(8);
+                        let bytes = bit_value_bytes(v, width);
+                        push_lenenc_bytes(p, &bytes);
+                        continue;
+                    }
+                }
+                push_text_value(p, v);
+            }
         }
         self.finish_packet(start)
     }
@@ -789,14 +896,59 @@ fn encode_meta_text(text: &str, charset_id: u16) -> Vec<u8> {
     text.as_bytes().to_vec()
 }
 
+fn column_field_flags(col: &Column) -> u16 {
+    let mut flags = 0u16;
+    if !col.nullable {
+        flags |= NOT_NULL_FLAG;
+    }
+    if col.primary_key {
+        flags |= PRI_KEY_FLAG;
+    }
+    if col.auto_increment {
+        flags |= AUTO_INCREMENT_FLAG;
+    }
+    let base = col.declared_type_name();
+    if col.is_unsigned_column() || matches!(base.as_str(), "year") {
+        flags |= UNSIGNED_FLAG;
+    }
+    if matches!(base.as_str(), "enum") {
+        flags |= ENUM_FLAG;
+    } else if matches!(base.as_str(), "set") {
+        flags |= SET_FLAG;
+    }
+    if col.is_binary_string_type() || col.is_blob_type() {
+        flags |= BINARY_FLAG;
+    }
+    if col.is_blob_type() || col.is_text_type() {
+        flags |= BLOB_FLAG;
+    }
+    flags
+}
+
 fn field_charset_id(col: &Column, default_charset: Option<u16>) -> u16 {
-    let is_string = matches!(col.ty, DataType::VarChar(_) | DataType::Text);
-    let explicit_binary = is_string && col.charset.eq_ignore_ascii_case("binary");
-    if matches!(col.ty, DataType::Blob) || explicit_binary {
+    let base = col.declared_type_name();
+    if matches!(
+        base.as_str(),
+        "binary" | "varbinary" | "blob" | "tinyblob" | "mediumblob" | "longblob" | "bit"
+    ) {
+        return CHARSET_BINARY as u16;
+    }
+    let is_string = col.is_string_metadata_type()
+        || matches!(base.as_str(), "enum" | "set" | "geometry" | "json");
+    if !is_string {
+        // Server metadata uses binary charset (63) for numeric/temporal
+        // columns; direct helper callers keep the legacy utf8 charset.
+        return if default_charset.is_some() {
+            CHARSET_BINARY as u16
+        } else {
+            CHARSET_UTF8 as u16
+        };
+    }
+    if col.charset.eq_ignore_ascii_case("binary") {
         return CHARSET_BINARY as u16;
     }
     if let Some(id) = default_charset {
-        return if is_string { id } else { CHARSET_BINARY as u16 };
+        return id;
     }
     if !col.collation.is_empty() {
         find_collation(&col.collation).map(|c| c.id).unwrap_or(CHARSET_UTF8 as u16)
@@ -817,7 +969,14 @@ pub fn column_def_packet_with_charset(
     let mut p = Vec::with_capacity(64);
     let charset = field_charset_id(col, default_charset);
     let meta_charset = default_charset.unwrap_or(charset);
-    let table_b = encode_meta_text(table, meta_charset);
+    let table_name = if !table.is_empty() {
+        table
+    } else if !col.qualifier.is_empty() {
+        col.qualifier.as_ref()
+    } else {
+        ""
+    };
+    let table_b = encode_meta_text(table_name, meta_charset);
     let name_b = encode_meta_text(&col.name, meta_charset);
     push_lenenc_bytes(&mut p, b"def"); // catalog
     push_lenenc_bytes(&mut p, b""); // schema
@@ -827,24 +986,10 @@ pub fn column_def_packet_with_charset(
     push_lenenc_bytes(&mut p, &name_b); // org name
     p.push(0x0c); // length of fixed fields
     p.extend_from_slice(&charset.to_le_bytes());
-    p.extend_from_slice(&col.ty.column_length().to_le_bytes());
-    p.push(col.ty.mysql_type());
-
-    let mut flags = 0u16;
-    if !col.nullable {
-        flags |= NOT_NULL_FLAG;
-    }
-    if col.primary_key {
-        flags |= PRI_KEY_FLAG;
-    }
-    if col.auto_increment {
-        flags |= AUTO_INCREMENT_FLAG;
-    }
-    if matches!(col.ty, DataType::Text | DataType::Blob) {
-        flags |= BINARY_FLAG;
-    }
-    p.extend_from_slice(&flags.to_le_bytes());
-    p.push(col.ty.decimals());
+    p.extend_from_slice(&col.mysql_column_length().to_le_bytes());
+    p.push(col.mysql_field_type());
+    p.extend_from_slice(&column_field_flags(col).to_le_bytes());
+    p.push(col.mysql_decimals());
     p.extend_from_slice(&[0u8, 0u8]); // filler
     p
 }
@@ -896,66 +1041,118 @@ pub fn binary_row_packet(cols: &[Column], values: &[Value]) -> Vec<u8> {
 }
 
 fn push_binary_value(p: &mut Vec<u8>, col: &Column, v: &Value) {
-    match col.ty {
-        DataType::Int => {
-            let n = v.as_i64().unwrap_or(0);
-            p.extend_from_slice(&(n as i32).to_le_bytes());
+    let ft = col.mysql_field_type();
+    match ft {
+        MYSQL_TYPE_TINY => {
+            p.push(v.as_i64().unwrap_or(0) as u8);
         }
-        DataType::BigInt => {
-            let n = v.as_i64().unwrap_or(0);
-            p.extend_from_slice(&n.to_le_bytes());
+        MYSQL_TYPE_SHORT | MYSQL_TYPE_YEAR => {
+            p.extend_from_slice(&(v.as_i64().unwrap_or(0) as u16).to_le_bytes());
         }
-        DataType::Double => {
+        MYSQL_TYPE_INT24 | MYSQL_TYPE_LONG => {
+            p.extend_from_slice(&(v.as_i64().unwrap_or(0) as u32).to_le_bytes());
+        }
+        MYSQL_TYPE_LONGLONG => {
+            p.extend_from_slice(&v.as_i64().unwrap_or(0).to_le_bytes());
+        }
+        MYSQL_TYPE_FLOAT => {
+            let d = v.as_f64().unwrap_or(0.0) as f32;
+            p.extend_from_slice(&d.to_le_bytes());
+        }
+        MYSQL_TYPE_DOUBLE => {
             let d = v.as_f64().unwrap_or(0.0);
             p.extend_from_slice(&d.to_le_bytes());
         }
-        DataType::VarChar(_) | DataType::Text => match v {
-            Value::Bytes(b) => push_lenenc_bytes(p, b),
-            other => push_lenenc_bytes(p, other.to_text().unwrap_or_default().as_bytes()),
-        },
-        DataType::Blob => match v {
-            Value::Bytes(b) => push_lenenc_bytes(p, b),
-            other => push_lenenc_bytes(p, other.to_text().unwrap_or_default().as_bytes()),
-        },
-        DataType::Decimal { scale, .. } => {
+        MYSQL_TYPE_DATE => {
+            let txt = v.to_text().unwrap_or_default();
+            let parts = yasql_core::types::parse_datetime_parts(&txt)
+                .unwrap_or((0, 0, 0, 0, 0, 0));
+            if parts.0 == 0 && parts.1 == 0 && parts.2 == 0 {
+                p.push(0);
+            } else {
+                p.push(4);
+                p.extend_from_slice(&(parts.0 as u16).to_le_bytes());
+                p.push(parts.1 as u8);
+                p.push(parts.2 as u8);
+            }
+        }
+        MYSQL_TYPE_DATETIME | MYSQL_TYPE_TIMESTAMP => {
+            let txt = v.to_text().unwrap_or_default();
+            let parts = yasql_core::types::parse_datetime_with_frac(&txt)
+                .unwrap_or((0, 0, 0, 0, 0, 0, 0));
+            if parts.0 == 0 && parts.1 == 0 && parts.2 == 0 && parts.3 == 0 && parts.4 == 0 && parts.5 == 0 {
+                p.push(0);
+            } else if parts.6 != 0 {
+                p.push(11);
+                p.extend_from_slice(&(parts.0 as u16).to_le_bytes());
+                p.push(parts.1 as u8);
+                p.push(parts.2 as u8);
+                p.push(parts.3 as u8);
+                p.push(parts.4 as u8);
+                p.push(parts.5 as u8);
+                p.extend_from_slice(&parts.6.to_le_bytes());
+            } else {
+                p.push(7);
+                p.extend_from_slice(&(parts.0 as u16).to_le_bytes());
+                p.push(parts.1 as u8);
+                p.push(parts.2 as u8);
+                p.push(parts.3 as u8);
+                p.push(parts.4 as u8);
+                p.push(parts.5 as u8);
+            }
+        }
+        MYSQL_TYPE_TIME => {
+            let txt = v.to_text().unwrap_or_default();
+            let tp = yasql_core::types::parse_time_parts(&txt).unwrap_or(
+                yasql_core::types::TimeParts {
+                    negative: false,
+                    hours: 0,
+                    minutes: 0,
+                    seconds: 0,
+                    micros: 0,
+                    frac_digits: 0,
+                },
+            );
+            let days = tp.hours / 24;
+            let hours = tp.hours % 24;
+            if tp.micros != 0 {
+                p.push(12);
+            } else {
+                p.push(8);
+            }
+            p.push(if tp.negative { 1 } else { 0 });
+            p.extend_from_slice(&days.to_le_bytes());
+            p.push(hours as u8);
+            p.push(tp.minutes as u8);
+            p.push(tp.seconds as u8);
+            if tp.micros != 0 {
+                p.extend_from_slice(&tp.micros.to_le_bytes());
+            }
+        }
+        MYSQL_TYPE_BIT => {
+            let width = (col.mysql_column_length().max(1) as usize).div_ceil(8);
+            let bytes = bit_value_bytes(v, width);
+            push_lenenc_bytes(p, &bytes);
+        }
+        MYSQL_TYPE_NEWDECIMAL | MYSQL_TYPE_DECIMAL => {
             let text = match v {
                 Value::Decimal(d, s) => yasql_core::types::format_decimal(*d, *s),
                 other => {
-                    let scaled = other.as_f64().unwrap_or(0.0) * 10f64.powi(scale as i32);
-                    yasql_core::types::format_decimal(scaled.round() as i128, scale)
+                    let scale = col.mysql_decimals() as i32;
+                    let scaled = other.as_f64().unwrap_or(0.0) * 10f64.powi(scale);
+                    yasql_core::types::format_decimal(scaled.round() as i128, scale as u8)
                 }
             };
             push_lenenc_bytes(p, text.as_bytes());
         }
-        DataType::Date => {
-            let parts = yasql_core::types::parse_datetime_parts(&v.to_text().unwrap_or_default())
-                .unwrap_or((0, 0, 0, 0, 0, 0));
-            p.push(4);
-            p.extend_from_slice(&(parts.0 as u16).to_le_bytes());
-            p.push(parts.1 as u8);
-            p.push(parts.2 as u8);
-        }
-        DataType::DateTime => {
-            let parts = yasql_core::types::parse_datetime_parts(&v.to_text().unwrap_or_default())
-                .unwrap_or((0, 0, 0, 0, 0, 0));
-            p.push(7);
-            p.extend_from_slice(&(parts.0 as u16).to_le_bytes());
-            p.push(parts.1 as u8);
-            p.push(parts.2 as u8);
-            p.push(parts.3 as u8);
-            p.push(parts.4 as u8);
-            p.push(parts.5 as u8);
-        }
-        DataType::Time => {
-            let text = v.to_text().unwrap_or_default();
-            let negative = text.trim_start().starts_with('-');
-            let parts = yasql_core::types::parse_datetime_parts(&text).unwrap_or((0, 0, 0, 0, 0, 0));
-            p.push(8);
-            p.push(if negative { 1 } else { 0 });
-            p.extend_from_slice(&0u32.to_le_bytes()); // days
-            p.push(parts.3 as u8);
-            p.push(parts.4 as u8);
-            p.push(parts.5 as u8);
+        _ => {
+            // BIT, BLOB/TEXT, VARCHAR/CHAR/ENUM/SET, etc. all use a
+            // length-encoded byte payload in the binary protocol.
+            match v {
+                Value::Bytes(b) => push_lenenc_bytes(p, b),
+                Value::Str(s) => push_lenenc_bytes(p, s.as_bytes()),
+                other => push_lenenc_bytes(p, other.to_text().unwrap_or_default().as_bytes()),
+            }
         }
     }
 }
@@ -995,7 +1192,11 @@ pub fn decode_binary_param_charset(
         }
         MYSQL_TYPE_LONGLONG => {
             let raw = read_u64(buf, pos)?;
-            Some(Value::Int(raw as i64))
+            if unsigned && raw > i64::MAX as u64 {
+                Some(Value::Decimal(raw as i128, 0))
+            } else {
+                Some(Value::Int(raw as i64))
+            }
         }
         MYSQL_TYPE_FLOAT => {
             let b = buf.get(*pos..*pos + 4)?;

@@ -754,15 +754,38 @@ pub(crate) fn eval_extra_scalar_fn(
             }
             let frac_out = format!("{:06}", rounded_us);
             let take = &frac_out[..fsp];
-            let trimmed = take.trim_end_matches('0');
             Ok(Some(Value::Str(format!(
-                "{}{:02}:{:02}:{:02}{}",
+                "{}{:02}:{:02}:{:02}.{}",
                 if neg { "-" } else { "" },
                 h,
                 m,
                 s,
-                if trimmed.is_empty() { String::new() } else { format!(".{}", trimmed) }
+                take
             ))))
+        }
+        "__CAST_DATETIME_FSP" => {
+            let v = av!(0)?;
+            let fsp = av!(1)?.as_i64().unwrap_or(0).clamp(0, 6) as usize;
+            if v.is_null() {
+                return Ok(Some(Value::Null));
+            }
+            let txt = v.to_text().unwrap_or_default();
+            let Some(normalized) = yasql_core::types::normalize_datetime(&txt) else {
+                return Ok(Some(Value::Null));
+            };
+            if fsp == 0 {
+                return Ok(Some(Value::Str(
+                    yasql_core::types::truncate_temporal_fraction(&normalized, 0),
+                )));
+            }
+            let base = yasql_core::types::truncate_temporal_fraction(&normalized, 0);
+            let frac_digits = normalized
+                .split_once('.')
+                .map(|(_, f)| f.chars().take(6).collect::<String>())
+                .unwrap_or_default();
+            let mut padded = frac_digits;
+            while padded.len() < 6 { padded.push('0'); }
+            Ok(Some(Value::Str(format!("{}.{}", base, &padded[..fsp]))))
         }
         "__NULLSAFE_EQ" => {
             let l = args.first();

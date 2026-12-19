@@ -88,12 +88,14 @@ pub(super) fn handle_connection(
         Some(v) => v,
         None => return Ok(()),
     };
-    let (client_caps, initial_db, login_user, client_charset, client_collation) = login;
+    let (client_caps, initial_db, login_user, client_charset, client_collation, used_tls) = login;
 
     let ack_stream: Option<Arc<std::net::TcpStream>> =
         io.plain_clone_stream().map(Arc::new);
     let ack_gate: Option<Arc<AckGate>> = ack_stream.as_ref().map(|_| Arc::new(AckGate::new()));
     let mut session = Session::new(conn_id, &login_user);
+    session.tls = used_tls;
+    session.found_rows = client_caps & CAP_FOUND_ROWS != 0;
     session.ir_runtime = Some(ir_runtime);
     session.system_vars.insert("character_set_client".to_string(), Value::Str(client_charset.clone()));
     session.system_vars.insert("character_set_connection".to_string(), Value::Str(client_charset.clone()));
@@ -227,7 +229,7 @@ fn decode_query_bytes_for_session(data: &[u8], session: &Session) -> Result<Stri
 
 // -- handshake --------------------------------------------------------------
 
-type HandshakeLogin = (u32, Option<String>, String, String, String);
+type HandshakeLogin = (u32, Option<String>, String, String, String, bool);
 
 pub(super) fn handshake(
     io: &mut PacketIo,
@@ -244,7 +246,11 @@ pub(super) fn handshake(
         &seed,
         server_caps(tls.is_some()),
     ))?;
+    // Read handshake packets exactly so bytes of a following TLS ClientHello
+    // cannot be swallowed by the plaintext read-ahead buffer.
+    io.set_exact_reads(true);
 
+    let mut used_tls = false;
     let mut response = io.read_packet()?;
     if response.is_empty() {
         return Ok(None);
@@ -282,6 +288,7 @@ pub(super) fn handshake(
             Err(_) => return Ok(None),
         };
         io.set_stream(upgraded);
+        used_tls = true;
         response = io.read_packet()?;
         if response.is_empty() {
             return Ok(None);
@@ -342,10 +349,11 @@ pub(super) fn handshake(
     io.write_packet(&ok_packet(0, 0, SERVER_STATUS_AUTOCOMMIT, 0, ""))?;
     let (client_charset, client_collation) =
         match yasql_core::charset::find_collation_by_id(parsed.charset as u16) {
-            Some(c) if c.supported => (c.charset.to_string(), c.name.to_string()),
+            Some(c) => (c.charset.to_string(), c.name.to_string()),
             _ => ("utf8mb4".to_string(), "utf8mb4_0900_bin".to_string()),
         };
-    Ok(Some((parsed.caps, parsed.database, parsed.username, client_charset, client_collation)))
+    io.set_exact_reads(false);
+    Ok(Some((parsed.caps, parsed.database, parsed.username, client_charset, client_collation, used_tls)))
 }
 
 pub(super) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {

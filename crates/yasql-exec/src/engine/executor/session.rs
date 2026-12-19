@@ -926,7 +926,7 @@ pub(crate) fn execute_with(
                 ("Com_stmt_reprepare", "0"),
                 ("Com_stmt_reset", "0"),
                 ("Com_stmt_send_long_data", "0"),
-                ("Ssl_cipher", ""),
+                ("Ssl_cipher", if session.tls { "TLS_AES_256_GCM_SHA384" } else { "" }),
             ]
             .into_iter()
             .map(|(n, v)| vec![Value::Str(n.to_string()), Value::Str(v.to_string())])
@@ -1129,6 +1129,16 @@ pub(crate) fn execute_with(
             Err(e) => Err(e),
         },
         Stmt::Call { name, args } => exec_call(access, session, name, args),
+        Stmt::LoadData { .. } => Err(MysqlError::new(
+            1064,
+            "42000",
+            "LOAD DATA LOCAL INFILE requires the MySQL protocol",
+        )),
+        Stmt::Signal { sqlstate, message, errno } => Err(MysqlError::new(
+            errno.unwrap_or(1644),
+            yasql_core::types::static_sqlstate(sqlstate),
+            message.clone(),
+        )),
         Stmt::PrepareSql { name, source } => {
             let v = eval_expr(access, source, &[], &[], session)?;
             if v.is_null() {
@@ -1346,7 +1356,7 @@ pub(crate) fn execute_with(
             session.system_vars.insert("collation_connection".to_string(), Value::Str(db_coll));
             Ok(Outcome::ok_empty())
         }
-        Stmt::SetTransaction { global, level, read_only } => {
+        Stmt::SetTransaction { global, session: session_scope, level, read_only } => {
             if let Some(l) = level {
                 let lvl = IsolationLevel::from_mysql(l).ok_or_else(|| {
                     MysqlError::new(1231, "42000", format!("Variable 'transaction_isolation' can't be set to the value of '{}'", l))
@@ -1371,6 +1381,9 @@ pub(crate) fn execute_with(
                     key.to_string(),
                     Value::Int(if *ro { 1 } else { 0 }),
                 );
+                if !*global && *session_scope {
+                    session.read_only = *ro;
+                }
             }
             Ok(Outcome::ok_empty())
         }
@@ -1391,7 +1404,7 @@ pub(crate) fn execute_with(
             Ok(Outcome::ok_empty())
         }
         Stmt::Noop { .. }
-        | Stmt::Begin
+        | Stmt::Begin { .. }
         | Stmt::Commit
         | Stmt::Rollback
         | Stmt::SetAutocommit(_) => Ok(Outcome::ok_empty()),

@@ -1838,6 +1838,24 @@ fn default_literal(v: &Value) -> String {
     }
 }
 
+fn display_column_type(type_name: &str) -> String {
+    let lower = type_name.to_ascii_lowercase();
+    let base = lower.split(['(', ' ']).next().unwrap_or("");
+    if matches!(base, "float" | "double" | "real") {
+        let suffix = type_name
+            .split_once(')')
+            .map(|(_, rest)| rest.trim())
+            .unwrap_or("");
+        if suffix.is_empty() {
+            base.to_string()
+        } else {
+            format!("{} {}", base, suffix)
+        }
+    } else {
+        type_name.to_string()
+    }
+}
+
 pub(crate) fn render_create_table(schema: &TableSchema) -> String {
     let mut parts = Vec::new();
     let table_charset = if schema.charset.is_empty() {
@@ -1854,7 +1872,7 @@ pub(crate) fn render_create_table(schema: &TableSchema) -> String {
         let ty = if c.type_name.is_empty() {
             c.ty.sql_name()
         } else {
-            c.type_name.to_string()
+            display_column_type(&c.type_name)
         };
         let mut s = format!("`{}` {}", c.name, ty);
         if matches!(c.ty, DataType::VarChar(_) | DataType::Text) {

@@ -217,6 +217,7 @@ impl Parser {
             && matches!(self.peek_at(1), Some(Tok::Word(w)) if w.eq_ignore_ascii_case("TRANSACTION"))
         {
             let global = self.is_word("GLOBAL");
+            let session_scope = self.is_word("SESSION");
             self.advance();
             self.advance();
             let mut level: Option<String> = None;
@@ -241,6 +242,7 @@ impl Parser {
                 if read_only.is_some() {
                     return Ok(Stmt::SetTransaction {
                         global,
+                        session: session_scope,
                         level: Some(level),
                         read_only,
                     });
@@ -250,6 +252,7 @@ impl Parser {
             if read_only.is_some() {
                 return Ok(Stmt::SetTransaction {
                     global,
+                    session: session_scope,
                     level: None,
                     read_only,
                 });
@@ -277,7 +280,7 @@ impl Parser {
             }
             self.drain();
             if level.is_some() || read_only.is_some() {
-                return Ok(Stmt::SetTransaction { global: false, level, read_only });
+                return Ok(Stmt::SetTransaction { global: false, session: false, level, read_only });
             }
             return Ok(Stmt::Noop {
                 kind: "SET TRANSACTION".to_string(),

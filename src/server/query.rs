@@ -24,6 +24,40 @@ pub(super) fn run_query(
         return write_ok(io, session_status(session));
     }
 
+    // LOAD DATA LOCAL INFILE needs protocol-level file streaming.
+    if !trimmed.contains(';') && is_load_data_stmt(trimmed) {
+        let outcome = match parser::parse(trimmed) {
+            Ok(crate::sql::ast::Stmt::LoadData {
+                infile,
+                table,
+                fields_terminated,
+                lines_terminated,
+                ignore_lines,
+            }) => match exec_load_data(
+                io,
+                storage,
+                session,
+                infile,
+                table,
+                fields_terminated,
+                lines_terminated,
+                ignore_lines,
+            )? {
+                Ok(o) => o,
+                Err(e) => {
+                    log_query_error(cfg, &e, &session.db, trimmed);
+                    return write_err(io, &e);
+                }
+            },
+            Ok(_) => return write_err(io, &MysqlError::syntax("invalid LOAD DATA statement")),
+            Err(e) => {
+                log_query_error(cfg, &e, &session.db, trimmed);
+                return write_err(io, &e);
+            }
+        };
+        return write_outcome(io, outcome, session_status(session), session);
+    }
+
     // Fast path for the overwhelmingly common single statement without a
     // semicolon: avoid the statement-splitting scan/allocation entirely.
     if !sql.as_bytes().contains(&b';') {
@@ -177,7 +211,30 @@ pub(super) fn run_query(
         } else {
             None
         };
-        let result = engine::execute_sql(storage, session, stmt);
+        let result = if is_load_data_stmt(stmt) {
+            match parser::parse(stmt) {
+                Ok(crate::sql::ast::Stmt::LoadData {
+                    infile,
+                    table,
+                    fields_terminated,
+                    lines_terminated,
+                    ignore_lines,
+                }) => exec_load_data(
+                    io,
+                    storage,
+                    session,
+                    infile,
+                    table,
+                    fields_terminated,
+                    lines_terminated,
+                    ignore_lines,
+                )?,
+                Ok(_) => Err(MysqlError::syntax("invalid LOAD DATA statement")),
+                Err(e) => Err(e),
+            }
+        } else {
+            engine::execute_sql(storage, session, stmt)
+        };
         if let Some(t0) = started {
             let elapsed_ms = t0.elapsed().as_millis() as u64;
             if elapsed_ms >= cfg.slow_query_ms {
@@ -199,7 +256,14 @@ pub(super) fn run_query(
                 if i + 1 < total {
                     status |= SERVER_MORE_RESULTS_EXISTS;
                 }
+                let stop_after = matches!(
+                    &outcome,
+                    Outcome::Multi { error: Some(_), .. }
+                );
                 write_outcome(io, outcome, status, session)?;
+                if stop_after {
+                    return Ok(());
+                }
             }
             Err(e) => {
                 log_query_error(cfg, &e, &session.db, stmt);
@@ -326,32 +390,221 @@ pub(super) fn exec_prepared(
     };
 
     let result = engine::execute_parsed(storage, session, &sql_key, bound);
+    let base_status = session_status(session);
+    let cs_id = result_charset_id(session);
+
+    fn write_binary_single(
+        io: &mut PacketIo,
+        outcome: Outcome,
+        status: u16,
+        cs_id: u16,
+        session: &Session,
+    ) -> io::Result<()> {
+        match outcome {
+            Outcome::Rows { columns, rows } => {
+                let rows = match encode_rows_charset(session, &columns, rows) {
+                    Ok(rows) => rows,
+                    Err(e) => return write_err(io, &e),
+                };
+                write_binary_resultset(io, &columns, &rows, status, cs_id)
+            }
+            Outcome::Ok {
+                affected,
+                last_insert_id,
+                info,
+            } => io.write_packet(&ok_packet(
+                affected,
+                last_insert_id,
+                status,
+                0,
+                &info,
+            )),
+            Outcome::Multi { results, error } => {
+                for r in results {
+                    write_binary_single(io, r, status | SERVER_MORE_RESULTS_EXISTS, cs_id, session)?;
+                }
+                if let Some(e) = error {
+                    write_err(io, &e)
+                } else {
+                    io.write_packet(&ok_packet(0, 0, status, 0, ""))
+                }
+            }
+        }
+    }
 
     match result {
-        Ok(Outcome::Rows { columns, rows }) => {
-            let rows = match encode_rows_charset(session, &columns, rows) {
-                Ok(rows) => rows,
-                Err(e) => { write_err(io, &e)?; return Ok(false); }
-            };
-            write_binary_resultset(io, &columns, &rows, session_status(session), result_charset_id(session))?
+        Ok(outcome) => {
+            if let Outcome::Multi { results, error } = outcome {
+                if results.is_empty() {
+                    if let Some(e) = error {
+                        crate::error_analysis::record(e.code, e.state, &e.msg, session.db_name(), "");
+                        write_err(io, &e)?;
+                    } else {
+                        io.write_packet(&ok_packet(0, 0, base_status, 0, ""))?;
+                    }
+                } else {
+                    for r in results {
+                        write_binary_single(
+                            io,
+                            r,
+                            base_status | SERVER_MORE_RESULTS_EXISTS,
+                            cs_id,
+                            session,
+                        )?;
+                    }
+                    if let Some(e) = error {
+                        crate::error_analysis::record(e.code, e.state, &e.msg, session.db_name(), "");
+                        write_err(io, &e)?;
+                    } else {
+                        io.write_packet(&ok_packet(0, 0, base_status, 0, ""))?;
+                    }
+                }
+            } else {
+                write_binary_single(io, outcome, base_status, cs_id, session)?;
+            }
         }
-        Ok(Outcome::Ok {
-            affected,
-            last_insert_id,
-            info,
-        }) => io.write_packet(&ok_packet(
-            affected,
-            last_insert_id,
-            session_status(session),
-            0,
-            &info,
-        ))?,
         Err(e) => {
             crate::error_analysis::record(e.code, e.state, &e.msg, session.db_name(), "");
             write_err(io, &e)?;
         }
     }
     Ok(true)
+}
+
+fn is_load_data_stmt(stmt: &str) -> bool {
+    let t = stmt.trim_start();
+    let mut it = t.split_whitespace();
+    let Some(first) = it.next() else { return false; };
+    let Some(second) = it.next() else { return false; };
+    first.eq_ignore_ascii_case("LOAD") && second.eq_ignore_ascii_case("DATA")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn exec_load_data(
+    io: &mut PacketIo,
+    storage: &dyn Storage,
+    session: &mut Session,
+    infile: String,
+    table: String,
+    fields_terminated: String,
+    lines_terminated: String,
+    ignore_lines: usize,
+) -> io::Result<SqlResult<Outcome>> {
+    let mut request = Vec::with_capacity(1 + infile.len());
+    request.push(0xfb);
+    request.extend_from_slice(infile.as_bytes());
+    io.write_packet(&request)?;
+    let mut payload = Vec::new();
+    loop {
+        let mut pkt = Vec::new();
+        io.read_packet_into(&mut pkt)?;
+        if pkt.is_empty() {
+            break;
+        }
+        payload.extend_from_slice(&pkt);
+    }
+    let mut rows = parse_load_data_rows(
+        &payload,
+        &fields_terminated,
+        &lines_terminated,
+        ignore_lines,
+    );
+    if rows.is_empty() {
+        return Ok(Ok(Outcome::ok(0, 0)));
+    }
+    let row_exprs = rows
+        .drain(..)
+        .map(|fields| {
+            fields
+                .into_iter()
+                .map(|f| crate::sql::ast::Expr::Lit(Value::Str(f)))
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    let stmt = crate::sql::ast::Stmt::Insert {
+        table,
+        columns: None,
+        rows: row_exprs,
+    };
+    Ok(engine::execute_parsed(
+        storage,
+        session,
+        "LOAD DATA LOCAL INFILE",
+        stmt,
+    ))
+}
+
+fn parse_load_data_rows(
+    payload: &[u8],
+    fields_terminated: &str,
+    lines_terminated: &str,
+    ignore_lines: usize,
+) -> Vec<Vec<String>> {
+    let text = String::from_utf8_lossy(payload);
+    let chars: Vec<char> = text.chars().collect();
+    let fdel: Vec<char> = if fields_terminated.is_empty() {
+        vec!['\t']
+    } else {
+        fields_terminated.chars().collect()
+    };
+    let ldel: Vec<char> = if lines_terminated.is_empty() {
+        vec!['\n']
+    } else {
+        lines_terminated.chars().collect()
+    };
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut row: Vec<String> = Vec::new();
+    let mut field = String::new();
+    let mut i = 0usize;
+    let n = chars.len();
+    while i < n {
+        let c = chars[i];
+        if c == '\\' && i + 1 < n {
+            let esc = chars[i + 1];
+            let mapped = match esc {
+                't' => '\t',
+                'n' => '\n',
+                'r' => '\r',
+                '0' => '\0',
+                'b' => '\u{0008}',
+                'Z' => '\u{001a}',
+                '\\' => '\\',
+                '\'' => '\'',
+                '"' => '"',
+                other => other,
+            };
+            field.push(mapped);
+            i += 2;
+            continue;
+        }
+        if i + ldel.len() <= n && chars[i..i + ldel.len()] == ldel[..] {
+            row.push(std::mem::take(&mut field));
+            if !(row.len() == 1 && row[0].is_empty()) {
+                rows.push(std::mem::take(&mut row));
+            } else {
+                row.clear();
+            }
+            i += ldel.len();
+            continue;
+        }
+        if i + fdel.len() <= n && chars[i..i + fdel.len()] == fdel[..] {
+            row.push(std::mem::take(&mut field));
+            i += fdel.len();
+            continue;
+        }
+        field.push(c);
+        i += 1;
+    }
+    if !field.is_empty() || !row.is_empty() {
+        row.push(field);
+        rows.push(row);
+    }
+    if ignore_lines > 0 && ignore_lines < rows.len() {
+        rows.drain(0..ignore_lines);
+    } else if ignore_lines >= rows.len() {
+        rows.clear();
+    }
+    rows
 }
 
 // -- packet writers ---------------------------------------------------------
@@ -449,15 +702,34 @@ pub(super) fn write_err(io: &mut PacketIo, e: &MysqlError) -> io::Result<()> {
 }
 
 pub(super) fn write_outcome(io: &mut PacketIo, outcome: Outcome, status: u16, session: &Session) -> io::Result<()> {
-    let outcome = match outcome {
-        Outcome::Rows { columns, rows } => match encode_rows_charset(session, &columns, rows) {
-            Ok(rows) => Outcome::Rows { columns, rows },
-            Err(e) => return write_err(io, &e),
-        },
-        other => other,
-    };
+    match outcome {
+        Outcome::Multi { results, error } => {
+            if results.is_empty() {
+                if let Some(e) = error {
+                    return write_err(io, &e);
+                }
+                return write_ok(io, status);
+            }
+            for r in results {
+                write_text_single(io, r, status | SERVER_MORE_RESULTS_EXISTS, session)?;
+            }
+            if let Some(e) = error {
+                write_err(io, &e)
+            } else {
+                write_ok(io, status)
+            }
+        }
+        other => write_text_single(io, other, status, session),
+    }
+}
+
+fn write_text_single(io: &mut PacketIo, outcome: Outcome, status: u16, session: &Session) -> io::Result<()> {
     match outcome {
         Outcome::Rows { columns, rows } => {
+            let rows = match encode_rows_charset(session, &columns, rows) {
+                Ok(rows) => rows,
+                Err(e) => return write_err(io, &e),
+            };
             if columns.is_empty() {
                 return io.write_ok_packet(0, 0, status, 0, "");
             }
@@ -468,7 +740,7 @@ pub(super) fn write_outcome(io: &mut PacketIo, outcome: Outcome, status: u16, se
             }
             io.write_eof_packet(0, status)?;
             for row in &rows {
-                io.write_text_row(row)?;
+                io.write_text_row_cols(&columns, row)?;
             }
             io.write_eof_packet(0, status)
         }
@@ -477,6 +749,16 @@ pub(super) fn write_outcome(io: &mut PacketIo, outcome: Outcome, status: u16, se
             last_insert_id,
             info,
         } => io.write_ok_packet(affected, last_insert_id, status, 0, &info),
+        Outcome::Multi { results, error } => {
+            for r in results {
+                write_text_single(io, r, status | SERVER_MORE_RESULTS_EXISTS, session)?;
+            }
+            if let Some(e) = error {
+                write_err(io, &e)
+            } else {
+                write_ok(io, status)
+            }
+        }
     }
 }
 

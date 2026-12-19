@@ -937,6 +937,16 @@ pub(crate) fn exec_update(
                 }
                 updates.push((id, stored.values, new_row));
             }
+            let matched_count = updates.len() as u64;
+            let changed_count = updates
+                .iter()
+                .filter(|(_, old, new)| old != new)
+                .count() as u64;
+            let affected_count = if session.found_rows {
+                matched_count
+            } else {
+                changed_count
+            };
             if !row_path {
                 let changes: Vec<(RowId, Vec<(usize, Value)>)> = updates
                     .into_iter()
@@ -948,7 +958,8 @@ pub(crate) fn exec_update(
                         (id, patch)
                     })
                     .collect();
-                return access.update_at(table_name, &changes, snap);
+                let _ = access.update_at(table_name, &changes, snap)?;
+                return Ok(affected_count);
             }
             let mut affected = 0u64;
             for (id, old_vals, new_row) in updates {
@@ -976,6 +987,7 @@ pub(crate) fn exec_update(
                         }
                     })
                     .collect();
+                let did_change = old_vals != final_new;
                 access.update(table_name, &[(id, patch)])?;
                 if fks_active {
                     fk_after_update(
@@ -988,7 +1000,9 @@ pub(crate) fn exec_update(
                         0,
                     )?;
                 }
-                affected += 1;
+                if session.found_rows || did_change {
+                    affected += 1;
+                }
                 if triggers_active {
                     let mut after_slot = Some(final_new);
                     fire_triggers(

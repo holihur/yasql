@@ -194,6 +194,13 @@ fn send_row_description(writer: &mut TcpStream, columns: &[yasql_core::types::Co
 fn command_tag(sql: &str, outcome: &Outcome) -> String {
     match outcome {
         Outcome::Rows { rows, .. } => format!("SELECT {}", rows.len()),
+        Outcome::Multi { results, .. } => {
+            let n: usize = results.iter().map(|r| match r {
+                Outcome::Rows { rows, .. } => rows.len(),
+                _ => 0,
+            }).sum();
+            format!("SELECT {}", n)
+        }
         Outcome::Ok { affected, .. } => {
             let first = sql.split_whitespace().next().unwrap_or("").to_ascii_uppercase();
             match first.as_str() {

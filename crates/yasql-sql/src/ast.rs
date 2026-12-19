@@ -309,6 +309,7 @@ pub enum Stmt {
     },
     SetTransaction {
         global: bool,
+        session: bool,
         level: Option<String>,
         read_only: Option<bool>,
     },
@@ -426,7 +427,7 @@ pub enum Stmt {
         db: String,
     },
     /// `BEGIN` / `START TRANSACTION` (implicitly commits an open txn).
-    Begin,
+    Begin { read_only: bool },
     /// `SET autocommit = {0|1|ON|OFF}` — disables/restores per-statement commit.
     SetAutocommit(bool),
     Commit,
@@ -475,6 +476,18 @@ pub enum Stmt {
     Call {
         name: String,
         args: Vec<Expr>,
+    },
+    LoadData {
+        infile: String,
+        table: String,
+        fields_terminated: String,
+        lines_terminated: String,
+        ignore_lines: usize,
+    },
+    Signal {
+        sqlstate: String,
+        message: String,
+        errno: Option<u16>,
     },
     PrepareSql {
         name: String,

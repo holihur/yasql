@@ -226,10 +226,10 @@ fn show_and_use() {
         p("SET NAMES utf8mb4"),
         Stmt::SetNames { ref charset, .. } if charset == "utf8mb4"
     ));
-    assert!(matches!(p("BEGIN"), Stmt::Begin));
+    assert!(matches!(p("BEGIN"), Stmt::Begin { read_only: false }));
     assert!(matches!(p("COMMIT"), Stmt::Commit));
     assert!(matches!(p("ROLLBACK"), Stmt::Rollback));
-    assert!(matches!(p("START TRANSACTION"), Stmt::Begin));
+    assert!(matches!(p("START TRANSACTION"), Stmt::Begin { read_only: false }));
     let (stmt, nparams) = parse_with_params("SELECT * FROM t ORDER BY id LIMIT ? OFFSET ?")
         .expect("parse parameterized LIMIT/OFFSET");
     assert_eq!(nparams, 2);

@@ -9,18 +9,61 @@ pub(crate) use resolve::*;
 pub(crate) use session::*;
 
 
+fn stmt_is_write(stmt: &Stmt) -> bool {
+    matches!(
+        stmt,
+        Stmt::Insert { .. }
+            | Stmt::InsertSelect { .. }
+            | Stmt::InsertOnDup { .. }
+            | Stmt::Update { .. }
+            | Stmt::UpdateJoin { .. }
+            | Stmt::Delete { .. }
+            | Stmt::DeleteJoin { .. }
+            | Stmt::CreateTable { .. }
+            | Stmt::CreateTableLike { .. }
+            | Stmt::CreateTableAs { .. }
+            | Stmt::AlterTable { .. }
+            | Stmt::CreateIndex { .. }
+            | Stmt::DropIndex { .. }
+            | Stmt::DropTable { .. }
+            | Stmt::Truncate { .. }
+            | Stmt::CreateDatabase { .. }
+            | Stmt::DropDatabase { .. }
+            | Stmt::CreateUser { .. }
+            | Stmt::DropUser { .. }
+            | Stmt::Grant { .. }
+            | Stmt::Revoke { .. }
+            | Stmt::CreateView { .. }
+            | Stmt::DropView { .. }
+            | Stmt::CreateTrigger { .. }
+            | Stmt::DropTrigger { .. }
+            | Stmt::CreateRoutine { .. }
+            | Stmt::DropRoutine { .. }
+    )
+}
+
 pub fn execute(storage: &dyn Storage, session: &mut Session, stmt: &Stmt) -> SqlResult<Outcome> {
+    let read_only = session.txn_read_only || (session.txn.is_none() && session.read_only);
+    if read_only && stmt_is_write(stmt) {
+        return Err(MysqlError::new(
+            1792,
+            "25006",
+            "Cannot execute statement in a READ ONLY transaction.",
+        ));
+    }
     match stmt {
-        Stmt::Begin => {
+        Stmt::Begin { read_only } => {
             // BEGIN implicitly commits an open transaction (MySQL semantics)
             commit_open(storage, session)?;
             let snap = storage.current_ts();
             storage.register_snapshot(snap);
             session.txn = Some(Txn::with_snapshot(snap));
+            session.txn_read_only = *read_only;
             Ok(Outcome::ok_empty())
         }
         Stmt::Commit => {
             commit_open(storage, session)?;
+            session.txn_read_only = false;
             Ok(Outcome::ok_empty())
         }
         Stmt::Rollback => {
@@ -30,6 +73,7 @@ pub fn execute(storage: &dyn Storage, session: &mut Session, stmt: &Stmt) -> Sql
                 txn.rollback();
                 storage.unregister_snapshot(snap);
             }
+            session.txn_read_only = false;
             storage.clear_uncommitted(session.conn_id);
             storage.release_locks(session.conn_id);
             Ok(Outcome::ok_empty())

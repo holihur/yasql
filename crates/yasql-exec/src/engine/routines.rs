@@ -107,6 +107,13 @@ where
     for it in &sel.items {
         items.push(match it {
             SelectItem::Expr(e, a) => SelectItem::Expr(f(e)?, a.clone()),
+            SelectItem::Col(name) if !name.contains('.') => {
+                let mapped = f(&Expr::Col(name.clone()))?;
+                match mapped {
+                    Expr::Col(n) => SelectItem::Col(n),
+                    other => SelectItem::Expr(other, Some(name.clone())),
+                }
+            }
             other => other.clone(),
         });
     }
@@ -1101,8 +1108,35 @@ pub(crate) fn exec_call(
     name: &str,
     args: &[Expr],
 ) -> SqlResult<Outcome> {
-    exec_call_internal(access, session, name, args, None)?;
-    Ok(Outcome::ok_empty())
+    exec_call_with_locals(access, session, name, args, None)
+}
+
+fn exec_call_with_locals(
+    access: &mut dyn TableAccess,
+    session: &mut Session,
+    name: &str,
+    args: &[Expr],
+    locals: Option<&mut HashMap<String, Value>>,
+) -> SqlResult<Outcome> {
+    let saved_results = std::mem::take(&mut session.captured_results);
+    let result = exec_call_internal(access, session, name, args, locals);
+    let results = std::mem::replace(&mut session.captured_results, saved_results);
+    match result {
+        Ok(()) => {
+            if results.is_empty() {
+                Ok(Outcome::ok_empty())
+            } else {
+                Ok(Outcome::Multi { results, error: None })
+            }
+        }
+        Err(e) => {
+            if results.is_empty() {
+                Err(e)
+            } else {
+                Ok(Outcome::Multi { results, error: Some(e) })
+            }
+        }
+    }
 }
 
 pub(crate) fn exec_call_internal(
@@ -1372,7 +1406,17 @@ pub(crate) fn exec_routine_stmts(
                 return Ok(Flow::Return(v));
             }
             Stmt::Call { name, args } => {
-                exec_call_internal(access, session, name, args, Some(&mut *vars))?;
+                let out = exec_call_with_locals(access, session, name, args, Some(&mut *vars))?;
+                match out {
+                    Outcome::Rows { .. } => session.captured_results.push(out),
+                    Outcome::Multi { results, error } => {
+                        session.captured_results.extend(results);
+                        if let Some(e) = error {
+                            return Err(e);
+                        }
+                    }
+                    Outcome::Ok { .. } => {}
+                }
             }
             Stmt::Select(sel) if sel.into.is_some() => {
                 let e2 = substitute_locals_stmt(stmt, vars)?;
@@ -1393,9 +1437,30 @@ pub(crate) fn exec_routine_stmts(
                     "SET NEW is only allowed in a BEFORE trigger",
                 ))
             }
+            Stmt::Signal {
+                sqlstate,
+                message,
+                errno,
+            } => {
+                return Err(MysqlError::new(
+                    errno.unwrap_or(1644),
+                    yasql_core::types::static_sqlstate(sqlstate),
+                    message.clone(),
+                ));
+            }
             other => {
                 let e2 = substitute_locals_stmt(other, vars)?;
-                execute_with(access, session, &e2)?;
+                let outcome = execute_with(access, session, &e2)?;
+                match outcome {
+                    Outcome::Rows { .. } => session.captured_results.push(outcome),
+                    Outcome::Multi { results, error } => {
+                        session.captured_results.extend(results);
+                        if let Some(e) = error {
+                            return Err(e);
+                        }
+                    }
+                    Outcome::Ok { .. } => {}
+                }
             }
         }
     }

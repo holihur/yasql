@@ -434,6 +434,28 @@ impl Parser {
                             vec![inner, Expr::Lit(Value::Int(fsp as i64))],
                         ));
                     }
+                    if self.is_word("DATETIME") || self.is_word("TIMESTAMP") {
+                        self.advance();
+                        let fsp = if self.eat_sym("(") {
+                            let n = self.parse_u64()?;
+                            if n > 6 {
+                                return Err(MysqlError::new(
+                                    1426,
+                                    "42000",
+                                    format!("Too-big precision {} specified. Maximum is 6.", n),
+                                ));
+                            }
+                            self.expect_sym(")")?;
+                            n
+                        } else {
+                            0
+                        };
+                        self.expect_sym(")")?;
+                        return Ok(Expr::Func(
+                            "__CAST_DATETIME_FSP".to_string(),
+                            vec![inner, Expr::Lit(Value::Int(fsp as i64))],
+                        ));
+                    }
                     if self.is_word("BINARY") || self.is_word("VARBINARY") {
                         self.advance();
                         let n: i64 = if self.eat_sym("(") {
@@ -507,6 +529,28 @@ impl Parser {
                         self.expect_sym(")")?;
                         return Ok(Expr::Func(
                             "__CAST_TIME_FSP".to_string(),
+                            vec![inner, Expr::Lit(Value::Int(fsp as i64))],
+                        ));
+                    }
+                    if self.is_word("DATETIME") || self.is_word("TIMESTAMP") {
+                        self.advance();
+                        let fsp = if self.eat_sym("(") {
+                            let n = self.parse_u64()?;
+                            if n > 6 {
+                                return Err(MysqlError::new(
+                                    1426,
+                                    "42000",
+                                    format!("Too-big precision {} specified. Maximum is 6.", n),
+                                ));
+                            }
+                            self.expect_sym(")")?;
+                            n
+                        } else {
+                            0
+                        };
+                        self.expect_sym(")")?;
+                        return Ok(Expr::Func(
+                            "__CAST_DATETIME_FSP".to_string(),
                             vec![inner, Expr::Lit(Value::Int(fsp as i64))],
                         ));
                     }

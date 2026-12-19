@@ -313,8 +313,13 @@ impl Parser {
             "INT2" => "smallint".to_string(),
             "BIGINT" | "INT8" => "bigint".to_string(),
             "BOOL" | "BOOLEAN" => "tinyint(1)".to_string(),
-            "FLOAT" | "REAL" => "float".to_string(),
-            "DOUBLE" => "double".to_string(),
+            "FLOAT" | "REAL" | "DOUBLE" => {
+                if args_str.is_empty() {
+                    lower.clone()
+                } else {
+                    format!("{}({})", lower, argtxt)
+                }
+            }
             "DECIMAL" | "NUMERIC" | "FIXED" => {
                 let p = nums.first().copied().unwrap_or(10);
                 let s = nums.get(1).copied().unwrap_or(0).min(p);

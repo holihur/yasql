@@ -857,6 +857,11 @@ def check_rule(cnx, rule, kind="query"):
                 want = int(payload)
             elif mode == "ok_struct":
                 want = int(payload.get("RowsAffected", 0))
+            elif (mode == "update" and isinstance(payload, list)
+                  and len(payload) >= 2):
+                # upstream NewUpdateResult(matched, updated) sets
+                # OkResult.RowsAffected = updated.
+                want = int(payload[1])
             else:
                 want = int(payload[0]) if isinstance(payload, list) and payload else int(payload)
         except Exception:

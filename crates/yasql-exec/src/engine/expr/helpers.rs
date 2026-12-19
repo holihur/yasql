@@ -608,6 +608,47 @@ pub(crate) fn coerce_value(v: Value, col: &Column) -> SqlResult<Value> {
         return Ok(Value::Null);
     }
     let tn_low = col.type_name.to_ascii_lowercase();
+    if tn_low.starts_with("bit") {
+        let bits = {
+            let rest = tn_low.trim_start_matches("bit").trim();
+            let rest = rest.trim_start_matches('(').trim_end_matches(')').trim();
+            rest.parse::<usize>().unwrap_or(1).max(1)
+        };
+        let width = bits.div_ceil(8);
+        if matches!(v, Value::Int(_)) {
+            return Ok(v);
+        }
+        let bytes: Vec<u8> = match &v {
+            Value::Bytes(b) => b.clone(),
+            Value::Str(s) => {
+                if let Some(hex) = s.trim().strip_prefix("0x").or_else(|| s.trim().strip_prefix("0X")) {
+                    {
+                        let mut h = hex.to_string();
+                        if h.len() % 2 == 1 { h.insert(0, '0'); }
+                        let mut raw = Vec::with_capacity(h.len() / 2);
+                        let mut ok = true;
+                        for i in (0..h.len()).step_by(2) {
+                            match u8::from_str_radix(&h[i..i + 2], 16) {
+                                Ok(b) => raw.push(b),
+                                Err(_) => { ok = false; break; }
+                            }
+                        }
+                        if ok { raw } else { s.as_bytes().to_vec() }
+                    }
+                } else {
+                    let n = s.trim().parse::<u128>().unwrap_or(0);
+                    n.to_be_bytes().to_vec()
+                }
+            }
+            Value::Int(i) => (*i as i128).to_be_bytes().to_vec(),
+            other => other.as_i64().unwrap_or(0).to_be_bytes().to_vec(),
+        };
+        let mut out = vec![0u8; width];
+        let src = if bytes.len() > width { &bytes[bytes.len() - width..] } else { &bytes[..] };
+        let off = width - src.len();
+        out[off..].copy_from_slice(src);
+        return Ok(Value::Bytes(out));
+    }
     let is_set = tn_low.starts_with("set(");
     if let Some(res) = enum_set_coerce(v.clone(), col, is_set) {
         return res;
@@ -711,6 +752,10 @@ pub(crate) fn coerce_value(v: Value, col: &Column) -> SqlResult<Value> {
                     format!("Incorrect datetime value: '{}' for column '{}'", text, col.name),
                 )
             })?;
+            let normalized = yasql_core::types::truncate_temporal_fraction(
+                &normalized,
+                col.temporal_precision(),
+            );
             Value::Str(normalized)
         }
         DataType::Time => {
@@ -722,6 +767,17 @@ pub(crate) fn coerce_value(v: Value, col: &Column) -> SqlResult<Value> {
                     format!("Incorrect time value: '{}' for column '{}'", text, col.name),
                 )
             })?;
+            let precision = col.temporal_precision();
+            let normalized = if precision == 0 {
+                yasql_core::types::truncate_temporal_fraction(&normalized, 0)
+            } else if normalized.contains('.') {
+                yasql_core::types::truncate_temporal_fraction(&normalized, precision)
+            } else {
+                let mut out = normalized;
+                out.push('.');
+                for _ in 0..precision { out.push('0'); }
+                out
+            };
             Value::Str(normalized)
         }
         DataType::VarChar(n) => {

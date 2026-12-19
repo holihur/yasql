@@ -34,6 +34,16 @@ pub struct Session {
     pub savepoints: Vec<(String, Txn)>,
     pub isolation: IsolationLevel,
     pub lock_wait_timeout_secs: u64,
+    /// Session default `SET SESSION TRANSACTION READ ONLY`.
+    pub read_only: bool,
+    /// Explicit transaction read-only mode (`START TRANSACTION READ ONLY`).
+    pub txn_read_only: bool,
+    /// True when this connection negotiated TLS.
+    pub tls: bool,
+    /// CLIENT_FOUND_ROWS: UPDATE reports matched instead of changed rows.
+    pub found_rows: bool,
+    /// Results collected while a stored procedure body runs.
+    pub captured_results: Vec<Outcome>,
     /// Per-server IR runtime/cache (falls back to process runtime in tests).
     pub ir_runtime: Option<Arc<yasql_ir::IrRuntime>>,
 }
@@ -78,6 +88,11 @@ impl Session {
             savepoints: Vec::new(),
             isolation: IsolationLevel::RepeatableRead,
             lock_wait_timeout_secs: 50,
+            read_only: false,
+            txn_read_only: false,
+            tls: false,
+            found_rows: false,
+            captured_results: Vec::new(),
             ir_runtime: None,
         }
     }
@@ -102,6 +117,12 @@ pub enum Outcome {
     Rows {
         columns: Vec<Column>,
         rows: Vec<Vec<Value>>,
+    },
+    /// Stored procedure CALL: multiple result sets, optionally followed by an
+    /// error (SIGNAL) after earlier result sets were produced.
+    Multi {
+        results: Vec<Outcome>,
+        error: Option<MysqlError>,
     },
 }
 

@@ -801,7 +801,9 @@ pub(super) fn execute_select_plan(
             order_col,
             desc,
             plan.limit.unwrap_or(usize::MAX),
-            &mut |vals| io.write_text_row_projected(vals, &plan.proj_idx),
+            &mut |vals| {
+                io.write_text_row_projected_cols(vals, &plan.proj_idx, &plan.out_cols)
+            },
         )
     } else {
         storage.visit_unique_row_at(
@@ -809,7 +811,9 @@ pub(super) fn execute_select_plan(
             &[plan.filter_col],
             key,
             ts,
-            &mut |vals| io.write_text_row_projected(vals, &plan.proj_idx),
+            &mut |vals| {
+                io.write_text_row_projected_cols(vals, &plan.proj_idx, &plan.out_cols)
+            },
         )
     };
     if let Some(res) = visited {
@@ -834,7 +838,7 @@ pub(super) fn execute_select_plan(
             }
         };
         for row in &rows {
-            io.write_text_row_projected(&row.values, &plan.proj_idx)?;
+            io.write_text_row_projected_cols(&row.values, &plan.proj_idx, &plan.out_cols)?;
         }
     }
     io.write_eof_packet(0, status)

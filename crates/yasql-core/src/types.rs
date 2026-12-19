@@ -23,6 +23,7 @@ pub const MYSQL_TYPE_DATETIME: u8 = 0x0c;
 pub const MYSQL_TYPE_YEAR: u8 = 0x0d;
 pub const MYSQL_TYPE_NEWDATE: u8 = 0x0e;
 pub const MYSQL_TYPE_VARCHAR: u8 = 0x0f;
+pub const MYSQL_TYPE_BIT: u8 = 0x10;
 pub const MYSQL_TYPE_NEWDECIMAL: u8 = 0xf6;
 pub const MYSQL_TYPE_TINY_BLOB: u8 = 0xf9;
 pub const MYSQL_TYPE_MEDIUM_BLOB: u8 = 0xfa;
@@ -480,6 +481,32 @@ pub fn normalize_datetime(s: &str) -> Option<String> {
 }
 
 pub fn normalize_time(s: &str) -> Option<String> {
+    if let Some(p) = parse_time_parts(s) {
+        let precision = p.frac_digits;
+        return Some(format_time_parts(p, precision));
+    }
+    // Driver date-time parameters use a zero date prefix for time values.
+    if let Some((_, time_part)) = s.rsplit_once(' ') {
+        if let Some(p) = parse_time_parts(time_part) {
+            let precision = p.frac_digits;
+            return Some(format_time_parts(p, precision));
+        }
+    }
+    if let Some((_, time_part)) = s.rsplit_once('T') {
+        if let Some(p) = parse_time_parts(time_part) {
+            let precision = p.frac_digits;
+            return Some(format_time_parts(p, precision));
+        }
+    }
+    // Date-only input (notably the driver's zero time parameter
+    // "0000-00-00") casts to midnight.
+    let trimmed = s.trim();
+    if !trimmed.contains(':')
+        && trimmed.split(['-', '/']).count() == 3
+        && trimmed.chars().all(|c| c.is_ascii_digit() || c == '-' || c == '/')
+    {
+        return Some("00:00:00".to_string());
+    }
     let p = parse_datetime_parts(s)?;
     Some(format!(
         "{:02}:{:02}:{:02}{}",
@@ -654,6 +681,291 @@ impl Column {
     }
 }
 
+/// Parsed declared type spelling helpers used by MySQL wire metadata.
+impl Column {
+    pub fn declared_type_parts(&self) -> (String, Vec<u32>) {
+        let raw = self.type_name.to_string();
+        let lower = raw.trim().to_ascii_lowercase();
+        if lower.is_empty() {
+            return (String::new(), Vec::new());
+        }
+        let base: String = lower
+            .chars()
+            .take_while(|c| c.is_ascii_alphabetic() || *c == '_')
+            .collect();
+        let mut nums = Vec::new();
+        if let Some(open) = lower.find('(') {
+            if let Some(close_rel) = lower[open + 1..].find(')') {
+                let inner = &lower[open + 1..open + 1 + close_rel];
+                for part in inner.split(',') {
+                    if let Ok(n) = part.trim().parse::<u32>() {
+                        nums.push(n);
+                    }
+                }
+            }
+        }
+        (base, nums)
+    }
+
+    pub fn is_unsigned_column(&self) -> bool {
+        self.type_name
+            .to_ascii_lowercase()
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .any(|w| w == "unsigned")
+    }
+
+    pub fn declared_type_name(&self) -> String {
+        self.declared_type_parts().0
+    }
+
+    pub fn temporal_precision(&self) -> u8 {
+        let base = self.declared_type_name();
+        if matches!(base.as_str(), "datetime" | "timestamp" | "time") {
+            self.declared_type_parts().1.first().copied().unwrap_or(0).min(6) as u8
+        } else {
+            0
+        }
+    }
+
+    pub fn mysql_field_type(&self) -> u8 {
+        let base = self.declared_type_name();
+        if !base.is_empty() {
+            match base.as_str() {
+                "tinyint" | "bool" | "boolean" => return MYSQL_TYPE_TINY,
+                "smallint" | "int2" => return MYSQL_TYPE_SHORT,
+                "mediumint" => return MYSQL_TYPE_INT24,
+                "int" | "integer" | "int4" => return MYSQL_TYPE_LONG,
+                "bigint" | "int8" => return MYSQL_TYPE_LONGLONG,
+                "float" | "real" => return MYSQL_TYPE_FLOAT,
+                "double" => return MYSQL_TYPE_DOUBLE,
+                "decimal" | "numeric" | "fixed" => return MYSQL_TYPE_NEWDECIMAL,
+                "char" | "character" | "nchar" | "binary" | "enum" | "set" => {
+                    return MYSQL_TYPE_STRING
+                }
+                "varchar" | "nvarchar" | "varbinary" => return MYSQL_TYPE_VAR_STRING,
+                "text" | "tinytext" | "mediumtext" | "longtext" | "json" | "geometry"
+                | "blob" | "tinyblob" | "mediumblob" | "longblob" => return MYSQL_TYPE_BLOB,
+                "bit" => return MYSQL_TYPE_BIT,
+                "date" => return MYSQL_TYPE_DATE,
+                "datetime" => return MYSQL_TYPE_DATETIME,
+                "timestamp" => return MYSQL_TYPE_TIMESTAMP,
+                "time" => return MYSQL_TYPE_TIME,
+                "year" => return MYSQL_TYPE_YEAR,
+                _ => {}
+            }
+        }
+        self.ty.mysql_type()
+    }
+
+    pub fn mysql_column_length(&self) -> u32 {
+        let (base, nums) = self.declared_type_parts();
+        match base.as_str() {
+            "tinyint" | "bool" | "boolean" => nums.first().copied().unwrap_or(4),
+            "smallint" | "int2" => nums.first().copied().unwrap_or(6),
+            "mediumint" => nums.first().copied().unwrap_or(9),
+            "int" | "integer" | "int4" => nums.first().copied().unwrap_or(11),
+            "bigint" | "int8" => nums.first().copied().unwrap_or(20),
+            "year" => nums.first().copied().unwrap_or(4),
+            "bit" => nums.first().copied().unwrap_or(1),
+            "char" | "character" | "nchar" | "binary" | "varchar" | "nvarchar"
+            | "varbinary" => nums.first().copied().unwrap_or(1),
+            "decimal" | "numeric" | "fixed" => {
+                let p = nums.first().copied().unwrap_or(10);
+                let sc = nums.get(1).copied().unwrap_or(0);
+                p + if self.is_unsigned_column() { 0 } else { 1 }
+                    + if sc > 0 { 1 } else { 0 }
+            }
+            "datetime" | "timestamp" => {
+                let prec = nums.first().copied().unwrap_or(0);
+                19 + if prec > 0 { 1 + prec } else { 0 }
+            }
+            "time" => {
+                let prec = nums.first().copied().unwrap_or(0);
+                10 + if prec > 0 { 1 + prec } else { 0 }
+            }
+            "date" => 10,
+            "text" | "tinytext" | "mediumtext" | "longtext" | "blob" | "tinyblob"
+            | "mediumblob" | "longblob" | "json" | "geometry" => 65535,
+            "enum" | "set" => self.type_name.len().max(1) as u32,
+            _ => self.ty.column_length(),
+        }
+    }
+
+    pub fn mysql_decimals(&self) -> u8 {
+        let (base, nums) = self.declared_type_parts();
+        match base.as_str() {
+            "decimal" | "numeric" | "fixed" => {
+                nums.get(1).copied().unwrap_or(0).min(30) as u8
+            }
+            "float" | "real" | "double" => {
+                if nums.len() >= 2 {
+                    nums[1].min(30) as u8
+                } else {
+                    31
+                }
+            }
+            "datetime" | "timestamp" | "time" => {
+                nums.first().copied().unwrap_or(0).min(6) as u8
+            }
+            _ => self.ty.decimals(),
+        }
+    }
+
+    pub fn is_blob_type(&self) -> bool {
+        let base = self.declared_type_name();
+        matches!(
+            base.as_str(),
+            "blob" | "tinyblob" | "mediumblob" | "longblob"
+        ) || (base.is_empty() && matches!(self.ty, DataType::Blob))
+    }
+
+    pub fn is_text_type(&self) -> bool {
+        let base = self.declared_type_name();
+        matches!(
+            base.as_str(),
+            "text" | "tinytext" | "mediumtext" | "longtext"
+        ) || (base.is_empty() && matches!(self.ty, DataType::Text))
+    }
+
+    pub fn is_binary_string_type(&self) -> bool {
+        let base = self.declared_type_name();
+        matches!(
+            base.as_str(),
+            "binary" | "varbinary" | "blob" | "tinyblob" | "mediumblob" | "longblob" | "bit"
+        ) || self.charset.eq_ignore_ascii_case("binary")
+    }
+
+    pub fn is_string_metadata_type(&self) -> bool {
+        let base = self.declared_type_name();
+        matches!(
+            base.as_str(),
+            "char" | "character" | "nchar" | "varchar" | "nvarchar" | "text" | "tinytext"
+                | "mediumtext" | "longtext" | "enum" | "set" | "json"
+        ) || (base.is_empty() && matches!(self.ty, DataType::VarChar(_) | DataType::Text))
+    }
+}
+
+/// `HH:MM:SS[.ffffff]` with optional sign and MySQL's up to 838 hours.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimeParts {
+    pub negative: bool,
+    pub hours: u32,
+    pub minutes: u32,
+    pub seconds: u32,
+    pub micros: u32,
+    pub frac_digits: usize,
+}
+
+pub fn parse_time_parts(s: &str) -> Option<TimeParts> {
+    let raw = s.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let negative = raw.starts_with('-');
+    let body = raw.trim_start_matches(['-', '+']);
+    let (clock, frac) = match body.split_once('.') {
+        Some((a, b)) => (a, Some(b)),
+        None => (body, None),
+    };
+    if frac.map(|f| !f.chars().all(|c| c.is_ascii_digit())).unwrap_or(false) {
+        return None;
+    }
+    let mut parts = clock.split(':');
+    let hours: u32 = parts.next()?.parse().ok()?;
+    let minutes: u32 = parts.next()?.parse().ok()?;
+    let seconds: u32 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || minutes > 59 || seconds > 59 || hours > 838 {
+        return None;
+    }
+    if hours == 838 && (minutes > 59 || seconds > 59) {
+        return None;
+    }
+    let frac_digits = frac.map(|f| f.len().min(6)).unwrap_or(0);
+    let micros = if let Some(f) = frac {
+        let mut v: String = f.chars().take(6).collect();
+        while v.len() < 6 {
+            v.push('0');
+        }
+        v.parse().ok()?
+    } else {
+        0
+    };
+    Some(TimeParts {
+        negative,
+        hours,
+        minutes,
+        seconds,
+        micros,
+        frac_digits,
+    })
+}
+
+pub fn format_time_parts(p: TimeParts, precision: usize) -> String {
+    let mut out = format!(
+        "{}{:02}:{:02}:{:02}",
+        if p.negative { "-" } else { "" },
+        p.hours,
+        p.minutes,
+        p.seconds
+    );
+    if precision > 0 {
+        let digits = format!("{:06}", p.micros);
+        let keep = digits.len().min(precision);
+        out.push('.');
+        out.push_str(&digits[..keep]);
+        for _ in keep..precision {
+            out.push('0');
+        }
+    }
+    out
+}
+
+pub fn truncate_temporal_fraction(s: &str, precision: u8) -> String {
+    let Some(pos) = s.rfind('.') else {
+        if precision > 0 {
+            let mut out = s.to_string();
+            out.push('.');
+            for _ in 0..precision {
+                out.push('0');
+            }
+            return out;
+        }
+        return s.to_string();
+    };
+    let before = &s[..pos];
+    let after = &s[pos + 1..];
+    if precision == 0 {
+        return before.to_string();
+    }
+    let digits: String = after.chars().take(precision as usize).collect();
+    let mut out = format!("{}.{}", before, digits);
+    for _ in digits.len()..precision as usize {
+        out.push('0');
+    }
+    out
+}
+
+/// Parse `YYYY-MM-DD[ HH:MM:SS[.ffffff]]` preserving fractional seconds.
+pub fn parse_datetime_with_frac(s: &str) -> Option<(i64, u32, u32, u32, u32, u32, u32)> {
+    let p = parse_datetime_parts(s)?;
+    let micros = match s.rfind('.') {
+        Some(frac_pos) => {
+            let digits: String = s[frac_pos + 1..]
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .take(6)
+                .collect();
+            let mut v = digits;
+            while v.len() < 6 {
+                v.push('0');
+            }
+            v.parse().ok()?
+        }
+        None => 0,
+    };
+    Some((p.0, p.1, p.2, p.3, p.4, p.5, micros))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FkAction {
     Restrict,
@@ -780,6 +1092,27 @@ impl fmt::Display for MysqlError {
 }
 
 impl std::error::Error for MysqlError {}
+
+/// Return a static SQLSTATE spelling for protocol error packets.
+pub fn static_sqlstate(state: &str) -> &'static str {
+    match state.to_ascii_uppercase().as_str() {
+        "45000" => "45000",
+        "45001" => "45001",
+        "10000" => "10000",
+        "42000" => "42000",
+        "HY000" => "HY000",
+        "25000" => "25000",
+        "23000" => "23000",
+        "02000" => "02000",
+        "01000" => "01000",
+        "08000" => "08000",
+        "21000" => "21000",
+        "22000" => "22000",
+        "24000" => "24000",
+        "28000" => "28000",
+        _ => "45000",
+    }
+}
 
 pub type SqlResult<T> = Result<T, MysqlError>;
 
