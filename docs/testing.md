@@ -2,13 +2,13 @@
 
 ## 测试清单
 
-`cargo test --workspace` 共 **213** 项（基线 203 项完整保留并新增 10 项；当前按 workspace crate 分布）：
+`cargo test --workspace` 共 **218** 项（基线 203 项完整保留并新增 10 项；当前按 workspace crate 分布）：
 
 | 测试 | 内容 |
 | --- | --- |
 | `yasql` lib 单元测试（10） | 存储 conformance/恢复/撕裂尾部/幂等重放/自增、MVCC 快照与 GC、事务提交/冲突、SQL 解析与执行（聚合/JOIN/子查询/函数/类型/DECIMAL/DATE/TIME/BLOB/rows_scanned/日期）、RIGHT/NATURAL/USING JOIN 与相关子查询、视图/触发器/存储过程与函数/用户变量、外键约束与级联、显式索引/优化器/ONLY_FULL_GROUP_BY（覆盖索引、真实 ICP、索引序扫描、JOIN 逐表 EXPLAIN/内表索引嵌套循环、代价选择、LEFT/RIGHT JOIN WHERE 空值拒绝与反连接回归）、SHOW TABLES FROM 与集合运算公共类型/括号分支 LIMIT、数据库目录与用户/GRANT/REVOKE、四种隔离级别（RU 脏读/RC/RR/SERIALIZABLE）、行/表锁、1205 超时、等待图死锁 1213、并发 FOR UPDATE 递增无丢失更新、全局隔离级别 WAL 恢复、绑定参数、协议编解码、`wal-fast` 专用引擎快速路径、MVCC/索引/批量校验、WAL 记录编解码、视图/触发器/存储程序/用户元数据重放、checkpoint 与撕裂尾部恢复、并行 ACK 队列批次屏障/单连接 FIFO、延迟 ACK gate 阻塞语义、零拷贝 visitor 与错误传播、fast-wal 并发一致性等 |
 | `src/main.rs`（6） | CLI 参数、配置文件默认值与 CLI 覆盖 |
-| `crates/yasql-exec`（71） | Session/事务/MVCC/隔离锁/DDL/DML/查询/表达式/存储层错误与 SQL 执行回归（原 engine 单测迁入） |
+| `crates/yasql-exec`（75） | Session/事务/MVCC/隔离锁/DDL/DML/查询/表达式/存储层错误与 SQL 执行回归（原 engine 单测迁入） |
 | `crates/yasql-sql`（15） | 词法/解析器/AST 语法与类型解析回归（原 parser 测试迁入） |
 | `crates/yasql-core`（5） | 字符集/collation 目录、38 字符集矩阵 roundtrip/非法输入、binary 无损、主流 collation 比较/LIKE 核心规则 |
 | `crates/yasql-ir`（4） | IR lowering/校验/常量折叠、SQL 形状缓存与错误传播、KV VM 命令与形状缓存 |
@@ -18,7 +18,7 @@
 | `crates/yasql-storage-fast`（8） | FastWal 日志/恢复/状态索引/快照/持久化/并发 ACK 基础测试 |
 | `crates/yasql-storage-memory`（3） | Memory 引擎接口与事务/元数据一致性 |
 | `crates/yasql-storage-wal`（15） | WAL 引擎恢复/重放/checkpoint/撕裂尾部/外键/索引/数据库权限/隔离/记录兼容 |
-| `tests/wire_it.rs`（28） | 手写 std 客户端的协议级集成测试：握手、查询、错误、预处理、`autocommit=0` 回滚、多语句、集合运算/CTE/窗口、视图/触发器/存储过程、RIGHT/NATURAL/USING JOIN 与相关子查询、外键约束/级联/ALTER/元数据、显式索引/优化器/EXPLAIN/ONLY_FULL_GROUP_BY、多库/用户认证/GRANT/REVOKE/SHOW GRANTS、SHOW TABLES FROM、集合运算类型提升与括号分支 ORDER/LIMIT、隔离级别/行锁/超时/死锁/并发 FOR UPDATE 递增、未配置 TLS 时 SSLRequest 拒绝路径、专用 `wal-fast` 引擎快速 INSERT/索引 Top-K/增量 UPDATE、视图/触发器/存储程序/唯一约束/外键级联/显式事务回滚提交，以及 `USE`/`COM_INIT_DB` 切换同名表跨库缓存隔离、并行 ACK worker 并发读写、同一连接流水线请求 FIFO 响应顺序回归等 |
+| `tests/wire_it.rs`（29） | 手写 std 客户端的协议级集成测试：握手、查询、错误、预处理、`autocommit=0` 回滚、多语句、集合运算/CTE/窗口、视图/触发器/存储过程、RIGHT/NATURAL/USING JOIN 与相关子查询、外键约束/级联/ALTER/元数据、显式索引/优化器/EXPLAIN/ONLY_FULL_GROUP_BY、多库/用户认证/GRANT/REVOKE/SHOW GRANTS、SHOW TABLES FROM、集合运算类型提升与括号分支 ORDER/LIMIT、隔离级别/行锁/超时/死锁/并发 FOR UPDATE 递增、未配置 TLS 时 SSLRequest 拒绝路径、专用 `wal-fast` 引擎快速 INSERT/索引 Top-K/增量 UPDATE、视图/触发器/存储程序/唯一约束/外键级联/显式事务回滚提交，以及 `USE`/`COM_INIT_DB` 切换同名表跨库缓存隔离、并行 ACK worker 并发读写、同一连接流水线请求 FIFO 响应顺序回归等 |
 | `tests/concurrency_it.rs`（7） | 并发不变量：唯一键唯一赢家、自增唯一、读一致、并发 UPDATE 无丢失更新（内存 + WAL + `wal-fast`）、WAL 多写者 leader 组提交（4 表并发 160 提交共享 fsync、`wal_batches` 计数、恢复完整）、`wal-fast` 多写者组提交与重放状态一致（6 线程并发自增、8 线程并发 UPDATE、恢复后计数/行数完整） |
 | `tests/fuzz_it.rs`（17） | 确定性 fuzz 目标（解析/绑定/二进制参数/协议/WAL 解码等，种子可复现） |
 
@@ -46,6 +46,8 @@ multidb/shutdown 门禁，确保 10k 门禁采用的专用引擎同样通过真�
 | `tests/fast_wal_parallel_ack_test.sh 3403` | 真实 mysql-connector 并发读写 + 并行 ACK worker/FIFO/增量 apply、CPU 亲和默认与 opt-out、taskset/SCHED_RR 回退路径 | 6+6 checks + fallback |
 | `tests/mtr_subset.sh 3340` | 自撰 mtr 形态套件（34 例）+ **官方 MySQL mysql-test 子集**（33 例，diff 官方 `.result`） | 34/34；官方 30/30 通过 + 3 skip（9%） |
 | `tests/go_mysql_server_test.sh 3391` | vendor 自 dolthub/go-mysql-server 固定 commit 的 `enginetest/queries` 6201 条候选（真实 mysql-connector 严格比较；结构化 manifest 逐条 skip/xfail 原因；enabled 用例 0 失败） | 3445 enabled 全过，2756 逐条分类 skip/xfail |
+| `tests/orm/run_gorm.sh` + `sqlalchemy/prisma/hibernate/laravel` | 五套真实 MySQL 协议 ORM 门禁：GORM 上游全量、SQLAlchemy、Prisma、Hibernate ORM、Laravel Eloquent；全部连接 `--storage memory` 临时实例，依赖/源码/缓存位于临时目录 | 全过，报告见 `docs/orm_compatibility.md` |
+| `.github/workflows/orm-weekly.yml` | 每周日 03:00 UTC + 手动触发：在 runner 临时目录准备 Go/Node/Java/PHP/Python 与各 ORM 套件，运行五套门禁、生成/校验 `reports/orm_compatibility.{json,tsv}` 与 `docs/orm_compatibility.md` 并清理全部临时数据（不占本地存储） | 5/5 ORM 门禁全过、报告自动刷新 |
 | `tests/shutdown_test.sh 3331` | `SHUTDOWN` / SIGTERM 优雅关闭、退出码 0、checkpoint 后重启一致 | 13/13 |
 | `tests/dump_roundtrip.sh 3350 3351` | mysqldump 导出 → 新实例导入 → 逐行比对 | 5/5 |
 | `tests/load.sh 3360` | 8 写 16 读 × 1000（写者混入 10% UPDATE 共享计数器，专用 `wal-fast` 引擎）：0 错误、无丢失更新、QPS ≥ 10000、p99 ≤ 60ms | PASS（最终 3 次 13405.3 / 14028.2 / 14222.6 QPS，中位 14028.2 ≥13359，p99 1.79–2.47ms，verify ok；同批并行 ACK + CPU 亲和 + `scripts/sched_exec.sh` SCHED_RR/自动回退；原始日志见 `docs/perf/`） |
@@ -59,7 +61,7 @@ multidb/shutdown 门禁，确保 10k 门禁采用的专用引擎同样通过真�
 
 ```bash
 cargo bench                             # 协议编解码 / 词法语法 / 引擎 / 存储原语
-cargo test --workspace                  # 全部 workspace crate 测试（213 项）
+cargo test --workspace                  # 全部 workspace crate 测试（218 项）
 YASQL_FUZZ_ITERS=200000 cargo test --workspace --test fuzz_it   # 放大 fuzz 轮次
 cargo llvm-cov --lib --tests            # 覆盖率（需 cargo-llvm-cov）
 ```
@@ -134,9 +136,17 @@ cargo llvm-cov --lib --tests            # 覆盖率（需 cargo-llvm-cov）
   `python3 tests/go_mysql_server/runner.py <port> --mode baseline --report ...`；
   CI `test` job 已接入 gate。
 
+## ORM 兼容质量报告
+
+- 报告入口：`docs/orm_compatibility.md`；机器可读：`reports/orm_compatibility.json` / `.tsv`；原始结果：`reports/orm_runs/*.json`。
+- 首期覆盖 Go/GORM（上游 `go test -count=1 ./...`）、Python/SQLAlchemy、Node.js/TypeScript/Prisma、Java/Hibernate ORM、PHP/Laravel Eloquent；均通过真实 MySQL 协议连接 `--storage memory` 临时实例执行。
+- 生成/校验：`python3 scripts/generate_orm_report.py` / `python3 scripts/generate_orm_report.py --check`；校验要求五个 ORM 齐全、计数一致、失败数为 0、输出无漂移。
+- 复现：`cargo build --release` 后依次运行 `bash tests/orm/run_{gorm,sqlalchemy,prisma,hibernate,laravel}.sh`；每个脚本只使用临时目录并在退出时清理。
+- 跳过策略：GORM 仅允许上游自身方言/已知 MySQL 唯一键匹配限制的显式测试跳过（16 条，报告逐条列明，非 yasql skip）；其它四套套件 0 跳过，发现任何 yasql 不兼容问题均修产品代码并补回归，不允许隐藏失败。
+
 ## CI
 
-`.github/workflows/ci.yml` 两个 job（另有 `.github/workflows/release.yml` 在 `v*` tag 上构建 Linux 发布资产与 GHCR Linux amd64 镜像）：
+`.github/workflows/ci.yml` 两个 job（另有 `.github/workflows/release.yml` 在 `v*` tag 上构建 Linux 发布资产与 GHCR Linux amd64 镜像；`.github/workflows/orm-weekly.yml` 每周定时在临时 runner 目录运行五套真实客户端 ORM 门禁并刷新 `docs/orm_compatibility.md` / `reports/orm_compatibility.{json,tsv}`，不保留本地数据）：
 
 - `test`：`cargo build --release`、`cargo test`、Clippy（阻断门禁：
   `cargo clippy --all-targets -- -D warnings`）、`tests/repo_policy_check.sh`、`log_rotation_test.sh`、`recovery_drill.sh`、
@@ -167,7 +177,7 @@ cargo llvm-cov --lib --tests            # 覆盖率（需 cargo-llvm-cov）
 ## 原 143 项测试保留与断言迁移说明（t8 验收）
 
 新目标开始前（旧里程碑 HEAD `d856145`）的 **143 项测试用例全部保留**（测试函数名与
-覆盖点均在当前 `cargo test` 的 213 项中，未删除、未改名；新增 36 项）。仅因补齐
+覆盖点均在当前 `cargo test` 的 218 项中，未删除、未改名；新增 36 项）。仅因补齐
 此前"未支持/限制"能力而按 MySQL 语义更新了以下断言，并在对应里程碑的 CHANGELOG
 与新增回归中重复覆盖：
 

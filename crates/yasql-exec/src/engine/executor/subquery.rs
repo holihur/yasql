@@ -3,7 +3,7 @@ use super::*;
 pub(crate) fn expr_has_subquery(e: &Expr) -> bool {
     match e {
         Expr::Subquery(_) | Expr::InSubquery { .. } => true,
-        Expr::Lit(_) | Expr::Col(_) | Expr::Star | Expr::Param(_) | Expr::UserVar(_) => false,
+        Expr::Lit(_) | Expr::Col(_) | Expr::Star | Expr::Param(_) | Expr::UserVar(_) | Expr::Default => false,
         Expr::Row(items) => items.iter().any(expr_has_subquery),
         Expr::Bin(l, _, r) => expr_has_subquery(l) || expr_has_subquery(r),
         Expr::Not(x) | Expr::Neg(x) | Expr::IsNull(x, _) | Expr::Cast(x, _) => {

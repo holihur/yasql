@@ -60,7 +60,7 @@ impl GroupCheck<'_> {
             return Ok(());
         }
         match e {
-            Expr::Lit(_) | Expr::Star | Expr::Param(_) | Expr::UserVar(_) => Ok(()),
+            Expr::Lit(_) | Expr::Star | Expr::Param(_) | Expr::UserVar(_) | Expr::Default => Ok(()),
             Expr::Col(name) => {
                 if self.pk_dependent {
                     return Ok(());
@@ -188,7 +188,7 @@ pub(crate) fn validate_only_full_group_by(
     };
     for item in &sel.items {
         match item {
-            SelectItem::Star => {
+            SelectItem::Star | SelectItem::StarOf(_) => {
                 if !pk_dependent {
                     return Err(group_by_error("*"));
                 }
@@ -248,8 +248,8 @@ fn order_name_collation(
     src_cols: &[Column],
     conn_coll: &str,
 ) -> SqlResult<Option<String>> {
-    if let Some(expr_sql) = name.strip_prefix("__expr:") {
-        let e = yasql_sql::parser::parse_expr_sql(expr_sql)?;
+    if name.starts_with("__expr:") {
+        let e = yasql_sql::parser::parse_order_expr_sql(name)?;
         return Ok(crate::engine::expr::collation_for_expr(&e, src_cols, conn_coll)?
             .or(crate::engine::expr::collation_for_expr(&e, out_cols, conn_coll)?));
     }
@@ -401,9 +401,14 @@ pub(crate) fn exec_select_single(
             if table.eq_ignore_ascii_case("dual") && sel.joins.is_empty() {
                 Some((Vec::new(), vec![StoredRow::new(0, Vec::new())]))
             } else if is_information_schema(schema) && sel.joins.is_empty() {
-                let (columns, rows) = information_schema_rows(access, table, session).ok_or_else(|| {
+                let (mut columns, rows) = information_schema_rows(access, table, session).ok_or_else(|| {
                     MysqlError::new(1146, "42S02", format!("Unknown table '{}'", name))
                 })?;
+                let qualifier = sel.table_alias.clone().unwrap_or_else(|| table.to_string());
+                for c in &mut columns {
+                    c.qualifier = (qualifier.clone()).into();
+                    c.qualifier_full = (name.to_string()).into();
+                }
                 let stored = rows
                     .into_iter()
                     .enumerate()
@@ -1018,7 +1023,7 @@ pub(crate) fn exec_select_single(
 
     // Fast path for plain SELECT (no aggregates, no DISTINCT): avoid
     // projecting/ordering rows that LIMIT is going to discard anyway.
-    if !grouped && !sel.distinct {
+    if !grouped && !sel.distinct && sel.having.is_none() {
         if sel.order.is_empty() || preordered {
             let offset = sel.offset as usize;
             let end = match sel.limit {
@@ -1059,8 +1064,8 @@ pub(crate) fn exec_select_single(
         let mut ord_colls: Vec<Option<String>> = Vec::with_capacity(sel.order.len());
         let conn_coll = crate::engine::expr::connection_collation(session);
         for (name, _) in &sel.order {
-            if let Some(expr_sql) = name.strip_prefix("__expr:") {
-                let expr = yasql_sql::parser::parse_expr_sql(expr_sql)?;
+            if name.starts_with("__expr:") {
+                let expr = yasql_sql::parser::parse_order_expr_sql(name)?;
                 let coll = order_name_collation(name, &proj, &out_cols, &src_cols, &conn_coll)?;
                 ord_colls.push(coll);
                 ord_srcs.push(OrdSrc::Expr(expr));
@@ -1270,6 +1275,27 @@ pub(crate) fn exec_select_single(
             }
             out_rows.push(out);
             origin_rows.push(row.values.clone());
+        }
+    }
+
+    // HAVING on a non-grouped query filters projected rows (it may refer
+    // to select aliases, e.g. `SELECT age AS total ... HAVING total > 300`).
+    if !grouped {
+        if let Some(h) = &sel.having {
+            let mut kept_rows = Vec::with_capacity(out_rows.len());
+            let mut kept_origin = Vec::with_capacity(origin_rows.len());
+            for (i, row) in out_rows.into_iter().enumerate() {
+                let keep = match eval_bool(access, h, &out_cols, &row, session) {
+                    Ok(v) => v,
+                    Err(_) => eval_bool(access, h, &src_cols, &origin_rows[i], session)?,
+                };
+                if keep {
+                    kept_rows.push(row);
+                    kept_origin.push(origin_rows[i].clone());
+                }
+            }
+            out_rows = kept_rows;
+            origin_rows = kept_origin;
         }
     }
 

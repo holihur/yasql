@@ -13,5 +13,5 @@ pub(crate) use eval::*;
 pub(crate) use scalar::*;
 pub(crate) use extra::*;
 pub(crate) use helpers::*;
-pub use format::{infer_type, expr_text, literal_sql, substitute_placeholders, now_string};
+pub use format::{infer_type, expr_text, literal_sql, substitute_placeholders, substitute_placeholders_from, now_string};
 pub(crate) use format::civil_from_days;

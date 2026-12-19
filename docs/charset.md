@@ -32,7 +32,7 @@
 
 ### 测试覆盖
 
-- 单元测试：目录数量/ID/默认值/别名、38 字符集矩阵（算法字符集 + 所有静态表单字节编码往返/重新解码、非法字节拒绝、binary 256 字节无损）、多字节/Unicode/单字节样本、collation 大小写/重音/PAD/NO PAD/LIKE/错误路径；执行层元数据/DDL/SET NAMES/COLLATE 1267/排序/GROUP BY/DISTINCT/窗口/`CHARSET`/`COLLATION`/`HEX`/`LENGTH`/binary/前缀唯一键；存储层 schema/数据库字符集 WAL/snapshot 往返与旧格式兼容、Memory/FastWal 重启恢复。当前总计 213 项测试。
+- 单元测试：目录数量/ID/默认值/别名、38 字符集矩阵（算法字符集 + 所有静态表单字节编码往返/重新解码、非法字节拒绝、binary 256 字节无损）、多字节/Unicode/单字节样本、collation 大小写/重音/PAD/NO PAD/LIKE/错误路径；执行层元数据/DDL/SET NAMES/COLLATE 1267/排序/GROUP BY/DISTINCT/窗口/`CHARSET`/`COLLATION`/`HEX`/`LENGTH`/binary/前缀唯一键；存储层 schema/数据库字符集 WAL/snapshot 往返与旧格式兼容、Memory/FastWal 重启恢复。当前总计 218 项测试。
 - 真实客户端：`tests/charset_test.sh` 使用 mysql-connector-python 覆盖 8 个字符集（utf8mb4/gbk/big5/sjis/euckr/cp1251/latin1/ascii）预编译参数、字面量、结果转码、元数据/错误，与原始协议字段 charset id/字节断言，并在 `kill -9` 后重启验证持久化。
 
 ## 尚未实现 / 明确边界
@@ -43,7 +43,7 @@
 - 前缀索引已实现存储键截断/唯一前缀校验，但查询优化器为正确性对带前缀索引保守使用扫描（未实现前缀索引范围/覆盖扫描优化）。
 - `JOIN` 的索引顺序/哈希连接未单独按 collation 重写，`ON` 表达式走通用比较（显式不同 collation 报 1267，已验证）；复杂聚合（如 `GROUP_CONCAT` 内部排序）未全部按 collation 归一化；`ORDER BY` 表达式/显式 `COLLATE` 与窗口 `ORDER BY`/peer 判定已按 collation 归一化。
 - `ucs2`/`utf16`/`utf32` 等宽字符协议传输目前按内部 Unicode 字符串经连接 charset 编码；真实 mysql-connector 回归覆盖 8 个常见字符集，未对全部 38 字符集建立客户端矩阵。
-- 已执行门禁：`cargo test --workspace` 213 项、clippy、error-analysis feature、policy、`generate_compat --check`；`tests/charset_test.sh`（含 kill -9 重启）、`tests/pg_redis_test.sh`、wal/wal-fast `recovery_drill`、`kill9_load`、`schema_objects`、`isolation_locks`、`foreign_keys`、`multidb_permissions`、`shutdown`、`fast_wal_cross_db`、`fast_wal_parallel_ack`、`indexes`、`joins_subquery`；3 次 `tests/load.sh 3360` 结果与原始日志见 `docs/perf/README.md` 与 `docs/perf/charset_*`。
+- 已执行门禁：`cargo test --workspace` 218 项、clippy、error-analysis feature、policy、`generate_compat --check`；`tests/charset_test.sh`（含 kill -9 重启）、`tests/pg_redis_test.sh`、wal/wal-fast `recovery_drill`、`kill9_load`、`schema_objects`、`isolation_locks`、`foreign_keys`、`multidb_permissions`、`shutdown`、`fast_wal_cross_db`、`fast_wal_parallel_ack`、`indexes`、`joins_subquery`；3 次 `tests/load.sh 3360` 结果与原始日志见 `docs/perf/README.md` 与 `docs/perf/charset_*`。
 
 ## 静态表来源与复现
 

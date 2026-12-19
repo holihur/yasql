@@ -122,6 +122,10 @@ where
                 None => None,
             },
             using: j.using.clone(),
+            derived: match &j.derived {
+                Some(d) => Some(Box::new(map_select_exprs(d, f)?)),
+                None => None,
+            },
         });
     }
     let mut group_by = Vec::with_capacity(sel.group_by.len());

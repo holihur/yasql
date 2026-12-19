@@ -1013,6 +1013,7 @@ impl FastWalStorage {
         }
         let count = rows.len();
         let counter = self.auto_ref(table)?;
+        let mut first_auto: Option<i64> = None;
         let mut last_auto = 0i64;
         let mut all_engine_auto = true;
         for r in rows.iter_mut() {
@@ -1020,6 +1021,9 @@ impl FastWalStorage {
                 let id = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if let Some(slot) = r.get_mut(auto_col) {
                     *slot = Value::Int(id);
+                }
+                if first_auto.is_none() {
+                    first_auto = Some(id);
                 }
                 last_auto = id;
             } else {
@@ -1047,7 +1051,7 @@ impl FastWalStorage {
             table: table.to_string(),
             rows: with_ids,
         };
-        let last_id = if count > 0 { last_auto.max(0) as u64 } else { 0 };
+        let last_id = first_auto.unwrap_or(last_auto).max(0) as u64;
         let mapped = Box::new(move |res: SqlResult<OkVal>| {
             let out = match res {
                 Ok(_) => Ok((count as u64, last_id)),

@@ -866,4 +866,162 @@ fn sqlancer_compatibility_regressions() {
     assert_eq!(db.rows("SELECT id FROM sc_n WHERE (v) IS UNKNOWN").1, vec![vec![Value::Int(3)]]);
     let (_, rows) = db.rows("SELECT id FROM sc_n WHERE v UNION ALL SELECT id FROM sc_n WHERE NOT (v) UNION ALL SELECT id FROM sc_n WHERE (v) IS UNKNOWN");
     assert_eq!(rows.len(), 3);
+    db.run("CREATE TABLE sc_idx (id INT PRIMARY KEY, c0 INT)");
+    db.run("CREATE UNIQUE INDEX i0 ON sc_idx((IF(CAST(c0 AS SIGNED), c0, 0))) ALGORITHM COPY");
+    db.run("INSERT INTO sc_idx VALUES (1, 5), (2, 6)");
+    db.run("DROP INDEX i0 ON sc_idx");
+}
+
+
+#[test]
+fn gorm_compatibility_regressions() {
+    let mut db = Db::new();
+    // Multi-row INSERT reports the first auto-generated id (MySQL/GORM).
+    db.run("CREATE TABLE g_auto (id INT PRIMARY KEY AUTO_INCREMENT, name VARCHAR(16), n INT DEFAULT 7)");
+    match db.run("INSERT INTO g_auto (name, n) VALUES ('a', DEFAULT), ('b', 2)") {
+        Outcome::Ok { affected, last_insert_id, .. } => {
+            assert_eq!(affected, 2);
+            assert_eq!(last_insert_id, 1);
+        }
+        other => panic!("unexpected {:?}", other),
+    }
+    assert_eq!(
+        db.rows("SELECT id, name, n FROM g_auto ORDER BY id").1,
+        vec![
+            vec![Value::Int(1), s("a"), Value::Int(7)],
+            vec![Value::Int(2), s("b"), Value::Int(2)],
+        ]
+    );
+    // Multi-row ON DUPLICATE KEY UPDATE also reports the first inserted id.
+    db.run("CREATE TABLE g_dup (id INT PRIMARY KEY AUTO_INCREMENT, k INT UNIQUE, v INT)");
+    match db.run("INSERT INTO g_dup (k, v) VALUES (1, 10), (2, 20) ON DUPLICATE KEY UPDATE v = VALUES(v)") {
+        Outcome::Ok { affected, last_insert_id, .. } => {
+            assert_eq!(affected, 2);
+            assert_eq!(last_insert_id, 1);
+        }
+        other => panic!("unexpected {:?}", other),
+    }
+    // Empty tuple inserts a default row (GORM Create of an empty struct).
+    db.run("CREATE TABLE g_empty (id INT PRIMARY KEY AUTO_INCREMENT)");
+    db.run("INSERT INTO g_empty VALUES ()");
+    assert_eq!(db.rows("SELECT id FROM g_empty").1, vec![vec![Value::Int(1)]]);
+    // HAVING may use select aliases without GROUP BY.
+    db.run("CREATE TABLE g_having (name VARCHAR(16), age INT)");
+    db.run("INSERT INTO g_having VALUES ('groupby', 10), ('groupby1', 330)");
+    assert_eq!(
+        db.rows("SELECT name, age AS total FROM g_having WHERE name LIKE 'group%' HAVING total > 300").1,
+        vec![vec![s("groupby1"), Value::Int(330)]]
+    );
+    // Qualified star + derived-table join.
+    db.run("CREATE TABLE g_join_a (id INT PRIMARY KEY AUTO_INCREMENT, v VARCHAR(8))");
+    db.run("CREATE TABLE g_join_b (id INT PRIMARY KEY, w VARCHAR(8))");
+    db.run("INSERT INTO g_join_a VALUES (1, 'a1'), (2, 'a2')");
+    db.run("INSERT INTO g_join_b VALUES (1, 'b1'), (2, 'b2')");
+    assert_eq!(
+        db.rows("SELECT a.*, b.w FROM g_join_a a LEFT JOIN (SELECT id, w FROM g_join_b) AS b ON b.id = a.id ORDER BY a.id").1,
+        vec![
+            vec![Value::Int(1), s("a1"), s("b1")],
+            vec![Value::Int(2), s("a2"), s("b2")],
+        ]
+    );
+    // Savepoints roll back only the inner part; commit persists the rest.
+    db.run("CREATE TABLE g_sp (id INT PRIMARY KEY)");
+    db.run("BEGIN");
+    db.run("INSERT INTO g_sp VALUES (1)");
+    db.run("SAVEPOINT s1");
+    db.run("INSERT INTO g_sp VALUES (2)");
+    db.run("ROLLBACK TO SAVEPOINT s1");
+    db.run("INSERT INTO g_sp VALUES (3)");
+    db.run("COMMIT");
+    assert_eq!(
+        db.rows("SELECT id FROM g_sp ORDER BY id").1,
+        vec![vec![Value::Int(1)], vec![Value::Int(3)]]
+    );
+    // FOREIGN_KEY_CHECKS=0 permits dropping a referenced parent table.
+    db.run("CREATE TABLE g_fk_p (id INT PRIMARY KEY)");
+    db.run("CREATE TABLE g_fk_c (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES g_fk_p(id))");
+    db.run("SET FOREIGN_KEY_CHECKS = 0");
+    db.run("DROP TABLE g_fk_p CASCADE");
+    db.run("SET FOREIGN_KEY_CHECKS = 1");
+    assert_eq!(db.rows("SELECT COUNT(*) FROM information_schema.tables WHERE TABLE_NAME = 'g_fk_p'").1, vec![vec![Value::Int(0)]]);
+    // DDL rename table/column/index, index comments, datetime precision metadata.
+    db.run("CREATE TABLE g_ren (id INT, v INT, ts DATETIME(2), INDEX idx_old (v) COMMENT 'idx comment') COMMENT='tbl comment'");
+    db.run("ALTER TABLE g_ren RENAME COLUMN id TO rid");
+    db.run("ALTER TABLE g_ren RENAME INDEX idx_old TO idx_new");
+    db.run("ALTER TABLE g_ren RENAME TO g_ren2");
+    assert_eq!(
+        db.rows("SELECT DATETIME_PRECISION, COLUMN_NAME FROM information_schema.columns WHERE TABLE_NAME = 'g_ren2' AND COLUMN_NAME = 'ts'").1,
+        vec![vec![Value::Int(2), s("ts")]]
+    );
+    assert_eq!(
+        db.rows("SELECT INDEX_NAME FROM information_schema.statistics WHERE TABLE_NAME = 'g_ren2'").1,
+        vec![vec![s("idx_new")]]
+    );
+    assert_eq!(
+        db.rows("SELECT TABLE_COMMENT FROM information_schema.tables WHERE TABLE_NAME = 'g_ren2'").1,
+        vec![vec![s("tbl comment")]]
+    );
+    assert!(db.rows("SELECT rid FROM g_ren2").1.is_empty());
+}
+
+
+#[test]
+fn orm_client_compatibility_regressions() {
+    let mut db = Db::new();
+    // Fully-qualified information_schema column references (SQLAlchemy/ORM reflection).
+    db.run("CREATE TABLE orm_q (id INT PRIMARY KEY, name VARCHAR(16), ts DATETIME(3))");
+    db.run("INSERT INTO orm_q VALUES (1, 'a', NULL)");
+    let (_, rows) = db.rows(
+        "SELECT information_schema.columns.table_name, information_schema.columns.column_name, information_schema.columns.datetime_precision FROM information_schema.columns WHERE information_schema.columns.table_name = 'orm_q' AND lower(information_schema.columns.column_name) = 'ts'",
+    );
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0][1], s("ts"));
+    assert_eq!(rows[0][2], Value::Int(3));
+    // Three-part DML column qualification (Prisma query engine).
+    db.run("CREATE DATABASE ormdb");
+    db.run("CREATE TABLE ormdb.orm_u (id INT PRIMARY KEY, name VARCHAR(16))");
+    db.run("INSERT INTO ormdb.orm_u VALUES (1, 'old')");
+    db.run("UPDATE ormdb.orm_u SET name = 'new' WHERE ormdb.orm_u.id = 1");
+    assert_eq!(
+        db.rows("SELECT name FROM ormdb.orm_u WHERE ormdb.orm_u.id = 1").1,
+        vec![vec![s("new")]]
+    );
+    // Laravel/MySQL DDL edge syntax: quoted COLLATE string, DATETIME(3) CURRENT_TIMESTAMP default.
+    db.run("CREATE TABLE orm_l (id INT PRIMARY KEY AUTO_INCREMENT, created_at DATETIME(3) NULL DEFAULT CURRENT_TIMESTAMP(3)) DEFAULT CHARACTER SET utf8mb4 COLLATE 'utf8mb4_unicode_ci'");
+    db.run("INSERT INTO orm_l VALUES ()");
+    assert_eq!(db.rows("SELECT COUNT(*) FROM orm_l").1, vec![vec![Value::Int(1)]]);
+    assert_eq!(
+        db.rows("SELECT DATETIME_PRECISION FROM information_schema.columns WHERE TABLE_NAME = 'orm_l' AND COLUMN_NAME = 'created_at'").1,
+        vec![vec![Value::Int(3)]]
+    );
+    // Rename column keeps stored values while ADD appends defaults.
+    db.run("CREATE TABLE orm_rn (i INT PRIMARY KEY, b BLOB)");
+    db.run("INSERT INTO orm_rn VALUES (1, 'first row'), (2, 'second row')");
+    db.run("ALTER TABLE orm_rn RENAME COLUMN b TO v, ADD v1 INT");
+    assert_eq!(
+        db.rows("SELECT i, v, v1 FROM orm_rn ORDER BY i").1,
+        vec![
+            vec![Value::Int(1), Value::Bytes(b"first row".to_vec()), Value::Null],
+            vec![Value::Int(2), Value::Bytes(b"second row".to_vec()), Value::Null],
+        ]
+    );
+    // Explicit auto-increment values are reported as insert ids; mixed
+    // multi-row inserts report the first generated id.
+    db.run("CREATE TABLE orm_ai (id INT PRIMARY KEY AUTO_INCREMENT, v INT)");
+    match db.run("INSERT INTO orm_ai VALUES (5, 44)") {
+        Outcome::Ok { last_insert_id, .. } => assert_eq!(last_insert_id, 5),
+        other => panic!("unexpected {:?}", other),
+    }
+    match db.run("INSERT INTO orm_ai (v) VALUES (55), (66)") {
+        Outcome::Ok { last_insert_id, .. } => assert_eq!(last_insert_id, 6),
+        other => panic!("unexpected {:?}", other),
+    }
+    // DROP FOREIGN KEY only drops an FK; DROP CONSTRAINT may drop an index/unique.
+    db.run("CREATE TABLE orm_fkp (id INT PRIMARY KEY)");
+    db.run("CREATE TABLE orm_fkc (id INT PRIMARY KEY, pid INT, CONSTRAINT fk_rn FOREIGN KEY (pid) REFERENCES orm_fkp(id))");
+    db.run("ALTER TABLE orm_fkc DROP FOREIGN KEY fk_rn");
+    assert_eq!(db.err("ALTER TABLE orm_fkc DROP FOREIGN KEY fk_rn").code, 1091);
+    db.run("CREATE TABLE orm_dc (id INT PRIMARY KEY, name VARCHAR(10), UNIQUE KEY uni_dc (name))");
+    db.run("ALTER TABLE orm_dc DROP CONSTRAINT uni_dc");
+    assert_eq!(db.rows("SELECT COUNT(*) FROM information_schema.statistics WHERE TABLE_NAME = 'orm_dc' AND INDEX_NAME = 'uni_dc'").1, vec![vec![Value::Int(0)]]);
 }

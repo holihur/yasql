@@ -22,7 +22,19 @@ pub fn prepare_stmt(
         Stmt::Select(sel) => {
             // Column metadata is derived statically (no rows are touched).
             let mut cols: Vec<Column> = Vec::new();
-            if let Some(name) = &sel.table {
+            if let Some(sub) = sel.derived.as_deref() {
+                let mut dcols = prepare_stmt(storage, session, &Stmt::Select(sub.clone()))?;
+                if !sel.table_alias_cols.is_empty() && sel.table_alias_cols.len() == dcols.len() {
+                    for (c, n) in dcols.iter_mut().zip(sel.table_alias_cols.iter()) {
+                        c.name = (n.clone()).into();
+                    }
+                }
+                let qualifier = sel.table_alias.clone().unwrap_or_else(|| "derived".to_string());
+                for c in &mut dcols {
+                    c.qualifier = (qualifier.clone()).into();
+                }
+                cols.extend(dcols);
+            } else if let Some(name) = &sel.table {
                 let (schema_name, table) = split_table(name);
                 let qualifier = sel
                     .table_alias
@@ -37,38 +49,75 @@ pub fn prepare_stmt(
                 } else {
                     require_schema(&access, name, session)?.columns
                 };
+                let qualifier_full = if sel.table_alias.is_some() {
+                    qualifier.clone()
+                } else if is_information_schema(schema_name) {
+                    name.to_string()
+                } else {
+                    let mut q = name.to_string();
+                    if !q.contains('.') {
+                        q = format!("{}.{}", session.db_name(), q);
+                    }
+                    q
+                };
                 cols.extend(source_columns.into_iter().map(|c| {
                     let mut c = c;
                     c.qualifier = (qualifier.clone()).into();
+                    c.qualifier_full = (qualifier_full.clone()).into();
                     c
                 }));
-                for join in &sel.joins {
-                    let (join_schema, join_table) = split_table(&join.table);
-                    let qualifier = join.alias.clone().unwrap_or_else(|| join_table.to_string());
-                    let source_columns = if is_information_schema(join_schema) {
-                        information_schema_rows(&access, join_table, session)
-                            .ok_or_else(|| {
-                                MysqlError::new(
-                                    1146,
-                                    "42S02",
-                                    format!("Unknown table '{}'", join.table),
-                                )
-                            })?
-                            .0
-                    } else {
-                        require_schema(&access, &join.table, session)?.columns
-                    };
-                    cols.extend(source_columns.into_iter().map(|c| {
-                        let mut c = c;
-                        c.qualifier = (qualifier.clone()).into();
-                        c
-                    }));
+            } else if let Some(vals) = &sel.values {
+                let ncols = vals.first().map(|r| r.len()).unwrap_or(0);
+                for i in 0..ncols {
+                    cols.push(Column::new(&format!("column_{}", i), DataType::VarChar(255)));
                 }
+            }
+            for join in &sel.joins {
+                if let Some(sub) = join.derived.as_deref() {
+                    let mut jcols = prepare_stmt(storage, session, &Stmt::Select(sub.clone()))?;
+                    let qualifier = join.alias.clone().unwrap_or_else(|| join.table.clone());
+                    for c in &mut jcols {
+                        c.qualifier = (qualifier.clone()).into();
+                    }
+                    cols.extend(jcols);
+                    continue;
+                }
+                let (join_schema, join_table) = split_table(&join.table);
+                let qualifier = join.alias.clone().unwrap_or_else(|| join_table.to_string());
+                let source_columns = if is_information_schema(join_schema) {
+                    information_schema_rows(&access, join_table, session)
+                        .ok_or_else(|| {
+                            MysqlError::new(
+                                1146,
+                                "42S02",
+                                format!("Unknown table '{}'", join.table),
+                            )
+                        })?
+                        .0
+                } else {
+                    require_schema(&access, &join.table, session)?.columns
+                };
+                let join_full = if join.alias.is_some() {
+                    qualifier.clone()
+                } else if is_information_schema(join_schema) || join.table.contains('.') {
+                    join.table.clone()
+                } else {
+                    format!("{}.{}", session.db_name(), join.table)
+                };
+                cols.extend(source_columns.into_iter().map(|c| {
+                    let mut c = c;
+                    c.qualifier = (qualifier.clone()).into();
+                    c.qualifier_full = (join_full.clone()).into();
+                    c
+                }));
             }
             if let Some(f) = &sel.filter {
                 validate_expr(f, &cols)?;
             }
             for (name, _) in &sel.order {
+                if name.starts_with("__expr:") {
+                    continue;
+                }
                 let is_ordinal = name.parse::<usize>().map(|n| n >= 1).unwrap_or(false);
                 if !is_ordinal
                     && find_column(&cols, name).is_none()
@@ -84,7 +133,12 @@ pub fn prepare_stmt(
                     ));
                 }
             }
-            plan_projection(&cols, sel.table.is_some(), &sel.items)?.0
+            let has_from = sel.table.is_some()
+                || sel.derived.is_some()
+                || sel.values.is_some()
+                || !sel.ctes.is_empty()
+                || !sel.joins.is_empty();
+            plan_projection(&cols, has_from, &sel.items)?.0
         }
         Stmt::ShowTables { db, full, .. } => {
             let target_db = db.as_deref().unwrap_or_else(|| session.db_name());

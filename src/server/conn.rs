@@ -561,7 +561,7 @@ fn process_command(
                                 sql_key: sql,
                             },
                         );
-                        write_prepare_ok(io, id, param_count, &columns, super::query::result_charset_id(session))?;
+                        write_prepare_ok(io, id, param_count, &columns, super::query::result_charset_id(session), session_status(session))?;
                     }
                     Err(e) => {
                         crate::error_analysis::record(e.code, e.state, &e.msg, &session.db, &sql);
@@ -605,7 +605,7 @@ fn process_command(
                 return Ok(CommandOutcome::Shutdown);
             }
             COM_SET_OPTION => {
-                io.write_packet(&eof_packet(0, SERVER_STATUS_AUTOCOMMIT))?;
+                io.write_packet(&eof_packet(0, session_status(session)))?;
             }
             COM_RESET_CONNECTION => {
                 if let Some(txn) = session.txn.take() {

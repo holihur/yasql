@@ -130,7 +130,7 @@ behavior and durability/ACK semantics. See [docs/architecture.md](docs/architect
   fixtures. The real `mysql-connector-python` runner uses strict comparison of
   column names/order, typed row values, NULL/BLOB/temporal values, error codes,
   affected rows and insert IDs.
-- Current coverage: **213** Rust tests (`cargo test --workspace`, including protocol, fuzz and
+- Current coverage: **218** Rust tests (`cargo test --workspace`, including protocol, fuzz and
   concurrency suites), and **3445 enabled / 0 failing** of **6201** upstream
   candidates with **2756** individually classified skip/xfail entries and a
   cumulative **3445-ID historical-pass regression gate**.
@@ -141,6 +141,15 @@ behavior and durability/ACK semantics. See [docs/architecture.md](docs/architect
   official mysql-test subset, go-mysql-server gate, graceful shutdown,
   mysqldump round-trip, load gate, real drivers (mysql-connector + SQLAlchemy)
   and Docker volume persistence in GitHub Actions.
+- ORM compatibility quality matrix/report: [docs/orm_compatibility.md](docs/orm_compatibility.md)
+  and machine-readable `reports/orm_compatibility.{json,tsv}` cover real MySQL
+  protocol gates for GORM (upstream full suite), SQLAlchemy (Python), Prisma
+  (Node.js/TypeScript), Hibernate ORM (Java), and Laravel Eloquent (PHP), all
+  against ephemeral `--storage memory` instances (see `tests/orm/run_*.sh`).
+- Weekly ORM CI: `.github/workflows/orm-weekly.yml` runs Sunday 03:00 UTC and
+  `workflow_dispatch`, keeps cloned ORM suites/dependencies/caches/logs under
+  `RUNNER_TEMP`, cleans them up on exit, verifies/regenerates the report, uploads
+  artifacts, and commits refreshed report files when allowed.
 
 ```bash
 cargo test --workspace
@@ -163,6 +172,7 @@ tests/go_mysql_server_test.sh 3391
 - [docs/release.md](docs/release.md) — versioning, release artifacts, upgrade
   and rollback policy.
 - [docs/testing.md](docs/testing.md) — detailed test and gate inventory (Chinese).
+- [docs/orm_compatibility.md](docs/orm_compatibility.md) — real-client ORM compatibility quality matrix (GORM/SQLAlchemy/Prisma/Hibernate/Laravel) and weekly CI report.
 - [docs/iteration-model.md](docs/iteration-model.md) / [AGENTS.md](AGENTS.md) — AI-native iteration model and fast triage/targeted-eval helper (`scripts/iterate.py`).
 - [docs/error-analysis.md](docs/error-analysis.md) — compile-time `error-analysis` Cargo feature: bounded error collection, classification hints, `SHOW STATUS` rows, logs and library API.
 - [CHANGELOG.md](CHANGELOG.md) — release history.

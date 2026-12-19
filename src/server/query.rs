@@ -333,7 +333,7 @@ pub(super) fn exec_prepared(
                 Ok(rows) => rows,
                 Err(e) => { write_err(io, &e)?; return Ok(false); }
             };
-            write_binary_resultset(io, &columns, &rows, SERVER_STATUS_AUTOCOMMIT, result_charset_id(session))?
+            write_binary_resultset(io, &columns, &rows, session_status(session), result_charset_id(session))?
         }
         Ok(Outcome::Ok {
             affected,
@@ -342,7 +342,7 @@ pub(super) fn exec_prepared(
         }) => io.write_packet(&ok_packet(
             affected,
             last_insert_id,
-            SERVER_STATUS_AUTOCOMMIT,
+            session_status(session),
             0,
             &info,
         ))?,
@@ -357,11 +357,15 @@ pub(super) fn exec_prepared(
 // -- packet writers ---------------------------------------------------------
 
 pub(super) fn session_status(session: &Session) -> u16 {
-    if session.autocommit {
+    let mut status = if session.autocommit {
         SERVER_STATUS_AUTOCOMMIT
     } else {
         0
+    };
+    if session.txn.is_some() {
+        status |= SERVER_STATUS_IN_TRANS;
     }
+    status
 }
 
 fn results_charset(session: &Session) -> String {
@@ -502,6 +506,7 @@ pub(super) fn write_prepare_ok(
     param_count: usize,
     columns: &[Column],
     charset_id: u16,
+    status: u16,
 ) -> io::Result<()> {
     let mut p = Vec::with_capacity(12);
     p.push(0x00);
@@ -516,13 +521,13 @@ pub(super) fn write_prepare_ok(
         for i in 0..param_count {
             io.write_packet(&param_def_packet(i))?;
         }
-        io.write_packet(&eof_packet(0, SERVER_STATUS_AUTOCOMMIT))?;
+        io.write_packet(&eof_packet(0, status))?;
     }
     if !columns.is_empty() {
         for c in columns {
             io.write_packet(&column_def_packet_with_charset(c, "", Some(charset_id)))?;
         }
-        io.write_packet(&eof_packet(0, SERVER_STATUS_AUTOCOMMIT))?;
+        io.write_packet(&eof_packet(0, status))?;
     }
     Ok(())
 }

@@ -61,6 +61,8 @@ pub enum Expr {
     },
     /// Row value constructor `(a, b, ...)`.
     Row(Vec<Expr>),
+    /// `DEFAULT` keyword in INSERT/UPDATE values.
+    Default,
     /// `*` inside COUNT(*) or similar (unsupported elsewhere).
     Star,
 }
@@ -112,6 +114,7 @@ pub struct WindowFrame {
 #[derive(Debug, Clone, PartialEq)]
 pub enum SelectItem {
     Star,
+    StarOf(String),
     Col(String),
     Expr(Expr, Option<String>),
 }
@@ -131,6 +134,7 @@ pub struct JoinClause {
     pub alias: Option<String>,
     pub on: Option<Expr>,
     pub using: Option<Vec<String>>,
+    pub derived: Option<Box<SelectStmt>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -148,6 +152,8 @@ pub enum SelectLock {
 
 pub type IndexColumnSpec = (String, Option<u32>);
 pub type IndexSpecList = Vec<IndexColumnSpec>;
+pub const FUNCTIONAL_INDEX_MARKER: &str = "\u{0}yasql_functional_index";
+
 pub type InlineIndexDef = (String, IndexSpecList, bool);
 
 #[derive(Debug, Clone, PartialEq)]
@@ -194,6 +200,10 @@ pub struct SelectStmt {
 pub enum AlterColumnOp {
     Add(Column),
     Drop(String),
+    RenameColumn { old: String, new: String },
+    RenameIndex { old: String, new: String },
+    RenameTable(String),
+    DropConstraint(String),
     Modify(Column),
     Change {
         old: String,
@@ -419,6 +429,9 @@ pub enum Stmt {
     SetAutocommit(bool),
     Commit,
     Rollback,
+    SavePoint(String),
+    RollbackToSavePoint(String),
+    ReleaseSavePoint(String),
     /// DDL / objects / routines
     CreateView {
         name: String,

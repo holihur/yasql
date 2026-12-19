@@ -431,8 +431,7 @@ impl Parser {
         let mut joins = Vec::new();
         loop {
             if self.eat_sym(",") {
-                let table = self.parse_column_name()?;
-                let alias = self.parse_alias()?;
+                let (table, alias, derived) = self.parse_join_target()?;
                 joins.push(JoinClause {
                     kind: JoinKind::Inner,
                     natural: false,
@@ -440,6 +439,7 @@ impl Parser {
                     alias,
                     on: None,
                     using: None,
+                    derived,
                 });
                 continue;
             }
@@ -469,8 +469,7 @@ impl Parser {
                 break;
             };
 
-            let table = self.parse_column_name()?;
-            let alias = self.parse_alias()?;
+            let (table, alias, derived) = self.parse_join_target()?;
             let mut on = None;
             let mut using = None;
             if natural {
@@ -499,21 +498,47 @@ impl Parser {
                 alias,
                 on,
                 using,
+                derived,
             });
         }
         Ok(joins)
+    }
+
+    fn parse_join_target(
+        &mut self,
+    ) -> SqlResult<(String, Option<String>, Option<Box<SelectStmt>>)> {
+        if self.eat_sym("(") {
+            if !(self.is_word("SELECT") || self.is_word("WITH")) {
+                return Err(self.syntax_near("SELECT"));
+            }
+            let sub = self.parse_select()?;
+            self.expect_sym(")")?;
+            let alias = self.parse_alias()?;
+            let table = alias.clone().unwrap_or_else(|| "derived".to_string());
+            Ok((table, alias, Some(Box::new(sub))))
+        } else {
+            let table = self.parse_column_name()?;
+            let alias = self.parse_alias()?;
+            Ok((table, alias, None))
+        }
     }
 
     pub(super) fn parse_select_item(&mut self) -> SqlResult<SelectItem> {
         if self.eat_sym("*") {
             return Ok(SelectItem::Star);
         }
-        if let (Some(Tok::Word(_)), Some(Tok::Sym(dot)), Some(Tok::Sym(star))) =
-            (self.peek(), self.peek_at(1), self.peek_at(2))
+        if let (Some(first), Some(Tok::Sym(dot)), Some(Tok::Sym(star))) =
+            (self.peek().cloned(), self.peek_at(1).cloned(), self.peek_at(2).cloned())
         {
             if dot == "." && star == "*" {
-                self.pos += 3;
-                return Ok(SelectItem::Star);
+                let qualifier = match first {
+                    Tok::Word(w) | Tok::QuotedIdent(w) => Some(w),
+                    _ => None,
+                };
+                if let Some(q) = qualifier {
+                    self.pos += 3;
+                    return Ok(SelectItem::StarOf(q));
+                }
             }
         }
 
@@ -647,11 +672,19 @@ impl Parser {
 
     pub(super) fn parse_order_item(&mut self) -> SqlResult<(String, bool)> {
         let start = self.pos;
+        let base_params = self.params;
         let e = self.parse_expr()?;
         let name = match &e {
             Expr::Lit(Value::Int(n)) => n.to_string(),
             Expr::Col(s) => s.clone(),
-            _ => format!("__expr:{}", render_tokens(&self.toks[start..self.pos])),
+            _ => {
+                let rendered = render_tokens(&self.toks[start..self.pos]);
+                if self.params != base_params {
+                    format!("__expr:@{}:{}", base_params, rendered)
+                } else {
+                    format!("__expr:{}", rendered)
+                }
+            }
         };
         let asc = if self.eat_word("ASC") {
             true

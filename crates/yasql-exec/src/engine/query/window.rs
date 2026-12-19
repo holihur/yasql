@@ -3,7 +3,7 @@ use super::*;
 pub(crate) fn expr_contains_window(e: &Expr) -> bool {
     match e {
         Expr::Window { .. } => true,
-        Expr::Lit(_) | Expr::Col(_) | Expr::Star | Expr::Param(_) | Expr::UserVar(_) | Expr::Subquery(_) => false,
+        Expr::Lit(_) | Expr::Col(_) | Expr::Star | Expr::Param(_) | Expr::UserVar(_) | Expr::Subquery(_) | Expr::Default => false,
         Expr::Row(items) => items.iter().any(expr_contains_window),
         Expr::Bin(l, _, r) => expr_contains_window(l) || expr_contains_window(r),
         Expr::Not(x) | Expr::Neg(x) | Expr::IsNull(x, _) | Expr::Cast(x, _) => {
@@ -93,7 +93,7 @@ pub(crate) fn collect_windows(e: &Expr, out: &mut Vec<Expr>) {
                 collect_windows(it, out);
             }
         }
-        Expr::Lit(_) | Expr::Col(_) | Expr::Star | Expr::Param(_) | Expr::UserVar(_) | Expr::Subquery(_) => {}
+        Expr::Lit(_) | Expr::Col(_) | Expr::Star | Expr::Param(_) | Expr::UserVar(_) | Expr::Subquery(_) | Expr::Default => {}
     }
 }
 

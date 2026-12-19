@@ -348,7 +348,7 @@ pub(crate) fn expr_col_indices_schema(e: &Expr, schema: &TableSchema) -> Option<
                 out.push(idx);
                 Some(())
             }
-            Expr::Lit(_) | Expr::Param(_) | Expr::UserVar(_) => Some(()),
+            Expr::Lit(_) | Expr::Param(_) | Expr::UserVar(_) | Expr::Default => Some(()),
             Expr::Row(_) => None,
             Expr::Star | Expr::Subquery(_) | Expr::InSubquery { .. } | Expr::Window { .. } => None,
             Expr::Func(_, args) => {
@@ -535,6 +535,10 @@ pub(crate) fn plan_meta(
                         covering = false;
                         break;
                     }
+                }
+                SelectItem::StarOf(_) => {
+                    covering = false;
+                    break;
                 }
                 SelectItem::Col(name) => {
                     if !expr_cols_subset(&Expr::Col(name.clone()), schema, &idx_set) {

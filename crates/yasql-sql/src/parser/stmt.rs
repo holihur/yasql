@@ -231,13 +231,34 @@ impl Parser {
                 }
                 Ok(Stmt::Call { name, args })
             }
-            "COMMIT" | "ROLLBACK" => {
+            "COMMIT" => {
                 self.drain();
-                if kw == "COMMIT" {
-                    Ok(Stmt::Commit)
+                Ok(Stmt::Commit)
+            }
+            "ROLLBACK" => {
+                self.advance();
+                if self.eat_word("TO") {
+                    self.eat_word("SAVEPOINT");
+                    let name = self.ident()?.to_ascii_lowercase();
+                    self.drain();
+                    Ok(Stmt::RollbackToSavePoint(name))
                 } else {
+                    self.drain();
                     Ok(Stmt::Rollback)
                 }
+            }
+            "SAVEPOINT" => {
+                self.advance();
+                let name = self.ident()?.to_ascii_lowercase();
+                self.drain();
+                Ok(Stmt::SavePoint(name))
+            }
+            "RELEASE" => {
+                self.advance();
+                self.eat_word("SAVEPOINT");
+                let name = self.ident()?.to_ascii_lowercase();
+                self.drain();
+                Ok(Stmt::ReleaseSavePoint(name))
             }
             "SET" => {
                 self.advance();
@@ -286,7 +307,7 @@ impl Parser {
                 self.advance();
                 self.parse_alter()
             }
-            "FLUSH" | "SAVEPOINT" | "RELEASE" | "LOCK" | "UNLOCK" | "DO"
+            "FLUSH" | "LOCK" | "UNLOCK" | "DO"
             | "CHECKSUM" | "RESET" | "XA" | "KILL"
             | "RENAME" => {
                 self.drain();

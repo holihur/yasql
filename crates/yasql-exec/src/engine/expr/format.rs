@@ -205,6 +205,7 @@ pub fn infer_type(e: &Expr, cols: &[Column]) -> DataType {
         Expr::InSubquery { .. } => DataType::BigInt,
         Expr::Window { func, .. } => infer_type(func, cols),
         Expr::Row(_) => DataType::VarChar(255),
+        Expr::Default => DataType::VarChar(255),
         Expr::Star => DataType::VarChar(1),
     }
 }
@@ -261,6 +262,7 @@ pub fn expr_text(e: &Expr) -> String {
         Expr::Case { .. } => "CASE".to_string(),
         Expr::Cast(inner, ty) => format!("CAST({} AS {})", expr_text(inner), ty.sql_name()),
         Expr::Param(_) => "?".to_string(),
+        Expr::Default => "DEFAULT".to_string(),
         Expr::UserVar(name) => format!("@{}", name),
         Expr::Subquery(_) => "SUBQUERY".to_string(),
         Expr::InSubquery { lhs, negated, .. } => format!(
@@ -386,6 +388,11 @@ pub fn literal_sql(v: &Value) -> String {
 
 /// Replace `?` placeholders (outside literals/comments) with SQL literals.
 pub fn substitute_placeholders(sql: &str, params: &[Value]) -> String {
+    substitute_placeholders_from(sql, params, 0)
+}
+
+/// Replace `?` placeholders starting at global parameter index `params_start`.
+pub fn substitute_placeholders_from(sql: &str, params: &[Value], params_start: usize) -> String {
     let chars: Vec<char> = sql.chars().collect();
     let mut out = String::with_capacity(sql.len() + params.len() * 8);
     let mut i = 0usize;
@@ -447,7 +454,7 @@ pub fn substitute_placeholders(sql: &str, params: &[Value]) -> String {
             }
             '?' => {
                 out.push_str(&literal_sql(
-                    params.get(p).unwrap_or(&Value::Null),
+                    params.get(params_start + p).unwrap_or(&Value::Null),
                 ));
                 p += 1;
                 i += 1;

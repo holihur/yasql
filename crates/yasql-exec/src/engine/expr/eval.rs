@@ -245,6 +245,7 @@ pub fn eval_expr(access: &mut dyn TableAccess, e: &Expr, cols: &[Column], row: &
             "HY000",
             "unbound parameter: prepared statements must be executed with COM_STMT_EXECUTE",
         )),
+        Expr::Default => Err(MysqlError::syntax("DEFAULT is not allowed in this context")),
         Expr::Subquery(sel) => eval_scalar_subquery(access, session, sel, cols, row),
         Expr::InSubquery { lhs, sub, negated } => {
             eval_in_subquery(access, session, lhs, sub, *negated, cols, row)
@@ -1122,8 +1123,16 @@ pub(crate) fn eval_func(
         "@@SQL_AUTO_IS_NULL" => Ok(Value::Int(0)),
         "@@SQL_SAFE_UPDATES" => Ok(Value::Int(0)),
         "@@SQL_NOTES" => Ok(Value::Int(1)),
-        "@@FOREIGN_KEY_CHECKS" => Ok(Value::Int(1)),
-        "@@UNIQUE_CHECKS" => Ok(Value::Int(1)),
+        "@@FOREIGN_KEY_CHECKS" => Ok(session
+            .system_vars
+            .get("foreign_key_checks")
+            .cloned()
+            .unwrap_or(Value::Int(1))),
+        "@@UNIQUE_CHECKS" => Ok(session
+            .system_vars
+            .get("unique_checks")
+            .cloned()
+            .unwrap_or(Value::Int(1))),
         "@@TX_READ_ONLY" => Ok(Value::Int(0)),
         "@@CHARACTER_SET_DATABASE" => Ok(Value::Str("utf8mb4".to_string())),
         "@@COLLATION_DATABASE" => Ok(Value::Str("utf8mb4_0900_bin".to_string())),

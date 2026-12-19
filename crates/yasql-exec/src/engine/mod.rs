@@ -30,6 +30,8 @@ pub struct Session {
     pub sql_mode: String,
     pub system_vars: HashMap<String, Value>,
     pub prepared_sql: HashMap<String, String>,
+    /// Named savepoint transaction snapshots (MySQL SAVEPOINT / ROLLBACK TO).
+    pub savepoints: Vec<(String, Txn)>,
     pub isolation: IsolationLevel,
     pub lock_wait_timeout_secs: u64,
     /// Per-server IR runtime/cache (falls back to process runtime in tests).
@@ -61,6 +63,8 @@ impl Session {
             "character_set_filesystem".to_string(),
             Value::Str("binary".to_string()),
         );
+        system_vars.insert("foreign_key_checks".to_string(), Value::Int(1));
+        system_vars.insert("unique_checks".to_string(), Value::Int(1));
         Session {
             conn_id,
             user: user.to_string(),
@@ -71,6 +75,7 @@ impl Session {
             sql_mode: "ONLY_FULL_GROUP_BY".to_string(),
             system_vars,
             prepared_sql: HashMap::new(),
+            savepoints: Vec::new(),
             isolation: IsolationLevel::RepeatableRead,
             lock_wait_timeout_secs: 50,
             ir_runtime: None,

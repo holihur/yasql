@@ -96,6 +96,36 @@ pub fn bind(stmt: &Stmt, params: &[Value]) -> SqlResult<Stmt> {
                 None => None,
             },
         },
+        Stmt::SetUserVar { name, expr } => Stmt::SetUserVar {
+            name: name.clone(),
+            expr: bind_expr(expr, params)?,
+        },
+        Stmt::SetSystemVar { name, value } => Stmt::SetSystemVar {
+            name: name.clone(),
+            value: bind_expr(value, params)?,
+        },
+        Stmt::SetMultiple { items } => {
+            let mut out = Vec::with_capacity(items.len());
+            for (n, e) in items {
+                out.push((n.clone(), bind_expr(e, params)?));
+            }
+            Stmt::SetMultiple { items: out }
+        }
+        Stmt::SetLocal { name, expr } => Stmt::SetLocal {
+            name: name.clone(),
+            expr: bind_expr(expr, params)?,
+        },
+        Stmt::SetNew { column, expr } => Stmt::SetNew {
+            column: column.clone(),
+            expr: bind_expr(expr, params)?,
+        },
+        Stmt::Call { name, args } => {
+            let mut out = Vec::with_capacity(args.len());
+            for a in args {
+                out.push(bind_expr(a, params)?);
+            }
+            Stmt::Call { name: name.clone(), args: out }
+        }
         other => other.clone(),
     })
 }
@@ -120,6 +150,10 @@ fn bind_select(sel: &SelectStmt, params: &[Value]) -> SqlResult<SelectStmt> {
                 None => None,
             },
             using: join.using.clone(),
+            derived: match &join.derived {
+                Some(d) => Some(Box::new(bind_select(d, params)?)),
+                None => None,
+            },
         });
     }
     let mut group_by = Vec::with_capacity(sel.group_by.len());
@@ -181,7 +215,24 @@ fn bind_select(sel: &SelectStmt, params: &[Value]) -> SqlResult<SelectStmt> {
             Some(f) => Some(bind_expr(f, params)?),
             None => None,
         },
-        order: sel.order.clone(),
+        order: {
+            let mut out = Vec::with_capacity(sel.order.len());
+            for (name, asc) in &sel.order {
+                if let Some((base, expr_sql)) = yasql_sql::parser::order_expr_parts(name) {
+                    let parsed = yasql_sql::parser::parse_order_expr_sql(name)?;
+                    bind_expr(&parsed, params)?;
+                    let bound = crate::engine::substitute_placeholders_from(
+                        expr_sql,
+                        params,
+                        base as usize,
+                    );
+                    out.push((format!("__expr:{}", bound), *asc));
+                } else {
+                    out.push((name.clone(), *asc));
+                }
+            }
+            out
+        },
         limit,
         offset,
         limit_param: None,
@@ -225,6 +276,14 @@ fn bind_limit_param(index: u32, params: &[Value]) -> SqlResult<u64> {
 fn bind_expr(e: &Expr, params: &[Value]) -> SqlResult<Expr> {
     Ok(match e {
         Expr::Param(index) => Expr::Lit(param_value(*index, params)?),
+        Expr::Default => Expr::Default,
+        Expr::Row(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for it in items {
+                out.push(bind_expr(it, params)?);
+            }
+            Expr::Row(out)
+        }
         Expr::Bin(l, op, r) => Expr::Bin(
             Box::new(bind_expr(l, params)?),
             *op,
@@ -344,6 +403,37 @@ mod tests {
     #[test]
     fn missing_parameter_is_an_error() {
         let (stmt, _) = parser::parse_with_params("SELECT ?").unwrap();
+        let err = bind(&stmt, &[]).unwrap_err();
+        assert_eq!(err.code, 1210);
+        assert!(err.msg.contains("parameter 1"), "message: {}", err.msg);
+    }
+
+    #[test]
+    fn binds_order_expression_placeholders() {
+        let (stmt, n) = parser::parse_with_params(
+            "SELECT a FROM t WHERE b = ? ORDER BY a = ? DESC, a",
+        )
+        .unwrap();
+        assert_eq!(n, 2);
+        let bound = bind(&stmt, &[Value::Int(7), Value::Str("x".into())]).unwrap();
+        match bound {
+            Stmt::Select(sel) => {
+                assert_eq!(sel.order[0].0, "__expr:a = 'x'");
+                assert!(!sel.order[0].1);
+                assert_eq!(sel.order[1].0, "a");
+                // The filter must still bind the first placeholder.
+                match sel.filter.unwrap() {
+                    Expr::Bin(_, BinOp::Eq, r) => assert_eq!(*r, Expr::Lit(Value::Int(7))),
+                    other => panic!("unexpected filter {:?}", other),
+                }
+            }
+            other => panic!("unexpected {:?}", other),
+        }
+    }
+
+    #[test]
+    fn missing_order_expression_parameter_is_an_error() {
+        let (stmt, _) = parser::parse_with_params("SELECT a FROM t ORDER BY a = ?").unwrap();
         let err = bind(&stmt, &[]).unwrap_err();
         assert_eq!(err.code, 1210);
         assert!(err.msg.contains("parameter 1"), "message: {}", err.msg);

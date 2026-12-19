@@ -1,4 +1,18 @@
 # Changelog
+## 主流语言 ORM 兼容质量报告与每周门禁
+
+- 新增机器可读与人类可读 ORM 兼容质量报告：`reports/orm_runs/*.json` → `reports/orm_compatibility.json` / `.tsv` / `docs/orm_compatibility.md`，由 `scripts/generate_orm_report.py` 确定性生成并支持 `--check`。
+- 新增五套真实 MySQL 协议 ORM 门禁：GORM（上游全量 `go test ./...`）、SQLAlchemy(Python)、Prisma(Node.js/TypeScript)、Hibernate ORM(Java)、Laravel Eloquent(PHP)；全部通过 `--storage memory` 临时实例，0 失败。
+- 修复 ORM/客户端暴露的 yasql 兼容问题：三部分限定信息模式列与 DML 列解析、预处理元数据限定名、协议 OK/EOF 状态字 `SERVER_STATUS_IN_TRANS`（PHP PDO/Laravel 事务识别）、`CURRENT_TIMESTAMP(n)` 默认值与引号包裹的 `COLLATE '...'` 表选项解析；新增引擎/协议回归（`cargo test --workspace` 共 218 项）。
+- 新增 `.github/workflows/orm-weekly.yml`：每周日 03:00 UTC 与手动触发，在 `RUNNER_TEMP` 中安装/运行五套门禁，生成/校验报告、上传制品并提交刷新后的报告文件，结束时清理临时目录与 Go/Node/Maven/Composer/Python 缓存，不在仓库保留 ORM 源码或本地数据库。
+- 文档同步：`README.md`、`README.en.md`、`docs/testing.md`、`docs/architecture.md`、`COMPATIBILITY.md`、`tests/go_mysql_server/README.md`。
+
+## GORM 上游兼容与每周 CI 门禁
+
+- 补齐 GORM MySQL dialect 依赖语义：`DROP TABLE ... CASCADE`、表达式 ORDER BY 绑定/预处理元数据、多行 INSERT（含 `ON DUPLICATE KEY UPDATE`）LAST_INSERT_ID 取首个自增 ID、`DEFAULT` 与空元组 INSERT、`SET @var := ?`/行构造参数绑定、`SAVEPOINT`/`ROLLBACK TO SAVEPOINT`、`FOREIGN_KEY_CHECKS=0` 下表删除放行、无 GROUP BY 的 `HAVING` 别名过滤、限定星号投影与派生表 JOIN、`ALTER TABLE RENAME TABLE/COLUMN/INDEX`、`DROP CONSTRAINT`（FK/索引/唯一约束）、索引 `COMMENT`、`DATETIME_PRECISION` 元数据。
+- 新增 `gorm_compatibility_regressions` 引擎回归、`gorm_orm_compat_over_the_wire` 真实协议回归，并将 wire 测试的 LAST_INSERT_ID 断言修正为 MySQL 语义（`cargo test --workspace` 共 217 项）。
+- 新增每周 ORM CI 门禁（后续扩展为 `.github/workflows/orm-weekly.yml`）：在 runner 临时目录运行真实客户端套件，连接 `--storage memory` 临时实例，退出即清理临时目录与缓存，不占本地存储；同步 `docs/testing.md`、`COMPATIBILITY.md` 与统计文档。
+
 ## SQLancer 本地持续差分测试与 CI 兼容修复
 
 - `Dockerfile` 补全 workspace `crates/` 拷贝；产品默认 collation（server/connection/database/table）对齐既有 mtr/go-mysql-server 门禁的 `utf8mb4_0900_ai_ci` → `utf8mb4_0900_bin`（目录默认标记仍保留 `utf8mb4_0900_ai_ci`）；`information_schema.collations`/`collation_character_set_applicability` 暴露完整 286 项目录元数据以匹配 MySQL/GMS 查询；remote CI（test+docker）恢复全绿。

@@ -2,6 +2,7 @@ use super::*;
 
 /// Commit whatever transaction is open, if any.
 pub(crate) fn commit_open(storage: &dyn Storage, session: &mut Session) -> SqlResult<()> {
+    session.savepoints.clear();
     if let Some(txn) = session.txn.take() {
         let snap = txn.snapshot_ts();
         let conn = session.conn_id;
@@ -37,6 +38,25 @@ impl Drop for DirtyViewGuard {
 
 pub(crate) fn lock_wait_ms(session: &Session) -> u64 {
     session.lock_wait_timeout_secs.saturating_mul(1000)
+}
+
+pub(crate) fn bool_var_enabled(v: Option<&Value>, default: bool) -> bool {
+    match v {
+        None => default,
+        Some(Value::Int(i)) => *i != 0,
+        Some(Value::Double(d)) => *d != 0.0,
+        Some(Value::Decimal(d, _)) => *d != 0,
+        Some(Value::Str(s)) => !matches!(
+            s.trim().to_ascii_uppercase().as_str(),
+            "" | "0" | "OFF" | "FALSE" | "NO"
+        ),
+        Some(v) if v.is_null() => default,
+        Some(_) => true,
+    }
+}
+
+pub(crate) fn fk_checks_enabled(session: &Session) -> bool {
+    bool_var_enabled(session.system_vars.get("foreign_key_checks"), true)
 }
 
 pub(crate) fn lock_table_for(
@@ -304,6 +324,11 @@ pub(crate) fn apply_system_var(
     if key == "innodb_lock_wait_timeout" {
         let secs = v.as_i64().unwrap_or(50).max(0) as u64;
         session.lock_wait_timeout_secs = secs;
+    }
+    if matches!(key, "foreign_key_checks" | "unique_checks" | "sql_notes" | "sql_safe_updates") {
+        let on = bool_var_enabled(Some(&v), true);
+        session.system_vars.insert(key.to_string(), Value::Int(on as i64));
+        return Ok(());
     }
     session.system_vars.insert(key.to_string(), v);
     Ok(())
@@ -1360,6 +1385,9 @@ pub(crate) fn execute_with(
             "42000",
             "routine statement is only allowed inside a stored routine or trigger",
         )),
+        Stmt::SavePoint(_) | Stmt::RollbackToSavePoint(_) | Stmt::ReleaseSavePoint(_) => {
+            Ok(Outcome::ok_empty())
+        }
         Stmt::Noop { .. }
         | Stmt::Begin
         | Stmt::Commit

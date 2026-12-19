@@ -365,6 +365,16 @@ pub(crate) fn information_schema_rows(
                     "tinytext" | "tinyblob" => Value::Int(255),
                     _ => Value::Null,
                 };
+                let datetime_prec = if matches!(base.as_str(), "datetime" | "timestamp" | "time") {
+                    let n = tname
+                        .split_once('(')
+                        .and_then(|(_, r)| r.split_once(')'))
+                        .and_then(|(n, _)| n.trim().parse::<i64>().ok())
+                        .unwrap_or(0);
+                    Value::Int(n)
+                } else {
+                    Value::Null
+                };
                 let (num_prec, num_scale) = match base.as_str() {
                     "tinyint" => (Value::Int(3), Value::Int(0)),
                     "smallint" => (Value::Int(5), Value::Int(0)),
@@ -435,7 +445,7 @@ pub(crate) fn information_schema_rows(
                     char_len,
                     num_prec,
                     num_scale,
-                    Value::Null,
+                    datetime_prec,
                     if is_string {
                         Value::Str(if c.charset.is_empty() { "utf8mb4".to_string() } else { c.charset.to_string() })
                     } else {

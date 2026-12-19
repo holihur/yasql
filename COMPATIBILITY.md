@@ -7,7 +7,7 @@
 ## Snapshot
 
 - Product scope: **single-node MySQL-protocol-compatible SQL server** (not a drop-in MySQL replacement).
-- Rust test suite: **213** tests (`cargo test --workspace`; see [`docs/testing.md`](docs/testing.md)).
+- Rust test suite: **218** tests (`cargo test --workspace`; see [`docs/testing.md`](docs/testing.md)).
 - Upstream compatibility suite: **6201** candidate cases extracted from `dolthub/go-mysql-server` commit `d483d117d2d7e7624c86f3d21afd2b1657d21221` (Apache-2.0; files vendored unmodified).
 - Enabled and passing: **3445** cases, **0** failures, **0** unexpected errors.
 - Structured skip/xfail manifest: **2756** cases, each with category and reason (`tests/go_mysql_server/manifest.tsv`).
@@ -31,6 +31,7 @@
 | Replication / binlog / distributed | Not supported (boundary) | Single-node product. No binlog, GTID, replication, distributed transactions, sharding or cluster membership. |
 | Full charset/collation matrix, GIS, fulltext, vector, events, LOAD DATA, generated columns | Not supported (boundary) | Classified explicitly in the go-mysql-server manifest (`out-of-scope-feature` etc.); not part of the current product boundary. |
 | Go harness-only assertions | Not supported (test boundary) | Go engine plan/write-info/row-iterator assertions are tracked as structured skips, never used to hide SQL result differences. |
+| ORM compatibility quality report | Supported | Real MySQL-protocol gates for GORM (upstream full suite), SQLAlchemy, Prisma, Hibernate ORM and Laravel Eloquent via `tests/orm/run_*.sh`; deterministic `reports/orm_compatibility.{json,tsv}` + `docs/orm_compatibility.md` refreshed/checked weekly by `.github/workflows/orm-weekly.yml` with memory storage and runner-temp cleanup. |
 
 ## Product boundaries and non-goals
 
@@ -66,6 +67,7 @@ cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 tests/repo_policy_check.sh
 tests/go_mysql_server_test.sh 3391
+python3 scripts/generate_orm_report.py --check
 ```
 
 See [`README.md`](README.md) / [`README.en.md`](README.en.md) for quick start and [`docs/release.md`](docs/release.md) for release and upgrade policy.

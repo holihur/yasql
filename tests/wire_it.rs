@@ -626,7 +626,9 @@ fn handshake_and_simple_queries() {
         .query("INSERT INTO t (name) VALUES ('alice'), ('bob')")
         .ok();
     assert_eq!(affected, 2);
-    assert_eq!(insert_id, 2);
+    // MySQL LAST_INSERT_ID()/OK-packet id is the first generated value of a
+    // multi-row INSERT (ORMs derive the remaining ids from it).
+    assert_eq!(insert_id, 1);
 
     let r = c.query("SELECT id, name FROM t ORDER BY id");
     assert_eq!(
@@ -1071,6 +1073,11 @@ fn autocommit_zero_rolls_back_over_the_wire() {
 
     let r = c.query("SELECT @@autocommit");
     assert_eq!(r.rows()[0][0].as_deref(), Some("0"));
+    // PDO MySQL relies on SERVER_STATUS_IN_TRANS to expose inTransaction().
+    let r = c.query("BEGIN");
+    assert_ne!(r.status() & SERVER_STATUS_IN_TRANS, 0, "BEGIN must set IN_TRANS");
+    let r = c.query("ROLLBACK");
+    assert_eq!(r.status() & SERVER_STATUS_IN_TRANS, 0, "ROLLBACK clears IN_TRANS");
     c.query("SET autocommit = 1");
     let r = c.query("SELECT @@autocommit");
     assert_eq!(r.rows()[0][0].as_deref(), Some("1"));
@@ -2170,6 +2177,53 @@ fn gms_round15_auditor_regressions_over_the_wire() {
                 .unwrap_or(false)
         }));
     }
+}
+
+#[test]
+fn gorm_orm_compat_over_the_wire() {
+    let addr = boot();
+    let mut c = Client::connect(addr, "root", "");
+    c.query("CREATE TABLE orm_pets (id INT PRIMARY KEY AUTO_INCREMENT, uid INT, name VARCHAR(16), deleted_at DATETIME)");
+    c.query("INSERT INTO orm_pets (uid, name) VALUES (1, 'a'), (1, 'b'), (2, 'c')");
+
+    // Prepared SELECT over a derived table with a window alias (GORM
+    // LimitPerRecord preloads) must report metadata and execute.
+    let (stmt, nparams, cols) = c.prepare(
+        "SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY uid ORDER BY id DESC) AS rn FROM orm_pets WHERE uid = ?) t WHERE rn <= ?",
+    );
+    assert_eq!(nparams, 2);
+    assert_eq!(cols.last().map(|c| c.0.as_str()), Some("rn"));
+    let r = c.execute(stmt, &[Param::Int(1), Param::Int(1)]);
+    assert_eq!(r.rows().len(), 1);
+    assert_eq!(r.rows()[0][2].as_deref(), Some("b"));
+    assert_eq!(r.rows()[0][4].as_deref(), Some("1"));
+    c.close_stmt(stmt);
+
+    // Prepared SET @user_var := ? (GORM single-connection helper).
+    let (sid, sn, _) = c.prepare("SET @orm_name := ?");
+    assert_eq!(sn, 1);
+    c.execute(sid, &[Param::Str("gorm".to_string())]);
+    c.close_stmt(sid);
+    let r = c.query("SELECT @orm_name");
+    assert_eq!(r.rows(), &vec![vec![Some("gorm".to_string())]]);
+
+    // SAVEPOINT / ROLLBACK TO SAVEPOINT semantics.
+    c.query("CREATE TABLE orm_sp (id INT PRIMARY KEY)");
+    c.query("BEGIN");
+    c.query("INSERT INTO orm_sp VALUES (1)");
+    c.query("SAVEPOINT s1");
+    c.query("INSERT INTO orm_sp VALUES (2)");
+    c.query("ROLLBACK TO SAVEPOINT s1");
+    c.query("INSERT INTO orm_sp VALUES (3)");
+    c.query("COMMIT");
+    let r = c.query("SELECT id FROM orm_sp ORDER BY id");
+    assert_eq!(
+        r.rows(),
+        &vec![
+            vec![Some("1".to_string())],
+            vec![Some("3".to_string())]
+        ]
+    );
 }
 
 #[test]

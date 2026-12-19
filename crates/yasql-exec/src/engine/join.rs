@@ -11,7 +11,7 @@ pub(crate) fn expr_resolves_in_cols(e: &Expr, cols: &[Column]) -> bool {
                     *out = false;
                 }
             }
-            Expr::Lit(_) | Expr::Param(_) | Expr::UserVar(_) => {}
+            Expr::Lit(_) | Expr::Param(_) | Expr::UserVar(_) | Expr::Default => {}
             Expr::Row(_) => {
                 *out = false;
             }
@@ -422,7 +422,24 @@ pub(crate) fn load_joined_sources(
         let mut right_schema_opt: Option<TableSchema> = None;
         let (jdb, _) = split_table(&join_table);
         let join_is_info = is_information_schema(jdb);
-        let (right_cols, mut right_rows): (Vec<Column>, Vec<StoredRow>) = if let Some(vt) = rvt_opt {
+        let (right_cols, mut right_rows): (Vec<Column>, Vec<StoredRow>) = if let Some(sub) = join.derived.as_deref() {
+            let _derived_guard = DerivedGuard::enter();
+            let resolved = resolve_select(access, session, sub, virtuals)?;
+            let out = exec_select_query(access, session, &resolved, virtuals)?;
+            let Outcome::Rows { columns, rows } = out else {
+                return Err(MysqlError::new(1105, "HY000", "derived join did not return rows"));
+            };
+            let mut cols = columns;
+            for c in &mut cols {
+                c.qualifier = (qualifier.clone()).into();
+            }
+            let stored = rows
+                .into_iter()
+                .enumerate()
+                .map(|(i, v)| StoredRow::new(i as u64, v))
+                .collect();
+            (cols, stored)
+        } else if let Some(vt) = rvt_opt {
             let mut cols = vt.columns;
             for c in &mut cols {
                 c.qualifier = (qualifier.clone()).into();

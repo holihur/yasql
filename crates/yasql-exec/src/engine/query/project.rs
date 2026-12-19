@@ -100,6 +100,29 @@ pub(crate) fn plan_projection(
                     dyn_cols.push(false);
                 }
             }
+            SelectItem::StarOf(q) => {
+                if !has_from {
+                    return Err(MysqlError::syntax("SELECT * requires a FROM clause"));
+                }
+                for (i, c) in src_cols.iter().enumerate() {
+                    if c.merged_away {
+                        continue;
+                    }
+                    let matched = c.qualifier.eq_ignore_ascii_case(q)
+                        || c.qualifier_full.eq_ignore_ascii_case(q)
+                        || c.qualifier_full
+                            .rsplit('.')
+                            .next()
+                            .map(|t| t.eq_ignore_ascii_case(q))
+                            .unwrap_or(false);
+                    if !matched {
+                        continue;
+                    }
+                    proj.push(Proj::Source(i));
+                    out_cols.push(c.clone());
+                    dyn_cols.push(false);
+                }
+            }
             SelectItem::Col(name) => match resolve_column(src_cols, name) {
                 Ok(idx) => {
                     proj.push(Proj::Source(idx));
@@ -143,7 +166,7 @@ pub(crate) fn plan_projection(
 /// bad column errors even on an empty table.
 pub(crate) fn validate_expr(e: &Expr, cols: &[Column]) -> SqlResult<()> {
     match e {
-        Expr::Lit(_) | Expr::Star => Ok(()),
+        Expr::Lit(_) | Expr::Star | Expr::Default => Ok(()),
         Expr::Row(items) => {
             for it in items {
                 validate_expr(it, cols)?;

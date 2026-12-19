@@ -654,6 +654,9 @@ impl Parser {
                 if w.eq_ignore_ascii_case("NULL") {
                     return Ok(Expr::Lit(Value::Null));
                 }
+                if w.eq_ignore_ascii_case("DEFAULT") {
+                    return Ok(Expr::Default);
+                }
                 if w.eq_ignore_ascii_case("TRUE") {
                     return Ok(Expr::Lit(Value::Int(1)));
                 }

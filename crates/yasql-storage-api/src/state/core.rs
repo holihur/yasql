@@ -293,25 +293,40 @@ impl State {
             self.indexes.insert(k.clone(), ti);
             let t = self.tables.get_mut(&k).unwrap();
             if columns_changed {
-                let old_names: Vec<String> =
-                    t.schema.columns.iter().map(|c| c.name.to_string()).collect();
+                let old_cols = t.schema.columns.clone();
                 let new_cols = schema.columns.clone();
                 for hist in t.rows.values_mut() {
                     for vals in hist.values_mut().flatten() {
-                        let mapped: Vec<(String, Value)> = old_names
-                            .iter()
-                            .cloned()
-                            .zip(vals.iter().cloned())
-                            .collect();
+                        let mut used = vec![false; old_cols.len()];
                         let next: Vec<Value> = new_cols
                             .iter()
-                            .map(|c| {
-                                mapped
-                                    .iter()
-                                    .find(|(n, _)| n.eq_ignore_ascii_case(&c.name))
-                                    .map(|(_, v)| v.clone())
-                                    .or_else(|| c.default.clone())
-                                    .unwrap_or(Value::Null)
+                            .enumerate()
+                            .map(|(idx, c)| {
+                                if let Some(pos) = old_cols.iter().enumerate().position(|(j, oc)| {
+                                    !used[j] && oc.name.eq_ignore_ascii_case(&c.name)
+                                }) {
+                                    used[pos] = true;
+                                    vals.get(pos).cloned().unwrap_or(Value::Null)
+                                } else if let Some(oc) = old_cols.get(idx) {
+                                    // ALTER TABLE RENAME COLUMN keeps the value in place
+                                    // when the column definition is otherwise unchanged.
+                                    let old_name_removed = !new_cols
+                                        .iter()
+                                        .any(|nc| nc.name.eq_ignore_ascii_case(&oc.name));
+                                    if !used[idx]
+                                        && old_name_removed
+                                        && oc.ty == c.ty
+                                        && oc.type_name == c.type_name
+                                        && oc.nullable == c.nullable
+                                    {
+                                        used[idx] = true;
+                                        vals.get(idx).cloned().unwrap_or(Value::Null)
+                                    } else {
+                                        c.default.clone().unwrap_or(Value::Null)
+                                    }
+                                } else {
+                                    c.default.clone().unwrap_or(Value::Null)
+                                }
                             })
                             .collect();
                         *vals = next;

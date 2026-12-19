@@ -127,7 +127,7 @@ pub fn fold_select(sel: &SelectStmt) -> SelectStmt {
     out.left_branch = sel.left_branch.as_ref().map(|b| Box::new(fold_select(b)));
     out.items = sel.items.clone();
     out.derived = sel.derived.as_ref().map(|d| Box::new(fold_select(d)));
-    out.joins = sel.joins.iter().map(|j| JoinClause { kind: j.kind, natural: j.natural, table: j.table.clone(), alias: j.alias.clone(), on: j.on.as_ref().map(fold_expr), using: j.using.clone() }).collect();
+    out.joins = sel.joins.iter().map(|j| JoinClause { kind: j.kind, natural: j.natural, table: j.table.clone(), alias: j.alias.clone(), on: j.on.as_ref().map(fold_expr), using: j.using.clone(), derived: j.derived.as_ref().map(|d| Box::new(fold_select(d))) }).collect();
     out.filter = sel.filter.as_ref().map(fold_expr);
     out.group_by = sel.group_by.iter().map(fold_expr).collect();
     out.having = sel.having.as_ref().map(fold_expr);
@@ -156,14 +156,14 @@ pub fn fold_stmt(stmt: &Stmt) -> Stmt {
         },
         Stmt::UpdateJoin { table, alias, joins, sets, filter } => Stmt::UpdateJoin {
             table: table.clone(), alias: alias.clone(),
-            joins: joins.iter().map(|j| JoinClause { kind: j.kind, natural: j.natural, table: j.table.clone(), alias: j.alias.clone(), on: j.on.as_ref().map(fold_expr), using: j.using.clone() }).collect(),
+            joins: joins.iter().map(|j| JoinClause { kind: j.kind, natural: j.natural, table: j.table.clone(), alias: j.alias.clone(), on: j.on.as_ref().map(fold_expr), using: j.using.clone(), derived: j.derived.as_ref().map(|d| Box::new(fold_select(d))) }).collect(),
             sets: sets.iter().map(|(c, e)| (c.clone(), fold_expr(e))).collect(),
             filter: filter.as_ref().map(fold_expr),
         },
         Stmt::Delete { table, filter, order_by, limit } => Stmt::Delete { table: table.clone(), filter: filter.as_ref().map(fold_expr), order_by: order_by.clone(), limit: *limit },
         Stmt::DeleteJoin { targets, table, alias, joins, filter } => Stmt::DeleteJoin {
             targets: targets.clone(), table: table.clone(), alias: alias.clone(),
-            joins: joins.iter().map(|j| JoinClause { kind: j.kind, natural: j.natural, table: j.table.clone(), alias: j.alias.clone(), on: j.on.as_ref().map(fold_expr), using: j.using.clone() }).collect(),
+            joins: joins.iter().map(|j| JoinClause { kind: j.kind, natural: j.natural, table: j.table.clone(), alias: j.alias.clone(), on: j.on.as_ref().map(fold_expr), using: j.using.clone(), derived: j.derived.as_ref().map(|d| Box::new(fold_select(d))) }).collect(),
             filter: filter.as_ref().map(fold_expr),
         },
         Stmt::CreateTableAs { name, if_not_exists, query } => Stmt::CreateTableAs { name: name.clone(), if_not_exists: *if_not_exists, query: Box::new(fold_select(query)) },

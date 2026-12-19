@@ -36,7 +36,13 @@ pub(crate) fn exec_insert(
             }
             out
         }
-        None => (0..cols.len()).collect(),
+        None => {
+            if !rows.is_empty() && rows.iter().all(|r| r.is_empty()) {
+                Vec::new()
+            } else {
+                (0..cols.len()).collect()
+            }
+        }
     };
 
     let auto_idx = schema.auto_increment_column();
@@ -83,13 +89,13 @@ pub(crate) fn exec_insert(
             if ok {
                 return match auto_idx {
                     Some(ai) => {
+                        let generated = yasql_storage_api::needs_auto_value(row.get(ai));
                         let outcome = access.insert_auto(table_name, vec![row], ai)?;
-                        let last_insert_id = outcome
-                            .auto_ids
-                            .last()
-                            .copied()
-                            .unwrap_or(0)
-                            .max(0) as u64;
+                        let last_insert_id = if generated {
+                            outcome.auto_ids.first().copied().unwrap_or(0).max(0) as u64
+                        } else {
+                            outcome.auto_ids.last().copied().unwrap_or(0).max(0) as u64
+                        };
                         Ok(Outcome::ok(1, last_insert_id))
                     }
                     None => {
@@ -120,7 +126,11 @@ pub(crate) fn exec_insert(
             .map(|c| c.default.clone().unwrap_or(Value::Null))
             .collect();
         for (expr, idx) in exprs.iter().zip(indices.iter()) {
-            let v = eval_expr(access, expr, cols, &row, session)?;
+            let v = if matches!(expr, Expr::Default) {
+                cols[*idx].default.clone().unwrap_or(Value::Null)
+            } else {
+                eval_expr(access, expr, cols, &row, session)?
+            };
             row[*idx] = coerce_value(v, &cols[*idx])?;
         }
 
@@ -180,7 +190,7 @@ pub(crate) fn exec_insert(
         lock_table_for(&*access, session, table_name, DbLockMode::IntentionExclusive)?;
     }
     let triggers_active = access.has_triggers(table_name);
-    let fk_child = !schema.foreign_keys.is_empty();
+    let fk_child = !schema.foreign_keys.is_empty() && fk_checks_enabled(session);
     if triggers_active || fk_child {
         let table_qualified = qualify_table_name(session, table_name);
         let mut reserved = if needs_auto > 0 {
@@ -189,16 +199,20 @@ pub(crate) fn exec_insert(
             Vec::new()
         };
         let mut it = reserved.drain(..);
-        let mut last_insert_id = 0u64;
+        let mut first_generated = 0u64;
+        let mut last_auto = 0u64;
         let mut count = 0u64;
         for mut row in new_rows {
             if let Some(ai) = auto_idx {
                 if row[ai].is_null() || matches!(row[ai], Value::Int(0)) {
                     if let Some(id) = it.next() {
                         row[ai] = Value::Int(id);
+                        if first_generated == 0 {
+                            first_generated = id.max(0) as u64;
+                        }
                     }
                 }
-                last_insert_id = row[ai].as_i64().unwrap_or(0).max(0) as u64;
+                last_auto = row[ai].as_i64().unwrap_or(0).max(0) as u64;
             }
             let mut before_slot = Some(row.clone());
             if triggers_active {
@@ -219,18 +233,26 @@ pub(crate) fn exec_insert(
                 )?;
             }
         }
+        let last_insert_id = if first_generated != 0 {
+            first_generated
+        } else {
+            last_auto
+        };
         return Ok(Outcome::ok(count, last_insert_id));
     }
 
     let affected = new_rows.len() as u64;
     match auto_idx {
         Some(ai) => {
+            let first_generated = new_rows
+                .iter()
+                .position(|r| yasql_storage_api::needs_auto_value(r.get(ai)));
             let outcome = access.insert_auto(table_name, new_rows, ai)?;
-            let last_insert_id = outcome
-                .auto_ids
-                .last()
-                .copied()
-                .unwrap_or(0)
+            // MySQL reports the first auto-generated value of a multi-row
+            // INSERT (GORM and other ORMs derive the remaining ids from it).
+            let last_insert_id = first_generated
+                .and_then(|pos| outcome.auto_ids.get(pos).copied())
+                .unwrap_or_else(|| outcome.auto_ids.last().copied().unwrap_or(0))
                 .max(0) as u64;
             Ok(Outcome::ok(affected, last_insert_id))
         }
@@ -314,7 +336,11 @@ pub(crate) fn exec_insert_on_dup(
             .map(|c| c.default.clone().unwrap_or(Value::Null))
             .collect();
         for (expr, idx) in row_exprs.iter().zip(indices.iter()) {
-            let v = eval_expr(access, expr, &cols, &incoming, session)?;
+            let v = if matches!(expr, Expr::Default) {
+                schema.columns[*idx].default.clone().unwrap_or(Value::Null)
+            } else {
+                eval_expr(access, expr, &cols, &incoming, session)?
+            };
             incoming[*idx] = coerce_value(v, &cols[*idx])?;
         }
         match exec_insert(
@@ -326,7 +352,7 @@ pub(crate) fn exec_insert_on_dup(
         ) {
             Ok(Outcome::Ok { affected: a, last_insert_id: lid, .. }) => {
                 affected += a;
-                if lid != 0 {
+                if lid != 0 && last_insert_id == 0 {
                     last_insert_id = lid;
                 }
             }
@@ -371,7 +397,11 @@ pub(crate) fn exec_insert_on_dup(
                 for (col_name, expr) in updates {
                     let idx = find_column(&cols, col_name).ok_or_else(|| unknown_column(col_name))?;
                     let expr2 = substitute_values_args(expr, &incoming, &schema.columns);
-                    let v = eval_expr(access, &expr2, &cols, &new_vals, session)?;
+                    let v = if matches!(expr2, Expr::Default) {
+                        schema.columns[idx].default.clone().unwrap_or(Value::Null)
+                    } else {
+                        eval_expr(access, &expr2, &cols, &new_vals, session)?
+                    };
                     new_vals[idx] = coerce_value(v, &cols[idx])?;
                 }
                 let patch: Vec<(usize, Value)> = new_vals
@@ -399,6 +429,7 @@ pub(crate) fn qualified_schema_columns(schema: &TableSchema, table_name: &str) -
         .map(|c| {
             let mut c = c.clone();
             c.qualifier = (qualifier.clone()).into();
+            c.qualifier_full = (table_name.to_string()).into();
             c
         })
         .collect()
@@ -654,7 +685,11 @@ pub(crate) fn exec_update_join(
             let Some(id) = row_id else {
                 continue;
             };
-            let v = eval_expr(access, expr, &eval_cols, row, session)?;
+            let v = if matches!(expr, Expr::Default) {
+                schema.columns[*col_idx].default.clone().unwrap_or(Value::Null)
+            } else {
+                eval_expr(access, expr, &eval_cols, row, session)?
+            };
             let coerced = coerce_value(v, &schema.columns[*col_idx])?;
             patches
                 .entry((full.clone(), id))
@@ -753,7 +788,8 @@ pub(crate) fn exec_update(
         lock_table_for(&*access, session, table_name, DbLockMode::IntentionExclusive)?;
     }
     let triggers_active = access.has_triggers(table_name);
-    let fks_active = !schema.foreign_keys.is_empty() || access.has_fk_involvement(table_name);
+    let fks_active = fk_checks_enabled(session)
+        && (!schema.foreign_keys.is_empty() || access.has_fk_involvement(table_name));
     let row_path = triggers_active || fks_active;
     let table_qualified = if fks_active {
         qualify_table_name(session, table_name)
@@ -830,7 +866,11 @@ pub(crate) fn exec_update(
                 }
                 let mut new_row = stored.values.clone();
                 for (idx, expr) in &targets {
-                    let v = eval_expr(access, expr, cols, &new_row, session)?;
+                    let v = if matches!(expr, Expr::Default) {
+                        cols[*idx].default.clone().unwrap_or(Value::Null)
+                    } else {
+                        eval_expr(access, expr, cols, &new_row, session)?
+                    };
                     new_row[*idx] = coerce_value(v, &cols[*idx])?;
                 }
                 for (i, c) in cols.iter().enumerate() {
@@ -1017,7 +1057,8 @@ pub(crate) fn exec_delete(
         matched.truncate(n as usize);
     }
     let triggers_active = access.has_triggers(table_name);
-    let fks_active = !schema.foreign_keys.is_empty() || access.has_fk_involvement(table_name);
+    let fks_active = fk_checks_enabled(session)
+        && (!schema.foreign_keys.is_empty() || access.has_fk_involvement(table_name));
     let row_path = triggers_active || fks_active;
     let table_qualified = if fks_active {
         qualify_table_name(session, table_name)

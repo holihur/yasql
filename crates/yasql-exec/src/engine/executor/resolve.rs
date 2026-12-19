@@ -190,6 +190,10 @@ pub(crate) fn resolve_select(
                 None => None,
             },
             using: join.using.clone(),
+            derived: match &join.derived {
+                Some(d) => Some(Box::new(resolve_select(access, session, d, &virtuals)?)),
+                None => None,
+            },
         });
     }
     let mut set_ops = Vec::with_capacity(sel.set_ops.len());

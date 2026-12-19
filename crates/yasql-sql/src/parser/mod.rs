@@ -10,11 +10,18 @@ pub fn parse(sql: &str) -> SqlResult<Stmt> {
 
 /// Parse a single SQL expression (used for expression-valued ORDER BY keys).
 pub fn parse_expr_sql(sql: &str) -> SqlResult<Expr> {
+    parse_expr_sql_at(sql, 0)
+}
+
+/// Parse a single SQL expression whose first `?` carries global placeholder
+/// index `params_start` (ORDER BY expressions keep their original position in
+/// the statement's placeholder sequence).
+pub fn parse_expr_sql_at(sql: &str, params_start: u32) -> SqlResult<Expr> {
     let toks = tokenize(sql);
     let mut p = Parser {
         toks,
         pos: 0,
-        params: 0,
+        params: params_start,
         routine_mode: false,
     };
     let e = p.parse_expr()?;
@@ -22,6 +29,28 @@ pub fn parse_expr_sql(sql: &str) -> SqlResult<Expr> {
         return Err(p.syntax_near("end of expression"));
     }
     Ok(e)
+}
+
+/// Split an encoded ORDER BY expression name (`__expr:...` or
+/// `__expr:@<base>:...`) into its placeholder base index and expression text.
+pub fn order_expr_parts(name: &str) -> Option<(u32, &str)> {
+    let rest = name.strip_prefix("__expr:")?;
+    if let Some(after_at) = rest.strip_prefix('@') {
+        if let Some((digits, tail)) = after_at.split_once(':') {
+            if let Ok(base) = digits.parse::<u32>() {
+                return Some((base, tail));
+            }
+        }
+    }
+    Some((0, rest))
+}
+
+/// Parse an encoded ORDER BY expression name preserving placeholder indices.
+pub fn parse_order_expr_sql(name: &str) -> SqlResult<Expr> {
+    let (base, sql) = order_expr_parts(name).ok_or_else(|| {
+        MysqlError::new(1064, "42000", "invalid ORDER BY expression".to_string())
+    })?;
+    parse_expr_sql_at(sql, base)
 }
 
 /// Parse a statement that may contain `?` placeholders; returns the statement
@@ -331,6 +360,15 @@ impl Parser {
 
     /// Identifier, optionally qualified (`db.tbl`, `tbl.col`); returns the last
     /// segment. Quotes are stripped.
+    fn option_name(&mut self) -> SqlResult<String> {
+        match self.advance() {
+            Some(Tok::Word(w)) => Ok(w),
+            Some(Tok::QuotedIdent(q)) => Ok(q),
+            Some(Tok::Str(s)) => Ok(s),
+            _ => Err(self.syntax_near("a name")),
+        }
+    }
+
     fn ident(&mut self) -> SqlResult<String> {
         let mut name = match self.advance() {
             Some(Tok::Word(w)) => w,

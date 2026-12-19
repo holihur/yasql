@@ -185,6 +185,13 @@ fn dml_statements() {
         }
         other => panic!("wrong stmt {:?}", other),
     }
+    match p("DROP TABLE IF EXISTS `t2` CASCADE") {
+        Stmt::DropTable { names, if_exists } => {
+            assert_eq!(names, vec!["t2".to_string()]);
+            assert!(if_exists);
+        }
+        other => panic!("wrong stmt {:?}", other),
+    }
     match p("truncate table t") {
         Stmt::Truncate { name } => assert_eq!(name, "t"),
         other => panic!("wrong stmt {:?}", other),

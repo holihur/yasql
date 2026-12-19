@@ -114,6 +114,8 @@ if len(history) != enabled:
 print(f'  ok   docs synchronized (enabled={enabled}, manifest={len(manifest)}, tests={tests}, lock_packages={lock_pkgs})')
 DOCPY
 python3 scripts/generate_compat.py --check
+python3 scripts/generate_orm_report.py --check
+echo "  ok   ORM compatibility report up to date"
 test -f NOTICE
 test -f THIRD_PARTY_LICENSES.md
 echo "  ok   release/legal docs present"

@@ -24,6 +24,7 @@ pub fn execute(storage: &dyn Storage, session: &mut Session, stmt: &Stmt) -> Sql
             Ok(Outcome::ok_empty())
         }
         Stmt::Rollback => {
+            session.savepoints.clear();
             if let Some(txn) = session.txn.take() {
                 let snap = txn.snapshot_ts();
                 txn.rollback();
@@ -31,6 +32,38 @@ pub fn execute(storage: &dyn Storage, session: &mut Session, stmt: &Stmt) -> Sql
             }
             storage.clear_uncommitted(session.conn_id);
             storage.release_locks(session.conn_id);
+            Ok(Outcome::ok_empty())
+        }
+        Stmt::SavePoint(name) => {
+            if let Some(txn) = session.txn.as_ref() {
+                let key = name.to_ascii_lowercase();
+                session.savepoints.retain(|(n, _)| !n.eq_ignore_ascii_case(&key));
+                session.savepoints.push((key, txn.clone()));
+            }
+            Ok(Outcome::ok_empty())
+        }
+        Stmt::RollbackToSavePoint(name) => {
+            let key = name.to_ascii_lowercase();
+            if let Some(pos) = session
+                .savepoints
+                .iter()
+                .rposition(|(n, _)| n.eq_ignore_ascii_case(&key))
+            {
+                let txn = session.savepoints[pos].1.clone();
+                session.txn = Some(txn);
+                session.savepoints.truncate(pos + 1);
+            }
+            Ok(Outcome::ok_empty())
+        }
+        Stmt::ReleaseSavePoint(name) => {
+            let key = name.to_ascii_lowercase();
+            if let Some(pos) = session
+                .savepoints
+                .iter()
+                .rposition(|(n, _)| n.eq_ignore_ascii_case(&key))
+            {
+                session.savepoints.remove(pos);
+            }
             Ok(Outcome::ok_empty())
         }
         Stmt::SetIsolation { global, level } => {

@@ -250,8 +250,8 @@ pub(crate) fn sort_output_rows(
 ) -> SqlResult<()> {
     let mut specs: Vec<(usize, bool, Option<String>)> = Vec::with_capacity(order.len());
     for (name, asc) in order {
-        if let Some(expr_sql) = name.strip_prefix("__expr:") {
-            let e = yasql_sql::parser::parse_expr_sql(expr_sql)?;
+        if name.starts_with("__expr:") {
+            let e = yasql_sql::parser::parse_order_expr_sql(name)?;
             let mut aggs = Vec::new();
             collect_aggs(&e, &mut aggs);
             if !aggs.is_empty() || expr_contains_window(&e) {

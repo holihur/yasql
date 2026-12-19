@@ -227,7 +227,7 @@ WAL 记录类型：`CreateTable`、`DropTable`、`Truncate`、`Insert`（显式 
   加载声明级 setup fixture；`runner.py` 使用真实 `mysql-connector-python` 连接
   release 内存实例，严格比较列名/列序、类型化行值（整数/浮点/十进制/字符串/字节/
   NULL/日期时间）、错误码、影响行数/InsertID，仅对文档化非确定性值归一化。
-- **当前覆盖统计**：`cargo test --workspace` 共 213 项（根 `yasql` lib 10、`yasql-core` 5、`yasql-exec` 71、`yasql-sql` 15、`yasql-ir` 4、`yasql-storage-api` 12、`yasql-storage-fast` 8、`yasql-storage-memory` 3、`yasql-storage-wal` 15、`yasql-protocol-mysql` 10、`yasql-protocol-redis` 2、main 6、concurrency 7、fuzz 17、wire 28）；go-mysql-server 6201 条候选中启用 **3445 条全部通过、0 失败、
+- **当前覆盖统计**：`cargo test --workspace` 共 218 项（根 `yasql` lib 10、`yasql-core` 5、`yasql-exec` 75、`yasql-sql` 15、`yasql-ir` 4、`yasql-storage-api` 12、`yasql-storage-fast` 8、`yasql-storage-memory` 3、`yasql-storage-wal` 15、`yasql-protocol-mysql` 10、`yasql-protocol-redis` 2、main 6、concurrency 7、fuzz 17、wire 29）；go-mysql-server 6201 条候选中启用 **3445 条全部通过、0 失败、
   0 unexpected error**，其余 **2756 条**逐条记录在 `tests/go_mysql_server/manifest.tsv`
   （`id<TAB>category<TAB>reason`）；主要边界类别为 result-mismatch 620、
   out-of-scope-feature 610、unsupported-warning-assertions 300、setup-error 191、
@@ -240,6 +240,7 @@ WAL 记录类型：`CreateTable`、`DropTable`、`Truncate`、`Insert`（显式 
   快照与当前基线的累计历史通过 ID（3445 条）；`runner.py --mode gate` 强制历史 ID
   不得进入 manifest、不得被静态 skip 且必须实际通过，否则以 `history-regression`
   失败退出；`tests/go_mysql_server_test.sh 3391` 已接入 CI `test` job。
+- **ORM 兼容质量报告**：GORM（Go，上游全量）、SQLAlchemy（Python）、Prisma（Node.js/TypeScript）、Hibernate ORM（Java）、Laravel Eloquent（PHP）五套真实 MySQL 协议套件通过 `--storage memory` 临时实例运行；`reports/orm_runs/*.json` 汇总生成 `reports/orm_compatibility.{json,tsv}` 与 `docs/orm_compatibility.md`（`scripts/generate_orm_report.py --check`），当前五套真实客户端用例 0 失败（GORM 16 条上游非 MySQL/已知方言跳过逐条列明，合计统计见报告）；`.github/workflows/orm-weekly.yml` 每周日 UTC 03:00 + 手动触发，在 `RUNNER_TEMP` 内安装/克隆/缓存并清理，不占本地持久存储。
 - **产品边界**：明确不支持/超出当前产品范围的复制/binlog、分布式、MySQL 8 全部 200+ UCA/
   语言 tailoring collation 权重矩阵（已实现 38 字符集/79 主流 collation 与显式边界，见 `docs/charset.md`）、GIS/空间、全文、向量、事件、Load Data、生成列、表函数、
   时态表等按类别 skip；Go harness 专有断言（plan/write-info/iter 等）单独分类，不做

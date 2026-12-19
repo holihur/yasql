@@ -1,0 +1,31 @@
+{
+  "driver": "illuminate/database 11.51.0 + PDO MySQL",
+  "duration_ms": 272,
+  "environment": {
+    "arch": "x86_64",
+    "os": "linux",
+    "platform": "local",
+    "runtime": "php 8.3.6"
+  },
+  "failed": 0,
+  "failure_categories": {},
+  "id": "laravel",
+  "language": "PHP",
+  "last_run_utc": "2026-12-19T04:39:58Z",
+  "name": "Laravel Eloquent",
+  "orm_version": "11.51.0",
+  "passed": 17,
+  "protocol": "mysql",
+  "reproduce": "bash tests/orm/run_laravel.sh",
+  "schema": 1,
+  "skip_details": [],
+  "skip_policy": "none: all checks execute against real MySQL protocol with --storage memory",
+  "skipped": 0,
+  "storage": "memory",
+  "suite_source": "tests/orm/laravel_suite.php",
+  "suite_version": "fbcb0c186a60",
+  "total": 17,
+  "yasql_commit": "897602a5d9da679b576ce413ee33326ada71bdda",
+  "yasql_dirty": true,
+  "yasql_version": "1.0.0"
+}

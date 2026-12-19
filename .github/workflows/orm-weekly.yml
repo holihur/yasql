@@ -1,0 +1,113 @@
+name: orm-weekly
+
+on:
+  schedule:
+    # Weekly on Sunday 03:00 UTC. All ORM repos, toolchains, dependencies,
+    # caches and yasql runtime data are confined to RUNNER_TEMP and cleaned up.
+    - cron: '0 3 * * 0'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  orm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      ORM_PLATFORM: github-actions
+      CARGO_HOME: ${{ runner.temp }}/orm-ci/cargo-home
+      CARGO_TARGET_DIR: ${{ runner.temp }}/orm-ci/cargo-target
+      YASQL_BIN: ${{ runner.temp }}/orm-ci/cargo-target/release/yasql
+      GOCACHE: ${{ runner.temp }}/orm-ci/go-cache
+      GOMODCACHE: ${{ runner.temp }}/orm-ci/go-mod
+      npm_config_cache: ${{ runner.temp }}/orm-ci/npm-cache
+      PIP_CACHE_DIR: ${{ runner.temp }}/orm-ci/pip-cache
+      COMPOSER_CACHE_DIR: ${{ runner.temp }}/orm-ci/composer-cache
+      COMPOSER_HOME: ${{ runner.temp }}/orm-ci/composer-home
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Go toolchain
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.24.x'
+          cache: false
+
+      - name: Node toolchain
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Java toolchain
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: PHP toolchain
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+          extensions: pdo_mysql, mbstring, curl, xml, zip
+          coverage: none
+          tools: composer
+
+      - name: Install OS build/client tools and Python venv
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mariadb-client build-essential python3-venv maven
+          mkdir -p "$RUNNER_TEMP/orm-ci"
+          python3 -m venv "$RUNNER_TEMP/orm-ci/venv"
+          "$RUNNER_TEMP/orm-ci/venv/bin/pip" install --quiet mysql-connector-python sqlalchemy
+          echo "$RUNNER_TEMP/orm-ci/venv/bin" >> "$GITHUB_PATH"
+
+      - name: Build yasql release
+        run: cargo build --release --locked
+
+      - name: Run GORM upstream compatibility gate
+        run: bash tests/orm/run_gorm.sh
+
+      - name: Run SQLAlchemy compatibility gate
+        run: bash tests/orm/run_sqlalchemy.sh
+
+      - name: Run Prisma compatibility gate
+        run: bash tests/orm/run_prisma.sh
+
+      - name: Run Hibernate ORM compatibility gate
+        run: bash tests/orm/run_hibernate.sh
+
+      - name: Run Laravel Eloquent compatibility gate
+        run: bash tests/orm/run_laravel.sh
+
+      - name: Generate and verify ORM compatibility report
+        run: |
+          python3 scripts/generate_orm_report.py
+          python3 scripts/generate_orm_report.py --check
+
+      - name: Upload ORM report artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: orm-compatibility-report
+          path: |
+            reports/orm_runs/*.json
+            reports/orm_compatibility.json
+            reports/orm_compatibility.tsv
+            docs/orm_compatibility.md
+
+      - name: Commit refreshed ORM report
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add reports/orm_runs reports/orm_compatibility.json reports/orm_compatibility.tsv docs/orm_compatibility.md
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(orm): refresh weekly ORM compatibility report"
+            git push
+          fi
+
+      - name: Cleanup runner temporary storage
+        if: always()
+        run: rm -rf "${RUNNER_TEMP}/orm-ci"

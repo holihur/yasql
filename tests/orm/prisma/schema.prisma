@@ -1,0 +1,35 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "mysql"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id        Int      @id @default(autoincrement())
+  email     String   @unique @db.VarChar(120)
+  name      String?  @db.VarChar(80)
+  active    Boolean  @default(true)
+  balance   Decimal  @db.Decimal(12, 2)
+  createdAt DateTime @default(now()) @db.DateTime(3)
+  avatar    Bytes?
+  posts     Post[]
+
+  @@index([name])
+  @@map("orm_prisma_user")
+}
+
+model Post {
+  id        Int     @id @default(autoincrement())
+  title     String  @db.VarChar(160)
+  body      String? @db.Text
+  published Boolean @default(false)
+  userId    Int
+  user      User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, title])
+  @@index([title])
+  @@map("orm_prisma_post")
+}

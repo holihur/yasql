@@ -138,14 +138,14 @@ impl Parser {
                 } else if self.eat_word("DEFAULT") || self.is_word("CHARSET") || self.is_word("CHARACTER") || self.is_word("COLLATE") {
                     if self.eat_word("CHARSET") || (self.eat_word("CHARACTER") && { self.expect_word("SET")?; true }) {
                         let _ = self.eat_sym("=");
-                        let v = self.ident()?;
+                        let v = self.option_name()?;
                         let info = yasql_core::charset::find_charset(&v)
                             .filter(|c| c.supported)
                             .ok_or_else(|| MysqlError::new(1115, "42000", format!("Unknown character set: '{}'", v)))?;
                         charset_opt = Some(info.name.to_string());
                     } else if self.eat_word("COLLATE") {
                         let _ = self.eat_sym("=");
-                        let v = self.ident()?;
+                        let v = self.option_name()?;
                         let info = yasql_core::charset::find_collation(&v)
                             .filter(|c| c.supported)
                             .ok_or_else(|| MysqlError::new(1273, "HY000", format!("Unknown collation: '{}'", v)))?;
@@ -198,14 +198,14 @@ impl Parser {
                         })
                     {
                         let _ = self.eat_sym("=");
-                        let v = self.ident()?;
+                        let v = self.option_name()?;
                         let info = yasql_core::charset::find_charset(&v)
                             .filter(|c| c.supported)
                             .ok_or_else(|| MysqlError::new(1115, "42000", format!("Unknown character set: '{}'", v)))?;
                         charset = Some(info.name.to_string());
                     } else if self.eat_word("COLLATE") {
                         let _ = self.eat_sym("=");
-                        let v = self.ident()?;
+                        let v = self.option_name()?;
                         let info = yasql_core::charset::find_collation(&v)
                             .filter(|c| c.supported)
                             .ok_or_else(|| MysqlError::new(1273, "HY000", format!("Unknown collation: '{}'", v)))?;
@@ -252,7 +252,12 @@ impl Parser {
             let mut columns = Vec::new();
             let mut prefixes = Vec::new();
             loop {
-                columns.push(self.parse_column_name()?);
+                if self.at_sym("(") {
+                    self.skip_functional_index_expr()?;
+                    columns.push(FUNCTIONAL_INDEX_MARKER.to_string());
+                } else {
+                    columns.push(self.parse_column_name()?);
+                }
                 let prefix = if self.eat_sym("(") {
                     let p = self.parse_u64()? as u32;
                     self.expect_sym(")")?;
@@ -286,6 +291,20 @@ impl Parser {
         } else {
             Err(self.syntax_near("TABLE"))
         }
+    }
+
+    fn skip_functional_index_expr(&mut self) -> SqlResult<()> {
+        self.expect_sym("(")?;
+        let mut depth = 1usize;
+        while depth > 0 {
+            match self.advance() {
+                Some(Tok::Sym(s)) if s == "(" => depth += 1,
+                Some(Tok::Sym(s)) if s == ")" => depth -= 1,
+                Some(_) => {}
+                None => return Err(self.syntax_near(")")),
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn parse_create_view(&mut self, or_replace: bool) -> SqlResult<Stmt> {
@@ -446,6 +465,7 @@ impl Parser {
             while self.eat_sym(",") {
                 names.push(self.parse_column_name()?);
             }
+            self.eat_any_word(&["RESTRICT", "CASCADE"]);
             Ok(Stmt::DropTable { names, if_exists })
         } else if self.eat_word("VIEW") {
             let if_exists = if self.eat_word("IF") {
@@ -620,7 +640,12 @@ impl Parser {
         self.expect_sym("(")?;
         let mut cols = Vec::new();
         loop {
-            let name = self.parse_column_name()?;
+            let name = if self.at_sym("(") {
+                self.skip_functional_index_expr()?;
+                FUNCTIONAL_INDEX_MARKER.to_string()
+            } else {
+                self.parse_column_name()?
+            };
             let prefix = if self.eat_sym("(") {
                 let n = self.parse_u64()? as u32;
                 self.expect_sym(")")?;
@@ -651,6 +676,7 @@ impl Parser {
                 self.ident()?; // optional index name, e.g. PRIMARY KEY pk (id)
             }
             let specs = self.parse_index_specs()?;
+            self.skip_index_options()?;
             for (name, prefix) in &specs {
                 let idx = columns
                     .iter()
@@ -679,6 +705,7 @@ impl Parser {
                 idx_name = Some(self.ident()?);
             }
             let specs = self.parse_index_specs()?;
+            self.skip_index_options()?;
             for (name, prefix) in &specs {
                 if let Some(idx) = columns.iter().position(|c| c.name.eq_ignore_ascii_case(name)) {
                     validate_prefix(&columns[idx], *prefix, false)?;
@@ -702,6 +729,7 @@ impl Parser {
                 self.eat_word("KEY");
                 self.eat_word("INDEX");
                 let specs = self.parse_index_specs()?;
+                self.skip_index_options()?;
                 for (name, prefix) in &specs {
                     if let Some(idx) = columns.iter().position(|c| c.name.eq_ignore_ascii_case(name)) {
                         validate_prefix(&columns[idx], *prefix, false)?;
@@ -740,6 +768,7 @@ impl Parser {
                 idx_name = Some(self.ident()?);
             }
             let cols = self.parse_index_specs()?;
+            self.skip_index_options()?;
             let name = idx_name.unwrap_or_else(|| cols.first().map(|c| c.0.clone()).unwrap_or_default());
             indexes.push((name, cols, false));
             return Ok(None);
@@ -748,6 +777,26 @@ impl Parser {
         // CHECK / FULLTEXT / SPATIAL: accepted and ignored
         self.skip_until_top_level(&[","])?;
         Ok(None)
+    }
+
+    fn skip_index_options(&mut self) -> SqlResult<()> {
+        loop {
+            if self.eat_word("USING") {
+                let _ = self.ident();
+            } else if self.eat_word("COMMENT") {
+                let _ = self.parse_string_literal()?;
+            } else if self.eat_word("KEY_BLOCK_SIZE") {
+                let _ = self.eat_sym("=");
+                let _ = self.advance();
+            } else if self.eat_word("WITH") {
+                let _ = self.eat_word("PARSER");
+                let _ = self.ident();
+            } else if self.eat_word("VISIBLE") || self.eat_word("INVISIBLE") {
+            } else {
+                break;
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn parse_alter(&mut self) -> SqlResult<Stmt> {
@@ -806,7 +855,10 @@ impl Parser {
                         None
                     };
                     let cols = self.parse_index_specs()?;
-                    let idx_name = name.unwrap_or_else(|| cols.first().map(|c| c.0.clone()).unwrap_or_default());
+                    let idx_name = cname
+                        .clone()
+                        .or(name)
+                        .unwrap_or_else(|| cols.first().map(|c| c.0.clone()).unwrap_or_default());
                     self.skip_until_top_level(&[","])?;
                     column_ops.push(AlterColumnOp::AddIndex { name: idx_name, cols, unique: true });
                 } else if self.eat_word("PRIMARY") {
@@ -823,6 +875,22 @@ impl Parser {
                     }
                     column_ops.push(AlterColumnOp::Add(col));
                 }
+            } else if self.eat_word("RENAME") {
+                if self.eat_word("COLUMN") {
+                    let old = self.ident()?;
+                    self.expect_word("TO")?;
+                    let new = self.ident()?;
+                    column_ops.push(AlterColumnOp::RenameColumn { old, new });
+                } else if self.eat_word("INDEX") || self.eat_word("KEY") {
+                    let old = self.ident()?;
+                    self.expect_word("TO")?;
+                    let new = self.ident()?;
+                    column_ops.push(AlterColumnOp::RenameIndex { old, new });
+                } else {
+                    self.eat_word("TO").then_some(()).or_else(|| self.eat_word("AS").then_some(()));
+                    let new = self.parse_column_name()?;
+                    column_ops.push(AlterColumnOp::RenameTable(new));
+                }
             } else if self.eat_word("MODIFY") {
                 self.eat_word("COLUMN");
                 let (col, _) = self.parse_column_def()?;
@@ -837,7 +905,7 @@ impl Parser {
                     self.expect_word("KEY")?;
                     drop_foreign_keys.push(self.ident()?);
                 } else if self.eat_word("CONSTRAINT") {
-                    drop_foreign_keys.push(self.ident()?);
+                    column_ops.push(AlterColumnOp::DropConstraint(self.ident()?));
                 } else if self.eat_word("INDEX") || self.eat_word("KEY") {
                     let name = self.ident()?;
                     column_ops.push(AlterColumnOp::DropIndex(name));

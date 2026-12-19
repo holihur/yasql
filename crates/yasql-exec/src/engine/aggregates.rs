@@ -86,7 +86,7 @@ pub(crate) fn collect_aggs(e: &Expr, out: &mut Vec<Expr>) {
                 collect_aggs(it, out);
             }
         }
-        Expr::Subquery(_) | Expr::Lit(_) | Expr::Col(_) | Expr::Star | Expr::Param(_) | Expr::UserVar(_) => {}
+        Expr::Subquery(_) | Expr::Lit(_) | Expr::Col(_) | Expr::Star | Expr::Param(_) | Expr::UserVar(_) | Expr::Default => {}
     }
 }
 
@@ -197,7 +197,7 @@ pub(crate) fn resolve_group_by(group_by: &[Expr], items: &[SelectItem]) -> SqlRe
                 out.push(match &items[idx - 1] {
                     SelectItem::Col(name) => Expr::Col(name.clone()),
                     SelectItem::Expr(ex, _) => ex.clone(),
-                    SelectItem::Star => Expr::Star,
+                    SelectItem::Star | SelectItem::StarOf(_) => Expr::Star,
                 });
                 continue;
             }

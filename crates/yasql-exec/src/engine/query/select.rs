@@ -391,8 +391,8 @@ pub(crate) fn order_key_value(
     src_cols: &[Column],
     src_row: &[Value],
 ) -> SqlResult<Value> {
-    if let Some(expr_sql) = name.strip_prefix("__expr:") {
-        let e = yasql_sql::parser::parse_expr_sql(expr_sql)?;
+    if name.starts_with("__expr:") {
+        let e = yasql_sql::parser::parse_order_expr_sql(name)?;
         if let Ok(v) = eval_expr(access, &e, src_cols, src_row, session) {
             return Ok(v);
         }

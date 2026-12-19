@@ -44,7 +44,7 @@ impl Parser {
             } else if self.eat_word("COMMENT") {
                 col.comment = self.parse_string_literal()?.into();
             } else if self.eat_word("COLLATE") {
-                let coll = self.ident()?;
+                let coll = self.option_name()?;
                 let info = yasql_core::charset::find_collation(&coll)
                     .ok_or_else(|| MysqlError::new(1273, "HY000", format!("Unknown collation: '{}'", coll)))?;
                 if !info.supported {
@@ -66,7 +66,7 @@ impl Parser {
                 col.collation = info.name.into();
             } else if self.eat_word("CHARACTER") {
                 self.expect_word("SET")?;
-                let cs = self.ident()?;
+                let cs = self.option_name()?;
                 let info = yasql_core::charset::find_charset(&cs)
                     .filter(|c| c.supported)
                     .ok_or_else(|| MysqlError::new(1115, "42000", format!("Unknown character set: '{}'", cs)))?;
@@ -119,7 +119,20 @@ impl Parser {
             Some(Tok::Word(w)) if w.eq_ignore_ascii_case("NULL") => Ok(None),
             Some(Tok::Word(w)) if w.eq_ignore_ascii_case("TRUE") => Ok(Some(Value::Int(1))),
             Some(Tok::Word(w)) if w.eq_ignore_ascii_case("FALSE") => Ok(Some(Value::Int(0))),
-            Some(Tok::Word(w)) if w.eq_ignore_ascii_case("CURRENT_TIMESTAMP") => Ok(None),
+            Some(Tok::Word(w))
+                if w.eq_ignore_ascii_case("CURRENT_TIMESTAMP")
+                    || w.eq_ignore_ascii_case("LOCALTIME")
+                    || w.eq_ignore_ascii_case("LOCALTIMESTAMP")
+                    || w.eq_ignore_ascii_case("NOW") =>
+            {
+                if self.eat_sym("(") {
+                    if self.peek().is_some() && !self.at_sym(")") {
+                        let _ = self.advance();
+                    }
+                    self.expect_sym(")")?;
+                }
+                Ok(None)
+            }
             other => Err(MysqlError::syntax(format!(
                 "unsupported DEFAULT value: {:?}",
                 other

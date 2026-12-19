@@ -659,7 +659,16 @@ pub(crate) fn exec_create_table(
     for (iname, cols, idx_unique) in inline_indexes {
         let mut idx_cols = Vec::new();
         let mut idx_prefixes = Vec::new();
+        let mut has_expr = false;
         for (c, prefix) in cols {
+            if c == FUNCTIONAL_INDEX_MARKER {
+                has_expr = true;
+                if idx_cols.is_empty() {
+                    idx_cols.push(0);
+                    idx_prefixes.push(None);
+                }
+                continue;
+            }
             let pos = find_column(columns, c).ok_or_else(|| {
                 MysqlError::new(
                     1072,
@@ -675,7 +684,7 @@ pub(crate) fn exec_create_table(
             index_defs.push(IndexDef {
                 name: iname.clone(),
                 columns: idx_cols,
-                unique: *idx_unique,
+                unique: *idx_unique && !has_expr,
                 prefixes: idx_prefixes,
             });
         }
@@ -906,24 +915,26 @@ pub(crate) fn exec_drop_table(
         .iter()
         .map(|n| qualify_table_name(session, n))
         .collect();
-    for t in access.all_tables() {
-        if t.name.eq_ignore_ascii_case(&target_q)
-            || dropping.iter().any(|d| d.eq_ignore_ascii_case(&t.name))
-        {
-            continue;
-        }
-        for fk in &t.foreign_keys {
-            if fk.ref_table.eq_ignore_ascii_case(&target_q) {
-                return Err(MysqlError::new(
-                    3730,
-                    "HY000",
-                    format!(
-                        "Cannot drop table '{}' referenced by a foreign key constraint '{}' on table '{}'.",
-                        split_table(&target_q).1,
-                        fk.name,
-                        split_table(&t.name).1
-                    ),
-                ));
+    if fk_checks_enabled(session) {
+        for t in access.all_tables() {
+            if t.name.eq_ignore_ascii_case(&target_q)
+                || dropping.iter().any(|d| d.eq_ignore_ascii_case(&t.name))
+            {
+                continue;
+            }
+            for fk in &t.foreign_keys {
+                if fk.ref_table.eq_ignore_ascii_case(&target_q) {
+                    return Err(MysqlError::new(
+                        3730,
+                        "HY000",
+                        format!(
+                            "Cannot drop table '{}' referenced by a foreign key constraint '{}' on table '{}'.",
+                            split_table(&target_q).1,
+                            fk.name,
+                            split_table(&t.name).1
+                        ),
+                    ));
+                }
             }
         }
     }
@@ -1080,6 +1091,140 @@ pub(crate) fn exec_alter_table(
                     schema.columns[new_idx].nullable = false;
                 }
             }
+            AlterColumnOp::RenameColumn { old, new } => {
+                let pos = find_column(&schema.columns, old).ok_or_else(|| {
+                    MysqlError::new(
+                        1054,
+                        "42S22",
+                        format!("Unknown column '{}' in '{}'", old, table),
+                    )
+                })?;
+                if find_column(&schema.columns, new).is_some() {
+                    return Err(MysqlError::new(
+                        1060,
+                        "42S21",
+                        format!("Duplicate column name '{}'", new),
+                    ));
+                }
+                schema.columns[pos].name = new.clone().into();
+                for fk in &mut schema.foreign_keys {
+                    for c in &mut fk.columns {
+                        if c.eq_ignore_ascii_case(old) {
+                            *c = new.clone();
+                        }
+                    }
+                    for c in &mut fk.ref_columns {
+                        if c.eq_ignore_ascii_case(old) {
+                            *c = new.clone();
+                        }
+                    }
+                }
+            }
+            AlterColumnOp::RenameIndex { old, new } => {
+                if let Some(pos) = schema
+                    .indexes
+                    .iter()
+                    .position(|i| i.name.eq_ignore_ascii_case(old))
+                {
+                    if schema
+                        .indexes
+                        .iter()
+                        .any(|i| i.name.eq_ignore_ascii_case(new))
+                    {
+                        return Err(MysqlError::new(
+                            1061,
+                            "42000",
+                            format!("Duplicate key name '{}'", new),
+                        ));
+                    }
+                    schema.indexes[pos].name = new.clone();
+                } else if let Some(pos) = schema
+                    .uniques
+                    .iter()
+                    .position(|g| {
+                        g.first()
+                            .and_then(|i| schema.columns.get(*i))
+                            .map(|c| c.name.eq_ignore_ascii_case(old))
+                            .unwrap_or(false)
+                    })
+                {
+                    // Inline/declared UNIQUE constraint: give it a named index.
+                    let g = schema.uniques.remove(pos);
+                    schema.indexes.push(IndexDef {
+                        name: new.clone(),
+                        columns: g.clone(),
+                        unique: true,
+                        prefixes: vec![None; g.len()],
+                    });
+                } else {
+                    return Err(MysqlError::new(
+                        1091,
+                        "42000",
+                        format!("Can't DROP '{}'; check that column/key exists", old),
+                    ));
+                }
+            }
+            AlterColumnOp::RenameTable(new_name) => {
+                if new_name.eq_ignore_ascii_case(table) {
+                    continue;
+                }
+                if access.schema(new_name).is_some() {
+                    return Err(MysqlError::new(
+                        1050,
+                        "42S01",
+                        format!("Table '{}' already exists", new_name),
+                    ));
+                }
+                let rows = access.scan(table)?;
+                let mut ns = schema.clone();
+                let old_db = split_table(&schema.name).0.map(|s| s.to_string());
+                ns.name = match (new_name.split_once('.'), old_db) {
+                    (Some((_, _)), _) => new_name.to_string(),
+                    (None, Some(db)) => format!("{}.{}", db, new_name),
+                    (None, None) => new_name.to_string(),
+                };
+                access.create_table(ns)?;
+                let row_values: Vec<Vec<Value>> = rows.into_iter().map(|r| r.values).collect();
+                if !row_values.is_empty() {
+                    access.insert(new_name, row_values)?;
+                }
+                access.drop_table(table)?;
+                return Ok(Outcome::ok_empty());
+            }
+            AlterColumnOp::DropConstraint(name) => {
+                if let Some(pos) = schema
+                    .foreign_keys
+                    .iter()
+                    .position(|fk| fk.name.eq_ignore_ascii_case(name))
+                {
+                    schema.foreign_keys.remove(pos);
+                } else if let Some(pos) = schema
+                    .indexes
+                    .iter()
+                    .position(|i| i.name.eq_ignore_ascii_case(name))
+                {
+                    schema.indexes.remove(pos);
+                } else if let Some(pos) = schema.uniques.iter().position(|g| {
+                    g.first()
+                        .and_then(|i| schema.columns.get(*i))
+                        .map(|c| c.name.eq_ignore_ascii_case(name))
+                        .unwrap_or(false)
+                }) {
+                    let g = schema.uniques.remove(pos);
+                    if g.len() == 1 {
+                        let ci = g[0];
+                        if let Some(c) = schema.columns.get_mut(ci) {
+                            c.unique = false;
+                        }
+                    }
+                } else {
+                    return Err(MysqlError::new(
+                        1091,
+                        "42000",
+                        format!("Can't DROP '{}'; check that column/key exists", name),
+                    ));
+                }
+            }
             AlterColumnOp::Drop(name) => {
                 let pos = find_column(&schema.columns, name).ok_or_else(|| {
                     MysqlError::new(
@@ -1141,7 +1286,16 @@ pub(crate) fn exec_alter_table(
             AlterColumnOp::AddIndex { name, cols, unique } => {
                 let mut idx_cols = Vec::with_capacity(cols.len());
                 let mut idx_prefixes = Vec::with_capacity(cols.len());
+                let mut has_expr = false;
                 for (cname, prefix) in cols {
+                    if cname == FUNCTIONAL_INDEX_MARKER {
+                        has_expr = true;
+                        if idx_cols.is_empty() {
+                            idx_cols.push(0);
+                            idx_prefixes.push(None);
+                        }
+                        continue;
+                    }
                     let pos = find_column(&schema.columns, cname).ok_or_else(|| {
                         MysqlError::new(1072, "42000", format!("Key column '{}' doesn't exist in table", cname))
                     })?;
@@ -1153,7 +1307,8 @@ pub(crate) fn exec_alter_table(
                 if schema.indexes.iter().any(|i| i.name.eq_ignore_ascii_case(name)) {
                     return Err(MysqlError::new(1061, "42000", format!("Duplicate key name '{}'", name)));
                 }
-                if *unique {
+                let effective_unique = *unique && !has_expr;
+                if effective_unique {
                     let rows = access.scan(table)?;
                     let mut seen: HashSet<String> = HashSet::new();
                     for row in &rows {
@@ -1168,7 +1323,7 @@ pub(crate) fn exec_alter_table(
                 schema.indexes.push(IndexDef {
                     name: name.clone(),
                     columns: idx_cols,
-                    unique: *unique,
+                    unique: effective_unique,
                     prefixes: idx_prefixes,
                 });
             }
@@ -1402,7 +1557,15 @@ pub(crate) fn exec_create_index(
         ));
     }
     let mut idx_cols = Vec::with_capacity(columns.len());
+    let mut has_expr = false;
     for c in columns {
+        if c == FUNCTIONAL_INDEX_MARKER {
+            has_expr = true;
+            if idx_cols.is_empty() {
+                idx_cols.push(0);
+            }
+            continue;
+        }
         let pos = find_column(&schema.columns, c).ok_or_else(|| {
             MysqlError::new(
                 1072,
@@ -1421,7 +1584,7 @@ pub(crate) fn exec_create_index(
     }
     let mut new_prefixes = prefixes.to_vec();
     new_prefixes.resize(idx_cols.len(), None);
-    if unique {
+    if unique && !has_expr {
         let rows = access.scan(table)?;
         let mut seen: HashSet<String> = HashSet::new();
         for row in &rows {
@@ -1447,7 +1610,7 @@ pub(crate) fn exec_create_index(
     schema.indexes.push(IndexDef {
         name: name.to_string(),
         columns: idx_cols.clone(),
-        unique,
+        unique: unique && !has_expr,
         prefixes: new_prefixes,
     });
     schema.name = table.to_string();
