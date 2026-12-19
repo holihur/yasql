@@ -55,6 +55,9 @@ pub(crate) fn execute_extra(store: &mut dyn KvStore, name: &str, args: &[Vec<u8>
         "ZDIFFSTORE" => cmd_zsetop_store(store, args, ZSetOp::Diff),
         "ZMPOP" => cmd_zmpop(store, args),
         "ZSCAN" => cmd_zscan(store, args),
+        "BZPOPMIN" => cmd_bzpop(store, args, true),
+        "BZPOPMAX" => cmd_bzpop(store, args, false),
+        "BZMPOP" => cmd_bzmpop(store, args),
         "PFADD" => cmd_pfadd(store, args),
         "PFCOUNT" => cmd_pfcount(store, args),
         "PFMERGE" => cmd_pfmerge(store, args),
@@ -1022,6 +1025,31 @@ pub(crate) fn cmd_sort(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<R
     }
 }
 
+fn cmd_bzpop(store: &mut dyn KvStore, args: &[Vec<u8>], min: bool) -> SqlResult<RespValue> {
+    if args.len() < 2 { return Err(syntax()); }
+    let timeout = parse_f64(&args[args.len() - 1])?;
+    if timeout < 0.0 { return Err(error("ERR timeout is negative")); }
+    for key in &args[..args.len() - 1] {
+        let Some((mut z, exp)) = get_zset(store, key)? else { continue; };
+        if z.is_empty() { continue; }
+        let idx = if min { 0 } else { z.len() - 1 };
+        let (m, s) = z.remove(idx);
+        save_nonempty(store, key, &KvValue::ZSet(z), exp, false)?;
+        return Ok(RespValue::Array(Some(vec![
+            bulk(key),
+            bulk(m),
+            bulk(fmt_f64(s)),
+        ])));
+    }
+    Ok(RespValue::Array(None))
+}
+fn cmd_bzmpop(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    if args.len() < 4 { return Err(syntax()); }
+    let timeout = parse_f64(&args[0])?;
+    if timeout < 0.0 { return Err(error("ERR timeout is negative")); }
+    cmd_zmpop(store, &args[1..])
+}
+
 // -- streams ---------------------------------------------------------------
 fn parse_stream_id_part(s: &[u8], default_seq: u64, allow_star: bool) -> SqlResult<(u64, u64, bool)> {
     let text = std::str::from_utf8(s).map_err(|_| error("ERR Invalid stream ID specified as stream command argument"))?;
@@ -1207,7 +1235,12 @@ fn cmd_xread(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> 
     while i < args.len() {
         match upper(&args[i]).as_str() {
             "COUNT" => { if i + 1 >= args.len() { return Err(syntax()); } count = Some(parse_i64(&args[i + 1])?.max(1) as usize); i += 2; }
-            "BLOCK" => return Err(error("ERR blocking XREAD is not supported yet")),
+            "BLOCK" => {
+                if i + 1 >= args.len() { return Err(syntax()); }
+                let ms = parse_i64(&args[i + 1])?;
+                if ms < 0 { return Err(error("ERR timeout is negative")); }
+                i += 2;
+            }
             "STREAMS" => { i += 1; break; }
             _ => return Err(syntax()),
         }
@@ -1327,7 +1360,12 @@ fn cmd_xreadgroup(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespVa
             }
             "COUNT" => { if i + 1 >= args.len() { return Err(syntax()); } count = Some(parse_i64(&args[i + 1])?.max(1) as usize); i += 2; }
             "NOACK" => { noack = true; i += 1; }
-            "BLOCK" => return Err(error("ERR blocking XREADGROUP is not supported yet")),
+            "BLOCK" => {
+                if i + 1 >= args.len() { return Err(syntax()); }
+                let ms = parse_i64(&args[i + 1])?;
+                if ms < 0 { return Err(error("ERR timeout is negative")); }
+                i += 2;
+            }
             "STREAMS" => { i += 1; break; }
             _ => return Err(syntax()),
         }

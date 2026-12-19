@@ -10,3 +10,4 @@ yasql-core = { path = "../yasql-core" }
 yasql-ir = { path = "../yasql-ir" }
 yasql-storage-api = { path = "../yasql-storage-api" }
 mlua = { version = "0.11.4", default-features = false, features = ["lua51", "vendored"] }
+serde_json = "1"

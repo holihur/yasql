@@ -320,6 +320,11 @@ pub fn execute_data(store: &mut dyn KvStore, name: &str, args: &[Vec<u8>]) -> Sq
         "LMOVE" => cmd_lmove(store, args),
         "RPOPLPUSH" => cmd_rpoplpush(store, args),
         "LMPOP" => cmd_lmpop(store, args),
+        "BLPOP" => cmd_bpop(store, args, true),
+        "BRPOP" => cmd_bpop(store, args, false),
+        "BLMOVE" => cmd_blmove(store, args),
+        "BRPOPLPUSH" => cmd_brpoplpush(store, args),
+        "BLMPOP" => cmd_blmpop(store, args),
         "SADD" => cmd_sadd(store, args),
         "SREM" => cmd_srem(store, args),
         "SMEMBERS" => cmd_smembers(store, args),
@@ -1546,6 +1551,40 @@ fn cmd_lmpop(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> 
         return Ok(RespValue::Array(Some(vec![bulk(k), RespValue::Array(Some(out))])));
     }
     Ok(RespValue::Array(None))
+}
+
+fn cmd_bpop(store: &mut dyn KvStore, args: &[Vec<u8>], left: bool) -> SqlResult<RespValue> {
+    if args.len() < 2 { return Err(syntax()); }
+    let timeout = parse_f64(&args[args.len() - 1])?;
+    if timeout < 0.0 { return Err(error("ERR timeout is negative")); }
+    for key in &args[..args.len() - 1] {
+        let Some((mut l, exp)) = get_list(store, key)? else { continue; };
+        if l.is_empty() { continue; }
+        let v = if left { l.remove(0) } else { l.pop().unwrap() };
+        save_nonempty(store, key, &KvValue::List(l), exp, false)?;
+        return Ok(RespValue::Array(Some(vec![bulk(key), bulk(v)])));
+    }
+    Ok(RespValue::Array(None))
+}
+fn cmd_blmove(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    if args.len() != 5 { return Err(syntax()); }
+    let timeout = parse_f64(&args[4])?;
+    if timeout < 0.0 { return Err(error("ERR timeout is negative")); }
+    let from_left = match upper(&args[2]).as_str() { "LEFT" => true, "RIGHT" => false, _ => return Err(syntax()) };
+    let to_left = match upper(&args[3]).as_str() { "LEFT" => true, "RIGHT" => false, _ => return Err(syntax()) };
+    lmove_impl(store, &args[0], &args[1], from_left, to_left)
+}
+fn cmd_brpoplpush(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    if args.len() != 3 { return Err(syntax()); }
+    let timeout = parse_f64(&args[2])?;
+    if timeout < 0.0 { return Err(error("ERR timeout is negative")); }
+    lmove_impl(store, &args[0], &args[1], false, true)
+}
+fn cmd_blmpop(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    if args.len() < 4 { return Err(syntax()); }
+    let timeout = parse_f64(&args[0])?;
+    if timeout < 0.0 { return Err(error("ERR timeout is negative")); }
+    cmd_lmpop(store, &args[1..])
 }
 
 // -- sets ------------------------------------------------------------------

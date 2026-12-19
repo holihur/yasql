@@ -19,7 +19,8 @@ const FORBIDDEN_IN_SCRIPT: &[&str] = &[
     "AUTH", "CLIENT", "COMMAND", "CONFIG", "DEBUG", "SAVE", "BGSAVE", "BGREWRITEAOF",
     "REPLICAOF", "SLAVEOF", "SYNC", "PSYNC", "WAIT", "WAITAOF", "MODULE", "ACL", "RESET",
     "HELLO", "INFO", "SLOWLOG", "LATENCY", "CLUSTER", "READONLY", "MIGRATE", "MOVE",
-    "SWAPDB", "SELECT",
+    "SWAPDB", "SELECT", "BLPOP", "BRPOP", "BLMOVE", "BRPOPLPUSH", "BLMPOP", "BZPOPMIN",
+    "BZPOPMAX", "BZMPOP",
 ];
 
 const WRITE_COMMANDS: &[&str] = &[
@@ -172,6 +173,76 @@ fn call_redis(
     }
 }
 
+
+fn lua_to_json(v: &LuaValue, null: &Table) -> mlua::Result<serde_json::Value> {
+    Ok(match v {
+        LuaValue::Nil => serde_json::Value::Null,
+        LuaValue::Boolean(b) => serde_json::Value::Bool(*b),
+        LuaValue::Integer(i) => serde_json::Value::Number((*i).into()),
+        LuaValue::Number(n) => serde_json::Number::from_f64(*n)
+            .map(serde_json::Value::Number)
+            .ok_or_else(|| mlua::Error::RuntimeError("ERR Cannot serialise number: must not be NaN or Inf".into()))?,
+        LuaValue::String(s) => serde_json::Value::String(String::from_utf8_lossy(&s.as_bytes()).into_owned()),
+        LuaValue::Table(t) if t.to_pointer() == null.to_pointer() => serde_json::Value::Null,
+        LuaValue::Table(t) => {
+            let len = t.raw_len();
+            if len > 0 {
+                let mut a = Vec::with_capacity(len);
+                for i in 1..=len {
+                    let x: LuaValue = t.raw_get(i)?;
+                    a.push(lua_to_json(&x, null)?);
+                }
+                serde_json::Value::Array(a)
+            } else {
+                let mut map = serde_json::Map::new();
+                for pair in t.pairs::<LuaValue, LuaValue>() {
+                    let (k, val) = pair?;
+                    let key = match k {
+                        LuaValue::String(s) => String::from_utf8_lossy(&s.as_bytes()).into_owned(),
+                        LuaValue::Integer(i) => i.to_string(),
+                        LuaValue::Number(n) => n.to_string(),
+                        _ => return Err(mlua::Error::RuntimeError("ERR Cannot serialise table key".into())),
+                    };
+                    map.insert(key, lua_to_json(&val, null)?);
+                }
+                serde_json::Value::Object(map)
+            }
+        }
+        _ => return Err(mlua::Error::RuntimeError("ERR Cannot serialise Lua value".into())),
+    })
+}
+
+fn json_to_lua(lua: &Lua, v: &serde_json::Value, null: &Table) -> mlua::Result<LuaValue> {
+    Ok(match v {
+        serde_json::Value::Null => LuaValue::Table(null.clone()),
+        serde_json::Value::Bool(b) => LuaValue::Boolean(*b),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() { LuaValue::Integer(i) } else { LuaValue::Number(n.as_f64().unwrap_or(0.0)) }
+        }
+        serde_json::Value::String(s) => LuaValue::String(lua.create_string(s)?),
+        serde_json::Value::Array(a) => {
+            let t = lua.create_table_with_capacity(a.len(), 0)?;
+            for (i, x) in a.iter().enumerate() { t.set(i + 1, json_to_lua(lua, x, null)?)?; }
+            LuaValue::Table(t)
+        }
+        serde_json::Value::Object(m) => {
+            let t = lua.create_table_with_capacity(0, m.len())?;
+            for (k, x) in m { t.set(lua.create_string(k)?, json_to_lua(lua, x, null)?)?; }
+            LuaValue::Table(t)
+        }
+    })
+}
+
+fn lua_u32(v: &LuaValue) -> mlua::Result<u32> {
+    match v {
+        LuaValue::Integer(i) => Ok(*i as u32),
+        LuaValue::Number(n) => Ok(*n as i64 as u32),
+        LuaValue::String(s) => String::from_utf8_lossy(&s.as_bytes()).parse::<i64>().map(|i| i as u32)
+            .map_err(|_| mlua::Error::RuntimeError("ERR number has no integer representation".into())),
+        _ => Err(mlua::Error::RuntimeError("ERR number has no integer representation".into())),
+    }
+}
+
 fn eval_lua(
     runtime: &Arc<IrRuntime>,
     storage: &Arc<dyn Storage>,
@@ -294,6 +365,78 @@ fn eval_lua(
         let _ = redis_tbl.set("setresp", f);
     }
     let _ = globals.set("redis", redis_tbl);
+
+    // cjson library (Redis scripting compatibility subset).
+    let null_tbl = lua.create_table().ok();
+    if let Some(null_tbl) = null_tbl {
+        let cjson = lua.create_table().ok();
+        if let Some(cjson) = cjson {
+            let _ = cjson.set("null", null_tbl.clone());
+            let null_enc = null_tbl.clone();
+            let enc = lua.create_function(move |lua, val: LuaValue| {
+                let _ = lua;
+                let j = lua_to_json(&val, &null_enc)?;
+                lua.create_string(serde_json::to_string(&j).unwrap_or_else(|_| "null".into()))
+            });
+            let null_dec = null_tbl.clone();
+            let dec = lua.create_function(move |lua, s: mlua::String| {
+                let j: serde_json::Value = serde_json::from_slice(&s.as_bytes())
+                    .map_err(|_| mlua::Error::RuntimeError("ERR Expected value but found invalid token".into()))?;
+                json_to_lua(lua, &j, &null_dec)
+            });
+            if let Ok(f) = enc { let _ = cjson.set("encode", f); }
+            if let Ok(f) = dec { let _ = cjson.set("decode", f); }
+            let _ = globals.set("cjson", cjson);
+        }
+    }
+
+    // Lua BitOp compatible `bit` library (32-bit operations).
+    if let Ok(bit) = lua.create_table() {
+        let band = lua.create_function(|_, args: MultiValue| {
+            let mut acc = 0xffff_ffffu32;
+            for a in args { acc &= lua_u32(&a)?; }
+            Ok(LuaValue::Integer(acc as i32 as i64))
+        });
+        let bor = lua.create_function(|_, args: MultiValue| {
+            let mut acc = 0u32;
+            for a in args { acc |= lua_u32(&a)?; }
+            Ok(LuaValue::Integer(acc as i32 as i64))
+        });
+        let bxor = lua.create_function(|_, args: MultiValue| {
+            let mut acc = 0u32;
+            for a in args { acc ^= lua_u32(&a)?; }
+            Ok(LuaValue::Integer(acc as i32 as i64))
+        });
+        let bnot = lua.create_function(|_, a: LuaValue| Ok(LuaValue::Integer((!lua_u32(&a)?) as i32 as i64)));
+        let lshift = lua.create_function(|_, (a, b): (LuaValue, LuaValue)| {
+            let n = lua_u32(&b)? & 31;
+            Ok(LuaValue::Integer((lua_u32(&a)? << n) as i32 as i64))
+        });
+        let rshift = lua.create_function(|_, (a, b): (LuaValue, LuaValue)| {
+            let n = lua_u32(&b)? & 31;
+            Ok(LuaValue::Integer((lua_u32(&a)? >> n) as i32 as i64))
+        });
+        let arshift = lua.create_function(|_, (a, b): (LuaValue, LuaValue)| {
+            let n = lua_u32(&b)? & 31;
+            Ok(LuaValue::Integer(((lua_u32(&a)? as i32) >> n) as i64))
+        });
+        let tobit = lua.create_function(|_, a: LuaValue| Ok(LuaValue::Integer(lua_u32(&a)? as i32 as i64)));
+        let tohex = lua.create_function(|lua, (a, n): (LuaValue, Option<LuaValue>)| {
+            let v = lua_u32(&a)?;
+            let digits = n.map(|x| lua_u32(&x).unwrap_or(8)).unwrap_or(8) as usize;
+            let digits = digits.clamp(1, 8);
+            let s = format!("{:0width$x}", v, width = digits);
+            let bytes = s.as_bytes();
+            lua.create_string(&bytes[bytes.len().saturating_sub(digits)..])
+        });
+        for (name, f) in [
+            ("band", band), ("bor", bor), ("bxor", bxor), ("bnot", bnot), ("lshift", lshift),
+            ("rshift", rshift), ("arshift", arshift), ("tobit", tobit), ("tohex", tohex),
+        ] {
+            if let Ok(f) = f { let _ = bit.set(name, f); }
+        }
+        let _ = globals.set("bit", bit);
+    }
 
     let source = String::from_utf8_lossy(script);
     let result = lua.load(source.as_ref()).set_name("@user_script").eval::<LuaValue>();

@@ -81,12 +81,15 @@ class Resp:
             return (",", rest.decode())
         raise RuntimeError(f"bad RESP {line!r}")
 
-    def cmd(self, *args):
+    def send(self, *args):
         out = b"*%d\r\n" % len(args)
         for a in args:
             b = a if isinstance(a, bytes) else str(a).encode()
             out += b"$%d\r\n" % len(b) + b + b"\r\n"
         self.s.sendall(out)
+
+    def cmd(self, *args):
+        self.send(*args)
         return self.read()
 
 
@@ -402,6 +405,8 @@ def main():
             proc, mp, pgp, rp = mk_server(storage, d)
             redis_checks(rp)
             from redis_data_interop import redis_data_checks, redis_verify_persist
+            from redis_tx_pubsub_interop import redis_tx_pubsub_checks
+            redis_tx_pubsub_checks(rp)
             redis_data_checks(rp)
             pg_checks(pgp)
             concurrency_checks(rp, pgp)

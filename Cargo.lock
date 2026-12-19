@@ -570,6 +570,7 @@ name = "yasql-protocol-redis"
 version = "1.0.0"
 dependencies = [
  "mlua",
+ "serde_json",
  "yasql-core",
  "yasql-ir",
  "yasql-storage-api",

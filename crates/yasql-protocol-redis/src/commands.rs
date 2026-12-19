@@ -177,6 +177,12 @@ pub fn validate_arity(spec: CommandSpec, argc: usize) -> Result<(), RespValue> {
     }
 }
 
+pub struct WatchEntry {
+    pub db: u32,
+    pub key: Vec<u8>,
+    pub snapshot: Option<(Vec<u8>, Option<i64>)>,
+}
+
 pub struct ConnState {
     pub id: u64,
     pub proto: u8,
@@ -190,6 +196,9 @@ pub struct ConnState {
     pub last_interaction: Instant,
     pub addr: String,
     pub laddr: String,
+    pub multi: Option<Vec<Vec<Vec<u8>>>>,
+    pub multi_error: bool,
+    pub watch: Vec<WatchEntry>,
 }
 
 impl ConnState {
@@ -208,6 +217,9 @@ impl ConnState {
             last_interaction: now,
             addr,
             laddr,
+            multi: None,
+            multi_error: false,
+            watch: Vec::new(),
         }
     }
 }
@@ -315,7 +327,7 @@ fn handle_hello(args: &[Vec<u8>], state: &mut ConnState, cfg: &RedisConfig) -> R
     hello_reply(state)
 }
 
-fn glob_match(pattern: &[u8], text: &[u8]) -> bool {
+pub(crate) fn glob_match(pattern: &[u8], text: &[u8]) -> bool {
     fn go(p: &[u8], t: &[u8]) -> bool {
         if p.is_empty() {
             return t.is_empty();
@@ -697,6 +709,9 @@ fn handle_reset(state: &mut ConnState, cfg: &RedisConfig) -> RespValue {
     state.name = None;
     state.lib_name = None;
     state.lib_ver = None;
+    state.multi = None;
+    state.multi_error = false;
+    state.watch.clear();
     state.authenticated = cfg.password.is_empty();
     simple("RESET")
 }

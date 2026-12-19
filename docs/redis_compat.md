@@ -16,6 +16,11 @@
 
 ## 当前已实现（持续迭代中）
 
+- 事务/PubSub/阻塞/过期与 Lua：`MULTI`/`EXEC`/`DISCARD`/`WATCH`/`UNWATCH`；
+  `SUBSCRIBE`/`PSUBSCRIBE`/`SSUBSCRIBE`/`PUBLISH`/`SPUBLISH`/`PUBSUB` 与跨连接消息
+  推送；`BLPOP`/`BRPOP`/`BLMOVE`/`BRPOPLPUSH`/`BLMPOP`/`BZPOPMIN`/`BZPOPMAX`/
+  `BZMPOP`/`XREAD`/`XREADGROUP BLOCK`；100ms 后台主动过期与惰性过期；Lua 5.1
+  `EVAL`/`EVALSHA`/`SCRIPT` + `cjson`/`bit`、`redis.call/pcall/error_reply/status_reply/sha1hex`。
 - 协议/命令框架：RESP2 + RESP3 编解码（Map/Set/Bool/Double/Null/Push/BigNumber）、
   `HELLO 2|3`、全 405 条 Redis 8.0 命令元数据注册表与 arity/未知命令/子命令错误、
   `COMMAND`/`COUNT`/`INFO`/`DOCS`/`LIST`/`GETKEYS`、`CLIENT` 常用子命令、
