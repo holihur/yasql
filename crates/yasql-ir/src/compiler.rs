@@ -62,6 +62,7 @@ pub struct IrRuntime {
     executions: AtomicU64,
     evictions: AtomicU64,
     kv_lock: std::sync::Mutex<()>,
+    scripts: std::sync::Mutex<HashMap<String, Vec<u8>>>,
     id: u64,
 }
 
@@ -246,6 +247,7 @@ impl IrRuntime {
             executions: AtomicU64::new(0),
             evictions: AtomicU64::new(0),
             kv_lock: std::sync::Mutex::new(()),
+            scripts: std::sync::Mutex::new(HashMap::new()),
             id: NEXT_RUNTIME_ID.fetch_add(1, Ordering::Relaxed),
         }
     }
@@ -272,6 +274,40 @@ impl IrRuntime {
     /// Per-server KV serialization lock (replaces global static lock).
     pub fn kv_lock_handle(&self) -> &std::sync::Mutex<()> {
         &self.kv_lock
+    }
+
+    /// Cache a Lua script and return its lowercase SHA1 digest.
+    pub fn script_load(&self, script: &[u8]) -> String {
+        let sha = crate::sha1_hex(script);
+        self.scripts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(sha.clone(), script.to_vec());
+        sha
+    }
+
+    /// Fetch a cached script by SHA1 digest (case-insensitive hex).
+    pub fn script_get(&self, sha: &str) -> Option<Vec<u8>> {
+        self.scripts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&sha.to_ascii_lowercase())
+            .cloned()
+    }
+
+    pub fn script_exists(&self, sha: &str) -> bool {
+        self.scripts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&sha.to_ascii_lowercase())
+    }
+
+    pub fn script_flush(&self) {
+        self.scripts.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
+    pub fn script_count(&self) -> usize {
+        self.scripts.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     fn insert_plan(&self, key: u64, plan: Arc<CompiledPlan>) {

@@ -7,8 +7,8 @@
 A **single-node MySQL-protocol-compatible SQL server** written in Rust. The core
 (storage engines, WAL, MVCC, indexes, SQL lexer/parser/executor, MySQL protocol,
 SHA-1 authentication) is implemented in this repository. Third-party Rust crates
-are limited to the audited allow-list `rustls`, `rustls-pemfile` and `serde_json`
-(with their locked transitive dependencies); there is **no Rust `unsafe` code**
+are limited to the audited allow-list `rustls`, `rustls-pemfile`, `serde_json` and
+`mlua` (Redis Lua 5.1 scripts) (with their locked transitive dependencies); there is **no Rust `unsafe` code**
 (POSIX signal registration uses a tiny C stub compiled by `build.rs`).
 
 > **Scope:** yasql is a focused, crash-safe single-node SQL server for local
@@ -130,7 +130,7 @@ behavior and durability/ACK semantics. See [docs/architecture.md](docs/architect
   fixtures. The real `mysql-connector-python` runner uses strict comparison of
   column names/order, typed row values, NULL/BLOB/temporal values, error codes,
   affected rows and insert IDs.
-- Current coverage: **229** Rust tests (`cargo test --workspace`, including protocol, fuzz and
+- Current coverage: **232** Rust tests (`cargo test --workspace`, including protocol, fuzz and
   concurrency suites), and **3445 enabled / 0 failing** of **6201** upstream
   candidates with **2756** individually classified skip/xfail entries and a
   cumulative **3445-ID historical-pass regression gate**.

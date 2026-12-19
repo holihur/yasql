@@ -22,9 +22,10 @@
 | `rustls` | TLS 1.2/1.3 | <https://crates.io/crates/rustls> |
 | `rustls-pemfile` | 读取 PEM 证书/私钥 | <https://crates.io/crates/rustls-pemfile> |
 | `serde_json` | JSON 函数与 JSON 文档处理（含 `serde` 传递依赖） | <https://crates.io/crates/serde_json> |
+| `mlua` | Redis Lua 5.1 脚本运行时（vendored Lua，MIT） | <https://crates.io/crates/mlua> |
 
 传递依赖（如 `ring`、`rustls-pki-types`、`rustls-webpki`、`serde_core`、`itoa`、
-`memchr` 等）完整列表与精确版本见 `Cargo.lock` 与发布包内自动生成的
+`memchr`、`mlua-sys`、`lua-src`、`cc` 等）完整列表与精确版本见 `Cargo.lock` 与发布包内自动生成的
 `sbom.cdx.json`。各 crate 的许可证以 crate 源包内 `LICENSE*` 文件与 crates.io 元数据
 为准；分发二进制时请保留发布包内本说明、`NOTICE` 与 SBOM。
 

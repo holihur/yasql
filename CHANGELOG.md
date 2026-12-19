@@ -1,4 +1,8 @@
 # Changelog
+## 2026-02-22
+
+- 新增 Redis Lua 5.1 脚本支持：引入经用户批准的白名单依赖 `mlua`（vendored Lua 5.1），实现 `EVAL`/`EVAL_RO`/`EVALSHA`/`EVALSHA_RO`、`SCRIPT LOAD/EXISTS/FLUSH/KILL/DEBUG`、`redis.call`/`redis.pcall`/`error_reply`/`status_reply`/`sha1hex`/`log` 与 `KEYS`/`ARGV` 环境；嵌套命令经 `yasql-ir` KV VM 执行并带脚本禁用/只读写命令校验；脚本缓存随 `IrRuntime` 生命周期管理，`EVAL` 自动缓存（SHA-1）。新增 `yasql-ir` SHA-1 测试与 2 项 Redis 脚本单测，`cargo test --workspace` 共 232 项；`Cargo.lock` 73 包。
+
 ## 实现 next-key/gap 锁与完整 MVCC 读视图池
 
 - 新增 `ReadViewPool`（稳定 view id + snapshot 时间戳映射）：`State`/`FastState` 按活跃视图集合精确回收行/唯一键/二级索引历史版本，只保留最新版本与每个活跃视图可见版本；`Storage`/memory/wal/fast-wal/`Txn`/executor/server 全链路支持 open/close 视图，提交、回滚、README/RC 重绑与连接断开/重置均正确注销，`active_read_view_count()` 可观测。

@@ -58,8 +58,8 @@
 
 ## 6. 供应链与代码约束
 
-- `Cargo.toml` 直接依赖白名单：`rustls`、`rustls-pemfile`、`serde_json`
-  （含 `serde` 传递依赖由 `Cargo.lock` 锁定）；禁止 `unsafe`；
+- `Cargo.toml` 直接依赖白名单：`rustls`、`rustls-pemfile`、`serde_json`、`mlua`（Redis Lua 5.1）
+  （含 `serde` 等传递依赖由 `Cargo.lock` 锁定）；仓库自有代码禁止 `unsafe`；
 - `tests/repo_policy_check.sh` 在 CI 中检查：无 Rust `unsafe`、依赖白名单、
   provenance hash 一致、无跟踪 `.pyc`、自动生成兼容性矩阵未漂移；
 - 发布工作流生成 Linux 二进制、校验和 `SHA256SUMS` 与 CycloneDX SBOM；

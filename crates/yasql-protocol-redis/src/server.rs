@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 
-use yasql_ir::{KvCommand, KvEntry, KvStore, RespValue};
+use yasql_ir::{IrRuntime, KvCommand, KvEntry, KvStore, RespValue};
 use crate::resp::{encode_reply, read_command};
 
 use yasql_storage_api::{Storage, StoredRow, TableSchema};
@@ -15,12 +15,12 @@ use yasql_core::types::{Column, DataType, SqlResult, Value};
 
 const KV_TABLE: &str = "yasql.__yasql_kv";
 
-struct StorageKvStore {
+pub(crate) struct StorageKvStore {
     storage: Arc<dyn Storage>,
 }
 
 impl StorageKvStore {
-    fn new(storage: Arc<dyn Storage>) -> SqlResult<StorageKvStore> {
+    pub(crate) fn new(storage: Arc<dyn Storage>) -> SqlResult<StorageKvStore> {
         let store = StorageKvStore { storage };
         store.ensure_table()?;
         Ok(store)
@@ -124,7 +124,7 @@ impl KvStore for StorageKvStore {
 #[derive(Debug, Clone)]
 pub struct RedisConfig {
     pub password: String,
-    pub ir_runtime: Arc<yasql_ir::IrRuntime>,
+    pub ir_runtime: Arc<IrRuntime>,
 }
 
 pub fn accept_loop(
@@ -208,19 +208,30 @@ fn handle_connection(
         }
         let reply = {
             let _guard = cfg.ir_runtime.kv_lock_handle().lock().unwrap_or_else(|e| e.into_inner());
-            match StorageKvStore::new(storage.clone()) {
-                Ok(mut store) => match cfg.ir_runtime.execute_kv(&mut store, cmd.clone()) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        let msg = if e.msg.starts_with("WRONGTYPE") || e.msg.starts_with("ERR ") {
-                            e.msg
-                        } else {
-                            format!("ERR {}", e.msg)
-                        };
-                        RespValue::Error(msg)
-                    }
+            match &cmd {
+                KvCommand::Eval { .. }
+                | KvCommand::EvalSha { .. }
+                | KvCommand::ScriptLoad(_)
+                | KvCommand::ScriptExists(_)
+                | KvCommand::ScriptFlush
+                | KvCommand::ScriptKill
+                | KvCommand::ScriptDebug(_) => {
+                    crate::script::execute_script_command(&cfg.ir_runtime, &storage, &cmd)
+                }
+                _ => match StorageKvStore::new(storage.clone()) {
+                    Ok(mut store) => match cfg.ir_runtime.execute_kv(&mut store, cmd.clone()) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            let msg = if e.msg.starts_with("WRONGTYPE") || e.msg.starts_with("ERR ") {
+                                e.msg
+                            } else {
+                                format!("ERR {}", e.msg)
+                            };
+                            RespValue::Error(msg)
+                        }
+                    },
+                    Err(e) => RespValue::Error(format!("ERR storage: {}", e.msg)),
                 },
-                Err(e) => RespValue::Error(format!("ERR storage: {}", e.msg)),
             }
         };
         write_reply(&mut writer, &reply)?;

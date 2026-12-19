@@ -14,5 +14,5 @@ tests/go_mysql_server/upstream/LICENSE.
 Third-party Rust crates
 -----------------------
 yasql links third-party crates listed in Cargo.lock. Direct dependencies are rustls,
-rustls-pemfile and serde_json (with their transitive dependencies pinned in Cargo.lock).
+rustls-pemfile, serde_json and mlua (with their transitive dependencies pinned in Cargo.lock).
 See THIRD_PARTY_LICENSES.md and the generated SBOM in release artifacts.

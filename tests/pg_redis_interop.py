@@ -190,6 +190,26 @@ def redis_checks(rp):
         assert r.cmd("DBSIZE")[0] == ":"
         assert r.cmd("FLUSHDB") == ("+", "OK")
         assert r.cmd("DBSIZE") == (":", "0")
+        script = "return redis.call('SET', KEYS[1], ARGV[1])"
+        import hashlib
+        sha = hashlib.sha1(script.encode()).hexdigest()
+        assert r.cmd("EVAL", script, "1", "evk", "evv") == ("+", "OK")
+        assert r.cmd("GET", "evk") == ("$", b"evv")
+        assert r.cmd("SCRIPT", "LOAD", script) == ("$", sha.encode())
+        assert r.cmd("SCRIPT", "EXISTS", sha, "0" * 40) == ("*", [(":", "1"), (":", "0")])
+        assert r.cmd("EVALSHA", sha, "1", "evk", "evv2") == ("+", "OK")
+        assert r.cmd("GET", "evk") == ("$", b"evv2")
+        assert r.cmd("EVAL", "return {redis.status_reply('HI'), redis.sha1hex('abc'), 1.7, false}", "0") == (
+            "*",
+            [("+", "HI"), ("$", b"a9993e364706816aba3e25717850c26c9cd0d89d"), (":", "1"), ("$", None)],
+        )
+        assert r.cmd("SET", "evstr", "notint") == ("+", "OK")
+        assert r.cmd("EVAL", "return redis.pcall('incr', KEYS[1])['err']", "1", "evstr") == (
+            "$",
+            b"ERR value is not an integer or out of range",
+        )
+        assert r.cmd("SCRIPT", "FLUSH") == ("+", "OK")
+        assert r.cmd("EVALSHA", sha, "0")[0] == "-"
         assert r.cmd("AUTH", "x")[0] in ("+", "-")
     finally:
         r.close()

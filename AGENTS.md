@@ -47,7 +47,7 @@ loop instead of long manual sweeps and post-hoc audits.
 ## Hard invariants
 
 - Zero Rust `unsafe`; direct dependencies only `rustls`, `rustls-pemfile`, `serde`,
-  `serde_json`. No Go toolchain or extra Python packages.
+  `serde_json`, `mio`, and `mlua` (Redis Lua 5.1 scripting). No Go toolchain or extra Python packages.
 - WAL `fdatasync` before ACK stays intact; never trade crash safety for throughput.
 - Never weaken/delete existing tests or gates; never mask SQL differences with broad
   normalization or by moving enabled cases into `manifest.tsv`.

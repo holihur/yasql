@@ -9,8 +9,10 @@
 mod compiler;
 mod ir;
 mod kv;
+mod sha1;
 
 pub use compiler::{sql_shape, CompiledPlan, IrOp, IrRuntime, PlanKind, RuntimeStats, SqlExecutor};
+pub use sha1::{sha1, sha1_hex};
 pub use ir::{fold_expr, fold_select, fold_stmt, stmt_has_write, IrExpr};
 pub use kv::{compile_kv_op, execute_kv, KvCommand, KvEntry, KvOpcode, KvStore, KvValue, RespValue};
 

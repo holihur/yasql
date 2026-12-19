@@ -19,8 +19,8 @@ yasql-core (Value / Column / 错误类型) + yasql-storage-api（共享 State、
 ```
 
 - **零核心依赖**：存储引擎、WAL、MVCC、索引、SQL 解析与执行、MySQL 协议、
-  SHA-1 全部自研。第三方 crate 只有白名单里的 `rustls` + `rustls-pemfile`（TLS）与 `serde_json`（JSON 函数）；
-  `Cargo.lock` 共 54 个包（含 yasql 自身、12 个内部 workspace crate 与 41 个传递依赖，如 ring/getrandom/mio 等）。
+  SHA-1 全部自研。第三方 crate 只有白名单里的 `rustls` + `rustls-pemfile`（TLS）、`serde_json`（JSON 函数）与 `mlua`（Redis Lua 5.1 脚本）；
+  `Cargo.lock` 共 73 个包（含 yasql 自身、12 个内部 workspace crate 与 60 个传递依赖，如 ring/getrandom/mio/mlua-sys/lua-src 等）。
 - **Workspace 子 crate 边界**：`crates/yasql-core` 提供共享类型；`crates/yasql-storage-api`
   提供 `Storage` trait、schema/index/key/校验/锁、MVCC `State` 与通用 WAL record codec；
   `yasql-storage-memory`、`yasql-storage-wal`、`yasql-storage-fast` 三个引擎 crate 只依赖
@@ -216,7 +216,8 @@ WAL 记录类型：`CreateTable`、`DropTable`、`Truncate`、`Insert`（显式 
 `Cargo.toml` 声明的第三方 crate 仅白名单三项：
 
 - `rustls` + `rustls-pemfile`（TLS 1.2/1.3，`ring` 后端；未启用 TLS 时不触发）；
-- `serde_json`（JSON 函数与 JSON 文档解析，不引入额外工具链）。
+- `serde_json`（JSON 函数与 JSON 文档解析）；
+- `mlua`（Redis EVAL/EVALSHA/SCRIPT 的 Lua 5.1 运行时，vendored Lua 由系统 `cc` 编译）。
 
 `build.rs` 在编译期用系统 `cc` 编译 `src/signal_helper.c`（仅 POSIX signal 注册 +
 标志文件写入），不引入任何 crate，也不包含 Rust `unsafe`。
@@ -236,7 +237,7 @@ WAL 记录类型：`CreateTable`、`DropTable`、`Truncate`、`Insert`（显式 
   加载声明级 setup fixture；`runner.py` 使用真实 `mysql-connector-python` 连接
   release 内存实例，严格比较列名/列序、类型化行值（整数/浮点/十进制/字符串/字节/
   NULL/日期时间）、错误码、影响行数/InsertID，仅对文档化非确定性值归一化。
-- **当前覆盖统计**：`cargo test --workspace` 共 229 项（根 `yasql` lib 10、`yasql-core` 5、`yasql-exec` 80、`yasql-sql` 15、`yasql-ir` 4、`yasql-storage-api` 14、`yasql-storage-fast` 10、`yasql-storage-memory` 3、`yasql-storage-wal` 16、`yasql-protocol-mysql` 10、`yasql-protocol-redis` 2、main 6、concurrency 7、fuzz 17、wire 30）；go-mysql-server 6201 条候选中启用 **3445 条全部通过、0 失败、
+- **当前覆盖统计**：`cargo test --workspace` 共 232 项（根 `yasql` lib 10、`yasql-core` 5、`yasql-exec` 80、`yasql-sql` 15、`yasql-ir` 5、`yasql-storage-api` 14、`yasql-storage-fast` 10、`yasql-storage-memory` 3、`yasql-storage-wal` 16、`yasql-protocol-mysql` 10、`yasql-protocol-redis` 4、main 6、concurrency 7、fuzz 17、wire 30）；go-mysql-server 6201 条候选中启用 **3445 条全部通过、0 失败、
   0 unexpected error**，其余 **2756 条**逐条记录在 `tests/go_mysql_server/manifest.tsv`
   （`id<TAB>category<TAB>reason`）；主要边界类别为 result-mismatch 620、
   out-of-scope-feature 610、unsupported-warning-assertions 300、setup-error 191、
@@ -283,7 +284,7 @@ Redis RESP2 (server/redis.rs)     ─┼─> KvCommand::from_args
 - **安全 JIT**：本仓库零 `unsafe`、零新外部依赖，因此 JIT 定义为 IR→内部字节码/可执行计划（`CompiledPlan`/`IrOp`）的即时编译与形状缓存，不生成原生机器码；`mysql` 的 `execute_sql/execute_parsed`、服务器快速路径（经 `IrRuntime::execute_fast` 计划与后端）、PG 与 Redis 命令均先经过 `yasql-ir` 编译/缓存与 VM 分发，不得新增绕过 IR 的协议执行入口。
 - **MySQL 快速路径**：`server/query.rs` 的 INSERT/UPDATE/SELECT 文本快速路径通过 `execute_fast` 记录 `PlanKind::SqlFast` 编译计划后调用快速后端；预处理执行与缓存 SELECT/UPDATE 回退统一走 `execute_parsed`（IR VM），不再直接调用 `engine::execute`。
 - **IR 编译能力**：`sql_shape()` 把字面量/空白归一化为形状用于缓存；编译器对 AST 表达式执行 `lower_expr`→`IrExpr::validate/fold`（支持 Lit/Col/Bin/Not/Neg 及递归子表达式），并做写操作识别；缓存计划不携带旧 AST，执行时折叠当前 AST，避免形状缓存污染字面量。KV 计划记录 opcode/arity，VM 校验并根据 plan opcode 分发；`SHOW STATUS` 暴露 `Ir_compiled_plans/Ir_cache_hits/Ir_executions/Ir_cached_plans`。
-- **Redis 数据模型**：`--redis-port`（默认 0 禁用）通过 RESP2 解析→`KvCommand`→IR KV VM，数据编码为 `KvValue`（string/hash/set/list）存于存储层隐藏表 `yasql.__yasql_kv`，随 memory/wal/wal-fast 的 WAL/checkpoint/snapshot 持久化；进程内 `kv_lock` 串行化跨连接 read-modify-write。支持 AUTH、PING/ECHO、SET/GET/DEL/EXISTS/TTL/EXPIRE/INCR/DECR、Hash/Set/List 基础命令、TYPE/KEYS/SCAN/DBSIZE/FLUSHDB；RESP3/集群/复制/MULTI 不在边界内。
+- **Redis 数据模型**：`--redis-port`（默认 0 禁用）通过 RESP2 解析→`KvCommand`→IR KV VM，数据编码为 `KvValue`（string/hash/set/list）存于存储层隐藏表 `yasql.__yasql_kv`，随 memory/wal/wal-fast 的 WAL/checkpoint/snapshot 持久化；进程内 `kv_lock` 串行化跨连接 read-modify-write。支持 AUTH、PING/ECHO、SET/GET/DEL/EXISTS/TTL/EXPIRE/INCR/DECR、Hash/Set/List 基础命令、TYPE/KEYS/SCAN/DBSIZE/FLUSHDB，以及 Lua 5.1 脚本 `EVAL`/`EVALSHA`/`SCRIPT`（`mlua` vendored Lua，脚本缓存由 `IrRuntime` 持有，`redis.call/pcall` 嵌套命令经 IR KV VM 执行）；当前仍为兼容子集，完整 Redis 8.0 客户端兼容目标与边界见 `docs/redis_compat.md`。
 - **PostgreSQL 支持边界**：`--pg-port`（默认 0 禁用）实现 PG v3 Startup、SSLRequest 返回 `N`、空密码/配置密码 cleartext 认证、Simple Query 与基础 Extended Query（Parse/Bind/Describe/Execute/Sync）、RowDescription/DataRow/CommandComplete/ErrorResponse/ReadyForQuery 及基本类型 OID/text 编码；SQL 统一经 parser→IR→VM→Storage。完整 PG 方言/系统目录/SCRAM/prepared 类型推断不在边界内。
 
 

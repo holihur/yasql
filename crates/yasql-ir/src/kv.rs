@@ -31,6 +31,7 @@ pub enum KvOpcode {
     SAdd, SMembers, SRem,
     LPush, RPush, LPop, RPop, LRange,
     Type, Keys, Scan, DbSize, FlushDb,
+    Eval, EvalSha, ScriptLoad, ScriptExists, ScriptFlush, ScriptKill, ScriptDebug,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -68,6 +69,13 @@ pub enum KvCommand {
     Scan { cursor: u64, pattern: Option<String>, count: usize },
     DbSize,
     FlushDb,
+    Eval { script: Vec<u8>, keys: Vec<Vec<u8>>, args: Vec<Vec<u8>>, read_only: bool },
+    EvalSha { sha: String, keys: Vec<Vec<u8>>, args: Vec<Vec<u8>>, read_only: bool },
+    ScriptLoad(Vec<u8>),
+    ScriptExists(Vec<String>),
+    ScriptFlush,
+    ScriptKill,
+    ScriptDebug(Vec<u8>),
 }
 
 fn utf8(bytes: &[u8]) -> String {
@@ -84,6 +92,93 @@ fn need(args: &[Vec<u8>], n: usize, cmd: &str) -> Result<(), String> {
 
 fn parse_i64_arg(bytes: &[u8]) -> Result<i64, String> {
     utf8(bytes).trim().parse::<i64>().map_err(|_| "ERR value is not an integer or out of range".to_string())
+}
+
+fn parse_eval_args(
+    args: &[Vec<u8>],
+    name: &str,
+    is_sha: bool,
+    read_only: bool,
+) -> Result<KvCommand, String> {
+    if args.len() < 3 {
+        return Err(format!("ERR wrong number of arguments for '{}' command", name));
+    }
+    let numkeys = parse_i64_arg(&args[2])?;
+    if numkeys < 0 {
+        return Err("ERR Number of keys can't be negative".to_string());
+    }
+    let n = numkeys as usize;
+    if args.len() < 3 + n {
+        return Err("ERR Number of keys can't be greater than number of args".to_string());
+    }
+    let keys = args[3..3 + n].to_vec();
+    let script_args = args[3 + n..].to_vec();
+    if is_sha {
+        Ok(KvCommand::EvalSha {
+            sha: utf8(&args[1]).to_ascii_lowercase(),
+            keys,
+            args: script_args,
+            read_only,
+        })
+    } else {
+        Ok(KvCommand::Eval {
+            script: args[1].clone(),
+            keys,
+            args: script_args,
+            read_only,
+        })
+    }
+}
+
+fn parse_script_args(args: &[Vec<u8>]) -> Result<KvCommand, String> {
+    if args.len() < 2 {
+        return Err("ERR wrong number of arguments for 'script' command".to_string());
+    }
+    let sub = utf8(&args[1]).to_ascii_uppercase();
+    match sub.as_str() {
+        "LOAD" => {
+            if args.len() != 3 {
+                return Err("ERR wrong number of arguments for 'script|load' command".to_string());
+            }
+            Ok(KvCommand::ScriptLoad(args[2].clone()))
+        }
+        "EXISTS" => {
+            if args.len() < 3 {
+                return Err("ERR wrong number of arguments for 'script|exists' command".to_string());
+            }
+            Ok(KvCommand::ScriptExists(args[2..].iter().map(|a| utf8(a)).collect()))
+        }
+        "FLUSH" => {
+            if args.len() > 3
+                || (args.len() == 3
+                    && !matches!(utf8(&args[2]).to_ascii_uppercase().as_str(), "ASYNC" | "SYNC"))
+            {
+                return Err("ERR SCRIPT FLUSH only support SYNC|ASYNC option".to_string());
+            }
+            Ok(KvCommand::ScriptFlush)
+        }
+        "KILL" => {
+            if args.len() != 2 {
+                return Err("ERR wrong number of arguments for 'script|kill' command".to_string());
+            }
+            Ok(KvCommand::ScriptKill)
+        }
+        "DEBUG" => {
+            if args.len() != 3 {
+                return Err("ERR wrong number of arguments for 'script|debug' command".to_string());
+            }
+            let mode = utf8(&args[2]).to_ascii_uppercase();
+            if !matches!(mode.as_str(), "YES" | "NO" | "SYNC") {
+                return Err("ERR SCRIPT DEBUG must be YES, NO or SYNC".to_string());
+            }
+            Ok(KvCommand::ScriptDebug(args[2].clone()))
+        }
+        "HELP" => Err("ERR unknown subcommand 'HELP'. Try SCRIPT HELP.".to_string()),
+        other => Err(format!(
+            "ERR Unknown subcommand or wrong number of arguments for '{}'. Try SCRIPT HELP.",
+            other
+        )),
+    }
 }
 
 impl KvCommand {
@@ -180,6 +275,11 @@ impl KvCommand {
                 }
                 Ok(KvCommand::Scan { cursor, pattern, count })
             }
+            "EVAL" => parse_eval_args(args, "eval", false, false),
+            "EVAL_RO" => parse_eval_args(args, "eval_ro", false, true),
+            "EVALSHA" => parse_eval_args(args, "evalsha", true, false),
+            "EVALSHA_RO" => parse_eval_args(args, "evalsha_ro", true, true),
+            "SCRIPT" => parse_script_args(args),
             "DBSIZE" => Ok(KvCommand::DbSize),
             "FLUSHDB" | "FLUSHALL" => Ok(KvCommand::FlushDb),
             _ => Err(format!("ERR unknown command '{}'", utf8(&args[0]))),
@@ -220,6 +320,12 @@ impl KvCommand {
             KvCommand::Scan { .. } => KvOpcode::Scan,
             KvCommand::DbSize => KvOpcode::DbSize,
             KvCommand::FlushDb => KvOpcode::FlushDb,
+            KvCommand::Eval { .. } | KvCommand::EvalSha { .. } => KvOpcode::Eval,
+            KvCommand::ScriptLoad(_) => KvOpcode::ScriptLoad,
+            KvCommand::ScriptExists(_) => KvOpcode::ScriptExists,
+            KvCommand::ScriptFlush => KvOpcode::ScriptFlush,
+            KvCommand::ScriptKill => KvOpcode::ScriptKill,
+            KvCommand::ScriptDebug(_) => KvOpcode::ScriptDebug,
         }
     }
 
@@ -239,6 +345,13 @@ impl KvCommand {
             KvCommand::LPush { vals, .. } | KvCommand::RPush { vals, .. } => 2 + vals.len(),
             KvCommand::LRange { .. } => 4,
             KvCommand::Scan { .. } => 2,
+            KvCommand::Eval { keys, args, .. } | KvCommand::EvalSha { keys, args, .. } => {
+                3 + keys.len() + args.len()
+            }
+            KvCommand::ScriptLoad(_) => 3,
+            KvCommand::ScriptExists(s) => 2 + s.len(),
+            KvCommand::ScriptFlush | KvCommand::ScriptKill => 1,
+            KvCommand::ScriptDebug(_) => 3,
         }
     }
 }
@@ -641,6 +754,17 @@ pub fn execute_kv(store: &mut dyn KvStore, cmd: &KvCommand) -> SqlResult<RespVal
             store.flush_db()?;
             Ok(RespValue::ok())
         }
+        KvCommand::Eval { .. }
+        | KvCommand::EvalSha { .. }
+        | KvCommand::ScriptLoad(_)
+        | KvCommand::ScriptExists(_)
+        | KvCommand::ScriptFlush
+        | KvCommand::ScriptKill
+        | KvCommand::ScriptDebug(_) => Err(MysqlError::new(
+            1105,
+            "HY000",
+            "ERR script commands must be executed through the Redis script runtime",
+        )),
     }
 }
 

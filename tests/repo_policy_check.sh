@@ -19,7 +19,7 @@ python3 - <<'PY'
 import pathlib, re
 root = pathlib.Path('.')
 manifests = [root / 'Cargo.toml'] + sorted((root / 'crates').glob('*/Cargo.toml'))
-allowed_external = {'rustls', 'rustls-pemfile', 'serde', 'serde_json', 'libc', 'mio', 'socket2', 'log'}
+allowed_external = {'rustls', 'rustls-pemfile', 'serde', 'serde_json', 'libc', 'mio', 'socket2', 'log', 'mlua'}
 # Discover internal workspace package names from the manifests themselves.
 packages = {}
 internal = set()

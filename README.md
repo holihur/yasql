@@ -6,7 +6,7 @@
 
 单机 **MySQL 协议兼容服务端**：核心（存储引擎、WAL、MVCC、索引、SQL 解析与执行、
 MySQL 协议、SHA-1）全部自研，第三方 crate 仅白名单中的 `rustls`、
-`rustls-pemfile`（TLS）与 `serde_json`（JSON 函数）；**Rust 代码无 `unsafe`**
+`rustls-pemfile`（TLS）、`serde_json`（JSON 函数）与 `mlua`（Redis Lua 5.1 脚本）；**Rust 代码无 `unsafe`**
 （信号处理由 `build.rs` 编译链接的极小 C 桩写入标志文件实现）。`mysql` /
 `mariadb` 客户端及 MySQL 驱动可以像连真 MySQL 一样连上来执行 SQL。
 
@@ -117,7 +117,7 @@ cargo build --release
 | [`docs/protocol.md`](docs/protocol.md) | 协议支持矩阵、认证、TLS、预处理参数绑定、多库与 `information_schema`、错误码 |
 | [`docs/operations.md`](docs/operations.md) | CLI 选项、配置文件、日志、优雅关闭/信号、备份恢复、Docker 部署、压测基线 |
 | [`docs/concurrency.md`](docs/concurrency.md) | 并发模型、组提交/MVCC、专用 `wal-fast` 引擎 10k QPS 优化、压测历史与后续路线 |
-| [`docs/testing.md`](docs/testing.md) | 229 项测试清单、门禁脚本（含 TLS、视图/触发器/存储程序、JOIN/子查询、外键、索引/优化器、多库/权限、隔离/锁/死锁 WAL 重启、Docker 卷持久化）、自撰 mtr 套件、官方 mysql-test 子集与 go-mysql-server 移植套件、CI |
+| [`docs/testing.md`](docs/testing.md) | 232 项测试清单、门禁脚本（含 TLS、视图/触发器/存储程序、JOIN/子查询、外键、索引/优化器、多库/权限、隔离/锁/死锁 WAL 重启、Docker 卷持久化）、自撰 mtr 套件、官方 mysql-test 子集与 go-mysql-server 移植套件、CI |
 | [`docs/orm_compatibility.md`](docs/orm_compatibility.md) | 主流语言 ORM 与 MySQL 驱动真实客户端兼容质量报告（GORM/XORM/go-sql-driver/mysql/SQLAlchemy/Prisma/Hibernate/Laravel，机器可读 `reports/orm_compatibility.{json,tsv}`，每周 CI 更新） |
 | [`COMPATIBILITY.md`](COMPATIBILITY.md) | 自动生成的兼容性矩阵、覆盖统计与明确产品边界 |
 | [`docs/security.md`](docs/security.md) / [`SECURITY.md`](SECURITY.md) | 威胁模型、默认安全行为、部署加固与漏洞私密报告流程 |
@@ -130,7 +130,7 @@ cargo build --release
 
 ## IR 与多协议入口
 
-`crates/yasql-ir` 提供协议无关 IR、IR→字节码/可执行计划的安全 JIT 编译缓存（零 `unsafe`、零新外部依赖）与 VM；`crates/yasql-sql` 提供 lexer/parser/AST，`crates/yasql-exec` 提供 Session/事务/执行器，`crates/yasql-protocol-{mysql,pg,redis}` 提供独立协议适配，`crates/yasql-error-analysis` 管理编译期错误分析。MySQL、PostgreSQL（`--pg-port`，默认 0=禁用）和 Redis（`--redis-port`，默认 0=禁用）统一经 IR 分发，由现有存储层处理数据与持久化；每个 server 实例持有独立 `IrRuntime`（计划缓存/指标/KV 锁）与有界 FIFO 淘汰。详见 [`docs/architecture.md`](docs/architecture.md) 与 [`docs/operations.md`](docs/operations.md)。
+`crates/yasql-ir` 提供协议无关 IR、IR→字节码/可执行计划的安全 JIT 编译缓存（零 `unsafe`、Lua 仅 `mlua` 白名单依赖）与 VM；`crates/yasql-sql` 提供 lexer/parser/AST，`crates/yasql-exec` 提供 Session/事务/执行器，`crates/yasql-protocol-{mysql,pg,redis}` 提供独立协议适配，`crates/yasql-error-analysis` 管理编译期错误分析。MySQL、PostgreSQL（`--pg-port`，默认 0=禁用）和 Redis（`--redis-port`，默认 0=禁用）统一经 IR 分发，由现有存储层处理数据与持久化；每个 server 实例持有独立 `IrRuntime`（计划缓存/指标/KV 锁）与有界 FIFO 淘汰。详见 [`docs/architecture.md`](docs/architecture.md) 与 [`docs/operations.md`](docs/operations.md)。
 
 ## 存储层 Workspace 结构
 
@@ -164,7 +164,7 @@ cargo build --release
 ## 测试
 
 ```bash
-cargo test --workspace               # 229 项单元/集成/并发/协议/fuzz 测试（workspace 全 crate）
+cargo test --workspace               # 232 项单元/集成/并发/协议/fuzz 测试（workspace 全 crate）
 tests/recovery_drill.sh 3307         # WAL 崩溃恢复演练（3 轮，12/12）
 tests/kill9_load.sh 3370             # 并发 kill -9 持久性（7/7）
 tests/interop.sh 3306                # 真实 mysql/mariadb 客户端（23/23）
@@ -192,7 +192,7 @@ python3 tests/sqlalchemy_interop.py 3306    # SQLAlchemy
 ## 依赖与许可
 
 - 第三方 crate：`rustls`、`rustls-pemfile`（TLS 1.2/1.3，ring 后端）与 `serde_json`（JSON 函数）；
-  `Cargo.lock` 共 54 个包（含 yasql 自身、12 个内部 workspace crate 与 41 个传递依赖，如 ring/getrandom/mio 等）。未启用 TLS 时不触发。
+  `Cargo.lock` 共 73 个包（含 yasql 自身、12 个内部 workspace crate 与 60 个传递依赖，如 ring/getrandom/mio/mlua-sys/lua-src 等）。未启用 TLS 时不触发。
 - Rust 代码不含 `unsafe`：SIGTERM/SIGINT/SIGHUP 由 `build.rs` 用系统 `cc` 编译的
   `src/signal_helper.c` 安装 handler（只创建 `/tmp/yasql-shutdown-<pid>` 标志
   文件），`src/signals.rs` 用安全 `std::fs` 轮询。
