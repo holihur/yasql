@@ -125,4 +125,6 @@ jobs:
 
       - name: Cleanup runner temporary storage
         if: always()
-        run: rm -rf "${RUNNER_TEMP}/orm-ci"
+        run: |
+          chmod -R u+w "${RUNNER_TEMP}/orm-ci" 2>/dev/null || true
+          rm -rf "${RUNNER_TEMP}/orm-ci"

@@ -4,17 +4,21 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 source "$ROOT/tests/orm/lib.sh"
 PORT="${ORM_PORT:-3316}"
 OUT="${ORM_REPORT_OUT:-$ROOT/reports/orm_runs/xorm.json}"
+XORM_COMMIT="f39e5d9bfdb70c435f8649555f224c0fa4f51e54"
 WORK="$(mktemp -d "${RUNNER_TEMP:-/tmp}/orm-xorm.XXXXXX")"
 cleanup() { stop_yasql; rm -rf "$WORK"; }
 trap cleanup EXIT
 start_yasql "$PORT" "$WORK/yasql.log"
 # xorm's TestMain connects to the system `mysql` database to CREATE DATABASE xorm_test.
 mysql --protocol=tcp -h127.0.0.1 -P"$PORT" -uroot --skip-ssl --batch -e "CREATE DATABASE IF NOT EXISTS mysql; CREATE DATABASE IF NOT EXISTS xorm_test;"
-git clone --depth 1 https://github.com/go-xorm/xorm.git "$WORK/xorm" >"$WORK/clone.log" 2>&1 || { cat "$WORK/clone.log"; exit 1; }
+mkdir -p "$WORK/xorm"
+git -C "$WORK/xorm" init -q
+git -C "$WORK/xorm" remote add origin https://github.com/go-xorm/xorm.git
+git -C "$WORK/xorm" fetch --depth 1 -q origin "$XORM_COMMIT" >"$WORK/clone.log" 2>&1 || { cat "$WORK/clone.log"; exit 1; }
+git -C "$WORK/xorm" checkout -q FETCH_HEAD
 export GOCACHE="${GOCACHE:-$WORK/go-cache}"
 export GOMODCACHE="${GOMODCACHE:-$WORK/go-mod}"
 DRIVER_VER=$(awk '$1=="github.com/go-sql-driver/mysql"{print $2; exit}' "$WORK/xorm/go.mod")
-XORM_COMMIT=$(git -C "$WORK/xorm" rev-parse HEAD)
 START_MS=$(python3 -c 'import time; print(time.monotonic_ns()//1000000)')
 cd "$WORK/xorm"
 set +e

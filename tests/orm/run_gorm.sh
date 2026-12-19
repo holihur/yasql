@@ -4,12 +4,17 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 source "$ROOT/tests/orm/lib.sh"
 PORT="${ORM_PORT:-3311}"
 OUT="${ORM_REPORT_OUT:-$ROOT/reports/orm_runs/gorm.json}"
+GORM_COMMIT="ead4e04ba7c6a49654649131e587133b1d9f3eca"
 WORK="$(mktemp -d "${RUNNER_TEMP:-/tmp}/orm-gorm.XXXXXX")"
 cleanup() { stop_yasql; rm -rf "$WORK"; }
 trap cleanup EXIT
 start_yasql "$PORT" "$WORK/yasql.log"
 mysql --protocol=tcp -h127.0.0.1 -P"$PORT" -uroot --skip-ssl --batch -e "CREATE DATABASE IF NOT EXISTS gorm"
-git clone --depth 1 https://github.com/go-gorm/gorm.git "$WORK/gorm" >"$WORK/clone.log" 2>&1 || { cat "$WORK/clone.log"; exit 1; }
+mkdir -p "$WORK/gorm"
+git -C "$WORK/gorm" init -q
+git -C "$WORK/gorm" remote add origin https://github.com/go-gorm/gorm.git
+git -C "$WORK/gorm" fetch --depth 1 -q origin "$GORM_COMMIT" >"$WORK/clone.log" 2>&1 || { cat "$WORK/clone.log"; exit 1; }
+git -C "$WORK/gorm" checkout -q FETCH_HEAD
 export GOCACHE="${GOCACHE:-$WORK/go-cache}"
 export GOMODCACHE="${GOMODCACHE:-$WORK/go-mod}"
 export PATH="$PATH:$(dirname "$(command -v go 2>/dev/null || echo /usr/local/go/bin/go)")"
@@ -26,7 +31,6 @@ go test -count=1 -timeout 15m -json ./... >"$WORK/go-test.jsonl" 2>"$WORK/go-tes
 RC=$?
 set -e
 DUR_MS=$(( $(python3 -c 'import time; print(time.monotonic_ns()//1000000)') - START_MS ))
-GORM_COMMIT=$(git -C "$WORK/gorm" rev-parse HEAD)
 python3 - "$WORK/go-test.jsonl" "$WORK/summary.json" "$RC" <<'PY'
 import json, sys
 src, out, rc = sys.argv[1], sys.argv[2], int(sys.argv[3])
