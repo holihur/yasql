@@ -1185,6 +1185,42 @@ def final_audit_checks(r, rp):
     assert r.cmd("EVAL", "return cjson.decode('{')", "0") == (
         "-", "ERR user_script:1: Expected object key string but found T_END at character 2 script: 6c60bbb22c4b71b0415e4e539d6dc66cc27df21d, on @user_script:1."
     )
+    # Latest audit: fractional INCRBYFLOAT/HINCRBYFLOAT, stream pending history counter,
+    # empty XPENDING summary 4th element and geo option validation.
+    ok(r, "SET", "dec8", "1")
+    assert r.cmd("INCRBYFLOAT", "dec8", "0.1") == ("$", b"1.1")
+    assert r.cmd("INCRBYFLOAT", "dec8", "0.1") == ("$", b"1.2")
+    assert r.cmd("HINCRBYFLOAT", "hh8", "f", "0.1") == ("$", b"0.1")
+    ok(r, "SET", "decx8", "3.0")
+    assert r.cmd("INCRBYFLOAT", "decx8", "1.000000000000000005") == ("$", b"4.00000000000000001")
+
+    r.cmd("DEL", "sp8")
+    assert r.cmd("XADD", "sp8", "1-0", "f", "v") == ("$", b"1-0")
+    ok(r, "XGROUP", "CREATE", "sp8", "g8", "0")
+    assert r.cmd("XREADGROUP", "GROUP", "g8", "c8", "STREAMS", "sp8", ">")[0] == "*"
+    assert r.cmd("XREADGROUP", "GROUP", "g8", "c8", "STREAMS", "sp8", "0")[0] == "*"
+    pe = r.cmd("XPENDING", "sp8", "g8", "-", "+", "10")
+    assert pe[1][0][1][3] == (":", "2"), pe
+    r.cmd("DEL", "spempty")
+    assert r.cmd("XADD", "spempty", "1-0", "f", "v") == ("$", b"1-0")
+    ok(r, "XGROUP", "CREATE", "spempty", "g8", "0")
+    assert r.cmd("XPENDING", "spempty", "g8") == (
+        "*", [(":", "0"), ("$", None), ("$", None), ("*", None)]
+    )
+
+    assert integer(r, "GEOADD", "geo8", "13", "38", "m") == 1
+    assert r.cmd("GEOSEARCH", "geo8", "FROMLONLAT", "13", "38", "BYRADIUS", "-1", "km") == (
+        "-", "ERR radius cannot be negative"
+    )
+    assert r.cmd("GEOSEARCH", "geo8", "FROMLONLAT", "13", "38", "BYBOX", "-1", "1", "km") == (
+        "-", "ERR height or width cannot be negative"
+    )
+    assert r.cmd("GEOSEARCH", "geo8", "FROMLONLAT", "13", "38", "BYRADIUS", "1", "km", "ANY", "ASC") == (
+        "-", "ERR the ANY argument requires COUNT argument"
+    )
+    assert r.cmd("HSETEX", "he8", "FIELDS", "3", "a", "1", "b", "2") == (
+        "-", "ERR wrong number of arguments for 'hsetex' command"
+    )
     ok(r, "FLUSHALL")
 
 

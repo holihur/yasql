@@ -516,6 +516,21 @@ LATEST_SCRIPT = [
     ("EVAL", "return cjson.encode(function() end)", "0"),
     ("EVAL", "return cjson.encode(1/0)", "0"),
     ("EVAL", "return cjson.encode()", "0"),
+    ("SET", "d:dec", "1"),
+    ("INCRBYFLOAT", "d:dec", "0.1"),
+    ("INCRBYFLOAT", "d:dec", "0.1"),
+    ("HINCRBYFLOAT", "d:hhdec", "f", "0.1"),
+    ("SET", "d:decx", "3.0"),
+    ("INCRBYFLOAT", "d:decx", "1.000000000000000005"),
+    ("DEL", "d:spempty"),
+    ("XADD", "d:spempty", "1-0", "f", "v"),
+    ("XGROUP", "CREATE", "d:spempty", "g", "0"),
+    ("XPENDING", "d:spempty", "g"),
+    ("GEOADD", "d:geo8", "13", "38", "m"),
+    ("GEOSEARCH", "d:geo8", "FROMLONLAT", "13", "38", "BYRADIUS", "-1", "km"),
+    ("GEOSEARCH", "d:geo8", "FROMLONLAT", "13", "38", "BYBOX", "-1", "1", "km"),
+    ("GEOSEARCH", "d:geo8", "FROMLONLAT", "13", "38", "BYRADIUS", "1", "km", "ANY", "ASC"),
+    ("HSETEX", "d:he8", "FIELDS", "3", "a", "1", "b", "2"),
 ]
 
 

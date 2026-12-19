@@ -906,6 +906,17 @@ impl Big2 {
     fn shl(&self, k: usize) -> Self { let w = k / 32; let r = k % 32; let mut out = vec![0u32; w]; let mut carry = 0u32; for &x in &self.0 { if r == 0 { out.push(x); } else { out.push((x << r) | carry); carry = x >> (32 - r); } } if r > 0 && carry != 0 { out.push(carry); } let mut b = Big2(out); b.trim(); b }
     fn inc(&mut self) { let mut c = 1u64; for x in &mut self.0 { let t = *x as u64 + c; *x = t as u32; c = t >> 32; if c == 0 { break; } } if c > 0 { self.0.push(c as u32); } }
     fn to_dec(&self) -> String { let mut t = self.clone(); t.trim(); if t.is_zero() { return "0".into(); } let mut parts = Vec::new(); while !t.is_zero() { let mut rem = 0u64; let mut q = vec![0u32; t.0.len()]; for i in (0..t.0.len()).rev() { let cur = (rem << 32) + t.0[i] as u64; q[i] = (cur / 1_000_000_000) as u32; rem = cur % 1_000_000_000; } t = Big2(q); t.trim(); parts.push(format!("{:09}", rem)); } let raw = parts.pop().unwrap_or_else(|| "0".into()); let mut s = raw.trim_start_matches('0').to_string(); if s.is_empty() { s.push('0'); } while let Some(p) = parts.pop() { s.push_str(&p); } s }
+    fn to_u64(&self) -> u64 { let lo = self.0.first().copied().unwrap_or(0) as u64; let hi = self.0.get(1).copied().unwrap_or(0) as u64; lo | (hi << 32) }
+    fn div_mod_u64(&self, d: u64) -> (Big2, u64) {
+        let mut q = vec![0u32; self.0.len()];
+        let mut rem = 0u64;
+        for i in (0..self.0.len()).rev() {
+            let cur = ((rem as u128) << 32) | self.0[i] as u128;
+            q[i] = (cur / d as u128) as u32;
+            rem = (cur % d as u128) as u64;
+        }
+        let mut b = Big2(q); b.trim(); (b, rem)
+    }
     fn shr_round(&self, k: usize) -> Self {
         if k == 0 { return self.clone(); }
         let mut q = self.shr(k);
@@ -938,10 +949,44 @@ fn parse_ext_exact(s: &str) -> Option<Ext> {
     }
     if digits.is_empty() { return None; }
     let exp10 = sexp as i64 - frac as i64;
-    if exp10 < 0 { return None; }
-    if exp10 > 400 { return None; }
+    if !(-27..=400).contains(&exp10) { return None; }
     let trimmed = digits.trim_start_matches('0');
     if trimmed.is_empty() { return Some(ext_zero()); }
+    if exp10 < 0 {
+        let k = (-exp10) as usize;
+        let mut d5: u64 = 1;
+        for _ in 0..k { d5 = d5.checked_mul(5)?; }
+        let n = Big2::from_digits(trimmed.as_bytes());
+        let d_bits = 64 - d5.leading_zeros() as usize;
+        let n_bits = n.bit_len();
+        if n_bits == 0 { return Some(ext_zero()); }
+        if n_bits > 20000 { return None; }
+        let mut sh = 64 + d_bits as i64 - n_bits as i64;
+        if sh < 0 { return None; }
+        let mut tries = 0;
+        loop {
+            let a = n.shl(sh as usize);
+            let (q, rem) = a.div_mod_u64(d5);
+            let qb = q.bit_len();
+            if qb > 64 { sh -= 1; if sh < 0 { return None; } }
+            else if qb < 64 { sh += 1; }
+            else {
+                let mut m = q.to_u64();
+                let twice = (rem as u128) * 2;
+                let dd = d5 as u128;
+                if twice > dd || (twice == dd && (m & 1) == 1) {
+                    let (m2, overflow) = m.overflowing_add(1);
+                    if overflow {
+                        return Some(Ext { neg, m: 1u64 << 63, exp: -((k as i64) + sh - 1) as i32 });
+                    }
+                    m = m2;
+                }
+                return Some(Ext { neg, m, exp: -((k as i64) + sh) as i32 });
+            }
+            tries += 1;
+            if tries > 6 { return None; }
+        }
+    }
     let mut b = Big2::from_digits(trimmed.as_bytes());
     for _ in 0..exp10 { b.mul10(); }
     let bl = b.bit_len();
@@ -953,7 +998,7 @@ fn parse_ext_exact(s: &str) -> Option<Ext> {
         for i in 0..64 { if b.bit(shift + i) { m |= 1u64 << i; } }
         if b.bit(shift - 1) {
             let (m2, o) = m.overflowing_add(1);
-            if o { m = 1u64 << 63; return Some(Ext { neg, m, exp: (shift + 1) as i32 }); }
+            if o { return Some(Ext { neg, m: 1u64 << 63, exp: (shift + 1) as i32 }); }
             m = m2;
         }
         Some(Ext { neg, m, exp: shift as i32 })
@@ -981,11 +1026,24 @@ fn add_ext(a: &Ext, b: &Ext) -> Ext {
     let (hi, lo) = if a.exp >= b.exp { (a.clone(), b.clone()) } else { (b.clone(), a.clone()) };
     if hi.exp - lo.exp >= 64 { return hi; }
     let diff = (hi.exp - lo.exp) as u32;
-    let sm = if diff == 0 { lo.m as u128 } else { ((lo.m as u128) + (1u128 << (diff - 1))) >> diff };
-    let mut sum = hi.m as u128 + sm;
+    let sm: u128 = if diff == 0 { lo.m as u128 } else if diff < 64 {
+        let dm = 1u128 << diff;
+        let rem = (lo.m as u128) & (dm - 1);
+        let half = dm >> 1;
+        let mut q = (lo.m as u128) >> diff;
+        if rem > half || (rem == half && (q & 1) == 1) { q += 1; }
+        q
+    } else { 0 };
+    let sum = hi.m as u128 + sm;
     let mut exp = hi.exp;
-    if sum >= (1u128 << 64) { sum >>= 1; exp += 1; }
-    Ext { neg: hi.neg, m: sum as u64, exp }
+    let m;
+    if sum >= (1u128 << 64) {
+        let mut q = (sum >> 1) as u64;
+        if (sum & 1) != 0 && (q & 1) != 0 { q += 1; }
+        m = q;
+        exp += 1;
+    } else { m = sum as u64; }
+    Ext { neg: hi.neg, m, exp }
 }
 fn format_ext(e: &Ext) -> String {
     if e.m == 0 { return "0".into(); }
@@ -1426,19 +1484,28 @@ fn cmd_hincrby(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue
     Ok(RespValue::Integer(new))
 }
 fn cmd_hincrbyfloat(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
-    let delta = parse_float_input(&args[2])?;
     let (mut h, exp) = load_hash(store, &args[0])?.unwrap_or((Vec::new(), live_entry_exp(store, &args[0])?));
+    let old_bytes = h.iter().find(|f| f.field == args[1]).map(|f| f.value.clone()).unwrap_or_else(|| b"0".to_vec());
+    if let Some(text) = try_ext_incr(&old_bytes, &args[2]) {
+        let val = text.clone().into_bytes();
+        if let Some(f) = h.iter_mut().find(|f| f.field == args[1]) { f.value = val; f.expire_at_ms = None; }
+        else { h.push(HashField { field: args[1].clone(), value: val, expire_at_ms: None }); }
+        save(store, &args[0], &KvValue::Hash(h), exp)?;
+        return Ok(bulk(text));
+    }
+    let delta = parse_float_input(&args[2])?;
     let old = match h.iter().find(|f| f.field == args[1]) {
         Some(f) => parse_float_input(&f.value).map_err(|_| error("ERR hash value is not a float"))?,
         None => 0.0,
     };
     let new = old + delta;
     if !new.is_finite() { return Err(error("ERR increment would produce NaN or Infinity")); }
-    let val = fmt_f64(new).into_bytes();
+    let text = fmt_f64(new);
+    let val = text.clone().into_bytes();
     if let Some(f) = h.iter_mut().find(|f| f.field == args[1]) { f.value = val; f.expire_at_ms = None; }
     else { h.push(HashField { field: args[1].clone(), value: val, expire_at_ms: None }); }
     save(store, &args[0], &KvValue::Hash(h), exp)?;
-    Ok(bulk(fmt_f64(new)))
+    Ok(bulk(text))
 }
 fn cmd_hstrlen(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
     Ok(RespValue::Integer(load_hash(store, &args[0])?.and_then(|(h, _)| get_hash_field(&h, &args[1])).map(|v| v.len() as i64).unwrap_or(0)))
@@ -1512,16 +1579,7 @@ fn parse_fields_clause(args: &[Vec<u8>], start: usize) -> SqlResult<Vec<Vec<u8>>
     if start + 2 + n as usize != args.len() { return Err(numfields_mismatch()); }
     Ok(args[start + 2..].to_vec())
 }
-fn hash_pair_fields(args: &[Vec<u8>], start: usize) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    if start >= args.len() || !eqi(&args[start], "FIELDS") || start + 2 > args.len() {
-        return Err(mandatory_fields_error());
-    }
-    let n = parse_i64(&args[start + 1])?;
-    if n < 1 { return Err(error("ERR Parameter `numfields` should be greater than 0")); }
-    let need = n as usize * 2;
-    if start + 2 + need != args.len() { return Err(numfields_mismatch()); }
-    Ok(args[start + 2..].as_chunks::<2>().0.iter().map(|p| (p[0].clone(), p[1].clone())).collect())
-}
+
 fn parse_expire_value(now: i64, _kind: &str, n: i64, ms: bool, absolute: bool) -> i64 {
     if absolute {
         if ms { n } else { n.saturating_mul(1000) }
@@ -1694,7 +1752,16 @@ fn cmd_hsetex(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue>
             _ => return Err(error(format!("ERR unknown argument: {}", String::from_utf8_lossy(&args[i])))),
         }
     }
-    let pairs = hash_pair_fields(args, i)?;
+    if i >= args.len() || !eqi(&args[i], "FIELDS") || i + 2 > args.len() {
+        return Err(mandatory_fields_error());
+    }
+    let nfields = parse_i64(&args[i + 1])?;
+    if nfields < 1 { return Err(error("ERR Parameter `numfields` should be greater than 0")); }
+    let need = nfields as usize * 2;
+    if args.len() != i + 2 + need {
+        return Err(error("ERR wrong number of arguments for 'hsetex' command"));
+    }
+    let pairs: Vec<(Vec<u8>, Vec<u8>)> = args[i + 2..].as_chunks::<2>().0.iter().map(|p| (p[0].clone(), p[1].clone())).collect();
     let loaded = load_hash(store, &args[0])?;
     if loaded.is_none() && fxx { return Ok(RespValue::Integer(0)); }
     let (mut h, key_exp) = match loaded { Some(x) => x, None => (Vec::new(), live_entry_exp(store, &args[0])?) };

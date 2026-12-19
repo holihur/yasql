@@ -102,7 +102,11 @@
 - 扫描/字符串/流边界：`HSCAN ... NOVALUES` 只返回字段名，`SSCAN/ZSCAN NOVALUES`
   报 `ERR NOVALUES option can only be used in HSCAN`；`XREAD/XREADGROUP COUNT 0`
   （及负数）视为不限制，`XRANGE/XREVRANGE COUNT <= 0` 返回 null array；
-  `INCRBYFLOAT` 使用 80-bit 风格十进制舍入格式并区分 NaN 与 Infinity 错误；
+  `INCRBYFLOAT/HINCRBYFLOAT` 对任意小数点输入（含 18 位小数）使用 64-bit 尾数
+  80-bit 风格舍入与 `%.17f` 裁剪（如 `0.1`、`3.0 + 1.000000000000000005`），并区分
+  NaN 与 Infinity 错误；`XPENDING key group` 空 pending 的第 4 项返回 null array；
+  `GEOSEARCH` 负半径/尺寸与 `ANY` 缺少 `COUNT` 返回官方错误；`HSETEX FIELDS` 参数个数
+  不匹配返回 `wrong number of arguments for 'hsetex' command`；
   Lua `cjson.decode` 报官方字符位置错误。
 - 管理命令：`MIGRATE` 实际建连目标实例，按 `SELECT/AUTH/AUTH2/RESTORE` 迁移键（支持
   `COPY/REPLACE/KEYS` 与 TTL），成功后删除源键；`SLOWLOG` 与多连接 `CLIENT LIST/KILL`

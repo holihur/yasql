@@ -924,6 +924,7 @@ fn parse_geosearch_args(args: &[Vec<u8>], start: usize, store_mode: bool, z: &[(
     let mut withdist = false;
     let mut withcoord = false;
     let mut withhash = false;
+    let mut any_flag = false;
     let mut i = start;
     while i < args.len() {
         match upper(&args[i]).as_str() {
@@ -939,17 +940,19 @@ fn parse_geosearch_args(args: &[Vec<u8>], start: usize, store_mode: bool, z: &[(
             }
             "BYRADIUS" => {
                 if i + 2 >= args.len() { return Err(syntax()); }
+                let raw_r = parse_f64(&args[i + 1])?;
+                if raw_r < 0.0 { return Err(error("ERR radius cannot be negative")); }
                 shape = "BYRADIUS".into();
-                radius = parse_f64(&args[i + 1])?;
                 unit = parse_geo_unit(&args[i + 2])?;
-                radius *= unit;
+                radius = raw_r * unit;
                 i += 3;
             }
             "BYBOX" => {
                 if i + 3 >= args.len() { return Err(syntax()); }
-                shape = "BYBOX".into();
                 let w = parse_f64(&args[i + 1])?;
                 let h = parse_f64(&args[i + 2])?;
+                if w < 0.0 || h < 0.0 { return Err(error("ERR height or width cannot be negative")); }
+                shape = "BYBOX".into();
                 unit = parse_geo_unit(&args[i + 3])?;
                 box_wh = (w * unit, h * unit);
                 i += 4;
@@ -962,8 +965,9 @@ fn parse_geosearch_args(args: &[Vec<u8>], start: usize, store_mode: bool, z: &[(
                 if c <= 0 { return Err(error("ERR COUNT must be > 0")); }
                 count = Some(c as usize);
                 i += 2;
-                if i < args.len() && eqi(&args[i], "ANY") { i += 1; }
+                if i < args.len() && eqi(&args[i], "ANY") { any_flag = true; i += 1; }
             }
+            "ANY" => { any_flag = true; i += 1; }
             "WITHCOORD" => { withcoord = true; i += 1; }
             "WITHDIST" => { withdist = true; i += 1; }
             "WITHHASH" => { withhash = true; i += 1; }
@@ -972,6 +976,7 @@ fn parse_geosearch_args(args: &[Vec<u8>], start: usize, store_mode: bool, z: &[(
             _ => return Err(syntax()),
         }
     }
+    if any_flag && count.is_none() { return Err(error("ERR the ANY argument requires COUNT argument")); }
     if shape.is_empty() { return Err(error("ERR exactly one of BYRADIUS and BYBOX can be specified")); }
     let (lon, lat) = if let Some((lo, la)) = from_lonlat {
         (lo, la)
@@ -1011,6 +1016,7 @@ fn cmd_georadius(store: &mut dyn KvStore, name: &str, args: &[Vec<u8>]) -> SqlRe
     };
     if i + 1 >= args.len() { return Err(syntax()); }
     let radius = parse_f64(&args[i])?;
+    if radius < 0.0 { return Err(error("ERR radius cannot be negative")); }
     let unit = parse_geo_unit(&args[i + 1])?;
     i += 2;
     let mut p = GeoParams { shape: "BYRADIUS".into(), radius: radius * unit, box_wh: (0.0, 0.0), unit, sort_desc: None, count: None, withdist: false, withcoord: false, withhash: false };
@@ -1608,6 +1614,13 @@ fn cmd_xreadgroup(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespVa
                         }
                     }
                 }
+            } else if idb != b">" && !delivered.is_empty() {
+                for e in &delivered {
+                    if let Some(p) = g.pending.iter_mut().find(|p| p.id == e.id && p.consumer == consumer) {
+                        p.delivery_time_ms = now;
+                        p.delivery_count += 1;
+                    }
+                }
             }
             let c = stream_consumer_mut(g, &consumer);
             c.seen_time_ms = now;
@@ -1655,9 +1668,10 @@ fn cmd_xpending(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValu
             if let Some((_, c)) = counts.iter_mut().find(|(n, _)| n == &p.consumer) { *c += 1; } else { counts.push((p.consumer.clone(), 1)); }
         }
         let consumers: Vec<RespValue> = counts.into_iter().map(|(n, c)| RespValue::Array(Some(vec![bulk(n), bulk(c.to_string())]))).collect();
+        let consumers_resp = if g.pending.is_empty() { RespValue::Array(None) } else { RespValue::Array(Some(consumers)) };
         let min = if g.pending.is_empty() { RespValue::Bulk(None) } else { bulk(format!("{}-{}", min_id.0, min_id.1)) };
         let max = if g.pending.is_empty() { RespValue::Bulk(None) } else { bulk(format!("{}-{}", max_id.0, max_id.1)) };
-        return Ok(RespValue::Array(Some(vec![RespValue::Integer(g.pending.len() as i64), min, max, RespValue::Array(Some(consumers))])));
+        return Ok(RespValue::Array(Some(vec![RespValue::Integer(g.pending.len() as i64), min, max, consumers_resp])));
     }
     let mut i = 2usize;
     let mut min_idle = 0u64;
