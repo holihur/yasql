@@ -822,6 +822,7 @@ fn handle_reset(state: &mut ConnState, cfg: &RedisConfig) -> RespValue {
     state.multi = None;
     state.multi_error = false;
     state.watch.clear();
+    crate::pubsub::global().remove_conn(state.id);
     state.authenticated = cfg.password.is_empty();
     state.user = "default".to_string();
     simple("RESET")

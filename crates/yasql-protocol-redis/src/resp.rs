@@ -78,6 +78,22 @@ pub fn encode_reply_proto(value: &RespValue, proto: u8, out: &mut Vec<u8>) {
                 out.extend_from_slice(b"*-1\r\n");
             }
         }
+        RespValue::NestedScorePairs(items) => {
+            out.push(b'*');
+            out.extend_from_slice(items.len().to_string().as_bytes());
+            out.extend_from_slice(b"\r\n");
+            for (m, s) in items {
+                out.extend_from_slice(b"*2\r\n");
+                encode_bulk(m, out);
+                if r3 {
+                    out.push(b',');
+                    out.extend_from_slice(format_double(*s).as_bytes());
+                    out.extend_from_slice(b"\r\n");
+                } else {
+                    encode_bulk(fmt_plain(*s).as_bytes(), out);
+                }
+            }
+        }
         RespValue::ScorePairs(items) => {
             if r3 {
                 out.push(b'*');

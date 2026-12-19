@@ -35,7 +35,7 @@ def _canon(v):
         if kind == "%":
             return ("%", tuple(sorted((( _canon(k), _canon(x)) for k, x in val), key=repr)))
         if kind in ("*", "~", ">"):
-            return (kind, tuple(_canon(x) for x in val))
+            return (kind, None) if val is None else (kind, tuple(_canon(x) for x in val))
         if kind == "_":
             return ("_", None)
         if kind == ",":
@@ -184,6 +184,40 @@ DIFF_SCRIPT = [
     ("CLIENT", "GETNAME"),
     ("COMMAND", "GETKEYS", "SET", "k", "v"),
     ("COMMAND", "GETKEYS", "MSET", "k1", "v1", "k2", "v2"),
+    # Boundary semantics fixed after audit.
+    ("SET", "d:lbits", "foobar"),
+    ("BITCOUNT", "d:lbits", "0", "10", "BIT"),
+    ("BITCOUNT", "d:lbits", "0", "10", "BYTE"),
+    ("BITFIELD", "d:bf2", "SET", "u8", "0", "255"),
+    ("BITFIELD", "d:bf2", "OVERFLOW", "SAT", "INCRBY", "u8", "0", "10"),
+    ("BITFIELD", "d:bf2", "OVERFLOW", "FAIL", "INCRBY", "u8", "0", "10"),
+    ("BITFIELD", "d:bf2", "SET", "u64", "0", "1"),
+    ("ZINTERCARD", "2", "d:z", "d:z", "LIMIT", "2"),
+    ("ZADD", "d:zpop", "1", "a", "2", "b"),
+    ("ZMPOP", "1", "d:zpop", "MIN"),
+    ("ZADD", "d:zpop", "1", "a", "2", "b"),
+    ("ZMPOP", "1", "d:zpop", "MIN", "COUNT", "2"),
+    ("RPUSH", "d:sortm", "a", "10", "2"),
+    ("SORT", "d:sortm"),
+    ("SORT", "d:sortm", "ALPHA"),
+    ("SET", "d:gex", "v"),
+    ("GETEX", "d:gex", "EX", "10", "PERSIST"),
+    ("OBJECT", "ENCODING", "d:missing_obj"),
+    ("OBJECT", "FREQ", "d:gex"),
+    ("LPOP", "d:missing_list", "0"),
+    ("RPOP", "d:missing_list", "0"),
+    ("SPOP", "d:missing_set", "0"),
+    ("SPOP", "d:missing_set"),
+    ("BLPOP", "d:missing_list", "0.01"),
+    ("BRPOPLPUSH", "d:missing_list", "d:missing_dst", "0.01"),
+    ("HSET", "d:hbad", "f", "abc"),
+    ("HINCRBY", "d:hbad", "f", "1"),
+    ("HINCRBY", "d:hbad", "f", "x"),
+    ("XGROUP", "CREATE", "d:x2", "g", "0", "MKSTREAM"),
+    ("XGROUP", "CREATE", "d:x2", "g", "0"),
+    ("XACK", "d:x2", "g", "1-0"),
+    ("XADD", "d:x2", "1-1", "f", "v"),
+    ("XSETID", "d:x2", "0-0"),
 ]
 
 

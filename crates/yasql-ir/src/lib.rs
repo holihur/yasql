@@ -26,3 +26,5 @@ static RUNTIME: OnceLock<IrRuntime> = OnceLock::new();
 pub fn runtime() -> &'static IrRuntime {
     RUNTIME.get_or_init(IrRuntime::new)
 }
+
+pub use kv_data::set_lfu_policy;

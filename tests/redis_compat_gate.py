@@ -5,6 +5,7 @@ import os
 import pathlib
 import subprocess
 import sys
+import time
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tests"))
@@ -87,6 +88,25 @@ def main():
         print("  ok   official Redis 8.0 client-observable test subset")
         differential_checks(rp)
         print("  ok   RESP2/RESP3 protocol/value differential vs real redis-server")
+
+        # SHUTDOWN NOSAVE closes the standalone Redis server process cleanly.
+        sproc, _, _, srp = mk_server("memory", None)
+        try:
+            sr = Resp(srp)
+            try:
+                assert sr.cmd("SHUTDOWN", "ABORT")[0] == "-"
+                assert sr.cmd("SHUTDOWN", "BOGUS")[0] == "-"
+                sr.send("SHUTDOWN", "NOSAVE")
+            finally:
+                sr.close()
+            deadline = time.time() + 5
+            while sproc.poll() is None and time.time() < deadline:
+                time.sleep(0.05)
+            check(sproc.returncode == 0, "SHUTDOWN NOSAVE terminates standalone server with exit 0", sproc.returncode)
+        finally:
+            if sproc.poll() is None:
+                sproc.kill()
+                sproc.wait(timeout=5)
 
         # Real official Redis CLI client (RESP2, RESP3, pipe mode).
         check(run_cli(rp, "PING") == "PONG", "redis-cli RESP2 PING")

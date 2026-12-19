@@ -34,7 +34,8 @@
   Null、Push、BigNumber，以及 `HGETALL`（RESP3 map）、`SMEMBERS`（RESP3 set）、
   `ZRANGE ... WITHSCORES`（RESP3 嵌套 `[member, double]`）、`ZPOPMIN` 有/无 COUNT
   形状、`XREAD`/`XREADGROUP`（RESP2 数组对 / RESP3 map）等客户端可观察类型。
-- `HELLO 2|3`、inline/管道命令、多 DB `SELECT 0..15`、`RESET`。
+- `HELLO 2|3`、inline/管道命令、多 DB `SELECT 0..15`、`RESET`、`SHUTDOWN`（进程退出 0）、
+  `MONITOR`（跨连接实时命令流）。
 - 405 条官方命令元数据：`COMMAND`/`COUNT`/`INFO`/`DOCS`/`LIST`/`GETKEYS`/
   `GETKEYSANDFLAGS` 与完整 arity/flags/未知命令/未知子命令错误。
 - 客户端/运维命令：`CLIENT`（ID/GETNAME/SETNAME/SETINFO/INFO/LIST/GETREDIR/
@@ -75,8 +76,13 @@
   DEBUG/HELP`、`FUNCTION LOAD/LIST/DELETE/FLUSH/STATS/DUMP/RESTORE/KILL/HELP` 与
   `FCALL`/`FCALL_RO`；Lua 环境内置 `cjson`、`bit`、`cmsgpack`、`struct`、`redis.call`/
   `pcall`/`error_reply`/`status_reply`/`sha1hex`/`log`/`setresp`/`set_repl`/
-  `replicate_commands`；沙箱移除 `os/io/package/debug/dofile/loadfile/require`；
-  `redis.setresp(3)` 按协议返回 map/嵌套 pair 并在 Lua 中以 map 表访问。
+  `replicate_commands`/`acl_check_cmd`；沙箱移除 `os/io/package/debug/dofile/loadfile/require`
+  并禁止脚本修改全局表；脚本命令限制由官方命令元数据 `noscript`/`write` flags 驱动
+  （允许脚本内 `TIME`/`PUBLISH`/`SELECT`/`INFO`/`COMMAND`/`SLOWLOG` 等服务命令，
+  `EVAL_RO`/`FCALL_RO` 拒绝全部写命令；`FUNCTION` 记录并强制 `no-writes` flag，
+  `redis.register_function` 支持描述/flag 表形式；`FUNCTION` 重名与 `FLUSH` 选项按官方校验）；
+  `redis.setresp(3)` 按协议返回 map/嵌套 pair 并在 Lua 中以 map 表访问；Lua `pcall`
+  捕获的错误为字符串错误对象。
 - 脚本缓存与 SHA-1 由 `IrRuntime` 管理；脚本/函数嵌套命令仍经 `yasql-ir` KV VM。
 
 ### 5. 持久化与恢复
@@ -98,9 +104,15 @@
      客户端可观察子集。
   3. `tests/redis_differential.py`：启动真实本地 `redis-server`，在 RESP2 与 RESP3 下
      逐命令比较值、错误与聚合类型（Map/Set/Double/PairMap/Lua setresp 等）。
-  4. 真实客户端：`redis-cli`（RESP2/RESP3/`--pipe`）、`redis-benchmark`。
-  5. `tests/pg_redis_interop.py`：三引擎协议/行为/持久化回归。
-  6. `tests/redis_asynq_test.sh`：外部 asynq v0.25.1（commit
+  4. 边界回归：`tests/redis_behavior_interop.py` 覆盖 `BITCOUNT BIT`/`BITFIELD`
+     OVERFLOW、`ZINTERCARD LIMIT`/`ZMPOP` 嵌套 pair、`SORT` 非数字错误、`GETEX` 互斥、
+     `OBJECT` 缺失/LFU、`LPOP`/`SPOP`/阻塞超时形状、Stream `BUSYGROUP`/`NOGROUP`/`XSETID`、
+     Pub/Sub RESP2 订阅态限制与 PING 形状、`MONITOR` 实时流、`QUIT`/`RESET`、Lua 只读/
+     沙箱/`pcall` 与 `FUNCTION` flag/重名/FLUSH 语义；专用门禁另以独立进程验证
+     `SHUTDOWN NOSAVE` 以退出码 0 终止。
+  5. 真实客户端：`redis-cli`（RESP2/RESP3/`--pipe`）、`redis-benchmark`。
+  6. `tests/pg_redis_interop.py`：三引擎协议/行为/持久化回归。
+  7. `tests/redis_asynq_test.sh`：外部 asynq v0.25.1（commit
      `489e21920b92ae6acfc19c54de91166e56817620`）Go 测试套件，真实 go-redis/v9 客户端
      执行队列 Lua 脚本、事务、阻塞弹出与调度回归。
 - Python 回归模块：`tests/redis_behavior_interop.py`（键空间/RESP3/WATCH/MULTI/驱逐/

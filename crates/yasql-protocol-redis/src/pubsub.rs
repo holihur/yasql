@@ -185,6 +185,11 @@ impl PubSubHub {
         delivered
     }
 
+    pub fn subscription_count(&self, conn: u64) -> i64 {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        count_conn(&inner, conn)
+    }
+
     pub fn remove_conn(&self, conn: u64) {
         fn purge(map: &mut HashMap<Vec<u8>, Vec<Sub>>, conn: u64) {
             for list in map.values_mut() { list.retain(|s| s.conn != conn); }

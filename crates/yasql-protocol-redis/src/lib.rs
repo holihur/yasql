@@ -2,6 +2,7 @@
 
 pub mod commands;
 pub mod config;
+pub mod monitor;
 pub mod pubsub;
 pub mod resp;
 pub mod script;

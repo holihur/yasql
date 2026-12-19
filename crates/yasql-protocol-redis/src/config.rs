@@ -56,8 +56,15 @@ pub fn set(name: &str, value: &str) -> Result<(), String> {
     };
     let mut m = map().lock().unwrap_or_else(|e| e.into_inner());
     if !m.contains_key(&key) { return Err(format!("ERR Unknown option or number of arguments for CONFIG SET - '{}'", name)); }
+    if key == "maxmemory-policy" {
+        yasql_ir::set_lfu_policy(key_policy_is_lfu(&val));
+    }
     m.insert(key, val);
     Ok(())
 }
 pub fn maxmemory() -> u64 { get("maxmemory").and_then(|s| s.parse().ok()).unwrap_or(0) }
 pub fn policy() -> String { get("maxmemory-policy").unwrap_or_else(|| "noeviction".into()) }
+
+fn key_policy_is_lfu(policy: &str) -> bool {
+    policy.ends_with("-lfu")
+}

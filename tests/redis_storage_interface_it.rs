@@ -86,7 +86,16 @@ fn eval_type_conversion_and_pcall() {
         &st,
         &[b"EVAL", b"local e = redis.pcall('nope'); return type(e) .. ':' .. e.err", b"0"],
     );
-    assert_eq!(r, RespValue::Bulk(Some(b"table:ERR unknown command 'nope'".to_vec())));
+    assert_eq!(r, RespValue::Bulk(Some(b"table:ERR Unknown Redis command called from script".to_vec())));
+    let r = run_script(
+        &rt,
+        &st,
+        &[b"EVAL", b"local ok, e = pcall(function() return redis.call('nope') end); return tostring(ok) .. ':' .. type(e) .. ':' .. tostring(e)", b"0"],
+    );
+    assert_eq!(
+        r,
+        RespValue::Bulk(Some(b"false:string:ERR Unknown Redis command called from script".to_vec()))
+    );
 }
 
 #[test]

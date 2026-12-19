@@ -15,23 +15,6 @@ use yasql_storage_api::Storage;
 
 use crate::server::StorageKvStore;
 
-const FORBIDDEN_IN_SCRIPT: &[&str] = &[
-    "EVAL", "EVAL_RO", "EVALSHA", "EVALSHA_RO", "SCRIPT", "FUNCTION", "FCALL", "FCALL_RO",
-    "MULTI", "EXEC", "DISCARD", "WATCH", "UNWATCH", "SUBSCRIBE", "PSUBSCRIBE", "SSUBSCRIBE",
-    "UNSUBSCRIBE", "PUNSUBSCRIBE", "SUNSUBSCRIBE", "PUBLISH", "MONITOR", "SHUTDOWN", "QUIT",
-    "AUTH", "CLIENT", "COMMAND", "CONFIG", "DEBUG", "SAVE", "BGSAVE", "BGREWRITEAOF",
-    "REPLICAOF", "SLAVEOF", "SYNC", "PSYNC", "WAIT", "WAITAOF", "MODULE", "ACL", "RESET",
-    "HELLO", "INFO", "SLOWLOG", "LATENCY", "CLUSTER", "READONLY", "MIGRATE", "MOVE",
-    "SWAPDB", "SELECT", "BLPOP", "BRPOP", "BLMOVE", "BRPOPLPUSH", "BLMPOP", "BZPOPMIN",
-    "BZPOPMAX", "BZMPOP",
-];
-
-const WRITE_COMMANDS: &[&str] = &[
-    "SET", "DEL", "UNLINK", "EXPIRE", "PEXPIRE", "EXPIREAT", "PEXPIREAT", "INCR", "DECR",
-    "INCRBY", "DECRBY", "INCRBYFLOAT", "HSET", "HDEL", "HINCRBY", "HINCRBYFLOAT", "SADD",
-    "SREM", "LPUSH", "RPUSH", "LPOP", "RPOP", "LSET", "LREM", "LTRIM", "FLUSHDB", "FLUSHALL",
-];
-
 fn error_msg(msg: impl Into<String>) -> String {
     let raw = msg.into();
     let first = raw
@@ -47,6 +30,8 @@ fn error_msg(msg: impl Into<String>) -> String {
         || first == "BUSY"
         || first == "EXECABORT"
         || first == "CROSSSLOT"
+        || first == "BUSYGROUP"
+        || first == "NOGROUP"
     {
         raw
     } else {
@@ -160,6 +145,21 @@ fn resp_to_lua(lua: &Lua, reply: &RespValue, mode: i64) -> mlua::Result<LuaValue
                 LuaValue::Table(t)
             }
         }
+        RespValue::NestedScorePairs(items) => {
+            let t = lua.create_table_with_capacity(items.len(), 0)?;
+            for (i, (m, sc)) in items.iter().enumerate() {
+                let pair = lua.create_table_with_capacity(2, 0)?;
+                pair.set(1, lua.create_string(m)?)?;
+                pair.set(2, LuaValue::Number(*sc))?;
+                if mode >= 3 {
+                    let mt = lua.create_table()?;
+                    mt.set("__yasql_pair", true)?;
+                    pair.set_metatable(Some(mt))?;
+                }
+                t.set(i + 1, pair)?;
+            }
+            LuaValue::Table(t)
+        }
         RespValue::ScorePairs(items) => {
             if mode >= 3 {
                 let t = lua.create_table_with_capacity(items.len(), 0)?;
@@ -260,25 +260,52 @@ fn error_table(lua: &Lua, msg: &str) -> mlua::Result<LuaValue> {
 }
 
 fn call_redis(
-    runtime: &IrRuntime,
+    runtime: &Arc<IrRuntime>,
     storage: &Arc<dyn Storage>,
-    namespace: u32,
+    namespace: &Cell<u32>,
     argv: &[Vec<u8>],
     read_only: bool,
 ) -> Result<RespValue, String> {
     if argv.is_empty() {
         return Err("ERR Please specify at least one argument for this redis lib call".into());
     }
-    let name = String::from_utf8_lossy(&argv[0]).to_ascii_uppercase();
-    if FORBIDDEN_IN_SCRIPT.contains(&name.as_str()) {
-        return Err(format!("ERR This Redis command is not allowed from script: {}", name));
+    let resolved = crate::commands::resolve_command(argv)
+        .map_err(|_| "ERR Unknown Redis command called from script".to_string())?;
+    if let Err(e) = crate::commands::validate_arity(resolved.spec, argv.len()) {
+        return Err(error_msg(match e { RespValue::Error(m) => m, _ => "ERR syntax error".to_string() }));
     }
-    if read_only && WRITE_COMMANDS.contains(&name.as_str()) {
-        return Err(format!("ERR Write commands are not allowed in read-only script: {}", name));
+    let flags = resolved.spec.flag_list();
+    if flags.contains(&"noscript") {
+        return Err("ERR This Redis command is not allowed from script".into());
     }
-    let cmd = KvCommand::from_args(argv)?;
-    let mut store = StorageKvStore::new(storage.clone(), namespace)
-        .map_err(|e| format!("ERR storage: {}", e.msg))?;
+    if read_only && (flags.contains(&"write") || matches!(resolved.top, "PUBLISH" | "SPUBLISH")) {
+        return Err("ERR Write commands are not allowed from read-only scripts.".into());
+    }
+    let top = resolved.top;
+    if top == "SELECT" {
+        let db = argv.get(1).and_then(|a| std::str::from_utf8(a).ok()).and_then(|s| s.parse::<i64>().ok())
+            .ok_or_else(|| "ERR value is not an integer or out of range".to_string())?;
+        if !(0..16).contains(&db) {
+            return Err("ERR DB index is out of range".into());
+        }
+        namespace.set(db as u32);
+        return Ok(RespValue::Simple("OK".into()));
+    }
+    if matches!(top, "PUBLISH" | "SPUBLISH") {
+        if argv.len() != 3 {
+            return Err(format!("ERR wrong number of arguments for '{}' command", top.to_ascii_lowercase()));
+        }
+        let n = crate::pubsub::global().publish(&argv[1], &argv[2], top == "SPUBLISH");
+        return Ok(RespValue::Integer(n));
+    }
+    let cfg = crate::server::RedisConfig { password: String::new(), ir_runtime: runtime.clone() };
+    let mut state = crate::commands::ConnState::new(0, "", String::new(), String::new());
+    if let Some(reply) = crate::commands::handle_framework(argv, &resolved, &mut state, &cfg, storage) {
+        return Ok(reply);
+    }
+    let cmd = KvCommand::from_args(argv).map_err(error_msg)?;
+    let mut store = StorageKvStore::new(storage.clone(), namespace.get())
+        .map_err(|e| error_msg(format!("ERR storage: {}", e.msg)))?;
     match runtime.execute_kv(&mut store, cmd) {
         Ok(RespValue::Error(e)) => Err(error_msg(e)),
         Ok(v) => Ok(v),
@@ -639,10 +666,12 @@ fn eval_lua(
     let _ = globals.set("ARGV", argv_tbl);
 
     let resp_mode = Rc::new(Cell::new(2i64));
+    let ns_cell = Rc::new(Cell::new(namespace));
     let make_call = |pcall: bool| {
         let rt = runtime.clone();
         let st = storage.clone();
         let mode_cell = resp_mode.clone();
+        let ns = ns_cell.clone();
         lua.create_function(move |lua, args: MultiValue| -> mlua::Result<LuaValue> {
             let mut argv = Vec::with_capacity(args.len());
             for a in args {
@@ -656,7 +685,7 @@ fn eval_lua(
                     }
                 }
             }
-            match call_redis(&rt, &st, namespace, &argv, read_only) {
+            match call_redis(&rt, &st, &ns, &argv, read_only) {
                 Ok(reply) => resp_to_lua(lua, &reply, mode_cell.get()),
                 Err(msg) => {
                     if pcall {
@@ -682,6 +711,21 @@ fn eval_lua(
     };
     let _ = redis_tbl.set("call", call_fn);
     let _ = redis_tbl.set("pcall", pcall_fn);
+    let acl_check = lua.create_function(|_, args: MultiValue| -> mlua::Result<i64> {
+        let vals: Vec<LuaValue> = args.into_iter().collect();
+        if vals.is_empty() { return Ok(0); }
+        let mut argv = Vec::with_capacity(vals.len());
+        for v in &vals {
+            match lua_arg_bytes(v) {
+                Ok(b) => argv.push(b),
+                Err(_) => return Ok(0),
+            }
+        }
+        let Ok(resolved) = crate::commands::resolve_command(&argv) else { return Ok(0); };
+        if crate::commands::validate_arity(resolved.spec, argv.len()).is_err() { return Ok(0); }
+        Ok(1)
+    });
+    if let Ok(f) = acl_check { let _ = redis_tbl.set("acl_check_cmd", f); }
     let _ = redis_tbl.set("LOG_DEBUG", 0);
     let _ = redis_tbl.set("LOG_VERBOSE", 1);
     let _ = redis_tbl.set("LOG_NOTICE", 2);
@@ -880,6 +924,33 @@ fn eval_lua(
         let _ = globals.set("struct", st);
     }
 
+    // Normalize errors crossing the Rust callback boundary: Lua's stock
+    // pcall otherwise sees mlua's error userdata instead of Redis' string
+    // error objects.
+    let _ = lua
+        .load(
+            "local rawpcall = pcall\n\
+             function pcall(f, ...)\n\
+               local r = { rawpcall(f, ...) }\n\
+               if not r[1] and type(r[2]) ~= 'string' then\n\
+                 local s = tostring(r[2])\n\
+                 s = s:gsub('^runtime error: ', '')\n\
+                 s = s:gsub('\\nstack traceback:.*$', '')\n\
+                 r[2] = s\n\
+               end\n\
+               return unpack(r)\n\
+             end",
+        )
+        .set_name("@pcall_wrapper")
+        .exec();
+    if let Ok(mt) = lua.create_table() {
+        if let Ok(ro) = lua.create_function(|_, _args: MultiValue| -> mlua::Result<()> {
+            Err(mlua::Error::RuntimeError("Attempt to modify a readonly table".into()))
+        }) {
+            let _ = mt.set("__newindex", ro);
+            let _ = globals.set_metatable(Some(mt));
+        }
+    }
     let source = String::from_utf8_lossy(script);
     let source = if let Some(rest) = source.strip_prefix("#!") {
         match rest.find('\n') { Some(pos) => &source[source.len() - (rest.len() - pos - 1)..], None => "" }
@@ -900,7 +971,11 @@ fn eval_lua(
                 Ok(reply) => reply,
                 Err(msg) => RespValue::Error(error_msg(msg)),
             },
-            Err(e) => RespValue::Error(error_msg(format!("{}", e))),
+            Err(e) => {
+                let msg = e.to_string();
+                let msg = msg.strip_prefix("runtime error: ").unwrap_or(&msg).to_string();
+                RespValue::Error(error_msg(msg))
+            }
         };
     }
     let result = lua.load(source).set_name("@user_script").eval::<LuaValue>();
@@ -911,6 +986,7 @@ fn eval_lua(
         },
         Err(e) => {
             let msg = e.to_string();
+            let msg = msg.strip_prefix("runtime error: ").unwrap_or(&msg).to_string();
             RespValue::Error(error_msg(format!("{} script: {}", msg, yasql_ir::sha1_hex(script))))
         }
     }
@@ -957,9 +1033,16 @@ pub fn execute_script_command(
 }
 
 
+#[derive(Debug, Clone)]
+struct FunctionDef {
+    name: String,
+    description: Option<Vec<u8>>,
+    flags: Vec<String>,
+}
+
 #[derive(Default)]
 struct FunctionStore {
-    libs: HashMap<String, (Vec<u8>, Vec<String>)>,
+    libs: HashMap<String, (Vec<u8>, Vec<FunctionDef>)>,
     funcs: HashMap<String, String>,
 }
 fn function_store() -> &'static Mutex<FunctionStore> {
@@ -987,25 +1070,48 @@ fn strip_shebang(code: &[u8]) -> String {
     }
     text.into_owned()
 }
-fn discover_functions(code: &[u8]) -> Result<Vec<String>, String> {
+fn discover_functions(code: &[u8]) -> Result<Vec<FunctionDef>, String> {
     let lua = Lua::new_with(StdLib::ALL_SAFE, LuaOptions::default()).map_err(|e| e.to_string())?;
     let globals = lua.globals();
     for n in ["os", "io", "package", "debug", "dofile", "loadfile", "require"] { let _ = globals.set(n, LuaValue::Nil); }
-    let names: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
-    let names_reg = names.clone();
+    let defs: Rc<RefCell<Vec<FunctionDef>>> = Rc::new(RefCell::new(Vec::new()));
+    let defs_reg = defs.clone();
     let reg_fn = lua.create_function(move |_, args: MultiValue| -> mlua::Result<()> {
         let vals: Vec<LuaValue> = args.into_iter().collect();
-        let n = match vals.first() {
-            Some(LuaValue::String(s)) if vals.len() >= 2 && matches!(vals[1], LuaValue::Function(_)) => s.clone(),
+        match vals.first() {
+            Some(LuaValue::String(s)) if vals.len() >= 2 && matches!(vals[1], LuaValue::Function(_)) => {
+                defs_reg.borrow_mut().push(FunctionDef {
+                    name: String::from_utf8_lossy(&s.as_bytes()).into_owned(),
+                    description: None,
+                    flags: Vec::new(),
+                });
+            }
             Some(LuaValue::Table(t)) => {
                 let name: LuaValue = t.raw_get("function_name")?;
                 let cb: LuaValue = t.raw_get("callback")?;
-                if !matches!(cb, LuaValue::Function(_)) { return Err(mlua::Error::RuntimeError("ERR callback is not a function".into())); }
-                match name { LuaValue::String(s) => s, _ => return Err(mlua::Error::RuntimeError("ERR invalid function name".into())) }
+                if !matches!(cb, LuaValue::Function(_)) {
+                    return Err(mlua::Error::RuntimeError("ERR callback is not a function".into()));
+                }
+                let name = match name {
+                    LuaValue::String(s) => String::from_utf8_lossy(&s.as_bytes()).into_owned(),
+                    _ => return Err(mlua::Error::RuntimeError("ERR invalid function name".into())),
+                };
+                let description = match t.raw_get::<LuaValue>("description") {
+                    Ok(LuaValue::String(s)) => Some(s.as_bytes().to_vec()),
+                    _ => None,
+                };
+                let mut flags = Vec::new();
+                if let Ok(LuaValue::Table(ft)) = t.raw_get::<LuaValue>("flags") {
+                    for i in 1..=ft.raw_len() {
+                        if let Ok(LuaValue::String(s)) = ft.raw_get::<LuaValue>(i) {
+                            flags.push(String::from_utf8_lossy(&s.as_bytes()).into_owned());
+                        }
+                    }
+                }
+                defs_reg.borrow_mut().push(FunctionDef { name, description, flags });
             }
             _ => return Err(mlua::Error::RuntimeError("ERR invalid redis.register_function call".into())),
-        };
-        names_reg.borrow_mut().push(String::from_utf8_lossy(&n.as_bytes()).into_owned());
+        }
         Ok(())
     }).map_err(|e| e.to_string())?;
     let redis = lua.create_table().map_err(|e| e.to_string())?;
@@ -1013,9 +1119,38 @@ fn discover_functions(code: &[u8]) -> Result<Vec<String>, String> {
     let _ = globals.set("redis", redis);
     let src = strip_shebang(code);
     lua.load(src.as_str()).set_name("@user_function").exec().map_err(|e| e.to_string())?;
-    let out = names.borrow().clone();
+    let out = defs.borrow().clone();
     if out.is_empty() { return Err("ERR No functions registered".into()); }
     Ok(out)
+}
+
+fn load_library_into_store(
+    st: &mut FunctionStore,
+    lib: &str,
+    code: &[u8],
+    replace: bool,
+) -> Result<(), String> {
+    let defs = discover_functions(code).map_err(|e| format!("ERR Error compiling function: {}", e))?;
+    if st.libs.contains_key(lib) && !replace {
+        return Err(format!("ERR Library '{}' already exists", lib));
+    }
+    for d in &defs {
+        if let Some(owner) = st.funcs.get(&d.name) {
+            if !(replace && owner == lib) {
+                return Err(format!("ERR Function {} already exists", d.name));
+            }
+        }
+    }
+    if let Some((_, old_defs)) = st.libs.remove(lib) {
+        for d in old_defs {
+            st.funcs.remove(&d.name);
+        }
+    }
+    for d in &defs {
+        st.funcs.insert(d.name.clone(), lib.to_string());
+    }
+    st.libs.insert(lib.to_string(), (code.to_vec(), defs));
+    Ok(())
 }
 
 pub fn handle_function(
@@ -1039,20 +1174,11 @@ pub fn handle_function(
             let Some(lib) = library_name(code) else {
                 return RespValue::Error("ERR Missing library metadata".into());
             };
-            let names = match discover_functions(code) {
-                Ok(n) => n,
-                Err(e) => return RespValue::Error(format!("ERR Error compiling function: {}", e)),
-            };
             let mut st = function_store().lock().unwrap_or_else(|e| e.into_inner());
-            if st.libs.contains_key(&lib) && !replace {
-                return RespValue::Error(format!("ERR Library '{}' already exists", lib));
+            match load_library_into_store(&mut st, &lib, code, replace) {
+                Ok(()) => RespValue::Bulk(Some(lib.into_bytes())),
+                Err(e) => RespValue::Error(e),
             }
-            if let Some((_, old_names)) = st.libs.remove(&lib) {
-                for n in old_names { st.funcs.remove(&n); }
-            }
-            for n in &names { st.funcs.insert(n.clone(), lib.clone()); }
-            st.libs.insert(lib.clone(), (code.clone(), names));
-            RespValue::Bulk(Some(lib.into_bytes()))
         }
         "LIST" => {
             let mut pattern: Option<Vec<u8>> = None;
@@ -1074,19 +1200,21 @@ pub fn handle_function(
             keys.sort();
             let mut out = Vec::new();
             for k in keys {
-                let (code, names) = &st.libs[k];
-                let funcs: Vec<RespValue> = names.iter().map(|n| RespValue::Array(Some(vec![
-                    RespValue::Bulk(Some(n.clone().into_bytes())),
-                    RespValue::Bulk(Some(Vec::new())),
-                    RespValue::Array(Some(Vec::new())),
-                ]))).collect();
+                let (code, defs) = &st.libs[k];
+                let funcs: Vec<RespValue> = defs.iter().map(|d| RespValue::Map(vec![
+                    (RespValue::Bulk(Some(b"name".to_vec())), RespValue::Bulk(Some(d.name.clone().into_bytes()))),
+                    (RespValue::Bulk(Some(b"description".to_vec())), d.description.as_ref().map(|x| RespValue::Bulk(Some(x.clone()))).unwrap_or(RespValue::Bulk(None))),
+                    (RespValue::Bulk(Some(b"flags".to_vec())), RespValue::Array(Some(d.flags.iter().map(|f| RespValue::Simple(f.clone())).collect()))),
+                ])).collect();
                 let mut entry = vec![
-                    RespValue::Bulk(Some(k.clone().into_bytes())),
-                    RespValue::Bulk(Some(b"LUA".to_vec())),
-                    RespValue::Array(Some(funcs)),
+                    (RespValue::Bulk(Some(b"library_name".to_vec())), RespValue::Bulk(Some(k.clone().into_bytes()))),
+                    (RespValue::Bulk(Some(b"engine".to_vec())), RespValue::Bulk(Some(b"LUA".to_vec()))),
+                    (RespValue::Bulk(Some(b"functions".to_vec())), RespValue::Array(Some(funcs))),
                 ];
-                if withcode { entry.push(RespValue::Bulk(Some(code.clone()))); }
-                out.push(RespValue::Array(Some(entry)));
+                if withcode {
+                    entry.push((RespValue::Bulk(Some(b"library_code".to_vec())), RespValue::Bulk(Some(code.clone()))));
+                }
+                out.push(RespValue::Map(entry));
             }
             RespValue::Array(Some(out))
         }
@@ -1094,14 +1222,16 @@ pub fn handle_function(
             if args.len() != 3 { return RespValue::Error("ERR wrong number of arguments for 'function|delete' command".into()); }
             let lib = String::from_utf8_lossy(&args[2]).into_owned();
             let mut st = function_store().lock().unwrap_or_else(|e| e.into_inner());
-            let Some((_, names)) = st.libs.remove(&lib) else {
+            let Some((_, defs)) = st.libs.remove(&lib) else {
                 return RespValue::Error(format!("ERR Library '{}' not found", lib));
             };
-            for n in names { st.funcs.remove(&n); }
+            for d in defs { st.funcs.remove(&d.name); }
             crate::resp::RespValue::ok()
         }
         "FLUSH" => {
-            if args.len() > 3 { return RespValue::Error("ERR wrong number of arguments for 'function|flush' command".into()); }
+            if args.len() > 3 || (args.len() == 3 && !matches!(String::from_utf8_lossy(&args[2]).to_ascii_uppercase().as_str(), "SYNC" | "ASYNC")) {
+                return RespValue::Error("ERR FUNCTION FLUSH only supports SYNC|ASYNC option".into());
+            }
             let mut st = function_store().lock().unwrap_or_else(|e| e.into_inner());
             st.libs.clear();
             st.funcs.clear();
@@ -1137,7 +1267,9 @@ pub fn handle_function(
         "RESTORE" => {
             if args.len() < 3 { return RespValue::Error("ERR wrong number of arguments for 'function|restore' command".into()); }
             let data = &args[2];
-            if !data.starts_with(b"YASQLFUNC1\n") { return RespValue::Error("ERR DUMP payload version or checksum are wrong".into()); }
+            if !data.starts_with(b"YASQLFUNC1\n") {
+                return RespValue::Error("ERR DUMP payload version or checksum are wrong".into());
+            }
             let mut pos = b"YASQLFUNC1\n".len();
             let mut loaded = Vec::new();
             while pos < data.len() {
@@ -1154,9 +1286,9 @@ pub fn handle_function(
             }
             let mut st = function_store().lock().unwrap_or_else(|e| e.into_inner());
             for (lib, code) in loaded {
-                let names = discover_functions(&code).unwrap_or_default();
-                for n in &names { st.funcs.insert(n.clone(), lib.clone()); }
-                st.libs.insert(lib, (code, names));
+                if let Err(e) = load_library_into_store(&mut st, &lib, &code, false) {
+                    return RespValue::Error(e);
+                }
             }
             crate::resp::RespValue::ok()
         }
@@ -1165,8 +1297,12 @@ pub fn handle_function(
             RespValue::Bulk(Some(b"FUNCTION LOAD [REPLACE] <code>".to_vec())),
             RespValue::Bulk(Some(b"FUNCTION LIST [LIBRARYNAME <pattern>] [WITHCODE]".to_vec())),
             RespValue::Bulk(Some(b"FUNCTION DELETE <library>".to_vec())),
-            RespValue::Bulk(Some(b"FUNCTION FLUSH".to_vec())),
+            RespValue::Bulk(Some(b"FUNCTION FLUSH [ASYNC|SYNC]".to_vec())),
             RespValue::Bulk(Some(b"FUNCTION STATS".to_vec())),
+            RespValue::Bulk(Some(b"FUNCTION DUMP".to_vec())),
+            RespValue::Bulk(Some(b"FUNCTION RESTORE <payload> [FLUSH|APPEND|REPLACE]".to_vec())),
+            RespValue::Bulk(Some(b"FUNCTION KILL".to_vec())),
+            RespValue::Bulk(Some(b"FUNCTION HELP".to_vec())),
         ])),
         _ => RespValue::Error(format!("ERR Unknown subcommand '{}'", sub)),
     }
@@ -1187,17 +1323,22 @@ pub fn handle_fcall(
     if args.len() < 3 + numkeys { return RespValue::Error("ERR Number of keys can't be greater than number of args".into()); }
     let keys = args[3..3 + numkeys].to_vec();
     let fargs = args[3 + numkeys..].to_vec();
-    let (lib, code) = {
+    let read_only = args[0].eq_ignore_ascii_case(b"FCALL_RO");
+    let (code, flags) = {
         let st = function_store().lock().unwrap_or_else(|e| e.into_inner());
         let Some(lib) = st.funcs.get(&name).cloned() else {
             return RespValue::Error("ERR Function not found".into());
         };
-        let Some((code, _)) = st.libs.get(&lib) else {
+        let Some((code, defs)) = st.libs.get(&lib) else {
             return RespValue::Error("ERR Function not found".into());
         };
-        (lib, code.clone())
+        let Some(def) = defs.iter().find(|d| d.name == name) else {
+            return RespValue::Error("ERR Function not found".into());
+        };
+        (code.clone(), def.flags.clone())
     };
-    let _ = lib;
-    let read_only = args[0].eq_ignore_ascii_case(b"FCALL_RO");
+    if read_only && !flags.iter().any(|f| f == "no-writes") {
+        return RespValue::Error("ERR Can not execute a script with write flag using *_ro command.".into());
+    }
     eval_lua(runtime, storage, namespace, &code, &keys, &fargs, read_only, Some(&name))
 }

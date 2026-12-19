@@ -17,6 +17,8 @@ pub enum RespValue {
     Bulk(Option<Vec<u8>>),
     Array(Option<Vec<RespValue>>),
     ScorePairs(Vec<(Vec<u8>, f64)>),
+    /// RESP2 array of [member, bulk score] pairs / RESP3 [member, double] pairs.
+    NestedScorePairs(Vec<(Vec<u8>, f64)>),
     FieldPairs(Vec<(Vec<u8>, Vec<u8>)>),
     Map(Vec<(RespValue, RespValue)>),
     /// RESP3 map / RESP2 array of two-element arrays (stream read replies).

@@ -13,6 +13,7 @@ use yasql_ir::{IrRuntime, KvCommand, KvEntry, KvRawOp, KvStore, RespValue};
 use yasql_storage_api::{KvStorage, Storage};
 
 use crate::commands::{handle_framework, resolve_command, validate_arity, ConnState, WatchEntry};
+use crate::monitor::MonitorGuard;
 use crate::pubsub::{global as pubsub_hub, PubSubGuard, SubKind};
 use crate::resp::{encode_reply_proto, read_command};
 
@@ -344,7 +345,10 @@ fn execute_on_store(cfg: &RedisConfig, store: &mut dyn KvStore, cmd: KvCommand) 
     match cfg.ir_runtime.execute_kv(store, cmd) {
         Ok(v) => v,
         Err(e) => {
-            let msg = if e.msg.starts_with("WRONGTYPE") || e.msg.starts_with("ERR ") { e.msg } else { format!("ERR {}", e.msg) };
+            let first = e.msg.split_whitespace().next().unwrap_or("");
+            let keep = e.msg.starts_with("ERR ")
+                || (!first.is_empty() && first.chars().all(|c| c.is_ascii_uppercase()));
+            let msg = if keep { e.msg } else { format!("ERR {}", e.msg) };
             RespValue::Error(msg)
         }
     }
@@ -510,6 +514,7 @@ fn handle_connection(
     let _stats_guard = StatsGuard;
     let mut client = ConnState::new(conn_id as u64, &cfg.password, addr, laddr);
     let _pubsub_guard = PubSubGuard::new(client.id);
+    let mut monitor_guard: Option<MonitorGuard> = None;
     loop {
         let args = match read_command(&mut reader)? {
             Some(a) => a,
@@ -542,6 +547,72 @@ fn handle_connection(
         if !client.authenticated && !matches!(top, "AUTH" | "HELLO" | "QUIT" | "RESET") {
             write_reply(&writer, &RespValue::Error("NOAUTH Authentication required.".into()), client.proto)?;
             continue;
+        }
+        if top == "SHUTDOWN" {
+            let mut abort = false;
+            let mut bad = false;
+            for a in args.iter().skip(1) {
+                match String::from_utf8_lossy(a).to_ascii_uppercase().as_str() {
+                    "NOSAVE" | "SAVE" | "NOW" | "FORCE" => {}
+                    "ABORT" => abort = true,
+                    _ => bad = true,
+                }
+            }
+            if bad {
+                write_reply(&writer, &RespValue::Error("ERR syntax error".into()), client.proto)?;
+                continue;
+            }
+            if abort {
+                write_reply(&writer, &RespValue::Error("ERR No shutdown in progress.".into()), client.proto)?;
+                continue;
+            }
+            let _ = writer.lock().unwrap_or_else(|e| e.into_inner()).flush();
+            std::process::exit(0);
+        }
+        if top == "MONITOR" {
+            crate::monitor::global().add(client.id, writer.clone());
+            monitor_guard = Some(MonitorGuard::new(client.id));
+            write_reply(&writer, &RespValue::Simple("OK".into()), client.proto)?;
+            continue;
+        }
+        if client.proto == 2
+            && pubsub_hub().subscription_count(client.id) > 0
+            && !matches!(
+                top,
+                "SUBSCRIBE" | "UNSUBSCRIBE" | "PSUBSCRIBE" | "PUNSUBSCRIBE"
+                    | "SSUBSCRIBE" | "SUNSUBSCRIBE" | "PING" | "QUIT" | "RESET"
+            )
+        {
+            let msg = format!(
+                "ERR Can't execute '{}': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context",
+                resolved.display_lower
+            );
+            write_reply(&writer, &RespValue::Error(msg), client.proto)?;
+            continue;
+        }
+        if monitor_guard.is_none() {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+            let mut line = format!(
+                "{}.{:06} [{} {}]",
+                now.as_secs(),
+                now.subsec_micros(),
+                client.db,
+                client.addr
+            );
+            for a in &args {
+                let escaped: String = String::from_utf8_lossy(a)
+                    .chars()
+                    .flat_map(|c| match c {
+                        '\\' => "\\".chars().collect::<Vec<_>>(),
+                        '"' => "\\\"".chars().collect(),
+                        '\n' => "\\n".chars().collect(),
+                        '\r' => "\\r".chars().collect(),
+                        c => vec![c],
+                    })
+                    .collect();
+                line.push_str(&format!(" \"{}\"", escaped));
+            }
+            crate::monitor::global().broadcast(&line);
         }
         match top {
             "MULTI" => {
@@ -664,6 +735,13 @@ fn handle_pubsub_top(
     writer: &Arc<Mutex<TcpStream>>,
 ) -> Option<Option<RespValue>> {
     let hub = pubsub_hub();
+    if top == "PING" && client.proto == 2 && hub.subscription_count(client.id) > 0 {
+        let msg = args.get(1).cloned().unwrap_or_default();
+        return Some(Some(RespValue::Array(Some(vec![
+            RespValue::Bulk(Some(b"pong".to_vec())),
+            RespValue::Bulk(Some(msg)),
+        ]))));
+    }
     let kind = match top {
         "SUBSCRIBE" => Some(SubKind::Channel),
         "PSUBSCRIBE" => Some(SubKind::Pattern),
@@ -796,7 +874,9 @@ fn handle_blocking(
         let now = Instant::now();
         if let Some(deadline) = deadline {
             if now >= deadline {
-                return Some(reply);
+                // Redis blocking commands return an empty array in RESP2 and
+                // null in RESP3 on timeout (including BRPOPLPUSH/BZPOPMIN).
+                return Some(RespValue::Array(None));
             }
             let remain = (deadline - now).min(Duration::from_millis(10));
             thread::sleep(remain);

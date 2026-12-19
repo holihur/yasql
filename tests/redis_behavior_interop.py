@@ -150,6 +150,15 @@ def watch_and_multi_checks(r, rp):
     ok(r, "FLUSHALL")
 
 
+def _array_entry_map(v):
+    assert v[0] in ("*", "%"), v
+    if v[0] == "%":
+        return {k[1]: val for k, val in v[1]}
+    items = v[1]
+    assert len(items) % 2 == 0, v
+    return {items[i][1]: items[i + 1] for i in range(0, len(items), 2)}
+
+
 def lua_and_function_checks(r, rp):
     ok(r, "FLUSHALL")
     assert r.cmd("EVAL", "return cjson.encode({1,'x'})", "0") == ("$", b'[1,"x"]')
@@ -160,8 +169,37 @@ def lua_and_function_checks(r, rp):
     assert r.cmd("EVAL", "return redis.status_reply('HI')", "0") == ("+", "HI")
     assert r.cmd("EVAL", "return redis.error_reply('ERR boom')", "0")[0] == "-"
     assert r.cmd("EVAL", "local e=redis.pcall('NOPE'); return e.err", "0")[0] == "$"
+    assert r.cmd("EVAL", "local ok,e=pcall(function() return redis.call('NOPE') end); return tostring(ok)..':'..type(e)..':'..tostring(e)", "0") == (
+        "$", b"false:string:ERR Unknown Redis command called from script"
+    )
     assert r.cmd("EVAL", "redis.set_repl(redis.REPL_ALL); redis.replicate_commands(); redis.log(redis.LOG_WARNING, 'ok'); return 7", "0") == (":", "7")
-    assert r.cmd("EVAL_RO", "return redis.call('SET', KEYS[1], 'x')", "1", "rokey")[0] == "-"
+    # Sandbox and metadata-driven script command restrictions.
+    ro_global = r.cmd("EVAL", "myglobal = 42; return myglobal", "0")
+    assert ro_global[0] == "-" and "readonly table" in ro_global[1], ro_global
+    for script in (
+        "return redis.call('TIME')[1]",
+        "return redis.call('PUBLISH','lua:ch','m')",
+        "return redis.call('SELECT',0)",
+        "return string.sub(redis.call('INFO','server'),1,1)",
+        "return redis.call('COMMAND','COUNT') > 0",
+        "return redis.call('SLOWLOG','LEN')",
+        "return redis.acl_check_cmd('get','x')",
+    ):
+        res = r.cmd("EVAL", script, "0")
+        assert res[0] != "-", (script, res)
+    for cmd in (("CLIENT", "ID"), ("CONFIG", "GET", "maxmemory"), ("ACL", "WHOAMI"), ("MONITOR",)):
+        res = r.cmd("EVAL", "return redis.call(unpack(ARGV))", "0", *cmd)
+        assert res[0] == "-" and "not allowed from script" in res[1], (cmd, res)
+    for script in (
+        "return redis.call('SET', KEYS[1], 'x')",
+        "return redis.call('ZADD', KEYS[1], 1, 'm')",
+        "return redis.call('XADD', KEYS[1], '*', 'f', 'v')",
+        "return redis.call('SETBIT', KEYS[1], 0, 1)",
+        "return redis.call('COPY', KEYS[1], KEYS[2])",
+        "return redis.call('PUBLISH', 'lua:ch', 'm')",
+    ):
+        res = r.cmd("EVAL_RO", script, "2", "rokey", "rokey2")
+        assert res[0] == "-" and "Write commands are not allowed from read-only scripts" in res[1], (script, res)
     assert r.cmd("GET", "rokey") == ("$", None)
 
     # HGETALL through Lua follows RESP2 flat arrays by default and RESP3 maps
@@ -178,8 +216,6 @@ def lua_and_function_checks(r, rp):
         map_pairs(r3.cmd("HELLO", "3"))
         m = map_pairs(r3.cmd("EVAL", "redis.setresp(3); return redis.call('HGETALL', KEYS[1])", "1", "lh"))
         assert m == {b"a": ("$", b"1"), b"b": ("$", b"2")}, m
-        z = r3.cmd("EVAL", "redis.setresp(3); return redis.call('ZRANGE', KEYS[1], 0, -1, 'WITHSCORES')", "1", "lz")
-        assert z == ("*", []), z
         assert integer(r3, "ZADD", "lz", "1.5", "m") == 1
         z = r3.cmd("EVAL", "redis.setresp(3); return redis.call('ZRANGE', KEYS[1], 0, -1, 'WITHSCORES')", "1", "lz")
         assert z == ("*", [("*", [("$", b"m"), (",", "1.5")])]), z
@@ -195,34 +231,181 @@ def lua_and_function_checks(r, rp):
     ok(r, "SCRIPT", "FLUSH")
     assert r.cmd("SCRIPT", "EXISTS", sha.decode()) == ("*", [(":", "0")])
 
-    # FUNCTION/FCALL lifecycle, including DUMP/RESTORE and read-only guard.
+    # FUNCTION/FCALL lifecycle, flags, duplicate checks and DUMP/RESTORE.
     ok(r, "FUNCTION", "FLUSH")
     code = (
         "#!lua name=behavlib\n"
         "redis.register_function('add', function(keys, args) return #keys + #args end)\n"
+        "redis.register_function{function_name='roadd', callback=function(keys, args) return #keys + #args end, flags={'no-writes'}, description='read only add'}\n"
         "redis.register_function('write', function(keys, args) "
         "redis.call('SET', KEYS[1], ARGV[1]); return redis.call('GET', KEYS[1]) end)\n"
+        "redis.register_function{function_name='nowrite', callback=function(keys, args) "
+        "local e = redis.pcall('SET', KEYS[1], 'x'); return e.err or 'OK' end, flags={'no-writes'}}\n"
     )
     assert r.cmd("FUNCTION", "LOAD", code) == ("$", b"behavlib")
     fl = r.cmd("FUNCTION", "LIST", "LIBRARYNAME", "behavlib", "WITHCODE")
-    assert fl[0] == "*" and fl[1][0][0] == "*" and fl[1][0][1][0] == ("$", b"behavlib"), fl
+    assert fl[0] == "*" and len(fl[1]) == 1, fl
+    entry = _array_entry_map(fl[1][0])
+    assert entry[b"library_name"] == ("$", b"behavlib") and entry[b"engine"] == ("$", b"LUA"), entry
+    funcs = { _array_entry_map(f)[b"name"][1]: _array_entry_map(f) for f in entry[b"functions"][1] }
+    assert set(funcs) == {b"add", b"roadd", b"write", b"nowrite"}, funcs
+    assert funcs[b"roadd"][b"description"] == ("$", b"read only add")
+    assert any("no-writes" in str(x) for x in funcs[b"roadd"][b"flags"][1])
+    assert entry[b"library_code"][1].startswith(b"#!lua name=behavlib")
     assert integer(r, "FCALL", "add", "2", "k1", "k2", "a", "b") == 4
-    assert integer(r, "FCALL_RO", "add", "1", "k1", "a") == 2
-    assert r.cmd("FCALL_RO", "write", "1", "fk", "fv")[0] == "-"
+    assert integer(r, "FCALL_RO", "roadd", "2", "k1", "k2", "a", "b") == 4
+    ro_err = r.cmd("FCALL_RO", "add", "1", "k1", "a")
+    assert ro_err[0] == "-" and "write flag using *_ro" in ro_err[1], ro_err
+    ro_err = r.cmd("FCALL_RO", "write", "1", "fk", "fv")
+    assert ro_err[0] == "-" and "write flag using *_ro" in ro_err[1], ro_err
     assert r.cmd("GET", "fk") == ("$", None)
     assert r.cmd("FCALL", "write", "1", "fk", "fv") == ("$", b"fv")
+    nw = r.cmd("FCALL_RO", "nowrite", "1", "fk2")
+    assert nw[0] == "$" and b"Write commands are not allowed from read-only scripts" in nw[1], nw
+    assert r.cmd("GET", "fk2") == ("$", None)
     st = r.cmd("FUNCTION", "STATS")
     assert st[0] == "*" and "libraries_count" in str(st), st
+    dup = r.cmd("FUNCTION", "LOAD", "#!lua name=other\nredis.register_function('add', function() return 9 end)")
+    assert dup[0] == "-" and "already exists" in dup[1], dup
+    assert integer(r, "FCALL", "add", "1", "k") == 1
+    bad_flush = r.cmd("FUNCTION", "FLUSH", "BOGUS")
+    assert bad_flush[0] == "-" and "SYNC|ASYNC" in bad_flush[1], bad_flush
     dumped = bulk(r, "FUNCTION", "DUMP")
     assert dumped.startswith(b"YASQLFUNC1")
     ok(r, "FUNCTION", "DELETE", "behavlib")
     assert r.cmd("FCALL", "add", "0")[0] == "-"
     ok(r, "FUNCTION", "RESTORE", dumped)
     assert integer(r, "FCALL", "add", "1", "k") == 1
+    assert integer(r, "FCALL_RO", "roadd", "1", "k") == 1
+    assert r.cmd("FCALL_RO", "add", "0")[0] == "-"
     ok(r, "FUNCTION", "FLUSH")
     assert r.cmd("FCALL", "add", "0")[0] == "-"
     ok(r, "FLUSHALL")
 
+
+def pubsub_monitor_quit_checks(r, rp):
+    # RESP2 subscribed clients are restricted and PING has the pubsub shape.
+    sub = Resp(rp)
+    try:
+        sub.send("SUBSCRIBE", "behav:ch")
+        assert sub.read()[1][0][1] == b"subscribe"
+        err = sub.cmd("GET", "x")
+        assert err[0] == "-" and "only (P|S)SUBSCRIBE" in err[1], err
+        assert sub.cmd("PING") == ("*", [("$", b"pong"), ("$", b"")])
+        assert sub.cmd("PING", "hello") == ("*", [("$", b"pong"), ("$", b"hello")])
+        sub.send("UNSUBSCRIBE")
+        un = sub.read()
+        assert un[1][0][1] == b"unsubscribe" and un[1][2] == (":", "0"), un
+        assert sub.cmd("SET", "after_unsub", "1") == ("+", "OK")
+        sub.send("SSUBSCRIBE", "behav:shard")
+        sh = sub.read()
+        assert sh[1][0][1] == b"ssubscribe" and sh[1][1][1] == b"behav:shard", sh
+        sub.send("SUNSUBSCRIBE")
+        su = sub.read()
+        assert su[1][0][1] == b"sunsubscribe", su
+        sub.send("SUBSCRIBE", "behav:ch")
+        sub.read()
+        assert sub.cmd("RESET") == ("+", "RESET")
+        assert sub.cmd("SET", "after_reset", "1") == ("+", "OK")
+    finally:
+        sub.close()
+
+    q = Resp(rp)
+    try:
+        assert q.cmd("QUIT") == ("+", "OK")
+    finally:
+        q.close()
+
+    # MONITOR streams commands from other connections.
+    m = Resp(rp)
+    try:
+        m.send("MONITOR")
+        assert m.read() == ("+", "OK")
+        ok(r, "SET", "mon:probe", "1")
+        line = m.read()
+        assert line[0] == "+" and "SET" in line[1] and "mon:probe" in line[1], line
+    finally:
+        m.close()
+    ok(r, "FLUSHALL")
+
+
+def edge_semantics_checks(r, rp):
+    ok(r, "FLUSHALL")
+    ok(r, "SET", "lbits", "foobar")
+    assert integer(r, "BITCOUNT", "lbits", "0", "10", "BIT") == 6
+    assert integer(r, "BITCOUNT", "lbits", "0", "10", "BYTE") == 26
+    assert r.cmd("BITFIELD", "bf1", "SET", "u8", "0", "255") == ("*", [(":", "0")])
+    assert r.cmd("BITFIELD", "bf1", "OVERFLOW", "SAT", "INCRBY", "u8", "0", "10") == ("*", [(":", "255")])
+    assert r.cmd("BITFIELD", "bf1", "OVERFLOW", "FAIL", "INCRBY", "u8", "0", "10") == ("*", [("$", None)])
+    bad_bf = r.cmd("BITFIELD", "bf1", "SET", "u64", "0", "1")
+    assert bad_bf[0] == "-" and "u64 is not supported" in bad_bf[1], bad_bf
+
+    assert integer(r, "ZADD", "z1", "1", "a") == 1
+    assert integer(r, "ZINTERCARD", "2", "z1", "z1", "LIMIT", "2") == 1
+    assert integer(r, "ZADD", "z2", "1", "a", "2", "b") == 2
+    assert r.cmd("ZMPOP", "1", "z2", "MIN") == (
+        "*", [("$", b"z2"), ("*", [("*", [("$", b"a"), ("$", b"1")])])]
+    )
+    assert integer(r, "ZADD", "z2", "3", "c") == 1
+    assert r.cmd("ZMPOP", "1", "z2", "MIN", "COUNT", "2") == (
+        "*", [("$", b"z2"), ("*", [
+            ("*", [("$", b"b"), ("$", b"2")]),
+            ("*", [("$", b"c"), ("$", b"3")]),
+        ])]
+    )
+
+    assert integer(r, "RPUSH", "sortm", "a", "10", "2") == 3
+    bad_sort = r.cmd("SORT", "sortm")
+    assert bad_sort[0] == "-" and "can't be converted into double" in bad_sort[1], bad_sort
+    assert r.cmd("SORT", "sortm", "ALPHA") == ("*", [("$", b"10"), ("$", b"2"), ("$", b"a")])
+
+    ok(r, "SET", "gex", "v")
+    bad_gex = r.cmd("GETEX", "gex", "EX", "10", "PERSIST")
+    assert bad_gex == ("-", "ERR syntax error"), bad_gex
+    assert r.cmd("OBJECT", "ENCODING", "no_such_obj") == ("$", None)
+    bad_freq = r.cmd("OBJECT", "FREQ", "gex")
+    assert bad_freq[0] == "-" and "LFU maxmemory policy is not selected" in bad_freq[1], bad_freq
+    ok(r, "CONFIG", "SET", "maxmemory-policy", "allkeys-lfu")
+    assert integer(r, "OBJECT", "FREQ", "gex") == 0
+    ok(r, "CONFIG", "SET", "maxmemory-policy", "noeviction")
+
+    assert r.cmd("LPOP", "no_such_list", "0") == ("*", None)
+    assert r.cmd("RPOP", "no_such_list", "0") == ("*", None)
+    assert r.cmd("SPOP", "no_such_set", "0") == ("*", [])
+    assert r.cmd("SPOP", "no_such_set") == ("$", None)
+    assert r.cmd("BLPOP", "no_such_list", "0.01") == ("*", None)
+    assert r.cmd("BRPOPLPUSH", "no_such_list", "no_such_dst", "0.01") == ("*", None)
+    r3 = Resp(rp)
+    try:
+        map_pairs(r3.cmd("HELLO", "3"))
+        assert r3.cmd("BLPOP", "no_such_list", "0.01") == ("_", None)
+        assert r3.cmd("BRPOPLPUSH", "no_such_list", "no_such_dst", "0.01") == ("_", None)
+    finally:
+        r3.close()
+
+    assert integer(r, "HSET", "hbad", "f", "abc") == 1
+    bad_hi = r.cmd("HINCRBY", "hbad", "f", "1")
+    assert bad_hi == ("-", "ERR hash value is not an integer"), bad_hi
+    bad_hi2 = r.cmd("HINCRBY", "hbad", "f", "x")
+    assert bad_hi2 == ("-", "ERR value is not an integer or out of range"), bad_hi2
+
+    ok(r, "XGROUP", "CREATE", "xs", "grp", "0", "MKSTREAM")
+    dup = r.cmd("XGROUP", "CREATE", "xs", "grp", "0")
+    assert dup[0] == "-" and dup[1].startswith("BUSYGROUP "), dup
+    assert r.cmd("XACK", "xs", "grp", "1-0") == (":", "0")
+    assert r.cmd("XACK", "missing_stream", "grp", "1-0") == (":", "0")
+    assert r.cmd("XADD", "xs", "1-1", "f", "v") == ("$", b"1-1")
+    bad_sid = r.cmd("XSETID", "xs", "0-0")
+    assert bad_sid[0] == "-" and "smaller than the target stream top item" in bad_sid[1], bad_sid
+    for cmd in (
+        ("XREADGROUP", "GROUP", "nog", "c", "STREAMS", "xs", ">"),
+        ("XPENDING", "missing_stream", "grp"),
+        ("XCLAIM", "missing_stream", "grp", "c", "0", "1-0"),
+        ("XAUTOCLAIM", "missing_stream", "grp", "c", "0", "0-0"),
+    ):
+        err = r.cmd(*cmd)
+        assert err[0] == "-" and err[1].startswith("NOGROUP ") and not err[1].startswith("ERR "), (cmd, err)
+    ok(r, "FLUSHALL")
 
 def config_info_eviction_checks(r):
     ok(r, "FLUSHALL")
@@ -389,6 +572,8 @@ def redis_behavior_checks(rp):
         lua_and_function_checks(r, rp)
         config_info_eviction_checks(r)
         sort_hll_scan_client_checks(r)
+        edge_semantics_checks(r, rp)
+        pubsub_monitor_quit_checks(r, rp)
         admin_command_checks(r)
     finally:
         r.close()

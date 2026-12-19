@@ -542,18 +542,28 @@ fn cmd_zsetop_store(store: &mut dyn KvStore, args: &[Vec<u8>], op: ZSetOp) -> Sq
 fn cmd_zintercard(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
     let n = parse_i64(&args[0])?;
     if n <= 0 { return Err(error("ERR numkeys should be greater than 0")); }
+    let n = n as usize;
+    let keys = args.get(1..1 + n).ok_or_else(syntax)?;
+    let mut i = 1 + n;
     let mut limit = 0usize;
-    let mut i = 1 + n as usize;
     while i < args.len() {
         if eqi(&args[i], "LIMIT") && i + 1 < args.len() {
             let v = parse_i64(&args[i + 1])?;
             if v < 0 { return Err(error("ERR LIMIT can't be negative")); }
             limit = v as usize;
             i += 2;
-        } else { return Err(syntax()); }
+        } else {
+            return Err(syntax());
+        }
     }
-    let out = zsetop(store, args, ZSetOp::Inter, 0)?;
-    Ok(RespValue::Integer(if limit > 0 { out.len().min(limit) as i64 } else { out.len() as i64 }))
+    let mut maps: Vec<Vec<(Vec<u8>, f64)>> = Vec::with_capacity(keys.len());
+    for k in keys {
+        maps.push(get_zset(store, k)?.map(|(z, _)| z).unwrap_or_default());
+    }
+    let count = if let Some(first) = maps.first() {
+        first.iter().filter(|(m, _)| maps.iter().skip(1).all(|z| z.iter().any(|(x, _)| x == m))).count()
+    } else { 0 };
+    Ok(RespValue::Integer(if limit > 0 { count.min(limit) as i64 } else { count as i64 }))
 }
 fn cmd_zmpop(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
     let n = parse_i64(&args[0])?;
@@ -578,7 +588,7 @@ fn cmd_zmpop(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> 
             out.push(z.remove(idx));
         }
         save_nonempty(store, k, &KvValue::ZSet(z), exp, false)?;
-        return Ok(RespValue::Array(Some(vec![bulk(k), RespValue::ScorePairs(out)])));
+        return Ok(RespValue::Array(Some(vec![bulk(k), RespValue::NestedScorePairs(out)])));
     }
     Ok(RespValue::Array(None))
 }
@@ -1088,6 +1098,13 @@ pub(crate) fn cmd_sort(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<R
         });
         vals = keyed.into_iter().map(|(v, _, _)| v).collect();
     } else if by.is_none() {
+        if !alpha {
+            for v in &vals {
+                if std::str::from_utf8(v).ok().and_then(|s| s.parse::<f64>().ok()).is_none() {
+                    return Err(error("ERR One or more scores can't be converted into double"));
+                }
+            }
+        }
         vals.sort_by(|a, b| {
             if alpha { a.cmp(b) } else {
                 let an = std::str::from_utf8(a).ok().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
@@ -1312,6 +1329,11 @@ fn cmd_xtrim(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> 
 fn cmd_xsetid(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
     let Some((mut s, exp)) = get_stream(store, &args[0])? else { return Err(error("ERR no such key")); };
     let (ms, seq, _) = parse_stream_id_part(&args[1], 0, false)?;
+    if let Some(top) = s.entries.last() {
+        if (ms, seq) < top.id {
+            return Err(error("ERR The ID specified in XSETID is smaller than the target stream top item"));
+        }
+    }
     s.last_id = (ms, seq);
     let mut i = 2;
     while i < args.len() {
@@ -1505,8 +1527,8 @@ fn cmd_xreadgroup(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespVa
 }
 fn cmd_xack(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
     if args.len() < 3 { return Err(syntax()); }
-    let Some((mut s, exp)) = get_stream(store, &args[0])? else { return Err(error("NOGROUP No such key or consumer group")); };
-    let Some(g) = s.groups.iter_mut().find(|g| g.name == args[1]) else { return Err(error("NOGROUP No such key or consumer group")); };
+    let Some((mut s, exp)) = get_stream(store, &args[0])? else { return Ok(RespValue::Integer(0)); };
+    let Some(g) = s.groups.iter_mut().find(|g| g.name == args[1]) else { return Ok(RespValue::Integer(0)); };
     let mut ids = Vec::new();
     for a in &args[2..] { let (ms, seq, _) = parse_stream_id_part(a, 0, false)?; ids.push((ms, seq)); }
     let before = g.pending.len();
