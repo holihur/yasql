@@ -68,7 +68,13 @@ if rc != 0 and failed == 0:
     cats['setup'] = 1
 if failed:
     cats.setdefault('test-failure', failed)
-    skip_details = [f"failed:{n}" for n in leaf if tests[n] == 'fail'][:20]
+    failing = [n for n in leaf if tests[n] == 'fail'][:20]
+    skip_details = [f"failed:{n}" for n in failing]
+    for n in failing:
+        print(f"FAIL {n}", file=sys.stderr)
+        tail = outputs.get(n, [])[-30:]
+        if tail:
+            print("".join(tail), file=sys.stderr)
 else:
     skip_details = [n for n in leaf if tests[n] == 'skip']
 summary = {
