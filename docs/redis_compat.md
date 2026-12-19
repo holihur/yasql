@@ -51,8 +51,11 @@
 ## 验证命令
 
 ```bash
+bash tests/redis_compat_test.sh
+bash tests/pg_redis_test.sh
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 bash tests/repo_policy_check.sh
-bash tests/pg_redis_test.sh
+python3 scripts/generate_compat.py --check
+python3 scripts/generate_orm_report.py --check
 ```

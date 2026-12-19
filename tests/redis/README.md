@@ -13,3 +13,11 @@
   未知命令/子命令错误与 RESP2/RESP3 编码。
 - 协议回归见 `tests/pg_redis_interop.py`：HELLO 2/3、CLIENT、COMMAND、INFO、
   CONFIG、MODULE LIST、TIME、多 DB SELECT、RESET 与 Lua 脚本。
+
+- `tests/redis_compat_test.sh` 是总门禁：验证 Redis 8.0.0 命令元数据
+  `COMMAND COUNT/LIST/INFO/DOCS` 与 TSV 100% 对应、Redis 协议 crate 不依赖
+  具体存储引擎，并用真实 `redis-cli`（RESP2/RESP3/`--pipe`）与
+  `redis-benchmark` 连接临时 yasql；随后运行 `tests/pg_redis_interop.py`
+  （memory/wal/wal-fast 三引擎、事务/PubSub/阻塞/主动过期/Lua、`kill -9`）。
+- `tests/redis_data_interop.py` / `tests/redis_tx_pubsub_interop.py` 为真实
+  RESP 客户端数据/事务回归，由 `tests/pg_redis_interop.py` 在三引擎执行。

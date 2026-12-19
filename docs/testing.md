@@ -43,7 +43,8 @@ multidb/shutdown 门禁，确保 10k 门禁采用的专用引擎同样通过真�
 | `STORAGE=wal-fast tests/schema_objects_test.sh 3394` 等 | 同一组真实客户端崩溃恢复/并发/约束/权限/优雅关闭门禁在专用 `wal-fast` 引擎上运行（schema_objects 29+15、recovery 12/12、kill9 7/7、isolation 66+2、foreign_keys 32+12、multidb 53+20、shutdown 13/13） | 全过 |
 | `tests/fast_wal_cross_db_test.sh 3401` | 真实 mysql-connector：同一连接 `USE a/b` 与握手指定库切换同名表、相同 SQL 文本的读/写隔离（`wal-fast` 与 `wal` 均运行） | 9 checks |
 | `docs/protocol/pg_redis_interop.log` | PG/Redis 协议脚本原始输出归档（可复现命令见 docs/protocol/README.md） | PASS |
-| `tests/pg_redis_test.sh`（含 PG/Redis 协议验收、通用 KV 存储接口与全数据类型命令/字段过期/三引擎重启回归）与 `tests/charset_test.sh`（mysql-connector 真实客户端字符集/重启持久化验收） | 真实协议脚本：Redis RESP2 首批命令/AUTH/TTL、PG v3 Simple+Extended Query/错误与认证；memory/wal/wal-fast 及 WAL kill -9 后 KV/表数据恢复 | PASS |
+| `tests/pg_redis_test.sh`（含 PG/Redis 协议验收、通用 KV 存储接口与全数据类型命令/字段过期/事务/PubSub/阻塞/主动过期/Lua 三引擎重启回归）与 `tests/charset_test.sh`（mysql-connector 真实客户端字符集/重启持久化验收） | 真实协议脚本：Redis RESP2/RESP3、PG v3 Simple+Extended Query/错误与认证；memory/wal/wal-fast 及 WAL kill -9 后 KV/表数据恢复 | PASS |
+| `tests/redis_compat_test.sh` | Redis 8.0 兼容门禁：`tests/redis/commands_8.0.tsv` 405 条官方命令元数据覆盖率 100%（`COMMAND COUNT/LIST/INFO/DOCS`）、存储引擎依赖隔离、官方真实客户端 `redis-cli`（RESP2/RESP3/`--pipe`）与 `redis-benchmark`，并运行三引擎协议/事务/PubSub/阻塞/Lua/`kill -9` 回归 | PASS |
 | `tests/fast_wal_parallel_ack_test.sh 3403` | 真实 mysql-connector 并发读写 + 并行 ACK worker/FIFO/增量 apply、reactor 延迟移交断连锁/读视图清理、CPU 亲和默认与 opt-out、taskset/SCHED_RR 回退路径 | 6+6 checks + fallback |
 | `tests/mtr_subset.sh 3340` | 自撰 mtr 形态套件（34 例）+ **官方 MySQL mysql-test 子集**（33 例，diff 官方 `.result`） | 34/34；官方 30/30 通过 + 3 skip（9%） |
 | `tests/go_mysql_server_test.sh 3391` | vendor 自 dolthub/go-mysql-server 固定 commit 的 `enginetest/queries` 6201 条候选（真实 mysql-connector 严格比较；结构化 manifest 逐条 skip/xfail 原因；enabled 用例 0 失败） | 3445 enabled 全过，2756 逐条分类 skip/xfail |
