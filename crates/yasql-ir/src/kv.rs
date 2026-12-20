@@ -15,8 +15,8 @@ pub enum RespValue {
     Error(String),
     Integer(i64),
     Bulk(Option<Vec<u8>>),
-    /// RESP3 verbatim string (encoded as bulk under RESP2).
-    Verbatim(Vec<u8>),
+    /// RESP3 verbatim string (format, payload; encoded as bulk under RESP2).
+    Verbatim(String, Vec<u8>),
     Array(Option<Vec<RespValue>>),
     ScorePairs(Vec<(Vec<u8>, f64)>),
     /// RESP2 array of [member, bulk score] pairs / RESP3 [member, double] pairs.
@@ -118,6 +118,7 @@ pub struct StreamData {
     pub entries: Vec<StreamEntry>,
     pub last_id: (u64, u64),
     pub entries_added: u64,
+    pub max_deleted_entry_id: (u64, u64),
     pub groups: Vec<StreamGroup>,
 }
 
@@ -501,6 +502,7 @@ pub fn encode_value(v: &KvValue) -> Vec<u8> {
             out.push(5);
             put_id(&mut out, s.last_id);
             put_u64(&mut out, s.entries_added);
+            put_id(&mut out, s.max_deleted_entry_id);
             put_u32(&mut out, s.entries.len());
             for e in &s.entries {
                 put_id(&mut out, e.id);
@@ -595,6 +597,7 @@ pub fn decode_value(data: &[u8]) -> SqlResult<KvValue> {
         5 => {
             let last_id = get_id(data, &mut pos)?;
             let entries_added = get_u64(data, &mut pos)?;
+            let max_deleted_entry_id = get_id(data, &mut pos)?;
             let n = get_u32(data, &mut pos)?;
             let mut entries = Vec::with_capacity(n);
             for _ in 0..n {
@@ -636,7 +639,7 @@ pub fn decode_value(data: &[u8]) -> SqlResult<KvValue> {
                 }
                 groups.push(StreamGroup { name, last_id: gid, entries_read, consumers, pending });
             }
-            Ok(KvValue::Stream(StreamData { entries, last_id, entries_added, groups }))
+            Ok(KvValue::Stream(StreamData { entries, last_id, entries_added, max_deleted_entry_id, groups }))
         }
         6 => Ok(KvValue::Hll(get_bytes(data, &mut pos)?)),
         _ => Err(corrupt()),
@@ -697,6 +700,7 @@ mod tests {
                 entries: vec![StreamEntry { id: (1, 2), fields: vec![(b"f".to_vec(), b"v".to_vec())] }],
                 last_id: (1, 2),
                 entries_added: 1,
+                max_deleted_entry_id: (0, 0),
                 groups: vec![StreamGroup {
                     name: b"g".to_vec(),
                     last_id: (1, 2),

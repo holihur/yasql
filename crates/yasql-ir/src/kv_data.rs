@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::sync::{Mutex, OnceLock};
 use yasql_core::types::{MysqlError, SqlResult};
-use crate::kv::{decode_value, encode_value, now_ms, HashField, KvEntry, KvRawOp, KvStore, KvValue, RespValue, StreamData};
+use crate::kv::{decode_value, encode_value, now_ms, HashField, KvEntry, KvRawOp, KvStore, KvValue, PendingEntry, RespValue, StreamConsumer, StreamData, StreamEntry, StreamGroup};
 
 pub(crate) fn error(msg: impl Into<String>) -> MysqlError {
     MysqlError::new(1105, "HY000", msg.into())
@@ -426,7 +426,7 @@ fn cmd_del(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
     let db = store.db();
     let ops: Vec<KvRawOp> = args.iter().map(|key| KvRawOp::Del { db, key: key.clone() }).collect();
     let out = store.apply_raw(&ops)?;
-    for key in args { clear_raw_key(db, key); }
+    for key in args { clear_raw_key(db, key); crate::kv_extra::clear_hll_dense(store.db(), key); }
     Ok(RespValue::Integer(out.into_iter().filter(|b| *b).count() as i64))
 }
 fn cmd_exists(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
@@ -649,6 +649,81 @@ fn rdb_write_str(out: &mut Vec<u8>, data: &[u8]) {
     rdb_write_len(out, data.len());
     out.extend_from_slice(data);
 }
+struct LpWriter { body: Vec<u8>, n: u16 }
+impl LpWriter {
+    fn new() -> Self { LpWriter { body: Vec::new(), n: 0 } }
+    fn push_raw(&mut self, enc: &[u8]) {
+        self.body.extend_from_slice(enc);
+        let l = enc.len() as u64;
+        if l <= 127 { self.body.push(l as u8); }
+        else if l < 16383 { self.body.push((l >> 7) as u8); self.body.push(((l & 127) as u8) | 128); }
+        else if l < 2097151 { self.body.push((l >> 14) as u8); self.body.push((((l >> 7) & 127) as u8) | 128); self.body.push(((l & 127) as u8) | 128); }
+        else if l < 268435455 { self.body.push((l >> 21) as u8); self.body.push((((l >> 14) & 127) as u8) | 128); self.body.push((((l >> 7) & 127) as u8) | 128); self.body.push(((l & 127) as u8) | 128); }
+        else { self.body.push((l >> 28) as u8); self.body.push((((l >> 21) & 127) as u8) | 128); self.body.push((((l >> 14) & 127) as u8) | 128); self.body.push((((l >> 7) & 127) as u8) | 128); self.body.push(((l & 127) as u8) | 128); }
+        self.n = self.n.wrapping_add(1);
+    }
+    fn int(&mut self, v: i64) {
+        let mut enc = Vec::new();
+        if (0..=127).contains(&v) { enc.push(v as u8); }
+        else if v >= i16::MIN as i64 && v <= i16::MAX as i64 { enc.push(0xF1); enc.extend_from_slice(&(v as i16).to_le_bytes()); }
+        else if v >= i32::MIN as i64 && v <= i32::MAX as i64 { enc.push(0xF3); enc.extend_from_slice(&(v as i32).to_le_bytes()); }
+        else { enc.push(0xF4); enc.extend_from_slice(&v.to_le_bytes()); }
+        self.push_raw(&enc);
+    }
+    fn string(&mut self, b: &[u8]) {
+        let mut enc = Vec::new();
+        if b.len() <= 63 { enc.push(0x80 | b.len() as u8); }
+        else if b.len() < 4096 { enc.push(0xE0 | ((b.len() >> 8) as u8)); enc.push((b.len() & 0xff) as u8); }
+        else { enc.push(0xF0); enc.extend_from_slice(&(b.len() as u32).to_le_bytes()); }
+        enc.extend_from_slice(b);
+        self.push_raw(&enc);
+    }
+    fn finish(self) -> Vec<u8> {
+        let total = 6 + self.body.len() + 1;
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(&(total as u32).to_le_bytes());
+        out.extend_from_slice(&self.n.to_le_bytes());
+        out.extend_from_slice(&self.body);
+        out.push(0xFF);
+        out
+    }
+}
+fn encode_stream_listpack(entries: &[StreamEntry]) -> Option<Vec<u8>> {
+    let first = entries.first()?;
+    let master_fields: Vec<&[u8]> = first.fields.iter().map(|(f, _)| f.as_slice()).collect();
+    let nf_master = master_fields.len();
+    let mut w = LpWriter::new();
+    w.int(entries.len() as i64);
+    w.int(0);
+    w.int(nf_master as i64);
+    for f in &master_fields { w.string(f); }
+    w.int(0);
+    for e in entries {
+        let same = e.fields.len() == nf_master && e.fields.iter().zip(master_fields.iter()).all(|((f, _), mf)| f.as_slice() == *mf);
+        let flags: i64 = if same { 2 } else { 0 };
+        w.int(flags);
+        w.int(e.id.0.wrapping_sub(first.id.0) as i64);
+        w.int(e.id.1.wrapping_sub(first.id.1) as i64);
+        let nf = e.fields.len();
+        if !same { w.int(nf as i64); }
+        for (f, v) in &e.fields {
+            if !same { w.string(f); }
+            w.string(v);
+        }
+        let lp_count = if same { nf + 3 } else { nf * 2 + 4 };
+        w.int(lp_count as i64);
+    }
+    Some(w.finish())
+}
+fn lp_i64(b: &[u8]) -> Option<i64> { std::str::from_utf8(b).ok()?.parse::<i64>().ok() }
+fn rdb_len_usize(data: &[u8], pos: &mut usize) -> Option<usize> {
+    let (n, enc) = rdb_read_len(data, pos)?;
+    if enc { return None; }
+    Some(n)
+}
+fn rdb_len_u64(data: &[u8], pos: &mut usize) -> Option<u64> {
+    rdb_len_usize(data, pos).map(|n| n as u64)
+}
 fn rdb_encode(v: &KvValue) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     match v {
@@ -673,6 +748,55 @@ fn rdb_encode(v: &KvValue) -> Option<Vec<u8>> {
         KvValue::Hash(h) => {
             out.push(4); rdb_write_len(&mut out, h.len());
             for f in h { rdb_write_str(&mut out, &f.field); rdb_write_str(&mut out, &f.value); }
+        }
+        KvValue::Stream(st) => {
+            out.push(21);
+            let node_count = usize::from(!st.entries.is_empty());
+            rdb_write_len(&mut out, node_count);
+            if let Some(first) = st.entries.first() {
+                let mut nodekey = [0u8; 16];
+                nodekey[..8].copy_from_slice(&first.id.0.to_be_bytes());
+                nodekey[8..].copy_from_slice(&first.id.1.to_be_bytes());
+                rdb_write_str(&mut out, &nodekey);
+                let lp = encode_stream_listpack(&st.entries)?;
+                rdb_write_str(&mut out, &lp);
+            }
+            rdb_write_len(&mut out, st.entries.len());
+            rdb_write_len(&mut out, st.last_id.0 as usize);
+            rdb_write_len(&mut out, st.last_id.1 as usize);
+            let first_id = st.entries.first().map(|e| e.id).unwrap_or((0, 0));
+            rdb_write_len(&mut out, first_id.0 as usize);
+            rdb_write_len(&mut out, first_id.1 as usize);
+            rdb_write_len(&mut out, st.max_deleted_entry_id.0 as usize);
+            rdb_write_len(&mut out, st.max_deleted_entry_id.1 as usize);
+            rdb_write_len(&mut out, st.entries_added as usize);
+            rdb_write_len(&mut out, st.groups.len());
+            for g in &st.groups {
+                rdb_write_str(&mut out, &g.name);
+                rdb_write_len(&mut out, g.last_id.0 as usize);
+                rdb_write_len(&mut out, g.last_id.1 as usize);
+                rdb_write_len(&mut out, g.entries_read.unwrap_or(u64::MAX) as usize);
+                rdb_write_len(&mut out, g.pending.len());
+                for p in &g.pending {
+                    out.extend_from_slice(&p.id.0.to_be_bytes());
+                    out.extend_from_slice(&p.id.1.to_be_bytes());
+                    out.extend_from_slice(&(p.delivery_time_ms as i64).to_le_bytes());
+                    rdb_write_len(&mut out, p.delivery_count as usize);
+                }
+                rdb_write_len(&mut out, g.consumers.len());
+                for c in &g.consumers {
+                    rdb_write_str(&mut out, &c.name);
+                    out.extend_from_slice(&(c.seen_time_ms as i64).to_le_bytes());
+                    let active = c.active_time_ms.unwrap_or(c.seen_time_ms);
+                    out.extend_from_slice(&(active as i64).to_le_bytes());
+                    let mine: Vec<&PendingEntry> = g.pending.iter().filter(|p| p.consumer == c.name).collect();
+                    rdb_write_len(&mut out, mine.len());
+                    for p in mine {
+                        out.extend_from_slice(&p.id.0.to_be_bytes());
+                        out.extend_from_slice(&p.id.1.to_be_bytes());
+                    }
+                }
+            }
         }
         _ => return None,
     }
@@ -708,6 +832,38 @@ fn rdb_read_len(data: &[u8], pos: &mut usize) -> Option<(usize, bool)> {
         _ => None,
     }
 }
+fn lzf_decompress(input: &[u8], expected: usize) -> Option<Vec<u8>> {
+    let mut out: Vec<u8> = Vec::with_capacity(expected);
+    let mut i = 0usize;
+    while i < input.len() {
+        let ctrl = input[i] as usize;
+        i += 1;
+        if ctrl < 32 {
+            let len = ctrl + 1;
+            if i + len > input.len() { return None; }
+            out.extend_from_slice(&input[i..i + len]);
+            i += len;
+        } else {
+            let mut len = ctrl >> 5;
+            let mut ref_off = (ctrl & 0x1f) << 8;
+            if len == 7 {
+                len += *input.get(i)? as usize;
+                i += 1;
+            }
+            ref_off += *input.get(i)? as usize;
+            i += 1;
+            let ref_pos = out.len().checked_sub(ref_off + 1)?;
+            let len = len + 2;
+            for k in 0..len {
+                let b = *out.get(ref_pos + k)?;
+                out.push(b);
+            }
+        }
+        if out.len() > expected { return None; }
+    }
+    if out.len() != expected { return None; }
+    Some(out)
+}
 fn rdb_read_str(data: &[u8], pos: &mut usize) -> Option<Vec<u8>> {
     let (len, enc) = rdb_read_len(data, pos)?;
     if !enc {
@@ -721,6 +877,17 @@ fn rdb_read_str(data: &[u8], pos: &mut usize) -> Option<Vec<u8>> {
             0 => { let b = *data.get(*pos)? as i8; *pos += 1; Some(b.to_string().into_bytes()) }
             1 => { let a=[*data.get(*pos)?,*data.get(*pos+1)?]; *pos+=2; Some(i16::from_le_bytes(a).to_string().into_bytes()) }
             2 => { let a:[u8;4] = data.get(*pos..*pos+4)?.try_into().ok()?; *pos+=4; Some(i32::from_le_bytes(a).to_string().into_bytes()) }
+            3 => {
+                let (clen, enc2) = rdb_read_len(data, pos)?;
+                if enc2 { return None; }
+                let (ulen, enc3) = rdb_read_len(data, pos)?;
+                if enc3 { return None; }
+                let end = pos.checked_add(clen)?;
+                if end > data.len() { return None; }
+                let comp = &data[*pos..end];
+                *pos = end;
+                lzf_decompress(comp, ulen)
+            }
             _ => None,
         }
     }
@@ -887,6 +1054,118 @@ fn rdb_decode_object(data: &[u8], pos: &mut usize) -> Option<KvValue> {
             }
             Some(KvValue::Set(s))
         }
+        15 | 19 | 21 => {
+            let nodes = rdb_len_usize(data, pos)?;
+            let mut entries: Vec<StreamEntry> = Vec::new();
+            for _ in 0..nodes {
+                let nk = rdb_read_str(data, pos)?;
+                if nk.len() != 16 { return None; }
+                let master_ms = u64::from_be_bytes(nk[0..8].try_into().ok()?);
+                let master_seq = u64::from_be_bytes(nk[8..16].try_into().ok()?);
+                let raw = rdb_read_str(data, pos)?;
+                let els = listpack_decode(&raw)?;
+                if els.len() < 4 { return None; }
+                let master_n = lp_i64(els.get(2)?)?;
+                if master_n < 0 { return None; }
+                let master_n = master_n as usize;
+                if els.len() < 4 + master_n { return None; }
+                let master_fields = &els[3..3 + master_n];
+                let mut i = 4 + master_n;
+                while i < els.len() {
+                    let flags = lp_i64(els.get(i)?)?;
+                    let dms = lp_i64(els.get(i + 1)?)?;
+                    let dseq = lp_i64(els.get(i + 2)?)?;
+                    i += 3;
+                    let same = flags & 2 != 0;
+                    let nf = if same { master_n } else {
+                        let v = lp_i64(els.get(i)?)?;
+                        if v < 0 { return None; }
+                        i += 1;
+                        v as usize
+                    };
+                    let mut fields = Vec::with_capacity(nf);
+                    let mut mf_iter = master_fields.iter();
+                    for _ in 0..nf {
+                        let f = if same {
+                            mf_iter.next()?.clone()
+                        } else {
+                            let x = els.get(i)?.clone();
+                            i += 1;
+                            x
+                        };
+                        let v = els.get(i)?.clone(); i += 1;
+                        fields.push((f, v));
+                    }
+                    let _lp_count = lp_i64(els.get(i)?)?;
+                    i += 1;
+                    if flags & 1 == 0 {
+                        entries.push(StreamEntry {
+                            id: (master_ms.wrapping_add(dms as u64), master_seq.wrapping_add(dseq as u64)),
+                            fields,
+                        });
+                    }
+                }
+            }
+            entries.sort_by_key(|e| e.id);
+            let _length = rdb_len_usize(data, pos)?;
+            let last_id = (rdb_len_u64(data, pos)?, rdb_len_u64(data, pos)?);
+            let (first_id, max_deleted_entry_id, entries_added) = if ty >= 19 {
+                let first_id = (rdb_len_u64(data, pos)?, rdb_len_u64(data, pos)?);
+                let max_deleted = (rdb_len_u64(data, pos)?, rdb_len_u64(data, pos)?);
+                let added = rdb_len_u64(data, pos)?;
+                (first_id, max_deleted, added)
+            } else {
+                ((0, 0), (0, 0), entries.len() as u64)
+            };
+            let _ = first_id;
+            let ng = rdb_len_usize(data, pos)?;
+            let mut groups = Vec::new();
+            for _ in 0..ng {
+                let name = rdb_read_str(data, pos)?;
+                let gid_ms = rdb_len_u64(data, pos)?;
+                let gid_seq = rdb_len_u64(data, pos)?;
+                let entries_read = if ty >= 19 {
+                    let off = rdb_len_u64(data, pos)?;
+                    if off == u64::MAX { None } else { Some(off) }
+                } else { None };
+                let pel_n = rdb_len_usize(data, pos)?;
+                let mut pel: Vec<((u64,u64), u64, u64)> = Vec::new();
+                for _ in 0..pel_n {
+                    let idb = data.get(*pos..*pos + 16)?; *pos += 16;
+                    let id = (u64::from_be_bytes(idb[0..8].try_into().ok()?), u64::from_be_bytes(idb[8..16].try_into().ok()?));
+                    let tbytes: [u8;8] = data.get(*pos..*pos + 8)?.try_into().ok()?; *pos += 8;
+                    let t = i64::from_le_bytes(tbytes) as u64;
+                    let dc = rdb_len_u64(data, pos)?;
+                    pel.push((id, t, dc));
+                }
+                let nc = rdb_len_usize(data, pos)?;
+                let mut consumers = Vec::new();
+                let mut owner: Vec<((u64,u64), Vec<u8>)> = Vec::new();
+                for _ in 0..nc {
+                    let cname = rdb_read_str(data, pos)?;
+                    let seen_b: [u8;8] = data.get(*pos..*pos + 8)?.try_into().ok()?; *pos += 8;
+                    let seen = i64::from_le_bytes(seen_b) as u64;
+                    let active = if ty >= 21 {
+                        let ab: [u8;8] = data.get(*pos..*pos + 8)?.try_into().ok()?; *pos += 8;
+                        Some(i64::from_le_bytes(ab) as u64)
+                    } else { Some(seen) };
+                    let cp_n = rdb_len_usize(data, pos)?;
+                    for _ in 0..cp_n {
+                        let idb = data.get(*pos..*pos + 16)?; *pos += 16;
+                        let id = (u64::from_be_bytes(idb[0..8].try_into().ok()?), u64::from_be_bytes(idb[8..16].try_into().ok()?));
+                        owner.push((id, cname.clone()));
+                    }
+                    consumers.push(StreamConsumer { name: cname, seen_time_ms: seen, active_time_ms: active });
+                }
+                let mut pending = Vec::new();
+                for (id, t, dc) in pel {
+                    let cons = owner.iter().find(|(i, _)| *i == id).map(|(_, n)| n.clone()).unwrap_or_default();
+                    pending.push(PendingEntry { id, consumer: cons, delivery_time_ms: t, delivery_count: dc });
+                }
+                groups.push(StreamGroup { name, last_id: (gid_ms, gid_seq), entries_read, consumers, pending });
+            }
+            Some(KvValue::Stream(StreamData { entries, last_id, entries_added, max_deleted_entry_id, groups }))
+        }
         _ => None,
     }
 }
@@ -918,10 +1197,28 @@ fn cmd_restore(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue
     if ttl < 0 { return Err(error("ERR Invalid TTL value, must be >= 0")); }
     let mut replace = false;
     let mut absttl = false;
-    for a in args.iter().skip(3) {
-        match upper(a).as_str() {
-            "REPLACE" => replace = true,
-            "ABSTTL" => absttl = true,
+    let mut seen_meta = false;
+    let mut i = 3usize;
+    while i < args.len() {
+        match upper(&args[i]).as_str() {
+            "REPLACE" => { replace = true; i += 1; }
+            "ABSTTL" => { absttl = true; i += 1; }
+            "IDLETIME" => {
+                if i + 1 >= args.len() { return Err(syntax()); }
+                if seen_meta { return Err(syntax()); }
+                let v = parse_i64(&args[i + 1]).map_err(|_| error("ERR value is not an integer or out of range"))?;
+                if v < 0 { return Err(error("ERR Invalid IDLETIME value, must be >= 0")); }
+                seen_meta = true;
+                i += 2;
+            }
+            "FREQ" => {
+                if i + 1 >= args.len() { return Err(syntax()); }
+                if seen_meta { return Err(syntax()); }
+                let v = parse_i64(&args[i + 1]).map_err(|_| error("ERR value is not an integer or out of range"))?;
+                if !(0..=255).contains(&v) { return Err(error("ERR Invalid FREQ value, must be >= 0 and <= 255")); }
+                seen_meta = true;
+                i += 2;
+            }
             _ => return Err(syntax()),
         }
     }
@@ -978,7 +1275,7 @@ fn cmd_object(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue>
                         });
                         if all_ints { "intset" } else { "listpack" }
                     }
-                    KvValue::List(l) => if l.len() <= 128 { "listpack" } else { "quicklist" },
+                    KvValue::List(_) => "listpack",
                     KvValue::ZSet(_) => "listpack",
                     KvValue::Stream(_) => "stream",
                 })),
@@ -1143,6 +1440,7 @@ fn cmd_getrange(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValu
     let start = parse_i64(&args[1])?;
     let end = parse_i64(&args[2])?;
     let s = match get_string(store, &args[0])? { Some((s, _)) => s, None => return Ok(bulk("")) };
+    if start < 0 && end < 0 && start > end { return Ok(bulk("")); }
     let len = s.len() as i64;
     let mut a = if start < 0 { len + start } else { start };
     let mut b = if end < 0 { len + end } else { end };
@@ -1180,7 +1478,7 @@ fn cmd_mget(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
     Ok(RespValue::Array(Some(out)))
 }
 fn cmd_mset(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
-    if args.len() < 2 || !args.len().is_multiple_of(2) { return Err(syntax()); }
+    if args.len() < 2 || !args.len().is_multiple_of(2) { return Err(error("ERR wrong number of arguments for 'mset' command")); }
     let db = store.db();
     let mut ops = Vec::with_capacity(args.len() / 2);
     let mut i = 0;
@@ -1192,7 +1490,7 @@ fn cmd_mset(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
     Ok(simple("OK"))
 }
 fn cmd_msetnx(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
-    if args.len() < 2 || !args.len().is_multiple_of(2) { return Err(syntax()); }
+    if args.len() < 2 || !args.len().is_multiple_of(2) { return Err(error("ERR wrong number of arguments for 'msetnx' command")); }
     for i in (0..args.len()).step_by(2) {
         if live_entry(store, &args[i])?.is_some() { return Ok(RespValue::Integer(0)); }
     }
@@ -2090,7 +2388,7 @@ fn cmd_hsetex(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue>
     if i >= args.len() || !eqi(&args[i], "FIELDS") || i + 2 > args.len() {
         return Err(mandatory_fields_error());
     }
-    let nfields = parse_i64(&args[i + 1])?;
+    let nfields = parse_i64(&args[i + 1]).map_err(|_| error("ERR invalid number of fields"))?;
     if nfields < 1 { return Err(error("ERR invalid number of fields")); }
     let need = nfields as usize * 2;
     if args.len() != i + 2 + need {

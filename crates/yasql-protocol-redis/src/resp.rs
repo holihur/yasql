@@ -70,12 +70,14 @@ pub fn encode_reply_proto(value: &RespValue, proto: u8, out: &mut Vec<u8>) {
             out.extend_from_slice(b"\r\n");
         }
         RespValue::Bulk(Some(data)) => encode_bulk(data, out),
-        RespValue::Verbatim(data) => {
+        RespValue::Verbatim(fmt, data) => {
             if r3 {
-                let n = data.len() + 4;
+                let n = data.len() + fmt.len() + 1;
                 out.push(b'=');
                 out.extend_from_slice(n.to_string().as_bytes());
-                out.extend_from_slice(b"\r\ntxt:");
+                out.extend_from_slice(b"\r\n");
+                out.extend_from_slice(fmt.as_bytes());
+                out.push(b':');
                 out.extend_from_slice(data);
                 out.extend_from_slice(b"\r\n");
             } else {
@@ -347,6 +349,7 @@ pub fn read_command<R: BufRead>(reader: &mut R) -> io::Result<Option<Vec<Vec<u8>
         let mut args = Vec::new();
         let mut cur = Vec::new();
         let mut quote: Option<u8> = None;
+        let mut has_token = false;
         let mut i = 0usize;
         while i < line.len() {
             let c = line[i];
@@ -361,16 +364,22 @@ pub fn read_command<R: BufRead>(reader: &mut R) -> io::Result<Option<Vec<Vec<u8>
                 }
             } else if c == b'"' || c == b'\'' {
                 quote = Some(c);
+                has_token = true;
             } else if c.is_ascii_whitespace() {
-                if !cur.is_empty() {
+                if has_token {
                     args.push(std::mem::take(&mut cur));
+                    has_token = false;
                 }
             } else {
                 cur.push(c);
+                has_token = true;
             }
             i += 1;
         }
-        if !cur.is_empty() {
+        if quote.is_some() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "ERR Protocol error: unbalanced quotes in request"));
+        }
+        if has_token {
             args.push(cur);
         }
         if !args.is_empty() {

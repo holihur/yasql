@@ -273,7 +273,7 @@ def lua_and_function_checks(r, rp):
     bad_flush = r.cmd("FUNCTION", "FLUSH", "BOGUS")
     assert bad_flush[0] == "-" and "SYNC|ASYNC" in bad_flush[1], bad_flush
     dumped = bulk(r, "FUNCTION", "DUMP")
-    assert dumped.startswith(b"YASQLFUNC1")
+    assert dumped[:1] == b"\xf5" and dumped[-10:-8] == b"\x0c\x00"
     ok(r, "FUNCTION", "DELETE", "behavlib")
     assert r.cmd("FCALL", "add", "0")[0] == "-"
     ok(r, "FUNCTION", "RESTORE", dumped)
@@ -526,8 +526,9 @@ def admin_command_checks(r):
     assert r.cmd("LATENCY", "DOCTOR")[0] in ("$", "*")
     assert r.cmd("LATENCY", "HELP")[0] == "*"
     assert r.cmd("LOLWUT")[0] == "$"
-    assert r.cmd("DEBUG", "HELP")[0] == "*"
-    assert r.cmd("DEBUG", "SLEEP", "0") == ("+", "OK")
+    dbg = r.cmd("DEBUG", "HELP")
+    assert dbg[0] == "-" and "DEBUG command not allowed" in dbg[1], dbg
+    assert r.cmd("DEBUG", "SLEEP", "0")[0] == "-"
     assert r.cmd("MODULE", "LIST") == ("*", [])
     assert r.cmd("MODULE", "HELP")[0] == "*"
     for cmd in (("ASKING",), ("READONLY",), ("READWRITE",), ("SFLUSH",), ("RESTORE-ASKING", "k", "0", "x")):
@@ -551,8 +552,8 @@ def admin_command_checks(r):
     assert r.cmd("ACL", "GETUSER", "acltest") == ("$", None)
     assert r.cmd("ACL", "DRYRUN", "acltest", "PING")[0] == "-"
     assert "secret" not in str(r.cmd("ACL", "LIST")[1])
-    ok(r, "ACL", "SAVE")
-    ok(r, "ACL", "LOAD")
+    assert r.cmd("ACL", "SAVE")[0] == "-" and "ACL file" in r.cmd("ACL", "SAVE")[1]
+    assert r.cmd("ACL", "LOAD")[0] == "-" and "ACL file" in r.cmd("ACL", "LOAD")[1]
     assert r.cmd("ACL", "HELP")[0] == "*"
     assert r.cmd("CONFIG", "HELP")[0] == "*"
     assert r.cmd("CLIENT", "HELP")[0] == "*"
@@ -1302,6 +1303,100 @@ def final_audit_checks(r, rp):
     ok(r, "FLUSHALL")
 
 
+def latest_round_checks(r, rp):
+    ok(r, "SELECT", "0")
+    ok(r, "FLUSHALL")
+    # SWAPDB swaps overlapping keys without data loss.
+    ok(r, "SET", "sw0", "v0")
+    ok(r, "SELECT", "1"); ok(r, "SET", "sw1", "v1"); ok(r, "SET", "sw0", "other")
+    ok(r, "SELECT", "0"); ok(r, "SWAPDB", "0", "1")
+    ok(r, "SELECT", "1")
+    assert bulk(r, "GET", "sw0") == b"v0" and r.cmd("GET", "sw1") == ("$", None)
+    ok(r, "SELECT", "0")
+    assert bulk(r, "GET", "sw0") == b"other" and bulk(r, "GET", "sw1") == b"v1"
+    ok(r, "FLUSHALL")
+    # GETRANGE negative start/end cross.
+    ok(r, "SET", "gr", "v")
+    assert r.cmd("GETRANGE", "gr", "-1", "-5") == ("$", b"")
+    # GEO store ordering/STOREDIST/validation.
+    ok(r, "FLUSHALL")
+    assert integer(r, "GEOADD", "gg", "13.361389", "38.115556", "Palermo") == 1
+    assert integer(r, "GEOADD", "gg", "15.087269", "37.502669", "Catania") == 1
+    assert integer(r, "GEOSEARCHSTORE", "gd", "gg", "FROMLONLAT", "15", "37", "BYRADIUS", "200", "km", "ASC") == 2
+    assert arr(r, "ZRANGE", "gd", "0", "-1") == [("$", b"Palermo"), ("$", b"Catania")]
+    assert integer(r, "ZRANK", "gd", "Palermo") == 0
+    assert integer(r, "GEOSEARCHSTORE", "gd2", "gg", "FROMLONLAT", "15", "37", "BYRADIUS", "200", "km", "ASC", "STOREDIST") == 2
+    z2 = arr(r, "ZRANGE", "gd2", "0", "-1", "WITHSCORES")
+    assert z2[0] == ("$", b"Catania") and z2[2] == ("$", b"Palermo")
+    assert abs(float(z2[1][1]) - 56.4412578701582) < 1e-9
+    assert r.cmd("GEOSEARCH", "gg", "FROMLONLAT", "200", "37", "BYRADIUS", "200", "km") == (
+        "-", "ERR invalid longitude,latitude pair 200.000000,37.000000"
+    )
+    # ZSet BYLEX/WITHSCORES and negative LIMIT.
+    ok(r, "FLUSHALL")
+    assert integer(r, "ZADD", "zl", "0", "a", "0", "b", "0", "c") == 3
+    assert r.cmd("ZRANGE", "zl", "-", "+", "BYLEX", "WITHSCORES") == (
+        "-", "ERR syntax error, WITHSCORES not supported in combination with BYLEX"
+    )
+    assert r.cmd("ZRANGEBYSCORE", "zl", "-inf", "+inf", "LIMIT", "-1", "1") == ("*", [])
+    # Stream max-deleted-entry-id/error/validation semantics.
+    ok(r, "FLUSHALL")
+    assert bulk(r, "XADD", "st", "1-1", "a", "1") == b"1-1"
+    assert integer(r, "XDEL", "st", "1-1") == 1
+    info = arr(r, "XINFO", "STREAM", "st")
+    pairs = {info[i][1]: info[i + 1][1] for i in range(0, len(info), 2)}
+    assert pairs[b"max-deleted-entry-id"] == b"1-1"
+    assert r.cmd("XSETID", "st", "0-0") == (
+        "-", "ERR The ID specified in XSETID is smaller than current max_deleted_entry_id"
+    )
+    assert r.cmd("XADD", "st", "LIMIT", "1", "*", "f", "1") == (
+        "-", "ERR syntax error, LIMIT cannot be used without specifying a trimming strategy"
+    )
+    assert r.cmd("XINFO", "STREAM", "st", "BAD") == (
+        "-", "ERR unknown subcommand or wrong number of arguments for 'STREAM'. Try XINFO HELP."
+    )
+    assert r.cmd("XGROUP", "CREATE", "st", "g2", "0-0", "ENTRIESREAD", "-2") == (
+        "-", "ERR value for ENTRIESREAD must be positive or -1"
+    )
+    assert r.cmd("XAUTOCLAIM", "st", "gx", "c", "0", "0", "COUNT", "0") == (
+        "-", "ERR COUNT must be > 0"
+    )
+    # Format/admin error wording and small maxmemory eviction baseline.
+    ok(r, "FLUSHALL")
+    assert r.cmd("MSET", "a", "1", "b") == ("-", "ERR wrong number of arguments for 'mset' command")
+    assert r.cmd("MSETNX", "a", "1", "b") == ("-", "ERR wrong number of arguments for 'msetnx' command")
+    assert r.cmd("EXEC", "extra") == (
+        "-", "EXECABORT Transaction discarded because of: wrong number of arguments for 'exec' command"
+    )
+    assert r.cmd("HELLO", "bad") == ("-", "ERR Protocol version is not an integer or out of range")
+    assert r.cmd("COMMAND", "GETKEYS", "get") == ("-", "ERR Invalid number of arguments specified for command")
+    assert r.cmd("CONFIG", "SET", "maxmemory", "100", "bad") == ("-", "ERR syntax error")
+    assert r.cmd("HSETEX", "h", "FIELDS", "x", "a", "1") == ("-", "ERR invalid number of fields")
+    assert r.cmd("GEOADD", "g", "NX", "XX", "1", "1", "x") == ("-", "ERR syntax error")
+    assert r.cmd("CLIENT", "TRACKING", "ON", "PREFIX", "a", "PREFIX", "b") == (
+        "-", "ERR PREFIX option requires BCAST mode to be enabled"
+    )
+    assert r.cmd("CLIENT", "PAUSE", "1", "BAD") == ("-", "ERR CLIENT PAUSE mode must be WRITE or ALL")
+    assert r.cmd("CLIENT", "PAUSE", "-1") == ("-", "ERR timeout is negative")
+    assert r.cmd("SLOWLOG", "GET", "x") == ("-", "ERR count should be greater than or equal to -1")
+    ok(r, "FLUSHALL")
+    ok(r, "CONFIG", "SET", "maxmemory", "1", "maxmemory-policy", "allkeys-lru")
+    assert r.cmd("SET", "oom", "v") == ("-", "OOM command not allowed when used memory > 'maxmemory'.")
+    ok(r, "CONFIG", "SET", "maxmemory", "0", "maxmemory-policy", "noeviction")
+    # PFDEBUG GETREG marks dense; large list encoding; RDB stream type.
+    ok(r, "FLUSHALL")
+    assert integer(r, "PFADD", "pfs", "a", "b") == 1
+    assert r.cmd("PFDEBUG", "ENCODING", "pfs") == ("+", "sparse")
+    arr(r, "PFDEBUG", "GETREG", "pfs")
+    assert r.cmd("PFDEBUG", "ENCODING", "pfs") == ("+", "dense")
+    assert integer(r, "RPUSH", "l200", *[str(i) for i in range(200)]) == 200
+    assert r.cmd("OBJECT", "ENCODING", "l200") == ("$", b"listpack")
+    assert bulk(r, "XADD", "sdump", "1-1", "a", "1") == b"1-1"
+    sd = bulk(r, "DUMP", "sdump")
+    assert sd[:1] == b"\x15"
+    ok(r, "FLUSHALL")
+
+
 def redis_behavior_checks(rp):
     r = Resp(rp)
     try:
@@ -1316,5 +1411,6 @@ def redis_behavior_checks(rp):
         audit_followup_checks(r, rp)
         latest_audit_checks(r, rp)
         final_audit_checks(r, rp)
+        latest_round_checks(r, rp)
     finally:
         r.close()

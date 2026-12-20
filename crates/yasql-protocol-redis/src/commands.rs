@@ -513,7 +513,7 @@ fn handle_hello(args: &[Vec<u8>], state: &mut ConnState, cfg: &RedisConfig) -> R
     if i < args.len() {
         let proto = match parse_i64_arg(&args[i]) {
             Ok(p) => p,
-            Err(e) => return e,
+            Err(_) => return err("ERR Protocol version is not an integer or out of range"),
         };
         if proto != 2 && proto != 3 {
             return err("NOPROTO unsupported protocol version");
@@ -673,7 +673,7 @@ fn handle_client(args: &[Vec<u8>], state: &mut ConnState, resolved: &Resolved) -
             }
             simple("OK")
         }
-        "INFO" => RespValue::Verbatim(client_line(state).into_bytes()),
+        "INFO" => RespValue::Verbatim("txt".into(), client_line(state).into_bytes()),
         "LIST" => {
             if args.len() > 2 {
                 let opt = String::from_utf8_lossy(&args[2]).to_ascii_uppercase();
@@ -689,7 +689,7 @@ fn handle_client(args: &[Vec<u8>], state: &mut ConnState, resolved: &Resolved) -
             drop(reg);
             lines.sort_by_key(|x| x.0);
             let joined = lines.into_iter().map(|x| x.1).collect::<Vec<_>>().join("\n");
-            RespValue::Verbatim(format!("{}\n", joined).into_bytes())
+            RespValue::Verbatim("txt".into(), format!("{}\n", joined).into_bytes())
         }
         "GETREDIR" => RespValue::Integer(if state.tracking { state.tracking_redirect } else { -1 }),
         "KILL" => {
@@ -735,12 +735,14 @@ fn handle_client(args: &[Vec<u8>], state: &mut ConnState, resolved: &Resolved) -
             let mut mode = 0u8;
             let mut redirect: Option<u64> = None;
             let mut prefixes: Vec<Vec<u8>> = Vec::new();
+            let mut bcast = false;
             let mut i = 3usize;
             while i < args.len() {
                 match String::from_utf8_lossy(&args[i]).to_ascii_uppercase().as_str() {
                     "OPTIN" => { mode = 1; i += 1; }
                     "OPTOUT" => { mode = 2; i += 1; }
-                    "BCAST" | "NOLOOP" => { i += 1; }
+                    "BCAST" => { bcast = true; i += 1; }
+                    "NOLOOP" => { i += 1; }
                     "REDIRECT" => {
                         if i + 1 >= args.len() { return err("ERR syntax error"); }
                         let raw = String::from_utf8_lossy(&args[i + 1]);
@@ -758,6 +760,9 @@ fn handle_client(args: &[Vec<u8>], state: &mut ConnState, resolved: &Resolved) -
             }
             match on.as_str() {
                 "ON" => {
+                    if !prefixes.is_empty() && !bcast {
+                        return err("ERR PREFIX option requires BCAST mode to be enabled");
+                    }
                     if let Some(id) = redirect {
                         if id == 0 || !client_exists(id) {
                             return err("ERR The client ID you want redirect to does not exist");
@@ -785,21 +790,21 @@ fn handle_client(args: &[Vec<u8>], state: &mut ConnState, resolved: &Resolved) -
             if args.len() != 3 {
                 return err("ERR syntax error");
             }
+            if !state.tracking {
+                return err("ERR CLIENT CACHING can be called only when the client is in tracking mode with OPTIN or OPTOUT mode enabled");
+            }
             let opt = String::from_utf8_lossy(&args[2]).to_ascii_uppercase();
             let is_yes = match opt.as_str() {
                 "YES" => true,
                 "NO" => false,
                 _ => return err("ERR syntax error"),
             };
-            if !state.tracking || state.tracking_mode == 0 {
-                if state.tracking {
-                    return err(format!(
-                        "ERR CLIENT CACHING {} is only valid when tracking is enabled in {} mode.",
-                        opt,
-                        if is_yes { "OPTIN" } else { "OPTOUT" }
-                    ));
-                }
-                return err("ERR CLIENT CACHING can be called only when the client is in tracking mode with OPTIN or OPTOUT mode enabled");
+            if state.tracking_mode == 0 {
+                return err(format!(
+                    "ERR CLIENT CACHING {} is only valid when tracking is enabled in {} mode.",
+                    opt,
+                    if is_yes { "OPTIN" } else { "OPTOUT" }
+                ));
             }
             if is_yes && state.tracking_mode != 1 {
                 return err("ERR CLIENT CACHING YES is only valid when tracking is enabled in OPTIN mode.");
@@ -825,7 +830,30 @@ fn handle_client(args: &[Vec<u8>], state: &mut ConnState, resolved: &Resolved) -
                 _ => err("ERR syntax error"),
             }
         }
-        "PAUSE" | "UNPAUSE" => simple("OK"),
+        "PAUSE" => {
+            if args.len() < 3 || args.len() > 4 {
+                return err("ERR wrong number of arguments for 'client|pause' command");
+            }
+            let raw = String::from_utf8_lossy(&args[2]).into_owned();
+            let timeout = match raw.parse::<i64>() {
+                Ok(v) => v,
+                Err(_) => return err("ERR timeout is not an integer or out of range"),
+            };
+            if timeout < 0 { return err("ERR timeout is negative"); }
+            if args.len() == 4 {
+                let mode = String::from_utf8_lossy(&args[3]).to_ascii_uppercase();
+                if !matches!(mode.as_str(), "WRITE" | "ALL") {
+                    return err("ERR CLIENT PAUSE mode must be WRITE or ALL");
+                }
+            }
+            simple("OK")
+        }
+        "UNPAUSE" => {
+            if args.len() != 2 {
+                return err("ERR wrong number of arguments for 'client|unpause' command");
+            }
+            simple("OK")
+        }
         "TRACKINGINFO" => {
             let flags = if !state.tracking {
                 vec![bulk_str("off")]
@@ -890,7 +918,9 @@ fn command_get_keys(args: &[Vec<u8>], with_flags: bool) -> RespValue {
     if args.len() < 3 { return err("ERR Invalid command specified"); }
     let inner_args = args[2..].to_vec();
     let Ok(inner) = resolve_command(&inner_args) else { return err("ERR Invalid command specified"); };
-    if let Err(e) = validate_arity(inner.spec, inner_args.len()) { return e; }
+    if validate_arity(inner.spec, inner_args.len()).is_err() {
+        return err("ERR Invalid number of arguments specified for command");
+    }
     let reg = registry();
     let Some(info) = reg.info_map.get(&inner.display_lower) else { return err("ERR Invalid command specified"); };
     let RespValue::Array(Some(f)) = info else { return err("ERR Invalid command specified"); };
@@ -1057,8 +1087,11 @@ fn config_get(args: &[Vec<u8>]) -> RespValue {
 }
 
 fn config_set(args: &[Vec<u8>]) -> RespValue {
-    if args.len() < 4 || !args.len().is_multiple_of(2) {
+    if args.len() < 4 {
         return err("ERR wrong number of arguments for 'config|set' command");
+    }
+    if !args.len().is_multiple_of(2) {
+        return err("ERR syntax error");
     }
     let mut i = 2usize;
     while i < args.len() {
@@ -1158,7 +1191,7 @@ fn handle_info(args: &[Vec<u8>], state: &ConnState, storage: &Arc<dyn Storage>) 
         out.push_str("\r\n");
     }
     let _ = (keys_count, expires);
-    RespValue::Verbatim(out.into_bytes())
+    RespValue::Verbatim("txt".into(), out.into_bytes())
 }
 
 fn handle_time() -> RespValue {
@@ -1360,7 +1393,7 @@ fn handle_acl(args: &[Vec<u8>], resolved: &Resolved, state: &ConnState) -> RespV
             bulk_str(acl_hex(bits))
         }
         "LOG" => if args.get(2).is_some_and(|a| a.eq_ignore_ascii_case(b"RESET")) { simple("OK") } else { RespValue::Array(Some(vec![])) },
-        "LOAD" | "SAVE" => simple("OK"),
+        "LOAD" | "SAVE" => err("ERR This Redis instance is not configured to use an ACL file. You may want to specify users via the ACL SETUSER command and then issue a CONFIG REWRITE (assuming you have a Redis configuration file set) in order to store users in the Redis configuration."),
         "DRYRUN" => {
             let Some(name) = args.get(2).map(|u| String::from_utf8_lossy(u).into_owned()) else {
                 return err("ERR wrong number of arguments for 'acl|dryrun' command");
@@ -1437,8 +1470,8 @@ fn handle_memory(args: &[Vec<u8>], resolved: &Resolved, storage: &Arc<dyn Storag
                 (bulk_str("keys.count"), RespValue::Integer(0)),
             ])
         }
-        "DOCTOR" => bulk_str("Sam, I detected a few issues in this Redis instance memory implants:\n * yasql memory statistics are approximate\n"),
-        "MALLOC-STATS" => bulk_str("yasql allocator statistics\n"),
+        "DOCTOR" => bulk_str("Hi Sam, this instance is empty or is using very little memory, my issues detector can't be used in these conditions. Please, leave for your mission on Earth and fill it with some data. The new Sam and I will be back to our programming as soon as I finished rebooting.\n"),
+        "MALLOC-STATS" => bulk_str("Stats not supported for the current allocator"),
         "PURGE" => simple("OK"),
         "HELP" => help_reply("memory|help"),
         _ => err("ERR Unknown subcommand for MEMORY"),
@@ -1447,7 +1480,13 @@ fn handle_memory(args: &[Vec<u8>], resolved: &Resolved, storage: &Arc<dyn Storag
 fn handle_slowlog(args: &[Vec<u8>], resolved: &Resolved) -> RespValue {
     match resolved.sub.unwrap_or("") {
         "GET" => {
-            let count = args.get(2).and_then(|a| std::str::from_utf8(a).ok()).and_then(|s| s.parse::<i64>().ok()).unwrap_or(10);
+            let count = match args.get(2) {
+                None => 10,
+                Some(a) => match std::str::from_utf8(a).ok().and_then(|s| s.parse::<i64>().ok()) {
+                    Some(v) if v >= -1 => v,
+                    _ => return err("ERR count should be greater than or equal to -1"),
+                },
+            };
             let st = slowlog_state().lock().unwrap_or_else(|e| e.into_inner());
             let lim = if count < 0 { st.1.len() } else { count as usize };
             let entries: Vec<RespValue> = st.1.iter().take(lim).map(|e| RespValue::Array(Some(vec![
@@ -1473,34 +1512,41 @@ fn handle_slowlog(args: &[Vec<u8>], resolved: &Resolved) -> RespValue {
         _ => err("ERR Unknown subcommand for SLOWLOG"),
     }
 }
-fn handle_latency(_args: &[Vec<u8>], resolved: &Resolved) -> RespValue {
+fn handle_latency(args: &[Vec<u8>], resolved: &Resolved) -> RespValue {
     match resolved.sub.unwrap_or("") {
-        "LATEST" | "HISTORY" | "GRAPH" | "DOCTOR" | "HISTOGRAM" => RespValue::Array(Some(vec![])),
+        "LATEST" => RespValue::Array(Some(vec![])),
+        "HISTORY" | "GRAPH" | "HISTOGRAM" => {
+            if args.len() != 3 {
+                return err(format!("ERR wrong number of arguments for 'latency|{}' command", resolved.sub.unwrap_or("").to_ascii_lowercase()));
+            }
+            RespValue::Array(Some(vec![]))
+        }
+        "DOCTOR" => bulk_str("I'm sorry, Dave, I can't do that. Latency monitoring is disabled in this Redis instance. You may use \"CONFIG SET latency-monitor-threshold <milliseconds>.\" in order to enable it. If we weren't in a deep space mission I'd suggest to take a look at https://redis.io/docs/latest/operate/oss_and_stack/management/optimization/latency-monitor.\n"),
         "RESET" => RespValue::Integer(0),
         "HELP" => help_reply("latency|help"),
         _ => err("ERR Unknown subcommand for LATENCY"),
     }
 }
-fn handle_debug(args: &[Vec<u8>], resolved: &Resolved) -> RespValue {
-    let _ = resolved;
-    let sub = args.get(1).map(|a| String::from_utf8_lossy(a).to_ascii_uppercase()).unwrap_or_default();
-    match sub.as_str() {
-        "HELP" => RespValue::Array(Some(vec![bulk_str("DEBUG SLEEP|SET-ACTIVE-EXPIRE|OBJECT|HELP")])),
-        "SLEEP" => {
-            if let Some(secs) = args.get(2).and_then(|a| std::str::from_utf8(a).ok()).and_then(|s| s.parse::<f64>().ok()) {
-                if secs > 0.0 { std::thread::sleep(std::time::Duration::from_secs_f64(secs.min(5.0))); }
-            }
-            simple("OK")
-        }
-        "OBJECT" => bulk_str("Value at:0x0 refcount:1 encoding:embstr serializedlength:0 lru:0 lru_seconds_idle:0"),
-        "SET-ACTIVE-EXPIRE" | "QUICKLIST-PACKED-THRESHOLD" | "STRINGMATCH-LEN" | "CHANGE-REPL-ID" | "LOADAOF" | "FLUSHALL" | "JMAP" => simple("OK"),
-        _ => simple("OK"),
-    }
+fn handle_debug(_args: &[Vec<u8>], _resolved: &Resolved) -> RespValue {
+    err("ERR DEBUG command not allowed. If the enable-debug-command option is set to \"local\", you can run it from a local connection, otherwise you need to set this option in the configuration file, and then restart the server.")
 }
+
 fn handle_module(_args: &[Vec<u8>], resolved: &Resolved) -> RespValue {
     match resolved.sub.unwrap_or("") {
         "LIST" => RespValue::Array(Some(vec![])),
-        "HELP" => RespValue::Array(Some(vec![bulk_str("MODULE LIST|LOAD|LOADEX|UNLOAD|HELP")])),
+        "HELP" => RespValue::Array(Some(vec![
+            RespValue::Simple("MODULE <subcommand> [<arg> [value] [opt] ...]. Subcommands are:".into()),
+            RespValue::Simple("LIST".into()),
+            RespValue::Simple("    Return a list of loaded modules.".into()),
+            RespValue::Simple("LOAD <path> [<arg> ...]".into()),
+            RespValue::Simple("    Load a module library from <path>, passing to it any optional arguments.".into()),
+            RespValue::Simple("LOADEX <path> [[CONFIG NAME VALUE] [CONFIG NAME VALUE]] [ARGS ...]".into()),
+            RespValue::Simple("    Load a module library from <path>, while passing it module configurations and optional arguments.".into()),
+            RespValue::Simple("UNLOAD <name>".into()),
+            RespValue::Simple("    Unload a module.".into()),
+            RespValue::Simple("HELP".into()),
+            RespValue::Simple("    Print this help.".into()),
+        ])),
         "LOAD" | "LOADEX" => err("ERR Error loading the extension. Please check the server logs."),
         "UNLOAD" => err("ERR Error unloading module: no such module with that name"),
         other => err(format!("ERR Unknown subcommand '{}' for MODULE", other)),
@@ -1756,7 +1802,7 @@ pub fn handle_framework(
         "LATENCY" => Some(handle_latency(args, resolved)),
         "DEBUG" => Some(handle_debug(args, resolved)),
         "MODULE" => Some(handle_module(args, resolved)),
-        "LOLWUT" => Some(RespValue::Verbatim(b"Redis ver. 8.0.0\n".to_vec())),
+        "LOLWUT" => Some(RespValue::Verbatim("txt".into(), b"Redis ver. 8.0.0\n".to_vec())),
         "LASTSAVE" => Some(RespValue::Integer(SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64)),
         "MIGRATE" => Some(handle_migrate(args, state, storage)),
         "FUNCTION" => Some(crate::script::handle_function(&cfg.ir_runtime, storage, state.db, args, resolved)),

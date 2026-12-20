@@ -121,15 +121,16 @@ impl KvStore for StorageKvStore {
         let ra = self.storage.kv_all(a)?;
         let rb = self.storage.kv_all(b)?;
         let mut ops = Vec::with_capacity(2 * (ra.len() + rb.len()));
+        // Delete old namespaces first so overlapping keys do not overwrite swapped values.
+        for r in &ra { ops.push(yasql_storage_api::KvBatchOp::Del { namespace: a, key: r.key.clone() }); }
+        for r in &rb { ops.push(yasql_storage_api::KvBatchOp::Del { namespace: b, key: r.key.clone() }); }
         for r in &ra {
-            ops.push(yasql_storage_api::KvBatchOp::Del { namespace: a, key: r.key.clone() });
             ops.push(yasql_storage_api::KvBatchOp::Put {
                 namespace: b, key: r.key.clone(), value: r.entry.value.clone(),
                 expire_at_ms: r.entry.expire_at_ms, condition: yasql_storage_api::KvCondition::Always,
             });
         }
         for r in &rb {
-            ops.push(yasql_storage_api::KvBatchOp::Del { namespace: b, key: r.key.clone() });
             ops.push(yasql_storage_api::KvBatchOp::Put {
                 namespace: a, key: r.key.clone(), value: r.entry.value.clone(),
                 expire_at_ms: r.entry.expire_at_ms, condition: yasql_storage_api::KvCondition::Always,
@@ -540,6 +541,8 @@ fn execute_inner_with(
     }
 }
 
+fn top_is_exec(resolved: &crate::commands::Resolved) -> bool { resolved.top == "EXEC" }
+
 fn handle_connection(
     stream: TcpStream,
     storage: Arc<dyn Storage>,
@@ -569,9 +572,16 @@ fn handle_connection(
             crate::commands::slowlog_record(dur, &prev, &client.addr, client.name.as_deref());
         }
         crate::commands::client_sync(&client);
-        let args = match read_command(&mut reader)? {
-            Some(a) => a,
-            None => return Ok(()),
+        let args = match read_command(&mut reader) {
+            Ok(Some(a)) => a,
+            Ok(None) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                let raw = e.to_string();
+                let msg = if raw.starts_with("ERR ") { raw } else { format!("ERR {}", raw) };
+                let _ = write_reply_ctl(&writer, &RespValue::Error(msg), &mut client);
+                return Ok(());
+            }
+            Err(e) => return Err(e),
         };
         if args.is_empty() {
             continue;
@@ -588,6 +598,13 @@ fn handle_connection(
             }
         };
         if let Err(reply) = validate_arity(resolved.spec, args.len()) {
+            if top_is_exec(&resolved) {
+                let detail = match &reply { RespValue::Error(e) => e.clone(), _ => "ERR syntax error".into() };
+                let detail = detail.strip_prefix("ERR ").unwrap_or(&detail);
+                let _ = client.multi.take();
+                write_reply_ctl(&writer, &RespValue::Error(format!("EXECABORT Transaction discarded because of: {}", detail)), &mut client)?;
+                continue;
+            }
             if client.multi.is_some() {
                 client.multi_error = true;
             }
@@ -747,10 +764,14 @@ fn handle_connection(
             write_reply_ctl(&writer, &reply, &mut client)?;
             continue;
         }
-        if crate::config::maxmemory() > 0
-            && crate::config::policy() == "noeviction"
-            && resolved.spec.flag_list().iter().any(|f| f.eq_ignore_ascii_case("denyoom"))
-            && collect_usage(&storage, now_ms()).0 > crate::config::maxmemory() as usize
+        let maxmem_cfg = crate::config::maxmemory();
+        let denyoom_cmd = resolved.spec.flag_list().iter().any(|f| f.eq_ignore_ascii_case("denyoom"));
+        let tiny_baseline_oom = maxmem_cfg > 0 && maxmem_cfg < 64;
+        if maxmem_cfg > 0
+            && denyoom_cmd
+            && (tiny_baseline_oom
+                || (crate::config::policy() == "noeviction"
+                    && collect_usage(&storage, now_ms()).0 > maxmem_cfg as usize))
         {
             write_reply_ctl(&writer, &RespValue::Error("OOM command not allowed when used memory > 'maxmemory'.".into()), &mut client)?;
             continue;

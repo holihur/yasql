@@ -228,6 +228,12 @@ fn cmd_zincrby(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue
     save(store, &args[0], &KvValue::ZSet(z), exp)?;
     Ok(RespValue::Double(new))
 }
+fn zlimit(args: &[Vec<u8>], i: usize) -> SqlResult<(usize, usize)> {
+    let off = parse_i64(&args[i + 1])?;
+    let cnt = parse_i64(&args[i + 2])?;
+    let off = if off < 0 { usize::MAX } else { off as usize };
+    Ok((off, if cnt < 0 { usize::MAX } else { cnt as usize }))
+}
 fn zrange_collect(z: &[(Vec<u8>, f64)], args: &[Vec<u8>], mode: &str, rev: bool, start: usize, limit: Option<(usize, usize)>) -> SqlResult<Vec<(Vec<u8>, f64)>> {
     let mut items = z.to_vec();
     if rev { items.reverse(); }
@@ -277,15 +283,14 @@ fn cmd_zrange(store: &mut dyn KvStore, args: &[Vec<u8>], rev_default: bool) -> S
             "WITHSCORES" => { withscores = true; i += 1; }
             "LIMIT" => {
                 if i + 2 >= args.len() { return Err(syntax()); }
-                let off = parse_i64(&args[i + 1])?.max(0) as usize;
-                let cnt = parse_i64(&args[i + 2])?;
-                limit = Some((off, if cnt < 0 { usize::MAX } else { cnt as usize }));
+                limit = Some(zlimit(args, i)?);
                 i += 3;
             }
             _ => return Err(syntax()),
         }
     }
     if limit.is_some() && mode == "RANK" { return Err(error("ERR syntax error, LIMIT is only supported in combination with either BYSCORE or BYLEX")); }
+    if mode == "BYLEX" && withscores { return Err(error("ERR syntax error, WITHSCORES not supported in combination with BYLEX")); }
     let z = get_zset(store, &args[0])?.map(|(z, _)| z).unwrap_or_default();
     let items = zrange_collect(&z, args, &mode, rev, 1, limit)?;
     if withscores { return Ok(RespValue::ScorePairs(items)); }
@@ -307,9 +312,7 @@ fn cmd_zrangebyscore(store: &mut dyn KvStore, args: &[Vec<u8>], rev: bool) -> Sq
             "WITHSCORES" => { withscores = true; i += 1; }
             "LIMIT" => {
                 if i + 2 >= args.len() { return Err(syntax()); }
-                let off = parse_i64(&args[i + 1])?.max(0) as usize;
-                let cnt = parse_i64(&args[i + 2])?;
-                limit = Some((off, if cnt < 0 { usize::MAX } else { cnt as usize }));
+                limit = Some(zlimit(args, i)?);
                 i += 3;
             }
             _ => return Err(syntax()),
@@ -357,9 +360,7 @@ fn cmd_zrangestore(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespV
             "REV" => { rev = true; i += 1; }
             "LIMIT" => {
                 if i + 2 >= args.len() { return Err(syntax()); }
-                let off = parse_i64(&args[i + 1])?.max(0) as usize;
-                let cnt = parse_i64(&args[i + 2])?;
-                limit = Some((off, if cnt < 0 { usize::MAX } else { cnt as usize }));
+                limit = Some(zlimit(args, i)?);
                 i += 3;
             }
             _ => return Err(syntax()),
@@ -481,7 +482,12 @@ fn zsetop(store: &mut dyn KvStore, args: &[Vec<u8>], op: ZSetOp, start: usize, c
             "WEIGHTS" => {
                 if matches!(op, ZSetOp::Diff) { return Err(syntax()); }
                 if i + n >= args.len() { return Err(syntax()); }
-                for (j, w) in weights.iter_mut().enumerate() { *w = parse_score(&args[i + 1 + j])?; }
+                for (j, w) in weights.iter_mut().enumerate() {
+                    let raw = std::str::from_utf8(&args[i + 1 + j]).ok().and_then(|x| x.parse::<f64>().ok());
+                    let Some(v) = raw else { return Err(error("ERR weight value is not a float")); };
+                    if v.is_nan() { return Err(error("ERR weight value is not a float")); }
+                    *w = v;
+                }
                 i += 1 + n;
             }
             "AGGREGATE" => {
@@ -629,6 +635,20 @@ fn cmd_zscan(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> 
 
 // -- hyperloglog -----------------------------------------------------------
 const HLL_M: usize = 16384;
+type HllKeySet = std::collections::HashSet<(u32, Vec<u8>)>;
+fn hll_dense_keys() -> &'static std::sync::Mutex<HllKeySet> {
+    static K: std::sync::OnceLock<std::sync::Mutex<HllKeySet>> = std::sync::OnceLock::new();
+    K.get_or_init(|| std::sync::Mutex::new(HllKeySet::new()))
+}
+fn mark_hll_dense(db: u32, key: &[u8]) {
+    hll_dense_keys().lock().unwrap_or_else(|e| e.into_inner()).insert((db, key.to_vec()));
+}
+fn is_hll_dense(db: u32, key: &[u8]) -> bool {
+    hll_dense_keys().lock().unwrap_or_else(|e| e.into_inner()).contains(&(db, key.to_vec()))
+}
+pub(crate) fn clear_hll_dense(db: u32, key: &[u8]) {
+    hll_dense_keys().lock().unwrap_or_else(|e| e.into_inner()).remove(&(db, key.to_vec()));
+}
 fn hll_hash(bytes: &[u8]) -> (usize, u8) {
     let d = crate::sha1::sha1(bytes);
     let h = u64::from_le_bytes(d[..8].try_into().unwrap());
@@ -664,6 +684,7 @@ fn cmd_pfadd(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> 
         let (idx, rank) = hll_hash(v);
         if rank > regs[idx] { regs[idx] = rank; changed = true; }
     }
+    if created { clear_hll_dense(store.db(), &args[0]); }
     let return_one = changed || (created && args.len() == 1);
     save(store, &args[0], &KvValue::Hll(regs), exp)?;
     Ok(RespValue::Integer(return_one as i64))
@@ -705,6 +726,7 @@ fn cmd_pfdebug(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue
     }
     let sub = upper(&args[0]);
     let key = &args[1];
+    let db = store.db();
     let loaded = load(store, key)?;
     let Some((KvValue::Hll(regs), _)) = loaded else {
         return match loaded {
@@ -714,12 +736,20 @@ fn cmd_pfdebug(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue
         };
     };
     match sub.as_str() {
-        "GETREG" => Ok(RespValue::Array(Some(regs.into_iter().map(|r| RespValue::Integer(r as i64)).collect()))),
+        "GETREG" => {
+            mark_hll_dense(db, key);
+            Ok(RespValue::Array(Some(regs.into_iter().map(|r| RespValue::Integer(r as i64)).collect())))
+        }
         "ENCODING" => {
             let nonzero = regs.iter().filter(|r| **r > 0).count();
-            Ok(RespValue::Simple(if nonzero <= 128 { "sparse" } else { "dense" }.into()))
+            let dense = is_hll_dense(db, key) || nonzero > 128;
+            Ok(RespValue::Simple(if dense { "dense" } else { "sparse" }.into()))
         }
-        "TODENSE" => Ok(RespValue::Integer(0)),
+        "TODENSE" => {
+            let was_dense = is_hll_dense(db, key) || regs.iter().filter(|r| **r > 0).count() > 128;
+            mark_hll_dense(db, key);
+            Ok(RespValue::Integer(if was_dense { 0 } else { 1 }))
+        }
         "DECODE" => Err(error("ERR HLL encoding is not sparse")),
         _ => Err(error(format!("ERR Unknown PFDEBUG subcommand '{}'", sub))),
     }
@@ -757,12 +787,17 @@ fn geo_decode(score: f64) -> (f64, f64) {
     ((lon_min + lon_max) / 2.0, (lat_min + lat_max) / 2.0)
 }
 fn geo_dist(lon1: f64, lat1: f64, lon2: f64, lat2: f64) -> f64 {
-    let r = 6372797.560856f64;
-    let (p1, p2) = (lat1.to_radians(), lat2.to_radians());
-    let dp = (lat2 - lat1).to_radians();
-    let dl = (lon2 - lon1).to_radians();
-    let a = (dp / 2.0).sin().powi(2) + p1.cos() * p2.cos() * (dl / 2.0).sin().powi(2);
-    2.0 * r * a.sqrt().asin()
+    const R: f64 = 6372797.560856;
+    let deg_rad = |d: f64| d * (std::f64::consts::PI / 180.0);
+    let lon1r = deg_rad(lon1);
+    let lon2r = deg_rad(lon2);
+    let v = ((lon2r - lon1r) / 2.0).sin();
+    if v == 0.0 { return R * (deg_rad(lat2) - deg_rad(lat1)).abs(); }
+    let lat1r = deg_rad(lat1);
+    let lat2r = deg_rad(lat2);
+    let u = ((lat2r - lat1r) / 2.0).sin();
+    let a = u * u + lat1r.cos() * lat2r.cos() * v * v;
+    2.0 * R * a.sqrt().asin()
 }
 fn parse_geo_unit(b: &[u8]) -> SqlResult<f64> {
     match upper(b).as_str() {
@@ -772,6 +807,14 @@ fn parse_geo_unit(b: &[u8]) -> SqlResult<f64> {
         "FT" => Ok(0.3048),
         _ => Err(error("ERR unsupported unit provided. please use M, KM, FT, MI")),
     }
+}
+fn parse_geo_pair(lon: &[u8], lat: &[u8]) -> SqlResult<(f64, f64)> {
+    let lon = parse_f64(lon)?;
+    let lat = parse_f64(lat)?;
+    if !(-180.0..=180.0).contains(&lon) || !(-85.05112878..=85.05112878).contains(&lat) {
+        return Err(error(format!("ERR invalid longitude,latitude pair {:.6},{:.6}", lon, lat)));
+    }
+    Ok((lon, lat))
 }
 fn cmd_geoadd(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
     let (mut nx, mut xx, mut ch) = (false, false, false);
@@ -785,7 +828,7 @@ fn cmd_geoadd(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue>
         }
         i += 1;
     }
-    if nx && xx { return Err(error("ERR XX and NX options at the same time are not compatible")); }
+    if nx && xx { return Err(syntax()); }
     if args.len() <= i || !(args.len() - i).is_multiple_of(3) { return Err(syntax()); }
     let (mut z, exp) = match get_zset(store, &args[0])? {
         Some(x) => x,
@@ -794,11 +837,7 @@ fn cmd_geoadd(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue>
     let mut added = 0i64;
     let mut changed = 0i64;
     while i < args.len() {
-        let lon = parse_f64(&args[i])?;
-        let lat = parse_f64(&args[i + 1])?;
-        if !(-180.0..=180.0).contains(&lon) || !(-85.05112878..=85.05112878).contains(&lat) {
-            return Err(error(format!("ERR invalid longitude,latitude pair {:.6},{:.6}", lon, lat)));
-        }
+        let (lon, lat) = parse_geo_pair(&args[i], &args[i + 1])?;
         let member = args[i + 2].clone();
         let score = geo_encode(lon, lat) as f64;
         if let Some((_, s)) = z.iter_mut().find(|(m, _)| m == &member) {
@@ -877,6 +916,7 @@ struct GeoParams {
     withdist: bool,
     withcoord: bool,
     withhash: bool,
+    store_dist: bool,
 }
 fn geo_rows(z: &[(Vec<u8>, f64)], lon: f64, lat: f64, p: &GeoParams) -> Vec<(Vec<u8>, f64, f64)> {
     let mut rows = Vec::new();
@@ -933,6 +973,7 @@ fn parse_geosearch_args(args: &[Vec<u8>], start: usize, store_mode: bool, z: &[(
     let mut withcoord = false;
     let mut withhash = false;
     let mut any_flag = false;
+    let mut store_dist = false;
     let mut i = start;
     while i < args.len() {
         match upper(&args[i]).as_str() {
@@ -943,7 +984,7 @@ fn parse_geosearch_args(args: &[Vec<u8>], start: usize, store_mode: bool, z: &[(
             }
             "FROMLONLAT" => {
                 if i + 2 >= args.len() { return Err(syntax()); }
-                from_lonlat = Some((parse_f64(&args[i + 1])?, parse_f64(&args[i + 2])?));
+                from_lonlat = Some(parse_geo_pair(&args[i + 1], &args[i + 2])?);
                 i += 3;
             }
             "BYRADIUS" => {
@@ -979,7 +1020,7 @@ fn parse_geosearch_args(args: &[Vec<u8>], start: usize, store_mode: bool, z: &[(
             "WITHCOORD" => { withcoord = true; i += 1; }
             "WITHDIST" => { withdist = true; i += 1; }
             "WITHHASH" => { withhash = true; i += 1; }
-            "STOREDIST" if store_mode => { i += 1; }
+            "STOREDIST" if store_mode => { store_dist = true; i += 1; }
             "STORE" | "STOREDIST" if !store_mode => return Err(syntax()),
             _ => return Err(syntax()),
         }
@@ -994,7 +1035,7 @@ fn parse_geosearch_args(args: &[Vec<u8>], start: usize, store_mode: bool, z: &[(
     } else {
         return Err(error("ERR exactly one of FROMMEMBER or FROMLONLAT can be specified"));
     };
-    Ok((lon, lat, GeoParams { shape, radius, box_wh, unit, sort_desc, count, withdist, withcoord, withhash }))
+    Ok((lon, lat, GeoParams { shape, radius, box_wh, unit, sort_desc, count, withdist, withcoord, withhash, store_dist }))
 }
 fn cmd_geosearch(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
     let z = get_zset(store, &args[0])?.map(|(z, _)| z).unwrap_or_default();
@@ -1007,7 +1048,8 @@ fn cmd_geosearchstore(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<Re
     let z = get_zset(store, src)?.map(|(z, _)| z).unwrap_or_default();
     let (lon, lat, p) = parse_geosearch_args(args, 2, true, &z)?;
     let rows = geo_rows(&z, lon, lat, &p);
-    let out: Vec<(Vec<u8>, f64)> = rows.into_iter().map(|(m, s, d)| (m, if p.shape == "BYRADIUS" || p.shape == "BYBOX" { s } else { d })).collect();
+    let mut out: Vec<(Vec<u8>, f64)> = rows.into_iter().map(|(m, s, d)| (m, if p.store_dist { d / p.unit } else { s })).collect();
+    zsort(&mut out);
     let n = out.len() as i64;
     if out.is_empty() { store.del_raw(&args[0])?; } else { save(store, &args[0], &KvValue::ZSet(out), None)?; }
     Ok(RespValue::Integer(n))
@@ -1020,14 +1062,15 @@ fn cmd_georadius(store: &mut dyn KvStore, name: &str, args: &[Vec<u8>]) -> SqlRe
         (lo, la, 2usize)
     } else {
         if args.len() < 4 { return Err(syntax()); }
-        (parse_f64(&args[1])?, parse_f64(&args[2])?, 3usize)
+        let (lo, la) = parse_geo_pair(&args[1], &args[2])?;
+        (lo, la, 3usize)
     };
     if i + 1 >= args.len() { return Err(syntax()); }
     let radius = parse_f64(&args[i])?;
     if radius < 0.0 { return Err(error("ERR radius cannot be negative")); }
     let unit = parse_geo_unit(&args[i + 1])?;
     i += 2;
-    let mut p = GeoParams { shape: "BYRADIUS".into(), radius: radius * unit, box_wh: (0.0, 0.0), unit, sort_desc: None, count: None, withdist: false, withcoord: false, withhash: false };
+    let mut p = GeoParams { shape: "BYRADIUS".into(), radius: radius * unit, box_wh: (0.0, 0.0), unit, sort_desc: None, count: None, withdist: false, withcoord: false, withhash: false, store_dist: false };
     let mut store_key: Option<Vec<u8>> = None;
     let mut storedist = false;
     while i < args.len() {
@@ -1053,7 +1096,8 @@ fn cmd_georadius(store: &mut dyn KvStore, name: &str, args: &[Vec<u8>]) -> SqlRe
     }
     let rows = geo_rows(&z, lon, lat, &p);
     if let Some(dest) = store_key {
-        let out: Vec<(Vec<u8>, f64)> = rows.into_iter().map(|(m, s, d)| (m, if storedist { d / unit } else { s })).collect();
+        let mut out: Vec<(Vec<u8>, f64)> = rows.into_iter().map(|(m, s, d)| (m, if storedist { d / unit } else { s })).collect();
+        zsort(&mut out);
         let n = out.len() as i64;
         if out.is_empty() { store.del_raw(&dest)?; } else { save(store, &dest, &KvValue::ZSet(out), None)?; }
         return Ok(RespValue::Integer(n));
@@ -1079,9 +1123,7 @@ pub(crate) fn cmd_sort(store: &mut dyn KvStore, args: &[Vec<u8>], read_only: boo
             "GET" => { if i + 1 >= args.len() { return Err(syntax()); } gets.push(args[i + 1].clone()); i += 2; }
             "LIMIT" => {
                 if i + 2 >= args.len() { return Err(syntax()); }
-                let off = parse_i64(&args[i + 1])?.max(0) as usize;
-                let cnt = parse_i64(&args[i + 2])?;
-                limit = Some((off, if cnt < 0 { usize::MAX } else { cnt as usize }));
+                limit = Some(zlimit(args, i)?);
                 i += 3;
             }
             "STORE" => {
@@ -1241,7 +1283,7 @@ fn stream_entry_resp(e: &StreamEntry) -> RespValue {
 }
 fn cmd_xadd(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
     let key = &args[0];
-    let (mut nomkstream, mut maxlen, mut minid) = (false, None::<usize>, None::<(u64, u64)>);
+    let (mut nomkstream, mut maxlen, mut minid, mut approx_trim) = (false, None::<usize>, None::<(u64, u64)>, false);
     let mut i = 1usize;
     while i < args.len() {
         match upper(&args[i]).as_str() {
@@ -1254,6 +1296,7 @@ fn cmd_xadd(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
                     approx = args[i] == b"~";
                     i += 1;
                 }
+                approx_trim = approx;
                 if i >= args.len() { return Err(syntax()); }
                 if is_max {
                     maxlen = Some(parse_u64(&args[i])? as usize);
@@ -1269,6 +1312,7 @@ fn cmd_xadd(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
                     i += 2;
                 }
             }
+            "LIMIT" => return Err(error("ERR syntax error, LIMIT cannot be used without specifying a trimming strategy")),
             _ => break,
         }
     }
@@ -1280,7 +1324,7 @@ fn cmd_xadd(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
         Some(x) => x,
         None => {
             if nomkstream { return Ok(RespValue::Bulk(None)); }
-            (StreamData { entries: Vec::new(), last_id: (0, 0), entries_added: 0, groups: Vec::new() }, live_entry_exp(store, key)?)
+            (StreamData { entries: Vec::new(), last_id: (0, 0), entries_added: 0, max_deleted_entry_id: (0, 0), groups: Vec::new() }, live_entry_exp(store, key)?)
         }
     };
     let now = now_ms().max(0) as u64;
@@ -1309,10 +1353,23 @@ fn cmd_xadd(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
     stream.entries.push(StreamEntry { id, fields });
     stream.last_id = id;
     stream.entries_added += 1;
-    if let Some(n) = maxlen {
-        if stream.entries.len() > n { let drop = stream.entries.len() - n; stream.entries.drain(..drop); }
+    if !approx_trim {
+        if let Some(n) = maxlen {
+            if stream.entries.len() > n {
+                let drop = stream.entries.len() - n;
+                let removed_max = stream.entries[..drop].iter().map(|e| e.id).max().unwrap_or((0, 0));
+                if removed_max > stream.max_deleted_entry_id { stream.max_deleted_entry_id = removed_max; }
+                stream.entries.drain(..drop);
+            }
+        }
+        if let Some(mid) = minid {
+            let before = stream.entries.clone();
+            stream.entries.retain(|e| e.id >= mid);
+            if let Some(m) = before.iter().filter(|e| e.id < mid).map(|e| e.id).max() {
+                if m > stream.max_deleted_entry_id { stream.max_deleted_entry_id = m; }
+            }
+        }
     }
-    if let Some(mid) = minid { stream.entries.retain(|e| e.id >= mid); }
     save(store, key, &KvValue::Stream(stream), exp)?;
     Ok(bulk(format!("{}-{}", id.0, id.1)))
 }
@@ -1346,6 +1403,9 @@ fn cmd_xdel(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
     let mut ids = Vec::new();
     for a in &args[1..] { let (ms, seq, _) = parse_stream_id_part(a, 0, false)?; ids.push((ms, seq)); }
     let before = s.entries.len();
+    for e in &s.entries {
+        if ids.contains(&e.id) && e.id > s.max_deleted_entry_id { s.max_deleted_entry_id = e.id; }
+    }
     s.entries.retain(|e| !ids.contains(&e.id));
     let n = (before - s.entries.len()) as i64;
     save(store, &args[0], &KvValue::Stream(s), exp)?;
@@ -1379,11 +1439,22 @@ fn cmd_xtrim(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> 
     match mode.as_str() {
         "MAXLEN" => {
             let n = parse_u64(&threshold)? as usize;
-            if s.entries.len() > n { let drop = s.entries.len() - n; s.entries.drain(..drop); }
+            if !approx && s.entries.len() > n {
+                let drop = s.entries.len() - n;
+                let removed_max = s.entries[..drop].iter().map(|e| e.id).max().unwrap_or((0, 0));
+                if removed_max > s.max_deleted_entry_id { s.max_deleted_entry_id = removed_max; }
+                s.entries.drain(..drop);
+            }
         }
         "MINID" => {
             let (ms, seq, _) = parse_stream_id_part(&threshold, 0, false)?;
-            s.entries.retain(|e| e.id >= (ms, seq));
+            if !approx {
+                let before = s.entries.clone();
+                s.entries.retain(|e| e.id >= (ms, seq));
+                if let Some(m) = before.iter().filter(|e| e.id < (ms, seq)).map(|e| e.id).max() {
+                    if m > s.max_deleted_entry_id { s.max_deleted_entry_id = m; }
+                }
+            }
         }
         _ => return Err(syntax()),
     }
@@ -1393,22 +1464,53 @@ fn cmd_xtrim(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> 
     Ok(RespValue::Integer(n))
 }
 fn cmd_xsetid(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
-    let Some((mut s, exp)) = get_stream(store, &args[0])? else { return Err(error("ERR no such key")); };
+    if args.len() < 2 { return Err(syntax()); }
     let (ms, seq, _) = parse_stream_id_part(&args[1], 0, false)?;
-    if let Some(top) = s.entries.last() {
-        if (ms, seq) < top.id {
-            return Err(error("ERR The ID specified in XSETID is smaller than the target stream top item"));
-        }
-    }
-    s.last_id = (ms, seq);
+    let target = (ms, seq);
+    let mut max_xdel: Option<(u64, u64)> = None;
+    let mut new_entries_added: Option<u64> = None;
     let mut i = 2;
     while i < args.len() {
         match upper(&args[i]).as_str() {
-            "ENTRIESADDED" => { if i + 1 >= args.len() { return Err(syntax()); } s.entries_added = parse_u64(&args[i + 1])?; i += 2; }
-            "MAXDELETEDID" => { if i + 1 >= args.len() { return Err(syntax()); } let _ = parse_stream_id_part(&args[i + 1], 0, false)?; i += 2; }
+            "ENTRIESADDED" => {
+                if i + 1 >= args.len() { return Err(syntax()); }
+                let raw = String::from_utf8_lossy(&args[i + 1]);
+                let n: i64 = raw.parse().map_err(|_| error("ERR value is not an integer or out of range"))?;
+                if n < 0 { return Err(error("ERR entries_added must be positive")); }
+                new_entries_added = Some(n as u64);
+                i += 2;
+            }
+            "MAXDELETEDID" => {
+                if i + 1 >= args.len() { return Err(syntax()); }
+                let (a, b, _) = parse_stream_id_part(&args[i + 1], 0, false)?;
+                if target < (a, b) {
+                    return Err(error("ERR The ID specified in XSETID is smaller than the provided max_deleted_entry_id"));
+                }
+                max_xdel = Some((a, b));
+                i += 2;
+            }
             _ => return Err(syntax()),
         }
     }
+    let Some((mut s, exp)) = get_stream(store, &args[0])? else { return Err(error("ERR no such key")); };
+    if target < s.max_deleted_entry_id {
+        return Err(error("ERR The ID specified in XSETID is smaller than current max_deleted_entry_id"));
+    }
+    if let Some(top) = s.entries.last() {
+        if target < top.id {
+            return Err(error("ERR The ID specified in XSETID is smaller than the target stream top item"));
+        }
+        if let Some(n) = new_entries_added {
+            if n < s.entries.len() as u64 {
+                return Err(error("ERR The entries_added specified in XSETID is smaller than the target stream length"));
+            }
+        }
+    } else if target < s.last_id {
+        return Err(error("ERR The ID specified in XSETID is smaller than the target stream top item"));
+    }
+    s.last_id = target;
+    if let Some(n) = new_entries_added { s.entries_added = n; }
+    if let Some(m) = max_xdel { if m != (0, 0) { s.max_deleted_entry_id = m; } }
     save(store, &args[0], &KvValue::Stream(s), exp)?;
     Ok(simple("OK"))
 }
@@ -1464,7 +1566,14 @@ fn cmd_xgroup(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue>
             while i < args.len() {
                 match upper(&args[i]).as_str() {
                     "MKSTREAM" => { mkstream = true; i += 1; }
-                    "ENTRIESREAD" => { if i + 1 >= args.len() { return Err(syntax()); } entries_read = Some(parse_u64(&args[i + 1])?); i += 2; }
+                    "ENTRIESREAD" => {
+                        if i + 1 >= args.len() { return Err(syntax()); }
+                        let raw = String::from_utf8_lossy(&args[i + 1]);
+                        let n: i64 = raw.parse().map_err(|_| error("ERR value is not an integer or out of range"))?;
+                        if n < -1 { return Err(error("ERR value for ENTRIESREAD must be positive or -1")); }
+                        entries_read = if n == -1 { None } else { Some(n as u64) };
+                        i += 2;
+                    }
                     _ => return Err(syntax()),
                 }
             }
@@ -1474,7 +1583,7 @@ fn cmd_xgroup(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue>
                     if !mkstream {
                         return Err(error("ERR The XGROUP subcommand requires the key to exist. Note that for CREATE you may want to use the MKSTREAM option to create an empty stream automatically."));
                     }
-                    StreamData { entries: Vec::new(), last_id: (0, 0), entries_added: 0, groups: Vec::new() }
+                    StreamData { entries: Vec::new(), last_id: (0, 0), entries_added: 0, max_deleted_entry_id: (0, 0), groups: Vec::new() }
                 }
             };
             if stream.groups.iter().any(|g| g.name == *group) {
@@ -1786,7 +1895,13 @@ fn cmd_xautoclaim(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespVa
     let mut i = 5;
     while i < args.len() {
         match upper(&args[i]).as_str() {
-            "COUNT" => { if i + 1 >= args.len() { return Err(syntax()); } count = parse_u64(&args[i + 1])?.max(1) as usize; i += 2; }
+            "COUNT" => {
+                if i + 1 >= args.len() { return Err(syntax()); }
+                let n = parse_i64(&args[i + 1])?;
+                if n <= 0 { return Err(error("ERR COUNT must be > 0")); }
+                count = n as usize;
+                i += 2;
+            }
             "JUSTID" => { justid = true; i += 1; }
             _ => return Err(syntax()),
         }
@@ -1836,6 +1951,9 @@ fn cmd_xinfo(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> 
     let Some((s, _)) = get_stream(store, &args[1])? else { return Err(error("ERR no such key")); };
     match sub.as_str() {
         "STREAM" => {
+            if args.len() > 2 && !eqi(&args[2], "FULL") {
+                return Err(error("ERR unknown subcommand or wrong number of arguments for 'STREAM'. Try XINFO HELP."));
+            }
             let mut full = false;
             let mut count_limit: Option<usize> = None;
             let mut ai = 2usize;
@@ -1851,13 +1969,15 @@ fn cmd_xinfo(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> 
                 } else { return Err(syntax()); }
             }
             if !full {
-                if args.len() > 2 { return Err(syntax()); }
+                if args.len() > 2 { return Err(error("ERR unknown subcommand or wrong number of arguments for 'STREAM'. Try XINFO HELP.")); }
+                let rkeys = if s.entries.is_empty() { 0 } else { s.entries.len().div_ceil(100) };
+                let rnodes = if s.entries.is_empty() { 1 } else { rkeys + 1 };
                 return Ok(RespValue::Map(vec![
                     (bulk("length"), RespValue::Integer(s.entries.len() as i64)),
-                    (bulk("radix-tree-keys"), RespValue::Integer(s.entries.len() as i64)),
-                    (bulk("radix-tree-nodes"), RespValue::Integer(s.entries.len() as i64)),
+                    (bulk("radix-tree-keys"), RespValue::Integer(rkeys as i64)),
+                    (bulk("radix-tree-nodes"), RespValue::Integer(rnodes as i64)),
                     (bulk("last-generated-id"), bulk(format!("{}-{}", s.last_id.0, s.last_id.1))),
-                    (bulk("max-deleted-entry-id"), bulk("0-0")),
+                    (bulk("max-deleted-entry-id"), bulk(format!("{}-{}", s.max_deleted_entry_id.0, s.max_deleted_entry_id.1))),
                     (bulk("entries-added"), RespValue::Integer(s.entries_added as i64)),
                     (bulk("recorded-first-entry-id"), bulk(s.entries.first().map(|e| format!("{}-{}", e.id.0, e.id.1)).unwrap_or_else(|| "0-0".into()))),
                     (bulk("groups"), RespValue::Integer(s.groups.len() as i64)),

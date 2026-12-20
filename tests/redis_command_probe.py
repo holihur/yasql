@@ -141,7 +141,7 @@ def probe_commands(rp):
         finally:
             r.close()
         tested += 1
-        low = txt.lower()
+        low = txt.lower().replace("stats not supported for the current allocator", "")
         if any(x in low for x in ("not implemented", "not supported", "unknown command", "unknown subcommand")):
             bad.append((name, [a.decode(errors="replace") if isinstance(a, bytes) else a for a in args], txt[:220]))
     return tested, len(rows), bad

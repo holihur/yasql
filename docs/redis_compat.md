@@ -113,6 +113,16 @@
   `GEOSEARCH` 负半径/尺寸与 `ANY` 缺少 `COUNT` 返回官方错误；`HSETEX FIELDS` 参数个数
   不匹配返回 `wrong number of arguments for 'hsetex' command`；
   Lua `cjson.decode` 报官方字符位置错误。
+- 真实 Redis 8 差分校准（最新返工）：`SWAPDB` 双向交换保留重名键；`GEOSEARCHSTORE`
+  结果按 ZSet score 排序且支持 `STOREDIST`、`GEOSEARCH/GEORADIUS` 校验经纬度范围与
+  Redis 相同的距离精度；`GETRANGE` 双负索引交叉返回空串；`ZRANGE ... BYLEX WITHSCORES`
+  报语法错误、`LIMIT` 负 offset 返回空；Stream 记录 `max-deleted-entry-id` 并对
+  `XSETID`/`MAXDELETEDID`、`XADD LIMIT`、`XAUTOCLAIM COUNT`、`XINFO STREAM` 错误与
+  `MAXLEN ~` 近似裁剪对齐；inline 协议拒绝未闭合引号并保留空引号参数；`FUNCTION`
+  DUMP/RESTORE 采用真实 Redis RDB `FUNCTION2` 负载；`CLIENT TRACKING/PAUSE/CACHING`、
+  `DEBUG`（默认拒绝）、`SLOWLOG GET`、`ACL SAVE/LOAD`（无 ACL 文件错误）、`MEMORY`/
+  `MODULE`/`LATENCY` 输出与 `MSET`/`EXEC`/`HELLO`/`COMMAND GETKEYS`/`CONFIG SET`/
+  `HSETEX`/`GEOADD`/`ZUNIONSTORE WEIGHTS` 错误格式对齐。
 - 管理命令：`MIGRATE` 实际建连目标实例，按 `SELECT/AUTH/AUTH2/RESTORE` 迁移键（支持
   `COPY/REPLACE/KEYS` 与 TTL），成功后删除源键；`SLOWLOG` 与多连接 `CLIENT LIST/KILL`
   真实生效。
@@ -136,7 +146,9 @@
   DEBUG/HELP`、`FUNCTION LOAD/LIST/DELETE/FLUSH/STATS/DUMP/RESTORE/KILL/HELP` 与
   `FCALL`/`FCALL_RO`；Lua 环境内置 `cjson`、`bit`、`cmsgpack`、`struct`、`redis.call`/
   `pcall`/`error_reply`/`status_reply`/`sha1hex`/`log`/`setresp`/`set_repl`/
-  `replicate_commands`/`acl_check_cmd`；沙箱移除 `os/io/package/debug/dofile/loadfile/require`
+  `replicate_commands`/`acl_check_cmd`；`FUNCTION DUMP/RESTORE` 使用与 Redis 8 相同的
+  RDB `FUNCTION2` 负载（含版本/CRC64，可与真实 Redis 双向导入导出），`FUNCTION LIST`
+  在 RESP3 下 flags 为 Set；沙箱提供受限 `os`（仅 `clock`）、移除 `module`/`print` 等
   并禁止脚本修改全局表；脚本命令限制由官方命令元数据 `noscript`/`write` flags 驱动
   （允许脚本内 `TIME`/`PUBLISH`/`SELECT`/`INFO`/`COMMAND`/`SLOWLOG` 等服务命令，
   `EVAL_RO`/`FCALL_RO` 拒绝全部写命令；`FUNCTION` 记录并强制 `no-writes` flag，
@@ -225,10 +237,11 @@
   skiplist 增量结构）；大集合单键反复改写会重写整值，`asynq` 内部 `internal/rdb`
   的超大 `TestArchiveTrim` 种子测试因此耗时较长，默认门禁运行 asynq 根包全量 123/123（含子测试）与
   `x/rate` 17/17（均通过）。
-- `DUMP`/`RESTORE` 对 String/Hash/List/Set/ZSet 输出/解析 Redis RDB 兼容负载
-  （RDB v10 + CRC64，含 legacy type 与 listpack/intset 解码，可与真实 Redis 跨实例
-  RESTORE）；`HLL`/Stream 仍使用内部编码（yasql magic 负载）并在同实现间往返；
-  `HLL` 亦为独立 dense 实现。
+- `DUMP`/`RESTORE` 对 String/Hash/List/Set/ZSet/Stream 输出/解析 Redis RDB 兼容负载
+  （RDB v10 + CRC64，支持 legacy type、listpack/intset、LZF 压缩字符串与 Stream type 21
+  含 listpack 条目/消费组，可与真实 Redis 跨实例 RESTORE，并支持 `IDLETIME`/`FREQ`
+  选项校验）；`HLL` 使用独立 dense 实现并在同实现间往返；`OBJECT ENCODING` 对
+  List/Stream 与真实 Redis 8 返回一致，`PFDEBUG GETREG` 后 HLL 编码标记为 dense。
 - 阻塞命令采用短间隔轮询（约 10ms）而非事件驱动唤醒；`maxmemory` 采用近似键内存统计
   与简化 LRU/LFU 策略选择，不追求官方 Redis 精确内存分配器计数。
 - 性能、持久化与主门禁仍以 `cargo test --workspace`、`tests/pg_redis_test.sh`、
