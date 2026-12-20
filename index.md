@@ -1,3 +1,3 @@
 # yasql coverage
 
-Line coverage: **79.9%** (2631/3293 instrumented lines).
+Line coverage: **64.7%** (42807/66188 instrumented lines).
