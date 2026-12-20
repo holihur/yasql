@@ -1850,6 +1850,47 @@ def latest_stream_hll_metadata_checks(r, rp):
     assert r.cmd("EVAL", "return 0/0", "0") == (":", "-9223372036854775808")
     assert r.cmd("EVAL", "return 2^63", "0") == (":", "-9223372036854775808")
     assert r.cmd("EVAL", "return 2^62", "0") == (":", "4611686018427387904")
+    # List/Set arity and count validation.
+    assert integer(r, "RPUSH", "lpop11", "a", "b", "c") == 3
+    assert r.cmd("LPOP", "lpop11", "1", "2") == ("-", "ERR wrong number of arguments for 'lpop' command")
+    assert r.cmd("RPOP", "lpop11", "1", "2") == ("-", "ERR wrong number of arguments for 'rpop' command")
+    assert r.cmd("LPOP", "lpop11", "abc") == ("-", "ERR value is out of range, must be positive")
+    assert integer(r, "SADD", "spop11", "a", "b") == 2
+    assert r.cmd("SPOP", "spop11", "1", "2") == ("-", "ERR syntax error")
+    assert r.cmd("SRANDMEMBER", "spop11", "1", "2") == ("-", "ERR syntax error")
+    assert r.cmd("SPOP", "spop11", "abc") == ("-", "ERR value is out of range, must be positive")
+    assert r.cmd("SRANDMEMBER", "spop11", "abc") == ("-", "ERR value is not an integer or out of range")
+    # ZSet range LIMIT validation.
+    assert integer(r, "ZADD", "zr11", "1", "a", "2", "b", "3", "c") == 3
+    lim_err = "ERR syntax error, LIMIT is only supported in combination with either BYSCORE or BYLEX"
+    assert r.cmd("ZRANGESTORE", "zdst11", "zr11", "0", "-1", "LIMIT", "0", "1") == ("-", lim_err)
+    assert r.cmd("ZRANGESTORE", "zdst11", "zr11", "0", "-1", "REV", "LIMIT", "0", "1") == ("-", lim_err)
+    assert r.cmd("ZRANGE", "zr11", "0", "-1", "LIMIT", "0", "1") == ("-", lim_err)
+    assert r.cmd("ZREVRANGE", "zr11", "0", "-1", "LIMIT", "0", "1") == ("-", lim_err)
+    assert r.cmd("ZREVRANGE", "zr11", "0", "-1", "WITHSCORES", "LIMIT", "0", "1") == ("-", lim_err)
+    assert r.cmd("ZRANGESTORE", "zdst11", "zr11", "0", "-1", "WITHSCORES") == ("-", "ERR syntax error")
+    # Stream XPENDING count<=0 yields empty result after group validation.
+    assert bulk(r, "XADD", "xpd11", "1-0", "f", "v") == b"1-0"
+    ok(r, "XGROUP", "CREATE", "xpd11", "g", "0")
+    arr(r, "XREADGROUP", "GROUP", "g", "c", "STREAMS", "xpd11", ">")
+    assert r.cmd("XPENDING", "xpd11", "g", "-", "+", "0") == ("*", [])
+    assert r.cmd("XPENDING", "xpd11", "g", "-", "+", "-1") == ("*", [])
+    assert r.cmd("XPENDING", "xpd11", "g", "-", "+", "-2") == ("*", [])
+    assert r.cmd("XPENDING", "xpd11", "g", "-", "+", "-1", "c") == ("*", [])
+    assert r.cmd("XPENDING", "xpd11", "nog", "-", "+", "0") == (
+        "-", "NOGROUP No such key 'xpd11' or consumer group 'nog'")
+    # Lua struct native-endian signed integers (i1/i2/i3/i4/i8).
+    for fmt, val in (("i1", -5), ("i2", -5), ("i3", -5), ("i4", -5), ("i8", -5)):
+        assert r.cmd("EVAL", "return struct.unpack('%s', struct.pack('%s', %d))" % (fmt, fmt, val), "0") == (":", str(val)), fmt
+    assert r.cmd("EVAL", "return struct.unpack('>i4', struct.pack('>i4', -5))", "0") == (":", "-5")
+    assert r.cmd("EVAL", "return struct.unpack('<i4', struct.pack('<i4', -5))", "0") == (":", "-5")
+    # LASTSAVE stays stable until a completed SAVE.
+    ls1 = integer(r, "LASTSAVE")
+    time.sleep(1.05)
+    assert integer(r, "LASTSAVE") == ls1
+    ok(r, "SAVE")
+    ls2 = integer(r, "LASTSAVE")
+    assert ls2 > ls1, (ls1, ls2)
     ok(r, "FLUSHALL")
 
 

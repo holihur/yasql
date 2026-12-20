@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -1515,7 +1515,20 @@ fn server_start() -> &'static Instant {
     static T: OnceLock<Instant> = OnceLock::new();
     T.get_or_init(Instant::now)
 }
-pub fn init_server_start() { let _ = server_start(); }
+pub fn init_server_start() {
+    let _ = server_start();
+    let _ = last_save_time().compare_exchange(0, now_secs(), Ordering::Relaxed, Ordering::Relaxed);
+}
+fn now_secs() -> i64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64 }
+fn last_save_time() -> &'static AtomicI64 {
+    static T: OnceLock<AtomicI64> = OnceLock::new();
+    T.get_or_init(|| AtomicI64::new(0))
+}
+fn current_last_save() -> i64 {
+    let v = last_save_time().load(Ordering::Relaxed);
+    if v != 0 { v } else { let now = now_secs(); last_save_time().store(now, Ordering::Relaxed); now }
+}
+fn touch_last_save() { last_save_time().store(now_secs(), Ordering::Relaxed); }
 fn run_id() -> &'static str {
     static ID: OnceLock<String> = OnceLock::new();
     ID.get_or_init(|| {
@@ -1589,7 +1602,7 @@ fn handle_info(args: &[Vec<u8>], state: &ConnState, storage: &Arc<dyn Storage>) 
     if want("persistence") {
         out.push_str(&format!(
             "# Persistence\r\nloading:0\r\nasync_loading:0\r\ncurrent_cow_peak:0\r\ncurrent_cow_size:0\r\ncurrent_cow_size_age:0\r\ncurrent_fork_perc:0.00\r\ncurrent_save_keys_processed:0\r\ncurrent_save_keys_total:0\r\nrdb_changes_since_last_save:0\r\nrdb_bgsave_in_progress:0\r\nrdb_last_save_time:{}\r\nrdb_last_bgsave_status:ok\r\nrdb_last_bgsave_time_sec:-1\r\nrdb_current_bgsave_time_sec:-1\r\nrdb_saves:0\r\nrdb_last_cow_size:0\r\nrdb_last_load_keys_expired:0\r\nrdb_last_load_keys_loaded:0\r\naof_enabled:0\r\naof_rewrite_in_progress:0\r\naof_rewrite_scheduled:0\r\naof_last_rewrite_time_sec:-1\r\naof_current_rewrite_time_sec:-1\r\naof_last_bgrewrite_status:ok\r\naof_rewrites:0\r\naof_rewrites_consecutive_failures:0\r\naof_last_write_status:ok\r\naof_last_cow_size:0\r\nmodule_fork_in_progress:0\r\nmodule_fork_last_cow_size:0\r\n\r\n",
-            now / 1000
+            current_last_save()
         ));
     }
     if want("stats") {
@@ -2686,6 +2699,7 @@ fn handle_save() -> RespValue {
     if bg_active(&st.0, now) {
         return err("ERR Background save already in progress");
     }
+    touch_last_save();
     simple("OK")
 }
 fn handle_bgrewriteaof() -> RespValue {
@@ -2748,7 +2762,7 @@ pub fn handle_framework(
         "DEBUG" => Some(handle_debug(args, resolved)),
         "MODULE" => Some(handle_module(args, resolved)),
         "LOLWUT" => Some(handle_lolwut(args)),
-        "LASTSAVE" => Some(RespValue::Integer(SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64)),
+        "LASTSAVE" => Some(RespValue::Integer(current_last_save())),
         "MIGRATE" => Some(handle_migrate(args, state, storage)),
         "FUNCTION" => Some(crate::script::handle_function(&cfg.ir_runtime, storage, state.db, args, resolved)),
         "FCALL" | "FCALL_RO" => Some(crate::script::handle_fcall(&cfg.ir_runtime, storage, state.db, args)),

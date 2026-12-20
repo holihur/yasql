@@ -297,8 +297,25 @@ fn cmd_zrange(store: &mut dyn KvStore, args: &[Vec<u8>], rev_default: bool) -> S
     Ok(RespValue::Array(Some(items.into_iter().map(|(m, _)| bulk(m)).collect())))
 }
 fn cmd_zrange_rank(store: &mut dyn KvStore, args: &[Vec<u8>], rev: bool) -> SqlResult<RespValue> {
-    let withscores = args.get(3).is_some_and(|a| eqi(a, "WITHSCORES"));
-    if args.len() > 4 || (args.len() == 4 && !withscores) { return Err(syntax()); }
+    let mut withscores = false;
+    let mut has_limit = false;
+    let mut i = 3usize;
+    while i < args.len() {
+        match upper(&args[i]).as_str() {
+            "WITHSCORES" => { withscores = true; i += 1; }
+            "LIMIT" => {
+                if i + 2 >= args.len() { return Err(syntax()); }
+                let _ = parse_i64(&args[i + 1])?;
+                let _ = parse_i64(&args[i + 2])?;
+                has_limit = true;
+                i += 3;
+            }
+            _ => return Err(syntax()),
+        }
+    }
+    if has_limit {
+        return Err(error("ERR syntax error, LIMIT is only supported in combination with either BYSCORE or BYLEX"));
+    }
     let z = get_zset(store, &args[0])?.map(|(z, _)| z).unwrap_or_default();
     let items = zrange_collect(&z, args, "RANK", rev, 1, None)?;
     if withscores { return Ok(RespValue::ScorePairs(items)); }
@@ -365,6 +382,9 @@ fn cmd_zrangestore(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespV
             }
             _ => return Err(syntax()),
         }
+    }
+    if limit.is_some() && mode == "RANK" {
+        return Err(error("ERR syntax error, LIMIT is only supported in combination with either BYSCORE or BYLEX"));
     }
     let z = get_zset(store, &args[1])?.map(|(z, _)| z).unwrap_or_default();
     let mut items = zrange_collect(&z, args, &mode, rev, 2, limit)?;
@@ -2017,11 +2037,11 @@ fn cmd_xpending(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValu
     let start_id = if args[i] == b"-" { (0u64, 0u64) } else { parse_xrange_id(&args[i], false)?.0 };
     let end_id = if args[i + 1] == b"+" { (u64::MAX, u64::MAX) } else { parse_xrange_id(&args[i + 1], true)?.0 };
     let count = parse_i64(&args[i + 2])?;
-    if count < 0 { return Err(error("ERR value is out of range, must be positive")); }
-    let count = count as usize;
     i += 3;
     let consumer_filter = if i < args.len() { Some(args[i].clone()) } else { None };
     if args.len() > i + 1 { return Err(syntax()); }
+    if count <= 0 { return Ok(RespValue::Array(Some(vec![]))); }
+    let count = count as usize;
     let now = now_ms().max(0) as u64;
     let mut out = Vec::new();
     for p in &g.pending {

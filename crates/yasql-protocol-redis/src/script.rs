@@ -726,22 +726,20 @@ fn struct_unpack(lua: &Lua, fmt: &str, data: &[u8]) -> Result<Vec<LuaValue>, Str
         match c {
             'b'|'B'|'h'|'H'|'i'|'I'|'l'|'L'|'q'|'Q' => {
                 if pos + width > data.len() { return Err("ERR struct buffer too short".into()); }
-                let mut b = data[pos..pos + width].to_vec(); pos += width;
-                if !big { b.reverse(); }
+                let raw = &data[pos..pos + width];
+                pos += width;
                 if width <= 8 {
-                    let mut val: u64 = if big {
-                        let mut v = 0u64;
-                        for &x in &b { v = (v << 8) | x as u64; }
-                        if c.is_ascii_lowercase() && width < 8 && b[0] & 0x80 != 0 { v |= u64::MAX << (width * 8); }
-                        v
+                    let mut v = 0u64;
+                    if big {
+                        for &x in raw { v = (v << 8) | x as u64; }
                     } else {
-                        let mut v = 0u64;
-                        for &x in b.iter().rev() { v = (v << 8) | x as u64; }
-                        if c.is_ascii_lowercase() && width < 8 && b[width - 1] & 0x80 != 0 { v |= u64::MAX << (width * 8); }
-                        v
-                    };
-                    let _ = &mut val;
-                    out.push(LuaValue::Integer(val as i64));
+                        for &x in raw.iter().rev() { v = (v << 8) | x as u64; }
+                    }
+                    if c.is_ascii_lowercase() && width < 8 {
+                        let msb = if big { raw[0] } else { raw[width - 1] };
+                        if msb & 0x80 != 0 { v |= u64::MAX << (width * 8); }
+                    }
+                    out.push(LuaValue::Integer(v as i64));
                 } else { return Err("ERR struct width too large".into()); }
             }
             'f'|'d' => {

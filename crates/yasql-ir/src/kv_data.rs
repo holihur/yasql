@@ -2586,6 +2586,9 @@ fn cmd_push(store: &mut dyn KvStore, args: &[Vec<u8>], left: bool, only_exists: 
     Ok(RespValue::Integer(len))
 }
 fn cmd_pop(store: &mut dyn KvStore, args: &[Vec<u8>], left: bool) -> SqlResult<RespValue> {
+    if args.len() > 2 {
+        return Err(error(format!("ERR wrong number of arguments for '{}' command", if left { "lpop" } else { "rpop" })));
+    }
     let count = args.get(1).map(|a| parse_i64(a).map_err(|_| error("ERR value is out of range, must be positive"))).transpose()?;
     if let Some(c) = count { if c < 0 { return Err(error("ERR value is out of range, must be positive")); } }
     let has_count = args.get(1).is_some();
@@ -2876,6 +2879,7 @@ fn cmd_scard(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> 
     Ok(RespValue::Integer(get_set(store, &args[0])?.map(|(s, _)| s.len() as i64).unwrap_or(0)))
 }
 fn cmd_spop(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    if args.len() > 2 { return Err(syntax()); }
     let count = args.get(1).map(|a| parse_i64(a).map_err(|_| error("ERR value is out of range, must be positive"))).transpose()?;
     if let Some(c) = count { if c < 0 { return Err(error("ERR value is out of range, must be positive")); } }
     let Some((mut s, exp)) = get_set(store, &args[0])? else {
@@ -2904,6 +2908,7 @@ fn cmd_spop(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
     }
 }
 fn cmd_srandmember(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    if args.len() > 2 { return Err(syntax()); }
     let s = get_set(store, &args[0])?.map(|(s, _)| s).unwrap_or_default();
     let count = args.get(1).map(|a| parse_i64(a)).transpose()?;
     match count {

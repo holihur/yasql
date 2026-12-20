@@ -145,6 +145,11 @@
   不可变/`slowlog-max-len` 范围；`INFO server` 真实端口/run_id/uptime 与 `INFO keyspace`
   `subexpiry=0`；`LATENCY HISTOGRAM` 真实直方图；`MEMORY USAGE` 选项、`XTRIM MAXLEN 0`
   保留空 stream、空白/`inf` 浮点与 `XGROUP DESTROY` 错误文本对齐。
+- 第七轮真实 Redis 8 差分校准：`LPOP/RPOP` 多余参数 wrong-number-of-arguments、`SPOP/SRANDMEMBER`
+  多余参数 syntax error、非法 count 错误对齐；`ZRANGESTORE`/`ZRANGE`/`ZREVRANGE` rank 模式
+  `LIMIT` 官方错误；`XPENDING ... count<=0` 空结果且保持 NOGROUP/参数校验顺序；Lua `struct`
+  native/little-endian signed `i1/i2/i3/i4/i8` 编解码修正；`LASTSAVE` 仅随成功 `SAVE`
+  更新并保持稳定，`INFO persistence rdb_last_save_time` 使用同一时间戳。
 - 第六轮真实 Redis 8 差分校准：`BGSAVE`/`BGSAVE SCHEDULE`/`SAVE`/`BGREWRITEAOF` 按 RDB/AOF
   子进程状态、`MULTI/EXEC` 上下文与参数校验返回官方 `started`/`scheduled`/`already in progress`
   回复；`COMMAND INFO` 无参数返回全部 265 条顶层命令元数据；`CONFIG RESETSTAT` 同步清空
