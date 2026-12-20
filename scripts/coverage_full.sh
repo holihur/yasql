@@ -95,15 +95,27 @@ echo "== coverage note: system redis is 8.0.5; skipping redis_differential again
 run_gate tests/redis_asynq_test.sh
 
 # Weekly external ORM suites are also included when running on main (or when
-# explicitly requested locally), best-effort so network/toolchain failures do
-# not throw away the already-collected coverage data.
+# explicitly requested locally). Put tool/module caches in a writable shared
+# directory so ORM harnesses do not try to delete read-only Go module caches
+# during their per-suite cleanup.
 if { [ "${GITHUB_EVENT_NAME:-}" = "push" ] && [ "${GITHUB_REF:-}" = "refs/heads/main" ]; } || [ "${COVERAGE_RUN_ORM:-0}" = "1" ]; then
+    ORM_TMP="${RUNNER_TEMP:-/tmp}/yasql-coverage-orm"
+    rm -rf "$ORM_TMP" 2>/dev/null || true
+    mkdir -p "$ORM_TMP"
+    export GOCACHE="${GOCACHE:-$ORM_TMP/go-cache}"
+    export GOMODCACHE="${GOMODCACHE:-$ORM_TMP/go-mod}"
+    export npm_config_cache="${npm_config_cache:-$ORM_TMP/npm-cache}"
+    export PIP_CACHE_DIR="${PIP_CACHE_DIR:-$ORM_TMP/pip-cache}"
+    export COMPOSER_CACHE_DIR="${COMPOSER_CACHE_DIR:-$ORM_TMP/composer-cache}"
+    export COMPOSER_HOME="${COMPOSER_HOME:-$ORM_TMP/composer-home}"
     for suite in run_gorm run_xorm run_gomysql_driver run_sqlalchemy run_prisma run_hibernate run_laravel; do
         echo "== coverage gate: ORM $suite =="
         if ! "tests/orm/${suite}.sh"; then
             echo "WARNING: optional ORM coverage gate ${suite} failed; continuing for this run" >&2
         fi
     done
+    chmod -R u+w "$ORM_TMP" 2>/dev/null || true
+    rm -rf "$ORM_TMP" 2>/dev/null || true
 fi
 
 echo "== coverage: exporting LCOV report =="
