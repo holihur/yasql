@@ -51,7 +51,9 @@ trap cleanup EXIT
 command -v "$CLIENT" >/dev/null 2>&1 || { echo "SKIP: no mysql client found"; exit 0; }
 
 echo "== building =="
-( cd "$ROOT" && cargo build --release ) || { echo "build failed"; exit 1; }
+if [ "${YASQL_SKIP_BUILD:-0}" != "1" ]; then
+    ( cd "$ROOT" && cargo build --release ) || { echo "build failed"; exit 1; }
+fi
 
 echo "== starting yasql on $HOST:$PORT =="
 "$BIN" --host "$HOST" --port "$PORT" >"$LOG" 2>&1 &

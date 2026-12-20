@@ -21,7 +21,9 @@ python3 - <<'PY' >/dev/null 2>&1 || { echo "SKIP: python mysql.connector not ins
 import mysql.connector
 PY
 echo "== build =="
-( cd "$ROOT" && cargo build --release ) || { echo "build failed"; exit 1; }
+if [ "${YASQL_SKIP_BUILD:-0}" != "1" ]; then
+    ( cd "$ROOT" && cargo build --release ) || { echo "build failed"; exit 1; }
+fi
 "$BIN" --host "$HOST" --port "$PORT" --storage memory >"$LOG" 2>&1 &
 SRV=$!
 ready=0

@@ -14,16 +14,20 @@ loop instead of long manual sweeps and post-hoc audits.
 2. **Start targeted red/green evaluation**
    ```bash
    python3 scripts/iterate.py cases --file function_queries.go --decl function_queries.go:FunctionQueryTests --build
-   # or one case:
-   python3 scripts/iterate.py cases --id queries.go:QueryTests:638
+   # or one case (default debug binary; add --reuse-server for repeated runs):
+   python3 scripts/iterate.py cases --id queries.go:QueryTests:638 --reuse-server
    ```
    The helper starts an isolated memory server, runs only selected cases with the
-   real MySQL-protocol runner, and prints the exact diff/error.
+   real MySQL-protocol runner, prints the exact diff/error and phase timings.
+   `--build` builds the selected profile (default `debug`; use `--profile release`
+   for release/perf checks). `--stop-server` stops a reused server.
 3. **Fix product code** (not the comparator, not by widening skip lists). Add the
    smallest engine unit regression in `src/sql/engine/tests.rs` and a wire/real-client
    regression in `tests/wire_it.rs` or an existing interop script.
 4. **Fast verify after each batch** (seconds–minute):
    ```bash
+   python3 scripts/iterate.py verify --changed origin/main   # affected crates + policy
+   # full fast verify at batch boundary / before push:
    cargo test -q
    cargo clippy --all-targets -- -D warnings
    bash tests/repo_policy_check.sh

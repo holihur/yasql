@@ -24,7 +24,9 @@ AI agent / 快速迭代请优先使用 `AGENTS.md` 与 [`docs/iteration-model.md
 
 ```bash
 python3 scripts/iterate.py triage --top 20          # 机器可读分诊
-python3 scripts/iterate.py cases --file function_queries.go --build  # 定向真实协议评测
+python3 scripts/iterate.py cases --file function_queries.go --build  # 定向评测（默认 debug 构建）
+python3 scripts/iterate.py cases --id queries.go:QueryTests:638 --reuse-server
+python3 scripts/iterate.py verify --changed origin/main  # 只验证受影响 crate + policy
 python3 scripts/iterate.py verify                  # cargo test + clippy + policy
 ```
 

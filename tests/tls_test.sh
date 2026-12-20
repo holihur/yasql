@@ -21,7 +21,9 @@ trap cleanup EXIT
 command -v "$CLIENT" >/dev/null 2>&1 || { echo "SKIP: no mysql client"; exit 0; }
 command -v openssl >/dev/null 2>&1 || { echo "SKIP: no openssl"; exit 0; }
 echo "== build =="
-( cd "$ROOT" && cargo build --release ) || exit 1
+if [ "${YASQL_SKIP_BUILD:-0}" != "1" ]; then
+    ( cd "$ROOT" && cargo build --release ) || exit 1
+fi
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
     -keyout "$KEY" -out "$CERT" -subj "/CN=localhost" >/dev/null 2>&1 \
     || { echo "FAIL: openssl cert generation"; exit 1; }

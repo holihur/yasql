@@ -15,7 +15,9 @@ cleanup(){ [ -n "$SRV" ] && kill -9 "$SRV" 2>/dev/null; rm -rf "$DATA" "$ACK" "$
 trap cleanup EXIT
 
 echo "== build =="
-( cd "$ROOT" && cargo build --release ) || exit 1
+if [ "${YASQL_SKIP_BUILD:-0}" != "1" ]; then
+    ( cd "$ROOT" && cargo build --release ) || exit 1
+fi
 
 start(){ "$BIN" --host "$H" --port "$PORT" --storage "$STORAGE" --data-dir "$DATA" >>"$LOG" 2>&1 & SRV=$!
   for _ in $(seq 1 100); do mysql -h "$H" -P "$PORT" -u root --skip-ssl --batch -e "SELECT 1" >/dev/null 2>&1 && return 0; sleep 0.1; done

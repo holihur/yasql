@@ -12,7 +12,9 @@ SRVA=""; SRVB=""
 cleanup(){ for p in "$SRVA" "$SRVB"; do [ -n "$p" ] && kill -9 "$p" 2>/dev/null; done; rm -rf "$DA" "$DB" "$LOG"; }
 trap cleanup EXIT
 command -v mysqldump >/dev/null || { echo "SKIP: no mysqldump"; exit 0; }
-(cd "$ROOT" && cargo build --release) || exit 1
+if [ "${YASQL_SKIP_BUILD:-0}" != "1" ]; then
+    (cd "$ROOT" && cargo build --release) || exit 1
+fi
 wait_ready(){ for _ in $(seq 1 100); do mysql -h $H -P "$1" -u root --skip-ssl --batch -e "SELECT 1" >/dev/null 2>&1 && return 0; sleep 0.1; done; return 1; }
 "$BIN" --port "$A" --storage "$STORAGE" --data-dir "$DA" >>"$LOG" 2>&1 & SRVA=$!; wait_ready "$A" || { cat "$LOG"; exit 1; }
 M="mysql -h $H -P $A -u root --skip-ssl --batch"

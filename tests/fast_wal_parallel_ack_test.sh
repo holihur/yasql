@@ -24,7 +24,9 @@ import mysql.connector
 PY
 
 echo "== build =="
-( cd "$ROOT" && cargo build --release ) || { echo "build failed"; exit 1; }
+if [ "${YASQL_SKIP_BUILD:-0}" != "1" ]; then
+    ( cd "$ROOT" && cargo build --release ) || { echo "build failed"; exit 1; }
+fi
 
 wait_ready() {
     for _ in $(seq 1 100); do

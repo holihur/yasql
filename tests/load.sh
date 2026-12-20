@@ -9,7 +9,9 @@ DATA="$(mktemp -d)"; LOG="$(mktemp)"; SRV=""
 cleanup(){ [ -n "$SRV" ] && kill -9 "$SRV" 2>/dev/null; rm -rf "$DATA" "$LOG"; }
 trap cleanup EXIT
 echo "== build =="
-( cd "$ROOT" && cargo build --release && cargo build --release --example loadgen ) || exit 1
+if [ "${YASQL_SKIP_BUILD:-0}" != "1" ]; then
+    ( cd "$ROOT" && cargo build --release && cargo build --release --example loadgen ) || exit 1
+fi
 sync
 # User-approved CPU scheduling: scripts/sched_exec.sh uses SCHED_RR when
 # permitted (root/CAP_SYS_NICE) and falls back to normal scheduling otherwise.
