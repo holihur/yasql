@@ -20,6 +20,36 @@ are limited to the audited allow-list `rustls`, `rustls-pemfile`, `serde_json` a
 
 ## Quick start (Linux)
 
+### One-click install (Linux x86_64)
+
+No clone or build required. The installer downloads the GitHub Release tarball,
+verifies it against `SHA256SUMS`, installs `yasql`, and prints its version:
+
+```bash
+curl -fsSL https://github.com/holihur/yasql/releases/latest/download/install.sh | sh
+```
+
+Install a specific version or choose the destination (defaults to `/usr/local/bin`
+when writable or running as root, otherwise `~/.local/bin`):
+
+```bash
+# specific release
+curl -fsSL https://github.com/holihur/yasql/releases/latest/download/install.sh | sh -s -- --version v1.0.0
+
+# custom directory
+curl -fsSL https://github.com/holihur/yasql/releases/latest/download/install.sh | YASQL_INSTALL_DIR="$HOME/.local/bin" sh
+
+# or run the in-repo script directly
+YASQL_VERSION=v1.0.0 YASQL_INSTALL_DIR="$HOME/.local/bin" ./scripts/install.sh
+```
+
+Only Linux x86_64 artifacts are currently published. The script uses `curl` or
+`wget`, verifies the `SHA256SUMS` entry, installs atomically, runs
+`yasql --version`, and prints a `PATH` hint if needed. Override defaults with
+`YASQL_VERSION`, `YASQL_INSTALL_DIR`, `YASQL_REPO`, or `YASQL_BASE_URL` (mirror).
+
+### Build from source
+
 ```bash
 cargo build --release
 ./target/release/yasql                         # 127.0.0.1:3306, root, empty password, memory storage

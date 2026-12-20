@@ -32,6 +32,34 @@ id	name
 
 ## 快速开始
 
+### 一键安装（Linux x86_64）
+
+无需 clone 或编译，直接下载 GitHub Release、校验 SHA256 并安装：
+
+```bash
+curl -fsSL https://github.com/holihur/yasql/releases/latest/download/install.sh | sh
+```
+
+指定版本或安装目录（默认 root/可写时安装到 `/usr/local/bin`，否则 `~/.local/bin`）：
+
+```bash
+# 指定版本
+curl -fsSL https://github.com/holihur/yasql/releases/latest/download/install.sh | sh -s -- --version v1.0.0
+
+# 指定安装目录
+curl -fsSL https://github.com/holihur/yasql/releases/latest/download/install.sh | YASQL_INSTALL_DIR="$HOME/.local/bin" sh
+
+# 或直接运行仓库内脚本
+YASQL_VERSION=v1.0.0 YASQL_INSTALL_DIR="$HOME/.local/bin" ./scripts/install.sh
+```
+
+脚本仅支持 Linux x86_64，自动检测 `curl`/`wget`、下载 release tarball 与
+`SHA256SUMS`、校验后以原子替换安装，并运行 `yasql --version` 验证。若安装目录
+不在 `PATH` 中会给出 `export PATH=...` 提示；可用 `YASQL_VERSION`、
+`YASQL_INSTALL_DIR`、`YASQL_REPO`、`YASQL_BASE_URL`（镜像）覆盖默认行为。
+
+### 从源码构建
+
 ```bash
 cargo build --release
 ./target/release/yasql                      # 默认 127.0.0.1:3306、root、空密码、memory 引擎

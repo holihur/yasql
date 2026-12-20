@@ -53,6 +53,8 @@ jobs:
           cp target/release/yasql "$DIST/yasql-${VERSION}-linux-${ARCH}/"
           cp README.md README.en.md COMPATIBILITY.md CHANGELOG.md LICENSE NOTICE THIRD_PARTY_LICENSES.md "$DIST/yasql-${VERSION}-linux-${ARCH}/"
           cp -r docs "$DIST/yasql-${VERSION}-linux-${ARCH}/" || true
+          cp scripts/install.sh "$DIST/install.sh"
+          cp scripts/install.sh "$DIST/yasql-${VERSION}-linux-${ARCH}/install.sh"
           python3 scripts/generate_sbom.py "$DIST/sbom.cdx.json"
           cp "$DIST/sbom.cdx.json" "$DIST/yasql-${VERSION}-linux-${ARCH}/sbom.cdx.json"
           tar -C "$DIST" -czf "$DIST/yasql-${VERSION}-linux-${ARCH}.tar.gz" "yasql-${VERSION}-linux-${ARCH}"
@@ -76,7 +78,7 @@ jobs:
           if ! gh release view "$TAG" >/dev/null 2>&1; then
             gh release create "$TAG" --title "yasql ${TAG#v}" --generate-notes
           fi
-          gh release upload "$TAG" dist/*.tar.gz dist/SHA256SUMS dist/sbom.cdx.json --clobber
+          gh release upload "$TAG" dist/*.tar.gz dist/SHA256SUMS dist/sbom.cdx.json dist/install.sh --clobber
 
   docker:
     needs: build-release
