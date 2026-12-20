@@ -26,7 +26,7 @@ No clone or build required. The installer downloads the GitHub Release tarball,
 verifies it against `SHA256SUMS`, installs `yasql`, and prints its version:
 
 ```bash
-curl -fsSL https://github.com/holihur/yasql/releases/latest/download/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/holihur/yasql/main/scripts/install.sh | sh
 ```
 
 Install a specific version or choose the destination (defaults to `/usr/local/bin`
@@ -34,10 +34,10 @@ when writable or running as root, otherwise `~/.local/bin`):
 
 ```bash
 # specific release
-curl -fsSL https://github.com/holihur/yasql/releases/latest/download/install.sh | sh -s -- --version v1.0.0
+curl -fsSL https://raw.githubusercontent.com/holihur/yasql/main/scripts/install.sh | sh -s -- --version v1.0.0
 
 # custom directory
-curl -fsSL https://github.com/holihur/yasql/releases/latest/download/install.sh | YASQL_INSTALL_DIR="$HOME/.local/bin" sh
+curl -fsSL https://raw.githubusercontent.com/holihur/yasql/main/scripts/install.sh | YASQL_INSTALL_DIR="$HOME/.local/bin" sh
 
 # or run the in-repo script directly
 YASQL_VERSION=v1.0.0 YASQL_INSTALL_DIR="$HOME/.local/bin" ./scripts/install.sh

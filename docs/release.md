@@ -44,7 +44,7 @@
    - GHCR Linux amd64 镜像（`version`、`major.minor`、`latest` 标签）。
 5. 在 Release 页面核对资产、校验和与 SBOM，并验证一键安装与镜像：
    ```bash
-   curl -fsSL https://github.com/<owner>/yasql/releases/latest/download/install.sh | sh
+   curl -fsSL https://raw.githubusercontent.com/<owner>/yasql/main/scripts/install.sh | sh
    YASQL_VERSION=vX.Y.Z YASQL_INSTALL_DIR=/tmp/yasql-install-test \
      ./scripts/install.sh && /tmp/yasql-install-test/yasql --version
    docker pull ghcr.io/<owner>/yasql:<version>

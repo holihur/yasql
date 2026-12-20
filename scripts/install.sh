@@ -5,8 +5,8 @@
 # installs `yasql` into a writable bin directory.
 #
 # Usage:
-#   curl -fsSL https://github.com/holihur/yasql/releases/latest/download/install.sh | sh
-#   curl -fsSL https://github.com/holihur/yasql/releases/latest/download/install.sh | sh -s -- --version v1.0.0
+#   curl -fsSL https://raw.githubusercontent.com/holihur/yasql/main/scripts/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/holihur/yasql/main/scripts/install.sh | sh -s -- --version v1.0.0
 #
 # Options:
 #   -v, --version <tag>        Release tag or version (default: latest)
@@ -32,8 +32,8 @@ usage() {
 yasql one-click Linux installer
 
 Usage:
-  curl -fsSL https://github.com/holihur/yasql/releases/latest/download/install.sh | sh
-  curl -fsSL https://github.com/holihur/yasql/releases/latest/download/install.sh | sh -s -- --version v1.0.0
+  curl -fsSL https://raw.githubusercontent.com/holihur/yasql/main/scripts/install.sh | sh
+  curl -fsSL https://raw.githubusercontent.com/holihur/yasql/main/scripts/install.sh | sh -s -- --version v1.0.0
 
 Options:
   -v, --version <tag>       Release tag or version to install (default: latest)

@@ -37,17 +37,17 @@ id	name
 无需 clone 或编译，直接下载 GitHub Release、校验 SHA256 并安装：
 
 ```bash
-curl -fsSL https://github.com/holihur/yasql/releases/latest/download/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/holihur/yasql/main/scripts/install.sh | sh
 ```
 
 指定版本或安装目录（默认 root/可写时安装到 `/usr/local/bin`，否则 `~/.local/bin`）：
 
 ```bash
 # 指定版本
-curl -fsSL https://github.com/holihur/yasql/releases/latest/download/install.sh | sh -s -- --version v1.0.0
+curl -fsSL https://raw.githubusercontent.com/holihur/yasql/main/scripts/install.sh | sh -s -- --version v1.0.0
 
 # 指定安装目录
-curl -fsSL https://github.com/holihur/yasql/releases/latest/download/install.sh | YASQL_INSTALL_DIR="$HOME/.local/bin" sh
+curl -fsSL https://raw.githubusercontent.com/holihur/yasql/main/scripts/install.sh | YASQL_INSTALL_DIR="$HOME/.local/bin" sh
 
 # 或直接运行仓库内脚本
 YASQL_VERSION=v1.0.0 YASQL_INSTALL_DIR="$HOME/.local/bin" ./scripts/install.sh
