@@ -1560,6 +1560,11 @@ fn parse_float_input(b: &[u8]) -> SqlResult<f64> {
     if v.is_nan() { return Err(error("ERR value is not a valid float")); }
     Ok(v)
 }
+fn parse_float_arg(b: &[u8]) -> SqlResult<f64> {
+    let v = parse_float_input(b)?;
+    if !v.is_finite() { return Err(error("ERR value is NaN or Infinity")); }
+    Ok(v)
+}
 #[derive(Clone)]
 struct Big2(Vec<u32>);
 impl Big2 {
@@ -1600,8 +1605,8 @@ impl Big2 {
 struct Ext { neg: bool, m: u64, exp: i32 }
 fn ext_zero() -> Ext { Ext { neg: false, m: 0, exp: 0 } }
 fn parse_ext_exact(s: &str) -> Option<Ext> {
-    let mut raw = s.trim();
-    if raw.is_empty() { return None; }
+    if s.is_empty() || s.trim() != s { return None; }
+    let mut raw = s;
     let neg = raw.starts_with('-');
     if raw.starts_with('+') || raw.starts_with('-') { raw = &raw[1..]; }
     let (mant, sexp) = match raw.find(['e', 'E']) {
@@ -1827,7 +1832,7 @@ fn cmd_bitpos(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue>
     let bit = parse_i64(&args[1])?;
     if bit != 0 && bit != 1 { return Err(error("ERR The bit argument must be 1 or 0.")); }
     let Some((s, _)) = get_string(store, &args[0])? else {
-        return Ok(RespValue::Integer(0));
+        return Ok(RespValue::Integer(if bit == 1 { -1 } else { 0 }));
     };
     if s.is_empty() {
         return Ok(RespValue::Integer(-1));
@@ -2154,6 +2159,7 @@ fn cmd_hincrby(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue
     Ok(RespValue::Integer(new))
 }
 fn cmd_hincrbyfloat(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    let delta = parse_float_arg(&args[2])?;
     let (mut h, exp) = load_hash(store, &args[0])?.unwrap_or((Vec::new(), live_entry_exp(store, &args[0])?));
     let old_bytes = h.iter().find(|f| f.field == args[1]).map(|f| f.value.clone()).unwrap_or_else(|| b"0".to_vec());
     if let Some(text) = try_ext_incr(&old_bytes, &args[2]) {
@@ -2163,7 +2169,6 @@ fn cmd_hincrbyfloat(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<Resp
         save(store, &args[0], &KvValue::Hash(h), exp)?;
         return Ok(bulk(text));
     }
-    let delta = parse_float_input(&args[2])?;
     let old = match h.iter().find(|f| f.field == args[1]) {
         Some(f) => parse_float_input(&f.value).map_err(|_| error("ERR hash value is not a float"))?,
         None => 0.0,
@@ -2685,7 +2690,9 @@ fn cmd_lmpop(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> 
     let mut count = 1usize;
     if i < args.len() {
         if !eqi(&args[i], "COUNT") || i + 1 >= args.len() { return Err(syntax()); }
-        count = parse_i64(&args[i + 1])?.max(1) as usize;
+        let c = parse_i64(&args[i + 1]).map_err(|_| error("ERR count should be greater than 0"))?;
+        if c <= 0 { return Err(error("ERR count should be greater than 0")); }
+        count = c as usize;
     }
     for k in keys {
         let Some((mut l, exp)) = get_list(store, k)? else { continue; };
@@ -2900,6 +2907,11 @@ fn cmd_memory(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue>
     match sub.as_str() {
         "USAGE" => {
             if args.len() < 2 { return Err(error("ERR wrong number of arguments for 'memory|usage' command")); }
+            if args.len() != 2 {
+                if args.len() != 4 || !eqi(&args[2], "SAMPLES") { return Err(syntax()); }
+                let n = parse_i64(&args[3])?;
+                if n < 0 { return Err(syntax()); }
+            }
             match live_entry(store, &args[1])? {
                 Some(e) => Ok(RespValue::Integer((e.value.len() + args[1].len() + 64) as i64)),
                 None => Ok(RespValue::Null),

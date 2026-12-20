@@ -133,6 +133,16 @@
   `CONFIG GET port` 返回监听端口并支持 `appendfsync`/`latency-monitor-threshold`；
   `LATENCY LATEST/HISTORY/GRAPH/RESET` 记录 `command` 延迟事件；`OBJECT IDLETIME`
   记录访问时间；ACL selectors 解析并在鉴权/`GETUSER`/`ACL LIST`/`ACL DRYRUN` 中执行。
+- 第三轮真实 Redis 8 差分校准：只读 `GEORADIUS_RO`/`GEORADIUSBYMEMBER_RO` 拒绝
+  `STORE`/`STOREDIST`（`EVAL_RO` 同样不写入）；`LMPOP`/`ZMPOP` `COUNT` 校验且不修改键；
+  `BITPOS` 缺失键语义；Lua `bit.bswap/rol/ror`、`struct.size`、`redis.REDIS_VERSION(_NUM)`、
+  `redis.breakpoint/debug`、`os.clock`、`sha1hex(nil)`、`cjson` 官方配置函数；`CLIENT TRACKING`
+  的 `OPTIN/OPTOUT`+`CLIENT CACHING`、`BCAST` `FLUSHDB/ALL` `invalidate null` 推送与模式切换错误；
+  `COMMAND GETKEYS SORT STORE`/`EVAL`/`PING`；ACL 用户名/哈希/命令分类校验、`resetpass`、
+  `DELUSER default`、`GENPASS`/`LOG` 校验；`CONFIG` 新增 listpack/intset 配置与 `databases`
+  不可变/`slowlog-max-len` 范围；`INFO server` 真实端口/run_id/uptime 与 `INFO keyspace`
+  `subexpiry=0`；`LATENCY HISTOGRAM` 真实直方图；`MEMORY USAGE` 选项、`XTRIM MAXLEN 0`
+  保留空 stream、空白/`inf` 浮点与 `XGROUP DESTROY` 错误文本对齐。
 - 管理命令：`MIGRATE` 实际建连目标实例，按 `SELECT/AUTH/AUTH2/RESTORE` 迁移键（支持
   `COPY/REPLACE/KEYS` 与 TTL），成功后删除源键；`SLOWLOG` 与多连接 `CLIENT LIST/KILL`
   真实生效。

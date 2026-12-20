@@ -8,12 +8,17 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 
 use mlua::{AnyUserData, Lua, LuaOptions, MultiValue, StdLib, Table, Value as LuaValue};
 use yasql_ir::{IrRuntime, KvCommand, RespValue};
 use yasql_storage_api::{KvStorage, Storage};
 
 use crate::server::StorageKvStore;
+
+fn truthy(v: &LuaValue) -> bool {
+    !matches!(v, LuaValue::Nil | LuaValue::Boolean(false))
+}
 
 fn error_msg(msg: impl Into<String>) -> String {
     let raw = msg.into();
@@ -805,7 +810,8 @@ fn eval_lua(
         let _ = globals.set(name, LuaValue::Nil);
     }
     if let Ok(os_tbl) = lua.create_table() {
-        if let Ok(clock) = lua.create_function(|_, _args: MultiValue| Ok(LuaValue::Number(0.0))) {
+        let clock_start = Instant::now();
+        if let Ok(clock) = lua.create_function(move |_, _args: MultiValue| Ok(LuaValue::Number(clock_start.elapsed().as_secs_f64()))) {
             let _ = os_tbl.set("clock", clock);
         }
         let _ = globals.set("os", os_tbl);
@@ -884,6 +890,14 @@ fn eval_lua(
     let _ = redis_tbl.set("REPL_REPLICA", 2);
     let _ = redis_tbl.set("REPL_SLAVE", 2);
     let _ = redis_tbl.set("REPL_ALL", 3);
+    let _ = redis_tbl.set("REDIS_VERSION", "8.0.0");
+    let _ = redis_tbl.set("REDIS_VERSION_NUM", 524288);
+    if let Ok(f) = lua.create_function(|_, _args: MultiValue| Ok(LuaValue::Nil)) {
+        let _ = redis_tbl.set("breakpoint", f);
+    }
+    if let Ok(f) = lua.create_function(|_, _args: MultiValue| Ok(LuaValue::Nil)) {
+        let _ = redis_tbl.set("debug", f);
+    }
     let acl_check = lua.create_function(|_, args: MultiValue| -> mlua::Result<i64> {
         let vals: Vec<LuaValue> = args.into_iter().collect();
         if vals.is_empty() { return Ok(0); }
@@ -919,7 +933,10 @@ fn eval_lua(
     });
     let sha1hex = lua.create_function(|lua, val: MultiValue| {
         let first = val.into_iter().next().unwrap_or(LuaValue::Nil);
-        let bytes = lua_arg_bytes(&first).map_err(mlua::Error::RuntimeError)?;
+        let bytes = match &first {
+            LuaValue::Nil => Vec::new(),
+            _ => lua_arg_bytes(&first).map_err(mlua::Error::RuntimeError)?,
+        };
         lua.create_string(yasql_ir::sha1_hex(&bytes))
     });
     let log_fn = lua.create_function(|_, _args: MultiValue| Ok(()));
@@ -1045,6 +1062,81 @@ fn eval_lua(
             });
             if let Ok(f) = enc { let _ = cjson.set("encode", f); }
             if let Ok(f) = dec { let _ = cjson.set("decode", f); }
+            let _ = cjson.set("_NAME", "cjson");
+            let _ = cjson.set("_VERSION", "2.1.0");
+            let dec_inv = Rc::new(Cell::new(false));
+            let enc_inv = Rc::new(Cell::new(false));
+            let dec_depth = Rc::new(Cell::new(1000i64));
+            let enc_depth = Rc::new(Cell::new(1000i64));
+            let enc_prec = Rc::new(Cell::new(14i64));
+            let enc_sparse = Rc::new(Cell::new(false));
+            let dec_inv2 = dec_inv.clone();
+            if let Ok(f) = lua.create_function(move |_, args: MultiValue| {
+                if let Some(v) = args.into_iter().next() {
+                    if !matches!(v, LuaValue::Nil) { dec_inv2.set(truthy(&v)); }
+                }
+                Ok(LuaValue::Boolean(dec_inv2.get()))
+            }) { let _ = cjson.set("decode_invalid_numbers", f); }
+            let enc_inv2 = enc_inv.clone();
+            if let Ok(f) = lua.create_function(move |_, args: MultiValue| {
+                let mut it = args.into_iter();
+                let Some(v) = it.next() else { return Ok(LuaValue::Boolean(enc_inv2.get())); };
+                if !matches!(v, LuaValue::Nil) { enc_inv2.set(truthy(&v)); }
+                Ok(LuaValue::Boolean(enc_inv2.get()))
+            }) { let _ = cjson.set("encode_invalid_numbers", f); }
+            let dec_depth2 = dec_depth.clone();
+            if let Ok(f) = lua.create_function(move |_, args: MultiValue| {
+                if let Some(v) = args.into_iter().next() {
+                    match v {
+                        LuaValue::Integer(n) if (1..=i32::MAX as i64).contains(&n) => dec_depth2.set(n),
+                        _ => return Err(mlua::Error::RuntimeError("bad argument #1 to 'decode_max_depth' (expected integer between 1 and 2147483647)".into())),
+                    }
+                }
+                Ok(LuaValue::Integer(dec_depth2.get()))
+            }) { let _ = cjson.set("decode_max_depth", f); }
+            let enc_depth2 = enc_depth.clone();
+            if let Ok(f) = lua.create_function(move |_, args: MultiValue| {
+                if let Some(v) = args.into_iter().next() {
+                    match v {
+                        LuaValue::Integer(n) if (1..=i32::MAX as i64).contains(&n) => enc_depth2.set(n),
+                        _ => return Err(mlua::Error::RuntimeError("bad argument #1 to 'encode_max_depth' (expected integer between 1 and 2147483647)".into())),
+                    }
+                }
+                Ok(LuaValue::Integer(enc_depth2.get()))
+            }) { let _ = cjson.set("encode_max_depth", f); }
+            let enc_prec2 = enc_prec.clone();
+            if let Ok(f) = lua.create_function(move |_, args: MultiValue| {
+                if let Some(v) = args.into_iter().next() {
+                    match v {
+                        LuaValue::Integer(n) if (1..=14).contains(&n) => enc_prec2.set(n),
+                        _ => return Err(mlua::Error::RuntimeError("bad argument #1 to 'encode_number_precision' (expected integer between 1 and 14)".into())),
+                    }
+                }
+                Ok(LuaValue::Integer(enc_prec2.get()))
+            }) { let _ = cjson.set("encode_number_precision", f); }
+            let enc_sparse2 = enc_sparse.clone();
+            if let Ok(f) = lua.create_function(move |_, args: MultiValue| {
+                let mut it = args.into_iter();
+                let Some(v) = it.next() else { return Ok(LuaValue::Boolean(enc_sparse2.get())); };
+                if !matches!(v, LuaValue::Nil) { enc_sparse2.set(truthy(&v)); }
+                Ok(LuaValue::Boolean(enc_sparse2.get()))
+            }) { let _ = cjson.set("encode_sparse_array", f); }
+            let keep_buf = Rc::new(Cell::new(true));
+            let keep_buf2 = keep_buf.clone();
+            if let Ok(f) = lua.create_function(move |_, args: MultiValue| {
+                let mut it = args.into_iter();
+                let Some(v) = it.next() else { return Ok(LuaValue::Boolean(keep_buf2.get())); };
+                if !matches!(v, LuaValue::Nil) { keep_buf2.set(truthy(&v)); }
+                Ok(LuaValue::Boolean(keep_buf2.get()))
+            }) { let _ = cjson.set("encode_keep_buffer", f); }
+            if let Ok(f) = lua.create_function(|lua, _args: MultiValue| {
+                let cj: Table = lua.globals().get("cjson")?;
+                let t = lua.create_table()?;
+                for name in ["encode", "decode"] {
+                    if let Ok(v) = cj.raw_get::<LuaValue>(name) { t.set(name, v)?; }
+                }
+                Ok(LuaValue::Table(t))
+            }) { let _ = cjson.set("new", f); }
             let _ = globals.set("cjson", cjson);
         }
     }
@@ -1080,6 +1172,15 @@ fn eval_lua(
             Ok(LuaValue::Integer(((lua_u32(&a)? as i32) >> n) as i64))
         });
         let tobit = lua.create_function(|_, a: LuaValue| Ok(LuaValue::Integer(lua_u32(&a)? as i32 as i64)));
+        let bswap = lua.create_function(|_, a: LuaValue| Ok(LuaValue::Integer(lua_u32(&a)?.swap_bytes() as i32 as i64)));
+        let rol = lua.create_function(|_, (a, b): (LuaValue, LuaValue)| {
+            let n = lua_u32(&b)? & 31;
+            Ok(LuaValue::Integer(lua_u32(&a)?.rotate_left(n) as i32 as i64))
+        });
+        let ror = lua.create_function(|_, (a, b): (LuaValue, LuaValue)| {
+            let n = lua_u32(&b)? & 31;
+            Ok(LuaValue::Integer(lua_u32(&a)?.rotate_right(n) as i32 as i64))
+        });
         let tohex = lua.create_function(|lua, (a, n): (LuaValue, Option<LuaValue>)| {
             let v = lua_u32(&a)?;
             let digits = n.map(|x| lua_u32(&x).unwrap_or(8)).unwrap_or(8) as usize;
@@ -1091,6 +1192,7 @@ fn eval_lua(
         for (name, f) in [
             ("band", band), ("bor", bor), ("bxor", bxor), ("bnot", bnot), ("lshift", lshift),
             ("rshift", rshift), ("arshift", arshift), ("tobit", tobit), ("tohex", tohex),
+            ("bswap", bswap), ("rol", rol), ("ror", ror),
         ] {
             if let Ok(f) = f { let _ = bit.set(name, f); }
         }
@@ -1124,12 +1226,12 @@ fn eval_lua(
             let vals = struct_unpack(lua, &f, &data).map_err(mlua::Error::RuntimeError)?;
             Ok(MultiValue::from(vals))
         }) { let _ = st.set("unpack", unpack); }
-        if let Ok(sizeof) = lua.create_function(|_, fmt: mlua::String| {
+        if let Ok(size) = lua.create_function(|_, fmt: mlua::String| {
             let f = String::from_utf8_lossy(&fmt.as_bytes()).into_owned();
             let (_, _, items) = parse_struct_fmt(&f).map_err(mlua::Error::RuntimeError)?;
             let n: usize = items.iter().map(|(c, w)| if *c == 's' { *w + 4 } else { *w }).sum();
             Ok(LuaValue::Integer(n as i64))
-        }) { let _ = st.set("sizeof", sizeof); }
+        }) { let _ = st.set("size", size); }
         let _ = globals.set("struct", st);
     }
 

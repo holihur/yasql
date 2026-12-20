@@ -585,7 +585,9 @@ fn cmd_zmpop(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> 
     let mut count = 1usize;
     if i < args.len() {
         if !eqi(&args[i], "COUNT") || i + 1 >= args.len() { return Err(syntax()); }
-        count = parse_i64(&args[i + 1])?.max(1) as usize;
+        let c = parse_i64(&args[i + 1]).map_err(|_| error("ERR count should be greater than 0"))?;
+        if c <= 0 { return Err(error("ERR count should be greater than 0")); }
+        count = c as usize;
     }
     for k in keys {
         let Some((mut z, exp)) = get_zset(store, k)? else { continue; };
@@ -1048,6 +1050,9 @@ fn cmd_geosearchstore(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<Re
     Ok(RespValue::Integer(n))
 }
 fn cmd_georadius(store: &mut dyn KvStore, name: &str, args: &[Vec<u8>]) -> SqlResult<RespValue> {
+    if name.ends_with("_RO") && args.iter().any(|a| eqi(a, "STORE") || eqi(a, "STOREDIST")) {
+        return Err(syntax());
+    }
     let z = get_zset(store, &args[0])?.map(|(z, _)| z).unwrap_or_default();
     let (lon, lat, mut i) = if name.contains("BYMEMBER") {
         let Some(s) = zscore_val(&z, &args[1]) else { return Err(error("ERR could not decode requested zset member")); };
@@ -1079,6 +1084,7 @@ fn cmd_georadius(store: &mut dyn KvStore, name: &str, args: &[Vec<u8>]) -> SqlRe
                 i += 2;
             }
             "STORE" | "STOREDIST" => {
+                if name.ends_with("_RO") { return Err(syntax()); }
                 if i + 1 >= args.len() { return Err(syntax()); }
                 storedist = eqi(&args[i], "STOREDIST");
                 store_key = Some(args[i + 1].clone());
@@ -1489,8 +1495,7 @@ fn cmd_xtrim(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> 
         _ => return Err(syntax()),
     }
     let n = (before - s.entries.len()) as i64;
-    if s.entries.is_empty() && s.groups.is_empty() { store.del_raw(&args[0])?; }
-    else { save(store, &args[0], &KvValue::Stream(s), exp)?; }
+    save(store, &args[0], &KvValue::Stream(s), exp)?;
     Ok(RespValue::Integer(n))
 }
 fn cmd_xsetid(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
@@ -1655,7 +1660,9 @@ fn cmd_xgroup(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue>
         }
         "DESTROY" => {
             if args.len() != 3 { return Err(syntax()); }
-            let Some((mut s, exp)) = get_stream(store, &args[1])? else { return Err(error("ERR no such key")); };
+            let Some((mut s, exp)) = get_stream(store, &args[1])? else {
+                return Err(error("ERR The XGROUP subcommand requires the key to exist. Note that for CREATE you may want to use the MKSTREAM option to create an empty stream automatically."));
+            };
             let before = s.groups.len();
             s.groups.retain(|g| g.name != args[2]);
             let n = (before - s.groups.len()) as i64;

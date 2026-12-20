@@ -1,7 +1,7 @@
 //! Redis 8.0 command metadata registry, arity/error handling and
 //! connection/framework commands (HELLO, CLIENT, COMMAND, INFO, ...).
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -330,6 +330,7 @@ pub struct ConnState {
     pub tracked_keys: HashSet<Vec<u8>>,
     pub tracking_redirect: i64,
     pub tracking_prefixes: Vec<Vec<u8>>,
+    pub tracking_caching: Option<bool>,
     pub reply_mode: u8,
     pub suppress_current_reply: bool,
     pub skip_next_reply: bool,
@@ -364,6 +365,7 @@ impl ConnState {
             tracked_keys: HashSet::new(),
             tracking_redirect: -1,
             tracking_prefixes: Vec::new(),
+            tracking_caching: None,
             reply_mode: 0,
             suppress_current_reply: false,
             skip_next_reply: false,
@@ -690,6 +692,12 @@ pub fn track_read_command(state: &mut ConnState, resolved: &Resolved, args: &[Ve
     if !state.tracking || state.tracking_bcast { return; }
     let flags = resolved.spec.flag_list();
     if !flags.iter().any(|f| f.eq_ignore_ascii_case("readonly")) { return; }
+    let allowed = match state.tracking_mode {
+        1 => state.tracking_caching == Some(true),
+        2 => state.tracking_caching != Some(false),
+        _ => true,
+    };
+    if !allowed { return; }
     let mut changed = false;
     for k in command_keys_for(args) {
         if state.tracked_keys.insert(k) { changed = true; }
@@ -699,7 +707,31 @@ pub fn track_read_command(state: &mut ConnState, resolved: &Resolved, args: &[Ve
 type TrackingDelivery = (Arc<Mutex<TcpStream>>, u8, Vec<Vec<u8>>);
 pub fn notify_tracking(modifier_id: u64, args: &[Vec<u8>]) {
     let keys = command_keys_for(args);
-    if keys.is_empty() { return; }
+    let top = args.first().map(|a| String::from_utf8_lossy(a).to_ascii_uppercase()).unwrap_or_default();
+    if keys.is_empty() {
+        if top == "FLUSHDB" || top == "FLUSHALL" {
+            let mut deliveries: Vec<(Arc<Mutex<TcpStream>>, u8)> = Vec::new();
+            let mut reg = clients().lock().unwrap_or_else(|e| e.into_inner());
+            for (id, c) in reg.iter_mut() {
+                if !c.tracking { continue; }
+                c.tracked_keys.clear();
+                if !c.bcast { continue; }
+                if c.noloop && modifier_id == *id { continue; }
+                if let Some(stream) = &c.stream { deliveries.push((stream.clone(), c.proto)); }
+            }
+            drop(reg);
+            for (stream, proto) in deliveries {
+                let msg = RespValue::Push(vec![
+                    RespValue::Bulk(Some(b"invalidate".to_vec())),
+                    RespValue::Null,
+                ]);
+                let mut out = Vec::new();
+                crate::resp::encode_reply_proto(&msg, proto, &mut out);
+                if let Ok(mut s) = stream.lock() { let _ = s.write_all(&out); let _ = s.flush(); }
+            }
+        }
+        return;
+    }
     let mut deliveries: Vec<TrackingDelivery> = Vec::new();
     {
         let mut reg = clients().lock().unwrap_or_else(|e| e.into_inner());
@@ -954,6 +986,8 @@ fn handle_client(args: &[Vec<u8>], state: &mut ConnState, resolved: &Resolved) -
             let on = String::from_utf8_lossy(&args[2]).to_ascii_uppercase();
             if !matches!(on.as_str(), "ON" | "OFF") { return err("ERR syntax error"); }
             let mut mode = 0u8;
+            let mut optin_seen = false;
+            let mut optout_seen = false;
             let mut redirect: Option<u64> = None;
             let mut prefixes: Vec<Vec<u8>> = Vec::new();
             let mut bcast = false;
@@ -961,8 +995,8 @@ fn handle_client(args: &[Vec<u8>], state: &mut ConnState, resolved: &Resolved) -
             let mut i = 3usize;
             while i < args.len() {
                 match String::from_utf8_lossy(&args[i]).to_ascii_uppercase().as_str() {
-                    "OPTIN" => { mode = 1; i += 1; }
-                    "OPTOUT" => { mode = 2; i += 1; }
+                    "OPTIN" => { mode = 1; optin_seen = true; i += 1; }
+                    "OPTOUT" => { mode = 2; optout_seen = true; i += 1; }
                     "BCAST" => { bcast = true; i += 1; }
                     "NOLOOP" => { noloop = true; i += 1; }
                     "REDIRECT" => {
@@ -980,10 +1014,19 @@ fn handle_client(args: &[Vec<u8>], state: &mut ConnState, resolved: &Resolved) -
                     _ => return err("ERR syntax error"),
                 }
             }
+            if optin_seen && optout_seen {
+                return err("ERR You can't specify both OPTIN mode and OPTOUT mode");
+            }
             match on.as_str() {
                 "ON" => {
                     if !prefixes.is_empty() && !bcast {
                         return err("ERR PREFIX option requires BCAST mode to be enabled");
+                    }
+                    if state.tracking && state.tracking_bcast != bcast {
+                        return err("ERR You can't switch BCAST mode on/off before disabling tracking for this client, and then re-enabling it with a different mode.");
+                    }
+                    if state.tracking && state.tracking_mode != 0 && mode != 0 && state.tracking_mode != mode {
+                        return err("ERR You can't switch OPTIN/OPTOUT mode before disabling tracking for this client, and then re-enabling it with a different mode.");
                     }
                     if let Some(id) = redirect {
                         if id == 0 || !client_exists(id) {
@@ -1008,6 +1051,7 @@ fn handle_client(args: &[Vec<u8>], state: &mut ConnState, resolved: &Resolved) -
                     state.tracking_noloop = false;
                     state.tracking_redirect = -1;
                     state.tracking_prefixes.clear();
+                    state.tracking_caching = None;
                     state.tracked_keys.clear();
                 }
                 _ => unreachable!(),
@@ -1040,6 +1084,7 @@ fn handle_client(args: &[Vec<u8>], state: &mut ConnState, resolved: &Resolved) -
             if !is_yes && state.tracking_mode != 2 {
                 return err("ERR CLIENT CACHING NO is only valid when tracking is enabled in OPTOUT mode.");
             }
+            state.tracking_caching = Some(is_yes);
             simple("OK")
         }
         "NO-EVICT" => {
@@ -1179,6 +1224,7 @@ fn command_get_keys(args: &[Vec<u8>], with_flags: bool) -> RespValue {
             items.iter().filter_map(parse_key_spec).collect(),
         _ => Vec::new(),
     };
+    let has_specs = !specs.is_empty();
     let argc = inner_args.len() as i64;
     let mut out: Vec<(Vec<u8>, Vec<String>)> = Vec::new();
     for spec in specs {
@@ -1215,17 +1261,34 @@ fn command_get_keys(args: &[Vec<u8>], with_flags: bool) -> RespValue {
             else { last = first + ((argc - first) / spec.limit + spec.lastkey); }
         } else if spec.fk_type == "keynum" {
             step = spec.keystep.max(1);
+            let is_eval_like = matches!(inner.spec.name.to_ascii_lowercase().as_str(), "eval" | "evalsha" | "eval_ro" | "evalsha_ro" | "fcall" | "fcall_ro");
             let ki = first + spec.keynumidx;
-            if ki < 0 || ki >= argc { return err("ERR Invalid arguments specified for command"); }
-            let Some(n) = std::str::from_utf8(&inner_args[ki as usize]).ok().and_then(|x| x.parse::<i64>().ok()) else {
+            if ki < 0 || ki >= argc {
+                if is_eval_like { continue; }
                 return err("ERR Invalid arguments specified for command");
+            }
+            let parsed_n = std::str::from_utf8(&inner_args[ki as usize]).ok().and_then(|x| x.parse::<i64>().ok());
+            let n = match parsed_n {
+                Some(v) => v,
+                None => {
+                    if is_eval_like { continue; }
+                    return err("ERR Invalid number of arguments specified for command");
+                }
             };
-            if n < 0 || n.to_string() != String::from_utf8_lossy(&inner_args[ki as usize]) {
-                return err("ERR Invalid arguments specified for command");
+            if n.to_string() != String::from_utf8_lossy(&inner_args[ki as usize]) {
+                if is_eval_like { continue; }
+                return err("ERR Invalid number of arguments specified for command");
+            }
+            if n <= 0 {
+                if is_eval_like { continue; }
+                return err("ERR Invalid number of arguments specified for command");
             }
             let f0 = first + spec.firstkey;
             last = f0 + n - 1;
-            if last >= argc || last < f0 || f0 >= argc { return err("ERR Invalid arguments specified for command"); }
+            if last >= argc || last < f0 || f0 >= argc {
+                if is_eval_like { continue; }
+                return err("ERR Invalid arguments specified for command");
+            }
             let mut flags: Vec<String> = spec.flags.iter().filter(|x| !matches!(x.to_ascii_lowercase().as_str(), "variable_flags"|"incomplete"|"not_key")).cloned().collect();
             let _ = &mut flags;
             for i in (f0..=last).step_by(step as usize) {
@@ -1247,7 +1310,20 @@ fn command_get_keys(args: &[Vec<u8>], with_flags: bool) -> RespValue {
         }
         if spec.flags.iter().any(|x| x.eq_ignore_ascii_case("incomplete")) { return err("ERR Invalid arguments specified for command"); }
     }
-    if out.is_empty() { return err("ERR Invalid arguments specified for command"); }
+    if inner.spec.name.eq_ignore_ascii_case("SORT") {
+        let mut j = 2usize;
+        while j + 1 < inner_args.len() {
+            if inner_args[j].eq_ignore_ascii_case(b"STORE") {
+                out.push((inner_args[j + 1].clone(), vec!["OW".into(), "update".into()]));
+                break;
+            }
+            j += 1;
+        }
+    }
+    if out.is_empty() {
+        if !has_specs { return err("ERR The command has no key arguments"); }
+        return RespValue::Array(Some(Vec::new()));
+    }
     if with_flags {
         RespValue::Array(Some(out.into_iter().map(|(k, flags)| RespValue::Array(Some(vec![
             bulk_str(&k), RespValue::Set(flags.into_iter().map(RespValue::Simple).collect()),
@@ -1369,6 +1445,31 @@ fn handle_config(args: &[Vec<u8>], resolved: &Resolved) -> RespValue {
     }
 }
 
+fn server_start() -> &'static Instant {
+    static T: OnceLock<Instant> = OnceLock::new();
+    T.get_or_init(Instant::now)
+}
+pub fn init_server_start() { let _ = server_start(); }
+fn run_id() -> &'static str {
+    static ID: OnceLock<String> = OnceLock::new();
+    ID.get_or_init(|| {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let pid = std::process::id() as u128;
+        let mut x = nanos ^ (pid << 96) ^ 0x9e3779b97f4a7c15u128;
+        let mut out = String::with_capacity(40);
+        while out.len() < 40 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let v = (x & 0xff) as u8;
+            for nib in [v >> 4, v & 0x0f] {
+                out.push(char::from_digit(nib as u32, 16).unwrap_or('0'));
+                if out.len() == 40 { break; }
+            }
+        }
+        out
+    })
+}
 fn handle_info(args: &[Vec<u8>], state: &ConnState, storage: &Arc<dyn Storage>) -> RespValue {
     let sections: Vec<String> = args.iter().skip(1).map(|a| String::from_utf8_lossy(a).to_ascii_lowercase()).collect();
     let all = sections.is_empty() || sections.iter().any(|s| s == "all" || s == "default" || s == "everything");
@@ -1397,10 +1498,12 @@ fn handle_info(args: &[Vec<u8>], state: &ConnState, storage: &Arc<dyn Storage>) 
     let _ = &mut records;
     let mut out = String::new();
     if want("server") {
-        let uptime = state.created.elapsed().as_secs();
+        let _ = state;
+        let uptime = server_start().elapsed().as_secs();
+        let port = crate::config::get("port").unwrap_or_else(|| "0".into());
         out.push_str(&format!(
-            "# Server\r\nredis_version:8.0.0\r\nredis_git_sha1:00000000\r\nredis_git_dirty:0\r\nredis_build_id:0\r\nredis_mode:standalone\r\nos:Linux\r\narch_bits:64\r\nmultiplexing_api:epoll\r\nprocess_id:{}\r\nrun_id:0000000000000000000000000000000000000000\r\ntcp_port:0\r\nuptime_in_seconds:{}\r\nuptime_in_days:{}\r\nhz:10\r\nconfigured_hz:10\r\nlru_clock:0\r\nexecutable:yasql\r\nconfig_file:\r\n\r\n",
-            std::process::id(), uptime, uptime / 86400
+            "# Server\r\nredis_version:8.0.0\r\nredis_git_sha1:00000000\r\nredis_git_dirty:0\r\nredis_build_id:0\r\nredis_mode:standalone\r\nos:Linux\r\narch_bits:64\r\nmultiplexing_api:epoll\r\nprocess_id:{}\r\nrun_id:{}\r\ntcp_port:{}\r\nuptime_in_seconds:{}\r\nuptime_in_days:{}\r\nhz:10\r\nconfigured_hz:10\r\nlru_clock:{}\r\nexecutable:yasql\r\nconfig_file:\r\n\r\n",
+            std::process::id(), run_id(), port, uptime, uptime / 86400, uptime
         ));
     }
     if want("clients") {
@@ -1433,12 +1536,7 @@ fn handle_info(args: &[Vec<u8>], state: &ConnState, storage: &Arc<dyn Storage>) 
     if want("cluster") { out.push_str("# Cluster\r\ncluster_enabled:0\r\n\r\n"); }
     if want("keyspace") {
         out.push_str("# Keyspace\r\n");
-        if dbs.is_empty() && keys_count == 0 {
-            out.push_str("db0:keys=0,expires=0,avg_ttl=0\r\n");
-        } else {
-            for (db, n, e) in dbs { out.push_str(&format!("db{}:keys={},expires={},avg_ttl=0\r\n", db, n, e)); }
-        }
-        out.push_str("\r\n");
+        for (db, n, e) in dbs { out.push_str(&format!("db{}:keys={},expires={},avg_ttl=0,subexpiry=0\r\n", db, n, e)); }
     }
     let _ = (keys_count, expires);
     RespValue::Verbatim("txt".into(), out.into_bytes())
@@ -1471,6 +1569,7 @@ fn handle_reset(state: &mut ConnState, cfg: &RedisConfig) -> RespValue {
     state.tracked_keys.clear();
     state.tracking_redirect = -1;
     state.tracking_prefixes.clear();
+    state.tracking_caching = None;
     state.reply_mode = 0;
     state.suppress_current_reply = false;
     state.skip_next_reply = false;
@@ -1536,6 +1635,19 @@ fn acl_list_line(name: &str, u: &AclUser, is_default: bool) -> String {
     }
     parts.join(" ")
 }
+fn acl_valid_hash(h: &str) -> bool {
+    h.len() == 64 && h.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+fn acl_modifier_target_valid(tok: &str) -> bool {
+    let rest = if tok.starts_with('+') || tok.starts_with('-') { &tok[1..] } else { return false };
+    if rest.eq_ignore_ascii_case("@all") || rest.eq_ignore_ascii_case("all") { return true; }
+    if let Some(cat) = rest.strip_prefix('@') {
+        let lc = cat.to_ascii_lowercase();
+        return lc == "all" || registry().acl_cat_map.contains_key(&lc);
+    }
+    let base = rest.split('|').next().unwrap_or(rest);
+    registry().lookup(&base.to_ascii_lowercase()).is_some()
+}
 fn handle_acl(args: &[Vec<u8>], resolved: &Resolved, state: &ConnState) -> RespValue {
     match resolved.sub.unwrap_or("") {
         "WHOAMI" => bulk_str(&state.user),
@@ -1576,6 +1688,9 @@ fn handle_acl(args: &[Vec<u8>], resolved: &Resolved, state: &ConnState) -> RespV
         "SETUSER" => {
             let Some(name_b) = args.get(2) else { return err("ERR wrong number of arguments for 'acl|setuser' command"); };
             let name = String::from_utf8_lossy(name_b).into_owned();
+            if name.contains(' ') || name.contains('\0') {
+                return err("ERR Usernames can't contain spaces or null characters");
+            }
             if name.is_empty() || name.eq_ignore_ascii_case("default") { return simple("OK"); }
             let mut users = acl_users().lock().unwrap_or_else(|e| e.into_inner());
             let user = users.entry(name).or_insert_with(AclUser::new);
@@ -1605,6 +1720,9 @@ fn handle_acl(args: &[Vec<u8>], resolved: &Resolved, state: &ConnState) -> RespV
                         "allcommands" => { sel.commands = "+@all".into(); true }
                         "nocommands" => { sel.commands = "-@all".into(); true }
                         _ if tok.starts_with('+') || tok.starts_with('-') => {
+                            if !acl_modifier_target_valid(&tok) {
+                                return err(format!("ERR Error in ACL SETUSER modifier '{}': Unknown command or category name in ACL", tok));
+                            }
                             if sel.commands.is_empty() { sel.commands = "-@all".into(); }
                             sel.commands.push(' ');
                             sel.commands.push_str(&tok);
@@ -1641,6 +1759,10 @@ fn handle_acl(args: &[Vec<u8>], resolved: &Resolved, state: &ConnState) -> RespV
                         user.passwords.clear(); user.commands = "-@all".to_string();
                         user.keys.clear(); user.channels.clear(); user.selectors.clear();
                     }
+                    "resetpass" => {
+                        user.passwords.clear();
+                        user.nopass = false;
+                    }
                     "allkeys" => user.keys = "~*".to_string(),
                     "allchannels" => user.channels = "&*".to_string(),
                     "resetkeys" => user.keys.clear(),
@@ -1657,13 +1779,19 @@ fn handle_acl(args: &[Vec<u8>], resolved: &Resolved, state: &ConnState) -> RespV
                         user.passwords.retain(|x| x != &p);
                     }
                     _ if tok.starts_with('#') && tok.len() > 1 => {
-                        let p: String = lower[1..].chars().take(64).collect();
-                        if !user.passwords.contains(&p) { user.passwords.push(p); }
+                        let h = &tok[1..];
+                        if !acl_valid_hash(h) {
+                            return err(format!("ERR Error in ACL SETUSER modifier '{}': The password hash must be exactly 64 characters and contain only lowercase hexadecimal characters", tok));
+                        }
+                        if !user.passwords.contains(&h.to_string()) { user.passwords.push(h.to_string()); }
                         user.nopass = false;
                     }
                     _ if tok.starts_with('!') && tok.len() > 1 => {
-                        let p: String = lower[1..].chars().take(64).collect();
-                        user.passwords.retain(|x| x != &p);
+                        let h = &tok[1..];
+                        if !acl_valid_hash(h) {
+                            return err(format!("ERR Error in ACL SETUSER modifier '{}': The password hash must be exactly 64 characters and contain only lowercase hexadecimal characters", tok));
+                        }
+                        user.passwords.retain(|x| x != h);
                     }
                     _ if lower == "+@all" || lower == "+all" => {
                         user.commands = "+@all".to_string();
@@ -1672,6 +1800,9 @@ fn handle_acl(args: &[Vec<u8>], resolved: &Resolved, state: &ConnState) -> RespV
                         user.commands = "-@all".to_string();
                     }
                     _ if tok.starts_with('+') || tok.starts_with('-') => {
+                        if !acl_modifier_target_valid(&tok) {
+                            return err(format!("ERR Error in ACL SETUSER modifier '{}': Unknown command or category name in ACL", tok));
+                        }
                         if user.commands.is_empty() { user.commands = "-@all".to_string(); }
                         user.commands.push(' ');
                         user.commands.push_str(&tok);
@@ -1696,19 +1827,40 @@ fn handle_acl(args: &[Vec<u8>], resolved: &Resolved, state: &ConnState) -> RespV
             simple("OK")
         }
         "DELUSER" => {
+            for name in args.iter().skip(2) {
+                if String::from_utf8_lossy(name).eq_ignore_ascii_case("default") {
+                    return err("ERR The 'default' user cannot be removed");
+                }
+            }
             let mut users = acl_users().lock().unwrap_or_else(|e| e.into_inner());
             let mut n = 0i64;
             for name in args.iter().skip(2) {
                 let key = String::from_utf8_lossy(name).into_owned();
-                if key != "default" && users.remove(&key).is_some() { n += 1; }
+                if users.remove(&key).is_some() { n += 1; }
             }
             RespValue::Integer(n)
         }
         "GENPASS" => {
-            let bits = args.get(2).and_then(|b| std::str::from_utf8(b).ok()).and_then(|s| s.parse::<usize>().ok()).unwrap_or(256);
-            bulk_str(acl_hex(bits))
+            let bits: i64 = match args.get(2) {
+                None => 256,
+                Some(b) => match std::str::from_utf8(b).ok().and_then(|s| s.parse::<i64>().ok()) {
+                    Some(v) => v,
+                    None => return err("ERR value is not an integer or out of range"),
+                },
+            };
+            if !(1..=4096).contains(&bits) {
+                return err("ERR ACL GENPASS argument must be the number of bits for the output password, a positive number up to 4096");
+            }
+            bulk_str(acl_hex(bits as usize))
         }
-        "LOG" => if args.get(2).is_some_and(|a| a.eq_ignore_ascii_case(b"RESET")) { simple("OK") } else { RespValue::Array(Some(vec![])) },
+        "LOG" => if args.get(2).is_some_and(|a| a.eq_ignore_ascii_case(b"RESET")) { simple("OK") } else {
+            if let Some(raw) = args.get(2) {
+                if std::str::from_utf8(raw).ok().and_then(|s| s.parse::<i64>().ok()).is_none() {
+                    return err("ERR value is not an integer or out of range");
+                }
+            }
+            RespValue::Array(Some(vec![]))
+        },
         "LOAD" | "SAVE" => err("ERR This Redis instance is not configured to use an ACL file. You may want to specify users via the ACL SETUSER command and then issue a CONFIG REWRITE (assuming you have a Redis configuration file set) in order to store users in the Redis configuration."),
         "DRYRUN" => {
             let Some(name) = args.get(2).map(|u| String::from_utf8_lossy(u).into_owned()) else {
@@ -1741,6 +1893,16 @@ fn handle_memory(args: &[Vec<u8>], resolved: &Resolved, storage: &Arc<dyn Storag
     match resolved.sub.unwrap_or("") {
         "USAGE" => {
             if args.len() < 3 { return err("ERR wrong number of arguments for 'memory|usage' command"); }
+            if args.len() != 3 && (args.len() != 5 || !args[3].eq_ignore_ascii_case(b"SAMPLES")) {
+                return err("ERR syntax error");
+            }
+            if args.len() == 5 {
+                let n = match std::str::from_utf8(&args[4]).ok().and_then(|s| s.parse::<i64>().ok()) {
+                    Some(v) => v,
+                    None => return err("ERR value is not an integer or out of range"),
+                };
+                if n < 0 { return err("ERR syntax error"); }
+            }
             let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as i64;
             let mut total = 0i64;
             let mut found = false;
@@ -1809,6 +1971,21 @@ struct LatPoint { ts: i64, ms: i64 }
 fn latency_state() -> &'static Mutex<HashMap<String, VecDeque<LatPoint>>> {
     static L: OnceLock<Mutex<HashMap<String, VecDeque<LatPoint>>>> = OnceLock::new();
     L.get_or_init(|| Mutex::new(HashMap::new()))
+}
+#[derive(Default)]
+struct CommandHist { calls: u64, buckets: BTreeMap<i64, u64> }
+fn hist_state() -> &'static Mutex<HashMap<String, CommandHist>> {
+    static H: OnceLock<Mutex<HashMap<String, CommandHist>>> = OnceLock::new();
+    H.get_or_init(|| Mutex::new(HashMap::new()))
+}
+pub fn histogram_record(name: &str, usec: i64) {
+    let us = usec.max(1);
+    let mut bucket = 1i64;
+    while bucket < us && bucket < (1i64 << 40) { bucket <<= 1; }
+    let mut h = hist_state().lock().unwrap_or_else(|e| e.into_inner());
+    let e = h.entry(name.to_ascii_lowercase()).or_default();
+    e.calls += 1;
+    *e.buckets.entry(bucket).or_insert(0) += 1;
 }
 pub fn latency_record(event: &str, ms: i64) {
     let threshold = crate::config::get("latency-monitor-threshold").and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
@@ -1881,7 +2058,24 @@ fn handle_latency(args: &[Vec<u8>], resolved: &Resolved) -> RespValue {
         }
         "HISTOGRAM" => {
             if args.len() < 2 { return err("ERR wrong number of arguments for 'latency|histogram' command"); }
-            RespValue::Array(Some(vec![]))
+            let filters: Vec<String> = args.iter().skip(2).map(|a| String::from_utf8_lossy(a).to_ascii_lowercase()).collect();
+            let h = hist_state().lock().unwrap_or_else(|e| e.into_inner());
+            let mut names: Vec<&String> = h.keys().filter(|k| filters.is_empty() || filters.iter().any(|f| *k == f || k.starts_with(&format!("{}|", f)))).collect();
+            names.sort();
+            let out: Vec<(RespValue, RespValue)> = names.into_iter().map(|k| {
+                let v = &h[k];
+                let mut hist = Vec::new();
+                for (b, c) in &v.buckets {
+                    hist.push(RespValue::Integer(*b));
+                    hist.push(RespValue::Integer(*c as i64));
+                }
+                let val = RespValue::Array(Some(vec![
+                    bulk_str("calls"), RespValue::Integer(v.calls as i64),
+                    bulk_str("histogram_usec"), RespValue::Array(Some(hist)),
+                ]));
+                (bulk_str(k), val)
+            }).collect();
+            RespValue::Map(out)
         }
         "HELP" => help_reply("latency|help"),
         _ => err("ERR Unknown subcommand for LATENCY"),

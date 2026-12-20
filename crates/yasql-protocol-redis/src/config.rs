@@ -14,6 +14,9 @@ fn defaults() -> HashMap<String, String> {
         ("timeout", "0"), ("hz", "10"), ("slowlog-log-slower-than", "10000"),
         ("slowlog-max-len", "128"),
         ("appendfsync", "everysec"), ("latency-monitor-threshold", "0"), ("port", "0"),
+        ("list-max-listpack-size", "-2"), ("hash-max-listpack-entries", "512"),
+        ("hash-max-listpack-value", "64"), ("set-max-intset-entries", "512"),
+        ("zset-max-listpack-entries", "128"), ("zset-max-listpack-value", "64"),
     ] { m.insert(k.to_string(), v.to_string()); }
     m
 }
@@ -48,7 +51,7 @@ pub fn set(name: &str, value: &str) -> Result<(), String> {
     let key = name.to_ascii_lowercase();
     let val = match key.as_str() {
         "maxmemory" => parse_memory(value)
-            .map_err(|_| format!("ERR CONFIG SET failed (possibly related to argument '{}') - argument must be a memory value", name))?
+            .map_err(|_| "ERR CONFIG SET failed (possibly related to argument 'maxmemory') - argument must be a memory value".to_string())?
             .to_string(),
         "maxmemory-policy" => {
             if !matches!(value, "noeviction" | "allkeys-lru" | "allkeys-lfu" | "allkeys-random" | "volatile-lru" | "volatile-lfu" | "volatile-random" | "volatile-ttl") {
@@ -56,7 +59,29 @@ pub fn set(name: &str, value: &str) -> Result<(), String> {
             }
             value.to_string()
         }
-        "timeout" | "tcp-keepalive" | "databases" | "lua-time-limit" | "hz" | "slowlog-max-len" | "slowlog-log-slower-than" | "port" => {
+        "databases" => {
+            return Err("ERR CONFIG SET failed (possibly related to argument 'databases') - can't set immutable config".to_string());
+        }
+        "slowlog-max-len" => {
+            let v: i64 = value.parse().map_err(|_| format!("ERR CONFIG SET failed (possibly related to argument '{}') - argument couldn't be parsed into an integer", name))?;
+            if v < 0 { return Err(format!("ERR CONFIG SET failed (possibly related to argument '{}') - argument must be between 0 and 9223372036854775807 inclusive", name)); }
+            value.to_string()
+        }
+        "timeout" => {
+            let v: i64 = value.parse().map_err(|_| format!("ERR CONFIG SET failed (possibly related to argument '{}') - argument couldn't be parsed into an integer", name))?;
+            if !(0..=2147483647).contains(&v) { return Err(format!("ERR CONFIG SET failed (possibly related to argument '{}') - argument must be between 0 and 2147483647 inclusive", name)); }
+            value.to_string()
+        }
+        "hash-max-listpack-entries" | "hash-max-listpack-value" | "set-max-intset-entries" | "zset-max-listpack-entries" | "zset-max-listpack-value" => {
+            let v: i64 = value.parse().map_err(|_| format!("ERR CONFIG SET failed (possibly related to argument '{}') - argument couldn't be parsed into an integer", name))?;
+            if v < 0 { return Err(format!("ERR CONFIG SET failed (possibly related to argument '{}') - argument must be between 0 and 9223372036854775807 inclusive", name)); }
+            value.to_string()
+        }
+        "list-max-listpack-size" => {
+            let _: i64 = value.parse().map_err(|_| format!("ERR CONFIG SET failed (possibly related to argument '{}') - argument couldn't be parsed into an integer", name))?;
+            value.to_string()
+        }
+        "tcp-keepalive" | "lua-time-limit" | "hz" | "slowlog-log-slower-than" | "port" => {
             value.parse::<i64>().map_err(|_| format!("ERR CONFIG SET failed (possibly related to argument '{}') - argument couldn't be parsed into an integer", name))?;
             value.to_string()
         }

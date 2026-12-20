@@ -1476,14 +1476,47 @@ def final_round_checks(r, rp):
         push = c1.read()
         assert push[0] == ">" and b"invalidate" in str(push).encode() and b"tk8" in str(push).encode(), push
         c1.s.settimeout(5)
+        assert c1.cmd("CLIENT", "TRACKING", "ON", "OPTIN", "OPTOUT") == (
+            "-", "ERR You can't specify both OPTIN mode and OPTOUT mode"
+        )
+        assert c1.cmd("CLIENT", "TRACKING", "ON", "BCAST") == (
+            "-", "ERR You can't switch BCAST mode on/off before disabling tracking for this client, and then re-enabling it with a different mode."
+        )
+        ok(c1, "CLIENT", "TRACKING", "OFF")
         ok(c1, "CLIENT", "TRACKING", "ON", "BCAST", "PREFIX", "p8:")
         ok(c2, "SET", "p8:x", "v")
         c1.s.settimeout(1.5)
         push = c1.read()
         assert push[0] == ">" and b"p8:x" in str(push).encode(), push
+        ok(c2, "FLUSHDB")
+        push = c1.read()
+        assert push[0] == ">" and b"invalidate" in str(push).encode(), push
         c1.s.settimeout(5)
         ti = c1.cmd("CLIENT", "TRACKINGINFO")
         assert b"bcast" in str(ti).encode() and b"p8:" in str(ti).encode(), ti
+        ok(c1, "CLIENT", "TRACKING", "OFF")
+        # OPTIN only tracks after CLIENT CACHING YES.
+        ok(c1, "CLIENT", "TRACKING", "ON", "OPTIN")
+        assert c1.cmd("GET", "tkopt") in (("_", None), ("$", None))
+        ok(c2, "SET", "tkopt", "v1")
+        c1.s.settimeout(0.15)
+        got_push = False
+        try:
+            p0 = c1.s.recv(4096)
+            got_push = bool(p0)
+        except TimeoutError:
+            pass
+        except OSError:
+            pass
+        assert not got_push
+        c1.s.settimeout(5)
+        ok(c1, "CLIENT", "CACHING", "YES")
+        assert c1.cmd("GET", "tkopt") == ("$", b"v1")
+        ok(c2, "SET", "tkopt", "v2")
+        c1.s.settimeout(1.5)
+        push = c1.read()
+        assert push[0] == ">" and b"tkopt" in str(push).encode(), push
+        c1.s.settimeout(5)
         ok(c1, "CLIENT", "TRACKING", "OFF")
     finally:
         c1.close(); c2.close()
@@ -1513,6 +1546,78 @@ def final_round_checks(r, rp):
     ok(r, "SET", "idle8", "v")
     time.sleep(1.10)
     assert int(r.cmd("OBJECT", "IDLETIME", "idle8")[1]) >= 1
+    # Latest audit: INFO server real port/run_id/uptime and keyspace subexpiry.
+    info = bulk(r, "INFO", "server").decode()
+    assert "tcp_port:%d" % rp in info and "run_id:0000000000000000000000000000000000000000" not in info, info
+    assert "uptime_in_seconds:0\r\n" not in info, info
+    ks = bulk(r, "INFO", "keyspace").decode()
+    assert "subexpiry=0" in ks, ks
+    # Latest audit: read-only radius variants reject STORE/STOREDIST before any write.
+    ok(r, "FLUSHALL")
+    assert integer(r, "GEOADD", "gro", "13.361389", "38.115556", "Palermo") == 1
+    assert r.cmd("GEORADIUS_RO", "gro", "13", "38", "100", "km", "STORE", "gdest") == ("-", "ERR syntax error")
+    assert r.cmd("GEORADIUSBYMEMBER_RO", "gro", "Palermo", "100", "km", "STOREDIST", "gdest2") == ("-", "ERR syntax error")
+    assert r.cmd("EVAL_RO", "return redis.call('GEORADIUS_RO','gro',13,38,100,'km','STORE','gdest')", "0")[0] == "-"
+    assert integer(r, "EXISTS", "gdest", "gdest2") == 0
+    # LMPOP / ZMPOP COUNT validation must not mutate.
+    assert integer(r, "RPUSH", "lm8", "a", "b") == 2
+    assert r.cmd("LMPOP", "1", "lm8", "LEFT", "COUNT", "0") == ("-", "ERR count should be greater than 0")
+    assert r.cmd("LMPOP", "1", "lm8", "LEFT", "COUNT", "-1") == ("-", "ERR count should be greater than 0")
+    assert integer(r, "LLEN", "lm8") == 2
+    assert integer(r, "ZADD", "zm8", "1", "a", "2", "b") == 2
+    assert r.cmd("ZMPOP", "1", "zm8", "MIN", "COUNT", "0") == ("-", "ERR count should be greater than 0")
+    assert integer(r, "ZCARD", "zm8") == 2
+    # BITPOS missing-key semantics.
+    assert r.cmd("BITPOS", "nokey8", "1") == (":", "-1")
+    assert r.cmd("BITPOS", "nokey8", "0") == (":", "0")
+    # Lua standard libraries / redis API / cjson exports.
+    assert r.cmd("EVAL", "return type(bit.bswap)..type(bit.rol)..type(bit.ror)", "0") == ("$", b"functionfunctionfunction")
+    assert r.cmd("EVAL", "return struct.size('i4')", "0") == (":", "4")
+    assert r.cmd("EVAL", "return redis.sha1hex(nil)", "0") == ("$", b"da39a3ee5e6b4b0d3255bfef95601890afd80709")
+    assert r.cmd("EVAL", "local x=0 for i=1,50000 do x=x+i end return type(os.clock())..':'..tostring(os.clock()>0)", "0") == ("$", b"number:true")
+    for expr in ("redis.REDIS_VERSION", "redis.REDIS_VERSION_NUM", "redis.breakpoint", "redis.debug",
+                 "cjson.decode_invalid_numbers", "cjson.encode_invalid_numbers", "cjson.new"):
+        res = r.cmd("EVAL", "return type(%s)~='nil' and 1 or 0" % expr, "0")
+        assert res == (":", "1"), (expr, res)
+    # COMMAND GETKEYS SORT/EVAL/PING boundaries.
+    assert r.cmd("COMMAND", "GETKEYS", "SORT", "k", "STORE", "dst") == ("*", [("$", b"k"), ("$", b"dst")])
+    assert r.cmd("COMMAND", "GETKEYS", "PING") == ("-", "ERR The command has no key arguments")
+    assert r.cmd("COMMAND", "GETKEYS", "EVAL", "return 1", "0") == ("*", [])
+    # ACL modifier validation and admin boundaries.
+    assert r.cmd("ACL", "SETUSER", "badhash8", "on", "#deadbeef") == (
+        "-", "ERR Error in ACL SETUSER modifier '#deadbeef': The password hash must be exactly 64 characters and contain only lowercase hexadecimal characters")
+    assert r.cmd("ACL", "SETUSER", "badcmd8", "on", "+boguscommand") == (
+        "-", "ERR Error in ACL SETUSER modifier '+boguscommand': Unknown command or category name in ACL")
+    assert r.cmd("ACL", "SETUSER", "bad name8", "on") == ("-", "ERR Usernames can't contain spaces or null characters")
+    ok(r, "ACL", "SETUSER", "rpass8", "on", ">pw", "resetpass")
+    assert r.cmd("ACL", "DELUSER", "default") == ("-", "ERR The 'default' user cannot be removed")
+    assert r.cmd("ACL", "GENPASS", "0") == ("-", "ERR ACL GENPASS argument must be the number of bits for the output password, a positive number up to 4096")
+    assert r.cmd("ACL", "GENPASS", "abc") == ("-", "ERR value is not an integer or out of range")
+    assert r.cmd("ACL", "LOG", "BAD") == ("-", "ERR value is not an integer or out of range")
+    assert integer(r, "ACL", "DELUSER", "rpass8") == 1
+    # CONFIG keys/ranges, MEMORY USAGE options, XGROUP missing-key errors, float/stream boundaries.
+    assert r.cmd("CONFIG", "SET", "databases", "16") == (
+        "-", "ERR CONFIG SET failed (possibly related to argument 'databases') - can't set immutable config")
+    assert r.cmd("CONFIG", "SET", "slowlog-max-len", "-1") == (
+        "-", "ERR CONFIG SET failed (possibly related to argument 'slowlog-max-len') - argument must be between 0 and 9223372036854775807 inclusive")
+    for ck in ("list-max-listpack-size", "hash-max-listpack-entries", "hash-max-listpack-value",
+               "set-max-intset-entries", "zset-max-listpack-entries", "zset-max-listpack-value"):
+        assert len(r.cmd("CONFIG", "GET", ck)[1]) == 2, ck
+    assert r.cmd("MEMORY", "USAGE", "somekey", "BOGUS", "0") == ("-", "ERR syntax error")
+    assert r.cmd("XGROUP", "DESTROY", "missing8", "g") == (
+        "-", "ERR The XGROUP subcommand requires the key to exist. Note that for CREATE you may want to use the MKSTREAM option to create an empty stream automatically.")
+    ok(r, "SET", "ws8", " 1")
+    assert r.cmd("INCRBYFLOAT", "ws8", "1") == ("-", "ERR value is not a valid float")
+    assert integer(r, "HSET", "wh8", "f", "1") == 1
+    assert r.cmd("HINCRBYFLOAT", "wh8", "f", "inf") == ("-", "ERR value is NaN or Infinity")
+    assert integer(r, "HSET", "wh8", "f", "inf") == 0
+    assert r.cmd("HINCRBYFLOAT", "wh8", "f", "1") == ("-", "ERR increment would produce NaN or Infinity")
+    assert bulk(r, "XADD", "xt0", "1-1", "a", "1") == b"1-1"
+    assert integer(r, "XTRIM", "xt0", "MAXLEN", "0") == 1
+    assert integer(r, "EXISTS", "xt0") == 1 and r.cmd("TYPE", "xt0") == ("+", "stream") and integer(r, "XLEN", "xt0") == 0
+    # LATENCY HISTOGRAM records real commands.
+    hg = r.cmd("LATENCY", "HISTOGRAM")
+    assert hg[0] == "*" and len(hg[1]) >= 1, hg
     ok(r, "FLUSHALL")
 
 

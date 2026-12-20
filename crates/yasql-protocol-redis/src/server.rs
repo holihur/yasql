@@ -163,6 +163,7 @@ pub fn accept_loop(
     shutdown: Arc<AtomicBool>,
     signal: Arc<dyn Fn() -> bool + Send + Sync>,
 ) {
+    crate::commands::init_server_start();
     if let Ok(a) = listener.local_addr() { crate::config::set_listening_port(a.port()); }
     let _ = listener.set_nonblocking(true);
     // Active expiration loop (100ms cadence) keeps expired keys reclaimed
@@ -584,6 +585,10 @@ fn handle_connection(
             let dur = t0.elapsed().as_micros() as i64;
             crate::commands::slowlog_record(dur, &prev, &client.addr, client.name.as_deref());
             crate::commands::latency_record("command", (dur / 1000).max(0));
+            let hname = resolve_command(&prev)
+                .map(|r| r.display_lower.clone())
+                .unwrap_or_else(|_| prev.first().map(|a| String::from_utf8_lossy(a).to_ascii_lowercase()).unwrap_or_default());
+            crate::commands::histogram_record(&hname, dur);
         }
         crate::commands::client_sync(&client);
         let args = match read_command(&mut reader) {
@@ -808,6 +813,9 @@ fn handle_connection(
             } else {
                 crate::commands::track_read_command(&mut client, &resolved, &args);
             }
+        }
+        if !(top == "CLIENT" && resolved.sub == Some("CACHING")) {
+            client.tracking_caching = None;
         }
         crate::commands::client_sync(&client);
         write_reply_ctl(&writer, &reply, &mut client)?;
