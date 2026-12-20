@@ -17,10 +17,28 @@ echo "== coverage: Rust workspace tests =="
 cargo test --workspace
 
 echo "== coverage: instrumented yasql binary =="
-cargo build --locked --bin yasql
+BUILT_BIN="$(cargo build --locked --bin yasql --message-format=json | python3 -c '
+import json
+import sys
+for line in sys.stdin:
+    try:
+        msg = json.loads(line)
+    except ValueError:
+        continue
+    if (msg.get("reason") == "compiler-artifact"
+            and msg.get("target", {}).get("name") == "yasql"
+            and msg.get("executable")):
+        print(msg["executable"])
+        break
+')"
+if [ -z "$BUILT_BIN" ] || [ ! -x "$BUILT_BIN" ]; then
+    echo "failed to locate instrumented yasql binary" >&2
+    exit 1
+fi
+echo "instrumented binary: $BUILT_BIN"
 mkdir -p target/release
-cp target/llvm-cov-target/debug/yasql target/release/yasql
-export YASQL_BIN="$ROOT/target/llvm-cov-target/debug/yasql"
+cp "$BUILT_BIN" target/release/yasql
+export YASQL_BIN="$BUILT_BIN"
 export YASQL_SKIP_BUILD=1
 export ORM_PLATFORM="${ORM_PLATFORM:-github-actions}"
 
