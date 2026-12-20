@@ -145,7 +145,12 @@ fn lua_to_resp(v: &LuaValue) -> Result<RespValue, String> {
                 }
             }
             if let Ok(LuaValue::Table(st)) = t.raw_get::<LuaValue>("set") {
-                return lua_array_items(&st).map(RespValue::Set);
+                let mut items = Vec::new();
+                for pair in st.pairs::<LuaValue, LuaValue>() {
+                    let (k, _v) = pair.map_err(|e| format!("ERR failed to convert set: {}", e))?;
+                    items.push(lua_to_resp(&k)?);
+                }
+                return Ok(RespValue::Set(items));
             }
             if let Ok(LuaValue::Table(mtbl)) = t.raw_get::<LuaValue>("map") {
                 let mut pairs = Vec::new();
@@ -1011,7 +1016,7 @@ fn eval_lua(
                 setresp_mode.set(match first { LuaValue::Integer(v) => v, _ => 2 });
                 Ok(LuaValue::Nil)
             }
-            _ => Err(mlua::Error::RuntimeError("ERR RESP version must be 2 or 3".into())),
+            _ => Err(mlua::Error::RuntimeError("ERR RESP version must be 2 or 3.".into())),
         }
     });
     if let Ok(f) = setresp_fn { let _ = redis_tbl.set("setresp", f); }

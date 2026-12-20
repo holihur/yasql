@@ -1891,6 +1891,70 @@ def latest_stream_hll_metadata_checks(r, rp):
     ok(r, "SAVE")
     ls2 = integer(r, "LASTSAVE")
     assert ls2 > ls1, (ls1, ls2)
+    # PFMERGE includes an existing destination key as one of the inputs.
+    assert integer(r, "PFADD", "pfm_dest", "a", "b", "c", "d") == 1
+    assert integer(r, "PFADD", "pfm_src", "c", "d", "e") == 1
+    ok(r, "PFMERGE", "pfm_dest", "pfm_src")
+    assert integer(r, "PFCOUNT", "pfm_dest") == 5
+    # Lua {set=...} table replies and redis.setresp validation error period.
+    for proto in (2, 3):
+        cc = Resp(rp)
+        try:
+            if proto == 3:
+                assert cc.cmd("HELLO", "3")[0] == "%"
+            got = cc.cmd("EVAL", "return {set={a=true,b=true}}", "0")
+            assert got[0] == ("~" if proto == 3 else "*") and len(got[1]) == 2, got
+            elems = {x[1] for x in got[1] if isinstance(x, tuple)}
+            assert elems == {b"a", b"b"}, got
+            got2 = cc.cmd("EVAL", "redis.setresp(3) return {set={a=true,b=true}}", "0")
+            assert got2[0] == ("~" if proto == 3 else "*") and len(got2[1]) == 2, got2
+        finally:
+            cc.close()
+    bad_ver = r.cmd("EVAL", "return redis.setresp(4)", "0")
+    assert bad_ver[0] == "-" and bad_ver[1].startswith("ERR RESP version must be 2 or 3. script:"), bad_ver
+    # Stream entries-read/lag accounting after XDEL/XTRIM/XSETID/deleted history.
+    r.cmd("DEL", "sr14")
+    for sid in ("1-1", "1-2", "1-3"):
+        assert bulk(r, "XADD", "sr14", sid, "f", "v") == sid.encode()
+    assert integer(r, "XDEL", "sr14", "1-2") == 1
+    assert integer(r, "XTRIM", "sr14", "MAXLEN", "1") == 1
+    assert bulk(r, "XADD", "sr14", "MAXLEN", "1", "1-4", "f", "v") == b"1-4"
+    ok(r, "XSETID", "sr14", "5-5")
+    assert bulk(r, "XADD", "sr14", "6-0", "f", "v") == b"6-0"
+    ok(r, "XGROUP", "CREATE", "sr14", "g", "0")
+    arr(r, "XREADGROUP", "GROUP", "g", "c", "COUNT", "1", "STREAMS", "sr14", ">")
+    xg14 = _array_entry_map(r.cmd("XINFO", "GROUPS", "sr14")[1][0])
+    assert xg14[b"entries-read"] == (":", "4") and xg14[b"lag"] == (":", "1"), xg14
+    full14 = _array_entry_map(r.cmd("XINFO", "STREAM", "sr14", "FULL"))
+    grp14 = _array_entry_map(full14[b"groups"][1][0])
+    assert grp14[b"entries-read"] == (":", "4") and grp14[b"lag"] == (":", "1"), grp14
+    arr(r, "XREADGROUP", "GROUP", "g", "c", "STREAMS", "sr14", ">")
+    xg14 = _array_entry_map(r.cmd("XINFO", "GROUPS", "sr14")[1][0])
+    assert xg14[b"entries-read"] == (":", "5") and xg14[b"lag"] == (":", "0"), xg14
+    # RESP3 verbatim replies for MEMORY DOCTOR and LATENCY DOCTOR.
+    c3 = Resp(rp)
+    try:
+        assert c3.cmd("HELLO", "3")[0] == "%"
+        for cmd in (("MEMORY", "DOCTOR"), ("LATENCY", "DOCTOR")):
+            vr = c3.cmd(*cmd)
+            assert vr[0] == "=" and vr[1].startswith(b"txt:"), (cmd, vr[0], vr[1][:20])
+    finally:
+        c3.close()
+    # Redis 8 CLIENT INFO/LIST and INFO metadata fields.
+    ci = bulk(r, "CLIENT", "INFO").decode()
+    assert "watch=" in ci and "io-thread=" in ci, ci
+    cl = bulk(r, "CLIENT", "LIST").decode()
+    assert "watch=" in cl and "io-thread=" in cl, cl
+    for sec, fields in (
+        ("server", ("listener0:", "server_time_usec:", "gcc_version:", "atomicvar_api:", "monotonic_clock:", "process_supervised:", "io_threads_active:")),
+        ("stats", ("acl_access_denied_auth:", "acl_access_denied_cmd:", "acl_access_denied_key:", "acl_access_denied_channel:")),
+        ("replication", ("master_replid2:", "repl_backlog_active:", "repl_backlog_size:", "repl_backlog_first_byte_offset:", "repl_backlog_histlen:")),
+        ("cpu", ("used_cpu_sys_main_thread:", "used_cpu_user_main_thread:", "used_cpu_sys_children:", "used_cpu_user_children:")),
+        ("errorstats", ("errorstat_ERR:",)),
+    ):
+        txt = bulk(r, "INFO", sec).decode()
+        for fld in fields:
+            assert fld in txt, (sec, fld, txt[:200])
     ok(r, "FLUSHALL")
 
 

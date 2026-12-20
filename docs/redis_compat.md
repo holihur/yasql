@@ -145,6 +145,12 @@
   不可变/`slowlog-max-len` 范围；`INFO server` 真实端口/run_id/uptime 与 `INFO keyspace`
   `subexpiry=0`；`LATENCY HISTOGRAM` 真实直方图；`MEMORY USAGE` 选项、`XTRIM MAXLEN 0`
   保留空 stream、空白/`inf` 浮点与 `XGROUP DESTROY` 错误文本对齐。
+- 第八轮真实 Redis 8 差分校准：`PFMERGE` 合并已存在目标键寄存器；Lua `{set=...}` 表回复
+  按 key 集合转换（RESP2 数组/RESP3 Set）及 `redis.setresp(4)` 官方错误句点；Stream
+  `entries_read`/`lag` 按 `streamEstimateDistanceFromFirstEverEntry`/`streamRangeHasTombstones`
+  计算（`XINFO GROUPS` 与 `XINFO STREAM FULL`）；`MEMORY DOCTOR`/`LATENCY DOCTOR` RESP3
+  verbatim 回复；`CLIENT INFO/LIST` `watch`/`io-thread` 字段与 `INFO` 缺失的
+  server/stats/replication/cpu/errorstats 字段。
 - 第七轮真实 Redis 8 差分校准：`LPOP/RPOP` 多余参数 wrong-number-of-arguments、`SPOP/SRANDMEMBER`
   多余参数 syntax error、非法 count 错误对齐；`ZRANGESTORE`/`ZRANGE`/`ZREVRANGE` rank 模式
   `LIMIT` 官方错误；`XPENDING ... count<=0` 空结果且保持 NOGROUP/参数校验顺序；Lua `struct`

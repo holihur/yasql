@@ -3024,7 +3024,7 @@ fn cmd_memory(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue>
             }
         }
         "STATS" => Ok(RespValue::Array(Some(vec![bulk("keys.count"), RespValue::Integer(live_keys(store)?.len() as i64)]))),
-        "DOCTOR" => Ok(bulk("Sam, I detected a few issues in this Redis instance memory implants:\n * yasql memory statistics are approximate\n")),
+        "DOCTOR" => Ok(RespValue::Verbatim("txt".into(), b"Sam, I detected a few issues in this Redis instance memory implants:\n * yasql memory statistics are approximate\n".to_vec())),
         "MALLOC-STATS" => Ok(bulk("yasql allocator statistics\n")),
         "PURGE" => Ok(simple("OK")),
         "HELP" => Ok(RespValue::Array(Some(vec![bulk("MEMORY USAGE|STATS|DOCTOR|PURGE|MALLOC-STATS|HELP")]))),

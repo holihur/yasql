@@ -911,7 +911,7 @@ fn cmd_pfmerge(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue
     let dest = &args[0];
     let mut merged = vec![0u8; HLL_M];
     let mut use_dense = false;
-    for k in &args[1..] {
+    for k in args {
         if let Some((r, _, enc)) = load_hll(store, k)? {
             if enc == 0 { use_dense = true; }
             for (a, b) in merged.iter_mut().zip(r) { if b > *a { *a = b; } }
@@ -1893,6 +1893,38 @@ fn cmd_xgroup(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue>
         _ => Err(error(format!("ERR Unknown subcommand '{}'", sub))),
     }
 }
+fn stream_range_has_tombstones_parts(len: usize, max_deleted: (u64, u64), start: Option<(u64, u64)>, end: Option<(u64, u64)>) -> bool {
+    if len == 0 || max_deleted == (0, 0) { return false; }
+    let start_id = start.unwrap_or((0, 0));
+    let end_id = end.unwrap_or((u64::MAX, u64::MAX));
+    start_id <= max_deleted && max_deleted <= end_id
+}
+fn stream_estimate_distance_parts(entries_added: u64, len: usize, last_id: (u64, u64), first_id: (u64, u64), max_deleted: (u64, u64), id: (u64, u64)) -> Option<u64> {
+    if entries_added == 0 { return Some(0); }
+    if len == 0 && id <= last_id { return Some(entries_added); }
+    if id != (0, 0) && id < max_deleted { return None; }
+    if id == last_id { return Some(entries_added); }
+    if id > last_id { return None; }
+    if max_deleted == (0, 0) || max_deleted < first_id {
+        let base = entries_added.saturating_sub(len as u64);
+        if id < first_id { return Some(base); }
+        if id == first_id { return Some(base.saturating_add(1)); }
+    }
+    None
+}
+fn stream_group_lag_parts(entries_added: u64, len: usize, last_id: (u64, u64), first_id: (u64, u64), max_deleted: (u64, u64), g_last: (u64, u64), g_entries_read: Option<u64>) -> Option<i64> {
+    if entries_added == 0 || len == 0 { return Some(0); }
+    if g_last < first_id && max_deleted < first_id { return Some(len as i64); }
+    if let Some(er) = g_entries_read {
+        if !stream_range_has_tombstones_parts(len, max_deleted, Some(g_last), None) {
+            return Some(entries_added as i64 - er as i64);
+        }
+    }
+    if let Some(er) = stream_estimate_distance_parts(entries_added, len, last_id, first_id, max_deleted, g_last) {
+        return Some(entries_added as i64 - er as i64);
+    }
+    None
+}
 fn cmd_xreadgroup(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
     let (mut group, mut consumer, mut count, mut noack, mut i) = (None, None, None, false, 0usize);
     while i < args.len() {
@@ -1947,17 +1979,26 @@ fn cmd_xreadgroup(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespVa
         let now = now_ms().max(0) as u64;
         let entries_resp: Vec<RespValue> = delivered.iter().map(stream_entry_resp).collect();
         {
+            let first_id = s.entries.first().map(|e| e.id).unwrap_or((0, 0));
+            let live_len = s.entries.len();
+            let entries_added = s.entries_added;
+            let max_deleted = s.max_deleted_entry_id;
+            let s_last_id = s.last_id;
             let g = &mut s.groups[gi];
             if idb == b">" && !delivered.is_empty() {
-                let new_last = delivered.last().unwrap().id;
-                g.last_id = new_last;
-                g.entries_read = Some(match g.entries_read {
-                    Some(n) => n.saturating_add(delivered.len() as u64),
-                    None => {
-                        if new_last == s.last_id { s.entries_added }
-                        else { s.entries.iter().filter(|e| e.id <= new_last).count() as u64 }
-                    }
-                });
+                for e in &delivered {
+                    let next = if let Some(er) = g.entries_read {
+                        if g.last_id >= first_id && !stream_range_has_tombstones_parts(live_len, max_deleted, Some(g.last_id), None) {
+                            Some(er.saturating_add(1))
+                        } else if entries_added > 0 {
+                            stream_estimate_distance_parts(entries_added, live_len, s_last_id, first_id, max_deleted, e.id)
+                        } else { None }
+                    } else if entries_added > 0 {
+                        stream_estimate_distance_parts(entries_added, live_len, s_last_id, first_id, max_deleted, e.id)
+                    } else { None };
+                    g.entries_read = next;
+                    g.last_id = e.id;
+                }
                 if !noack {
                     for e in &delivered {
                         if let Some(p) = g.pending.iter_mut().find(|p| p.id == e.id) {
@@ -2275,9 +2316,12 @@ fn cmd_xinfo(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> 
                 ]));
             }
             let entries: Vec<RespValue> = s.entries.iter().take(count_limit.unwrap_or(usize::MAX)).map(stream_entry_resp).collect();
+            let first_id = s.entries.first().map(|e| e.id).unwrap_or((0, 0));
             let groups: Vec<RespValue> = s.groups.iter().map(|g| {
                 let entries_read = match g.entries_read { Some(n) => RespValue::Integer(n as i64), None => RespValue::Null };
-                let lag = s.entries.iter().filter(|e| e.id > g.last_id).count() as i64;
+                let lag = match stream_group_lag_parts(s.entries_added, s.entries.len(), s.last_id, first_id, s.max_deleted_entry_id, g.last_id, g.entries_read) {
+                    Some(v) => RespValue::Integer(v), None => RespValue::Null,
+                };
                 let pending: Vec<RespValue> = g.pending.iter().map(|p| RespValue::Array(Some(vec![
                     bulk(format!("{}-{}", p.id.0, p.id.1)),
                     bulk(&p.consumer),
@@ -2302,7 +2346,7 @@ fn cmd_xinfo(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> 
                     (bulk("name"), bulk(&g.name)),
                     (bulk("last-delivered-id"), bulk(format!("{}-{}", g.last_id.0, g.last_id.1))),
                     (bulk("entries-read"), entries_read),
-                    (bulk("lag"), RespValue::Integer(lag)),
+                    (bulk("lag"), lag),
                     (bulk("pel-count"), RespValue::Integer(g.pending.len() as i64)),
                     (bulk("pending"), RespValue::Array(Some(pending))),
                     (bulk("consumers"), RespValue::Array(Some(consumers))),
@@ -2323,8 +2367,11 @@ fn cmd_xinfo(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> 
         "GROUPS" => {
             let now = now_ms().max(0) as u64;
             let _ = now;
+            let first_id = s.entries.first().map(|e| e.id).unwrap_or((0, 0));
             let out: Vec<RespValue> = s.groups.iter().map(|g| {
-                let lag = s.entries.iter().filter(|e| e.id > g.last_id).count() as i64;
+                let lag = match stream_group_lag_parts(s.entries_added, s.entries.len(), s.last_id, first_id, s.max_deleted_entry_id, g.last_id, g.entries_read) {
+                    Some(v) => RespValue::Integer(v), None => RespValue::Null,
+                };
                 let entries_read = match g.entries_read {
                     Some(n) => RespValue::Integer(n as i64),
                     None => RespValue::Null,
@@ -2335,7 +2382,7 @@ fn cmd_xinfo(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> 
                     (bulk("pending"), RespValue::Integer(g.pending.len() as i64)),
                     (bulk("last-delivered-id"), bulk(format!("{}-{}", g.last_id.0, g.last_id.1))),
                     (bulk("entries-read"), entries_read),
-                    (bulk("lag"), RespValue::Integer(lag)),
+                    (bulk("lag"), lag),
                 ])
             }).collect();
             Ok(RespValue::Array(Some(out)))
