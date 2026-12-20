@@ -58,6 +58,23 @@ YASQL_VERSION=v1.0.0 YASQL_INSTALL_DIR="$HOME/.local/bin" ./scripts/install.sh
 不在 `PATH` 中会给出 `export PATH=...` 提示；可用 `YASQL_VERSION`、
 `YASQL_INSTALL_DIR`、`YASQL_REPO`、`YASQL_BASE_URL`（镜像）覆盖默认行为。
 
+### 守护进程与系统服务
+
+```bash
+# 后台守护进程（等待监听端口就绪后父进程返回；PID 文件默认 data-dir/yasql.pid 或 /tmp/yasql-<port>.pid）
+./target/release/yasql --daemon --storage wal --data-dir ./data \
+  --log-file ./yasql.log --pid-file ./yasql.pid
+
+# 安装为 systemd 系统服务（root）/ 用户服务（非 root 自动 user scope）
+sudo ./scripts/yasql-service.sh install --bin /usr/local/bin/yasql --redis-port 6379
+sudo ./scripts/yasql-service.sh status
+sudo ./scripts/yasql-service.sh uninstall        # 默认保留数据目录；--purge 才删除
+```
+
+系统服务脚本支持 `install` / `uninstall` / `start` / `stop` / `restart` / `status`，
+可使用 `--scope system|user`、`--config FILE`、`--run-user USER`、`--data-dir DIR`
+等参数；详细说明见 [`docs/operations.md`](docs/operations.md#守护进程与系统服务)。
+
 ### 从源码构建
 
 ```bash

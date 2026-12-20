@@ -50,6 +50,10 @@ pub struct Config {
     pub log_rotate_secs: u64,
     /// Number of rotated log files to retain (`--log-keep-files`).
     pub log_keep_files: usize,
+    /// Detach and run in the background (`--daemon`).
+    pub daemon: bool,
+    /// PID file written after listeners bind and removed on clean exit (`--pid-file`).
+    pub pid_file: Option<String>,
 }
 
 impl Default for Config {
@@ -72,6 +76,8 @@ impl Default for Config {
             log_max_size: 10 * 1024 * 1024,
             log_rotate_secs: 86_400,
             log_keep_files: 7,
+            daemon: false,
+            pid_file: None,
         }
     }
 }
@@ -128,6 +134,25 @@ pub fn start(cfg: &Config) -> io::Result<RunningServer> {
     Ok(RunningServer { addr, storage, ir_runtime })
 }
 
+fn write_pid_file(path: &str) -> io::Result<()> {
+    let p = std::path::Path::new(path);
+    if let Some(parent) = p.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    std::fs::write(p, format!("{}\n", std::process::id()))
+}
+
+fn remove_pid_file(path: &str) {
+    let p = std::path::Path::new(path);
+    if let Ok(text) = std::fs::read_to_string(p) {
+        if text.trim() == std::process::id().to_string() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
 /// Bind and accept connections on the calling thread (never returns).
 pub fn serve(cfg: &Config) -> io::Result<()> {
     crate::logging::init(
@@ -177,6 +202,9 @@ pub fn serve(cfg: &Config) -> io::Result<()> {
         }
     );
     crate::signals::install()?;
+    if let Some(pid_file) = &cfg.pid_file {
+        write_pid_file(pid_file)?;
+    }
     let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let shared_cfg = Arc::new(cfg.clone());
     let ir_runtime = Arc::new(yasql_ir::IrRuntime::new());
@@ -216,6 +244,9 @@ pub fn serve(cfg: &Config) -> io::Result<()> {
         if !fields.is_empty() {
             log_json(cfg, "info", "error_analysis_summary", &fields);
         }
+    }
+    if let Some(pid_file) = &cfg.pid_file {
+        remove_pid_file(pid_file);
     }
     Ok(())
 }

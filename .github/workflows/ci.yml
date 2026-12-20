@@ -93,6 +93,9 @@ jobs:
       - name: mysql/mariadb client interop
         run: tests/interop.sh 3306
 
+      - name: Daemon and systemd service lifecycle
+        run: YASQL_SKIP_BUILD=1 YASQL_BIN=target/release/yasql tests/daemon_service_test.sh
+
       - name: TLS handshake (rustls, mysql client)
         run: tests/tls_test.sh 3332
 

@@ -1,6 +1,9 @@
 //! yasql binary entry point.
 
-use std::process::ExitCode;
+use std::fs::OpenOptions;
+use std::path::PathBuf;
+use std::process::{Command, ExitCode, Stdio};
+use std::time::{Duration, Instant};
 
 use yasql::server::{self, Config};
 use yasql::storage::StorageKind;
@@ -15,12 +18,112 @@ fn main() -> ExitCode {
         }
     };
 
+    if cfg.daemon && std::env::var_os("YASQL_DAEMON_SESSION").is_none() {
+        return match spawn_daemon(std::env::args().skip(1).collect(), &cfg) {
+            Ok(pid) => {
+                println!("yasql started in background (pid {})", pid);
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("yasql: cannot start daemon: {}", e);
+                ExitCode::from(1)
+            }
+        };
+    }
+
     match server::serve(&cfg) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("yasql: cannot start server on {}:{}: {}", cfg.host, cfg.port, e);
             ExitCode::from(1)
         }
+    }
+}
+
+fn default_pid_file(cfg: &Config) -> PathBuf {
+    if let Some(p) = &cfg.pid_file {
+        return PathBuf::from(p);
+    }
+    if let Some(d) = &cfg.data_dir {
+        if cfg.storage != StorageKind::Memory {
+            return PathBuf::from(d).join("yasql.pid");
+        }
+    }
+    std::env::temp_dir().join(format!("yasql-{}.pid", cfg.port))
+}
+
+fn pid_alive(pid: u32) -> bool {
+    std::path::Path::new(&format!("/proc/{}", pid)).exists()
+}
+
+fn read_pid_file(path: &std::path::Path) -> Option<u32> {
+    std::fs::read_to_string(path).ok()?.trim().parse().ok()
+}
+
+fn spawn_daemon(args: Vec<String>, cfg: &Config) -> Result<u32, String> {
+    let pid_path = default_pid_file(cfg);
+    if let Some(pid) = read_pid_file(&pid_path) {
+        if pid_alive(pid) {
+            return Err(format!(
+                "already running (pid {} in {})",
+                pid,
+                pid_path.display()
+            ));
+        }
+        let _ = std::fs::remove_file(&pid_path);
+    }
+    let exe = std::env::current_exe().map_err(|e| format!("cannot locate yasql binary: {}", e))?;
+    let mut cmd = Command::new(exe);
+    cmd.args(&args);
+    if cfg.pid_file.is_none() {
+        cmd.arg("--pid-file");
+        cmd.arg(&pid_path);
+    }
+    cmd.env("YASQL_DAEMON_SESSION", "1");
+    cmd.stdin(Stdio::null());
+    if let Some(log) = &cfg.log_file {
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log)
+            .map_err(|e| format!("cannot open daemon log '{}': {}", log, e))?;
+        let err_file = file
+            .try_clone()
+            .map_err(|e| format!("cannot clone daemon log handle: {}", e))?;
+        cmd.stdout(Stdio::from(file));
+        cmd.stderr(Stdio::from(err_file));
+    } else {
+        cmd.stdout(Stdio::null());
+        cmd.stderr(Stdio::null());
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("cannot spawn background process: {}", e))?;
+    let pid = child.id();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if read_pid_file(&pid_path) == Some(pid) {
+            std::thread::sleep(Duration::from_millis(30));
+            if let Ok(Some(status)) = child.try_wait() {
+                let _ = std::fs::remove_file(&pid_path);
+                return Err(format!("daemon exited during startup ({})", status));
+            }
+            return Ok(pid);
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            let _ = std::fs::remove_file(&pid_path);
+            return Err(format!("daemon exited during startup ({})", status));
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = std::fs::remove_file(&pid_path);
+            return Err(format!(
+                "timed out waiting for daemon pid file {}",
+                pid_path.display()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -46,6 +149,8 @@ Options:
       --log-keep-files <N> Rotated log files to retain            [default: 7]
       --slow-query-ms <N> Log statements slower than N ms (0=off)  [default: 0]
       --max-connections <N> Concurrent connection cap            [default: 256]
+      --daemon            Detach and run in the background (use --log-file)
+      --pid-file <PATH>   PID file (default: data-dir/yasql.pid or /tmp/yasql-<port>.pid)
       --help              Print this help
 Character sets: utf8mb4 / utf8mb4_0900_bin server default; per-connection
 SET NAMES / SET CHARACTER SET / character_set_* variables are validated
@@ -71,6 +176,10 @@ fn parse_args(args: Vec<String>) -> Result<Option<Config>, String> {
             "--version" | "-V" => {
                 println!("yasql {}", env!("CARGO_PKG_VERSION"));
                 return Ok(None);
+            }
+            "--daemon" => {
+                pairs.push((flag, inline.unwrap_or_else(|| "1".to_string())));
+                continue;
             }
             _ => {}
         }
@@ -152,6 +261,8 @@ fn config_key_to_flag(key: &str) -> Result<&'static str, String> {
         "log-keep-files" | "log-keep" => "--log-keep-files",
         "slow-query-ms" | "slow-query" => "--slow-query-ms",
         "max-connections" | "max-conn" => "--max-connections",
+        "daemon" => "--daemon",
+        "pid-file" | "pid_file" => "--pid-file",
         other => return Err(format!("unknown config key '{}'", other)),
     })
 }
@@ -218,6 +329,19 @@ fn apply_flag(cfg: &mut Config, flag: &str, value: &str) -> Result<(), String> {
                 .parse()
                 .map_err(|_| format!("invalid log-keep-files '{}'", value))?
         }
+        "--daemon" => {
+            cfg.daemon = match value.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" | "on" => true,
+                "0" | "false" | "no" | "off" => false,
+                _ => return Err(format!("invalid boolean value '{}' for --daemon", value)),
+            };
+        }
+        "--pid-file" => {
+            if value.trim().is_empty() {
+                return Err("--pid-file must not be empty".to_string());
+            }
+            cfg.pid_file = Some(value.to_string());
+        }
         other => return Err(format!("unknown option '{}'", other)),
     }
     Ok(())
@@ -274,6 +398,8 @@ mod tests {
         assert_eq!(cfg.log_max_size, 10 * 1024 * 1024);
         assert_eq!(cfg.log_rotate_secs, 86_400);
         assert_eq!(cfg.log_keep_files, 7);
+        assert!(!cfg.daemon);
+        assert_eq!(cfg.pid_file, None);
     }
 
     #[test]
@@ -317,6 +443,8 @@ mod tests {
         assert!(parse_args(args(&["--log-rotate-secs", "x"])).is_err());
         assert!(parse_args(args(&["--log-keep-files", "x"])).is_err());
         assert!(parse_args(args(&["--log-file", ""])).is_err());
+        assert!(parse_args(args(&["--daemon=maybe"])).is_err());
+        assert!(parse_args(args(&["--pid-file", ""])).is_err());
     }
 
     #[test]
@@ -344,6 +472,14 @@ mod tests {
         let cfg = parse_args(args(&["--port=3308", "--user=bob"])).unwrap().unwrap();
         assert_eq!(cfg.port, 3308);
         assert_eq!(cfg.user, "bob");
+
+        let cfg = parse_args(args(&["--daemon", "--pid-file", "/tmp/yasql-test.pid"]))
+            .unwrap()
+            .unwrap();
+        assert!(cfg.daemon);
+        assert_eq!(cfg.pid_file.as_deref(), Some("/tmp/yasql-test.pid"));
+        let cfg = parse_args(args(&["--daemon=false"])).unwrap().unwrap();
+        assert!(!cfg.daemon);
     }
 
     #[test]

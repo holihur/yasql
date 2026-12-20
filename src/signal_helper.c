@@ -4,6 +4,7 @@
  * avoids any `unsafe` block in Rust and needs no external crate. */
 #include <fcntl.h>
 #include <signal.h>
+#include <stdlib.h>
 #include <unistd.h>
 
 static void write_flag(void) {
@@ -45,4 +46,8 @@ __attribute__((constructor)) static void yasql_install_signal_handlers(void) {
     signal(SIGTERM, yasql_handler);
     signal(SIGINT, yasql_handler);
     signal(SIGHUP, yasql_handler);
+    const char *daemon_child = getenv("YASQL_DAEMON_SESSION");
+    if (daemon_child != 0 && daemon_child[0] == '1') {
+        (void)setsid();
+    }
 }

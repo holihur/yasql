@@ -5,8 +5,8 @@
 当前仅提供 **Linux** 版本：
 
 - GitHub Release 二进制资产：Linux x86_64（CI 在 `ubuntu-latest` 构建，文件名
-  `yasql-<version>-linux-x86_64.tar.gz`、`SHA256SUMS` 与一键安装脚本
-  `install.sh`）。
+  `yasql-<version>-linux-x86_64.tar.gz`、`SHA256SUMS`、一键安装脚本
+  `install.sh` 与 systemd 服务脚本 `yasql-service.sh`）。
 - 容器镜像：Linux `amd64`，发布到 GHCR（`ghcr.io/<owner>/yasql`）。
 - macOS / Windows 预编译包暂不提供；其他平台可从源码构建，但不在当前发布承诺内。
 
@@ -40,7 +40,7 @@
 4. `.github/workflows/release.yml` 自动执行测试/策略检查/构建，生成：
    - Linux 二进制 tarball 与 `SHA256SUMS`；
    - CycloneDX SBOM（`sbom.cdx.json`）；
-   - GitHub Release（`LICENSE`、`NOTICE`、`THIRD_PARTY_LICENSES.md`、`install.sh`、文档等随包）；
+   - GitHub Release（`LICENSE`、`NOTICE`、`THIRD_PARTY_LICENSES.md`、`install.sh`、`yasql-service.sh`、文档等随包）；
    - GHCR Linux amd64 镜像（`version`、`major.minor`、`latest` 标签）。
 5. 在 Release 页面核对资产、校验和与 SBOM，并验证一键安装与镜像：
    ```bash

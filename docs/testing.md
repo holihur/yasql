@@ -32,7 +32,7 @@ multidb/shutdown 门禁，确保 10k 门禁采用的专用引擎同样通过真�
 | --- | --- | --- |
 | `tests/recovery_drill.sh 3307` | 3 轮 `kill -9` / 撕裂尾部 / 重启后行数与内容一致 / 幂等重放 | 12/12 |
 | `tests/kill9_load.sh 3370` | 并发写入时随机 `kill -9`，重启后已 ack 数据不丢、无重复/损坏 | 7/7 |
-| `tests/interop.sh 3306` | 真实 mysql/mariadb 客户端：类型、事务、DDL 等 | 23/23 |
+| `tests/interop.sh 3306` | 真实 mysql/mariadb 客户端：类型、事务、DDL、新增标量/聚合/压缩函数等 | 26/26 |
 | `tests/tls_test.sh 3332` | 自签证书启动 TLS（rustls），`mysql --ssl` 握手（含 cipher 校验）+ `--skip-ssl` 明文仍可用 | 全过 |
 | `tests/schema_objects_test.sh 3385` | 真实 mysql-connector 验证视图/触发器/存储过程/函数语义，WAL 下 `kill -9` 重启后视图/触发器/存储程序恢复一致 | 29 + 15 checks |
 | `tests/joins_subquery_test.sh 3386` | 真实 mysql-connector 验证 RIGHT/NATURAL/USING JOIN（列合并/别名/限定/错误码）、LEFT/RIGHT JOIN WHERE `IS NULL` 反连接/空值拒绝回归与相关子查询（标量/EXISTS/IN/NOT IN/嵌套/三值逻辑/JOIN ON/DML/预处理） | 41 checks |
@@ -51,6 +51,7 @@ multidb/shutdown 门禁，确保 10k 门禁采用的专用引擎同样通过真�
 | `tests/orm/run_{gorm,xorm,gomysql_driver,sqlalchemy,prisma,hibernate,laravel}.sh` | 七套真实 MySQL 协议客户端门禁：GORM/XORM 上游全量、go-sql-driver/mysql 上游全量（含 TLS/LOAD DATA/存储过程/BIT/时间精度）、SQLAlchemy、Prisma、Hibernate ORM、Laravel Eloquent；全部连接 `--storage memory` 临时实例，依赖/源码/缓存位于临时目录 | 全过，报告见 `docs/orm_compatibility.md` |
 | `.github/workflows/orm-weekly.yml` | 每周日 03:00 UTC + 手动触发：在 runner 临时目录准备 Go/Node/Java/PHP/Python 与各 ORM 套件，运行七套门禁、生成/校验 `reports/orm_compatibility.{json,tsv}` 与 `docs/orm_compatibility.md` 并清理全部临时数据（不占本地存储） | 7/7 客户端门禁全过、报告自动刷新 |
 | `tests/shutdown_test.sh 3331` | `SHUTDOWN` / SIGTERM 优雅关闭、退出码 0、checkpoint 后重启一致 | 13/13 |
+| `tests/daemon_service_test.sh` | `--daemon` 后台分离/PID 文件/重复启动拒绝/MySQL 连接/SIGTERM 清理，以及 `scripts/yasql-service.sh` systemd 用户单元 install/uninstall/dry-run（临时 unit-dir，`--no-start`） | 12 checks |
 | `tests/dump_roundtrip.sh 3350 3351` | mysqldump 导出 → 新实例导入 → 逐行比对 | 5/5 |
 | `tests/redis_command_probe.py` / `tests/redis_behavior_interop.py` / `tests/redis_data_interop.py` / `tests/redis_tx_pubsub_interop.py` | Redis 8.0 可执行命令探针（368/394 安全命令名）、键空间/RESP3/WATCH/MULTI `SELECT`/驱逐/Lua 只读与沙箱/FUNCTION flags/重名/只读变体防写入/过期选项校验/COMMAND INFO key_specs/GETKEYSANDFLAGS/ACL CAT 21 类别与 selectors/XPENDING idle/XINFO lag/HLL/SORT/SCAN/CLIENT/ACL、`MONITOR`/`SHUTDOWN`/PubSub RESP2 限制及边界数据类型/命令形状、全数据类型/事务/PubSub/阻塞/过期三引擎真实 RESP 回归 | 全过 |
 | `tests/load.sh 3360` | 8 写 16 读 × 1000（写者混入 10% UPDATE 共享计数器，专用 `wal-fast` 引擎）：0 错误、无丢失更新、QPS ≥ 10000、p99 ≤ 60ms | PASS（最终 3 次 13405.3 / 14028.2 / 14222.6 QPS，中位 14028.2 ≥13359，p99 1.79–2.47ms，verify ok；同批并行 ACK + CPU 亲和 + `scripts/sched_exec.sh` SCHED_RR/自动回退；原始日志见 `docs/perf/`） |

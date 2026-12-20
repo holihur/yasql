@@ -48,6 +48,23 @@ Only Linux x86_64 artifacts are currently published. The script uses `curl` or
 `yasql --version`, and prints a `PATH` hint if needed. Override defaults with
 `YASQL_VERSION`, `YASQL_INSTALL_DIR`, `YASQL_REPO`, or `YASQL_BASE_URL` (mirror).
 
+### Daemon and system service
+
+```bash
+# Background daemon (parent returns after listeners are ready)
+./target/release/yasql --daemon --storage wal --data-dir ./data \
+  --log-file ./yasql.log --pid-file ./yasql.pid
+
+# Install as a systemd system/user service
+sudo ./scripts/yasql-service.sh install --bin /usr/local/bin/yasql --redis-port 6379
+sudo ./scripts/yasql-service.sh status
+sudo ./scripts/yasql-service.sh uninstall        # keeps data unless --purge is passed
+```
+
+The service helper supports `install` / `uninstall` / `start` / `stop` / `restart` /
+`status`, `--scope system|user`, `--config FILE`, `--run-user USER`, `--data-dir DIR`,
+and more; see [`docs/operations.md`](docs/operations.md#守护进程与系统服务).
+
 ### Build from source
 
 ```bash

@@ -20,6 +20,8 @@
 | `--log-keep-files <N>` | 保留的历史滚动文件数 | `7` |
 | `--slow-query-ms <N>` | 慢查询阈值（毫秒，0=关闭） | `0` |
 | `--max-connections <N>` | 并发连接上限，超出返回 `ERROR 1040` | `256` |
+| `--daemon` | 后台守护进程模式：父进程等待监听端口就绪后返回；子进程 `setsid` 脱离会话（无 Rust `unsafe`），stdout/stderr 重定向到 `--log-file` 或 `/dev/null` | 关闭 |
+| `--pid-file <PATH>` | PID 文件；监听端口绑定/存储打开后写入，优雅退出时删除；`--daemon` 缺省为 `data-dir/yasql.pid`（非 memory）或 `/tmp/yasql-<port>.pid` | 无 |
 | `--help` / `--version` | 帮助 / 版本 | |
 
 
@@ -43,7 +45,8 @@ collation 随 WAL/快照/checkpoint 持久化。完整支持矩阵与未实现�
 支持的键：`host`、`port`、`user`、`password`、`storage`、`data-dir`、`tls-cert`、
 `tls-key`、`log-level`、`log-file`、`log-max-size`、`log-rotate-secs`（别名
 `log-rotate-seconds`）、`log-keep-files`（别名 `log-keep`）、`slow-query-ms`
-（别名 `slow-query`）、`max-connections`（别名 `max-conn`）。
+（别名 `slow-query`）、`max-connections`（别名 `max-conn`）、`daemon`
+（`true/false`）、`pid-file`（别名 `pid_file`）。
 
 ```ini
 # yasql.conf
@@ -95,6 +98,69 @@ log_keep_files = 7
   外部 logrotate 或另行管理。时间滚动是自上次打开/滚动起的间隔，不是日历零点；且只在
   有下一条日志写入时触发检查（空闲时不会定时轮转）。日志/历史文件不含自动压缩。
 - `--log-file` 与编译期 `error-analysis` feature 可独立使用。
+
+## 守护进程与系统服务
+
+### 后台守护进程（`--daemon`）
+
+```bash
+# 后台运行；父进程在监听端口就绪后退出并打印 pid
+./target/release/yasql --daemon --storage wal --data-dir /var/lib/yasql \
+  --log-file /var/log/yasql/yasql.log --pid-file /run/yasql/yasql.pid
+```
+
+- 父进程通过安全 `std::process::Command` 重新执行自身子进程并设置内部环境变量；
+  C 构造桩在子进程入口调用 `setsid()`（不引入 Rust `unsafe`），stdin/stdout/stderr
+  重定向到 `--log-file`（未设置时为 `/dev/null`）。推荐始终为 daemon 配置
+  `--log-file`；启动/错误信息会写入该文件，结构化 JSON 事件也使用同一路径。
+- 子进程在 MySQL/PG/Redis 监听端口、存储后端和 TLS 初始化成功后才写 PID 文件；
+  父进程等待 PID 文件出现且子进程存活，因此端口被占用/初始化失败会返回非 0。
+  PID 文件默认规则：显式 `--pid-file` 优先；否则 `--storage wal|wal-fast` 且有
+  `--data-dir` 时为 `<data-dir>/yasql.pid`；否则 `/tmp/yasql-<port>.pid`。
+- 重复启动检测：PID 文件指向存活进程时拒绝启动并返回错误；过期 PID 文件自动清理。
+- `SIGTERM`/`SIGINT`/`SIGHUP` 走与前台相同的优雅关闭路径，checkpoint 完成并删除
+  PID 文件后退出；`kill -9` 保留 WAL 持久性保证，但 PID 文件可能残留，下次启动会
+  自动判断为过期。
+- systemd 服务单元直接以前台模式（`Type=simple`）运行，不需要 `--daemon`；推荐生产
+  部署优先使用 systemd 托管而非手工 daemon。
+
+### 安装/卸载 systemd 系统服务
+
+仓库提供 `scripts/yasql-service.sh`（发布包 tarball / Release 资产内同名脚本；
+也可直接下载运行）：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/holihur/yasql/main/scripts/yasql-service.sh -o /tmp/yasql-service.sh
+sudo bash /tmp/yasql-service.sh install --bin /usr/local/bin/yasql --redis-port 6379
+
+# 系统服务（root；默认安装 /etc/systemd/system/yasql.service，运行用户 yasql，数据 /var/lib/yasql）
+sudo ./scripts/yasql-service.sh install --bin /usr/local/bin/yasql --redis-port 6379
+sudo ./scripts/yasql-service.sh status
+sudo ./scripts/yasql-service.sh restart
+sudo ./scripts/yasql-service.sh uninstall            # 默认保留 /var/lib/yasql
+sudo ./scripts/yasql-service.sh uninstall --purge    # 同时删除服务 WorkingDirectory 数据目录
+
+# 用户服务（非 root 默认 user scope；安装到 ~/.config/systemd/user/yasql.service）
+./scripts/yasql-service.sh install --scope user --bin ~/.local/bin/yasql \
+  --data-dir ~/.local/share/yasql --no-start
+systemctl --user daemon-reload
+systemctl --user enable --now yasql.service
+```
+
+- 支持的动作：`install`、`uninstall`、`start`、`stop`、`restart`、`status`。
+- 常用选项：`--scope system|user`、`--name NAME`、`--bin PATH`、`--data-dir DIR`、
+  `--config FILE`、`--run-user USER`（system scope，默认 `yasql`，root 且缺少该
+  用户时会创建系统用户）、`--storage KIND`、`--host/--port/--pg-port/--redis-port`、
+  `--unit-dir DIR`（打包/测试时覆盖单元目录）、`--no-start`（只写/删单元文件，
+  不调用 `systemctl`）、`--purge`、`--dry-run`（仅打印单元/计划）。
+- 未指定 `--config` 时生成的 `ExecStart` 为 `<bin> --storage wal --data-dir <DIR>`
+  加显式端口/监听参数；指定 `--config FILE` 时优先传 `--config`，仅把显式传入的
+  `--storage/--data-dir/--host/--port/...` 作为 CLI 覆盖项追加。
+- 系统服务默认 `Restart=on-failure`、`LimitNOFILE=65536`、`KillSignal=SIGTERM`、
+  `WorkingDirectory=<data-dir>`；日志由 systemd journal 收集（也可在 `--config` 中
+  配置 `--log-file`）。`uninstall` 默认不删除数据目录，只有显式 `--purge` 才清理。
+- 用户服务如需开机未登录也运行，可执行 `loginctl enable-linger "$USER"`；无
+  systemd 的环境中脚本仍可用 `--no-start` / `--dry-run` 生成或检查单元文件。
 
 ## 优雅关闭与信号
 
