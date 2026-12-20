@@ -3,6 +3,7 @@
 [English](README.en.md) | [中文](README.md)
 
 [![CI](https://github.com/holihur/yasql/actions/workflows/ci.yml/badge.svg)](https://github.com/holihur/yasql/actions/workflows/ci.yml)
+[![codecov](https://codecov.io/gh/holihur/yasql/branch/main/graph/badge.svg)](https://codecov.io/gh/holihur/yasql)
 
 A **single-node MySQL-protocol-compatible SQL server** written in Rust. The core
 (storage engines, WAL, MVCC, indexes, SQL lexer/parser/executor, MySQL protocol,

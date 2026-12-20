@@ -3,6 +3,7 @@
 [English](README.en.md) | 中文
 
 [![CI](https://github.com/holihur/yasql/actions/workflows/ci.yml/badge.svg)](https://github.com/holihur/yasql/actions/workflows/ci.yml)
+[![codecov](https://codecov.io/gh/holihur/yasql/branch/main/graph/badge.svg)](https://codecov.io/gh/holihur/yasql)
 
 单机 **MySQL 协议兼容服务端**：核心（存储引擎、WAL、MVCC、索引、SQL 解析与执行、
 MySQL 协议、SHA-1）全部自研，第三方 crate 仅白名单中的 `rustls`、
