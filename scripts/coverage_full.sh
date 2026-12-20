@@ -13,6 +13,7 @@ source <(cargo llvm-cov show-env --sh)
 # show-env writes the metadata target dir back; re-apply the isolated dirs
 # after sourcing so build, profiles, and `report` all use the same tree.
 export CARGO_TARGET_DIR="$ROOT/target/llvm-cov-target"
+export CARGO_BUILD_BUILD_DIR="$ROOT/target/llvm-cov-target"
 export CARGO_LLVM_COV_TARGET_DIR="$ROOT/target/llvm-cov-target"
 export CARGO_LLVM_COV_BUILD_DIR="$ROOT/target/llvm-cov-target"
 export LLVM_PROFILE_FILE="$ROOT/target/llvm-cov-target/yasql-%p-%2m.profraw"
