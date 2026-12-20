@@ -6,8 +6,12 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
+# Use cargo-llvm-cov's dedicated target directory (same as `cargo llvm-cov`)
+# so objects and profiles are not mixed with ordinary cached build artifacts.
+rm -rf target/llvm-cov-target
+export CARGO_LLVM_COV_TARGET_DIR="target/llvm-cov-target"
+export CARGO_LLVM_COV_BUILD_DIR="target/llvm-cov-target"
 source <(cargo llvm-cov show-env --sh)
-cargo llvm-cov clean --workspace || true
 
 echo "== coverage: Rust workspace tests =="
 cargo test --workspace
@@ -15,8 +19,8 @@ cargo test --workspace
 echo "== coverage: instrumented yasql binary =="
 cargo build --locked --bin yasql
 mkdir -p target/release
-cp target/debug/yasql target/release/yasql
-export YASQL_BIN="$ROOT/target/debug/yasql"
+cp target/llvm-cov-target/debug/yasql target/release/yasql
+export YASQL_BIN="$ROOT/target/llvm-cov-target/debug/yasql"
 export YASQL_SKIP_BUILD=1
 export ORM_PLATFORM="${ORM_PLATFORM:-github-actions}"
 
