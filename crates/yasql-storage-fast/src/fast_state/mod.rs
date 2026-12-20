@@ -356,10 +356,7 @@ fn hist_at_bool(hist: &Vers<bool>, snap: Ts) -> bool {
 
 fn prune_bool_hist(hist: &mut Vers<bool>, active: &BTreeSet<Ts>) -> bool {
     hist.prune_views(active);
-    if !hist.latest && hist.old.is_empty() && active.iter().all(|&s| s >= hist.latest_ts) {
-        return true;
-    }
-    false
+    !hist.latest && hist.old.is_empty() && active.iter().all(|&s| s >= hist.latest_ts)
 }
 
 fn has_secondary_specs(schema: &TableSchema) -> bool {
@@ -498,13 +495,9 @@ fn hist_at<T: Clone>(hist: &Vers<Option<T>>, snap: Ts) -> Option<T> {
 /// read view. Returns true when the whole entry is dead and can be removed.
 fn prune_hist<T: Clone>(hist: &mut Vers<Option<T>>, active: &BTreeSet<Ts>) -> bool {
     hist.prune_views(active);
-    if hist.latest.is_none()
+    hist.latest.is_none()
         && hist.old.is_empty()
         && active.iter().all(|&s| s >= hist.latest_ts)
-    {
-        return true;
-    }
-    false
 }
 
 fn prune_truncates(truncs: &mut Vec<Ts>, min: Ts) {

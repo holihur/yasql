@@ -1,7 +1,8 @@
 target
 .git
 .github
-tests
+tests/*
+!tests/redis
 benches
 *.md
 .pi

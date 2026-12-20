@@ -1634,7 +1634,13 @@ impl Big2 {
     fn mul10(&mut self) { self.mul_add10(0); }
     fn bit_len(&self) -> usize { let mut i = self.0.len(); while i > 0 && self.0[i-1] == 0 { i -= 1; } if i == 0 { 0 } else { (i-1)*32 + (32 - self.0[i-1].leading_zeros() as usize) } }
     fn bit(&self, i: usize) -> bool { let w = i / 32; w < self.0.len() && ((self.0[w] >> (i % 32)) & 1) != 0 }
-    fn any_below(&self, bits: usize) -> bool { if bits == 0 { return false; } let w = bits / 32; let r = bits % 32; for i in 0..w.min(self.0.len()) { if self.0[i] != 0 { return true; } } if w < self.0.len() && r > 0 && (self.0[w] & ((1u32 << r) - 1)) != 0 { return true; } false }
+    fn any_below(&self, bits: usize) -> bool {
+        if bits == 0 { return false; }
+        let w = bits / 32;
+        let r = bits % 32;
+        if self.0.iter().take(w.min(self.0.len())).any(|&x| x != 0) { return true; }
+        w < self.0.len() && r > 0 && (self.0[w] & ((1u32 << r) - 1)) != 0
+    }
     fn shr(&self, k: usize) -> Self { let w = k / 32; let r = k % 32; let mut out = Vec::new(); let mut i = w; while i < self.0.len() { let lo = self.0[i] >> r; let hi = if r > 0 && i + 1 < self.0.len() { self.0[i+1] << (32 - r) } else { 0 }; out.push(lo | hi); i += 1; } if out.is_empty() { out.push(0); } let mut b = Big2(out); b.trim(); b }
     fn shl(&self, k: usize) -> Self { let w = k / 32; let r = k % 32; let mut out = vec![0u32; w]; let mut carry = 0u32; for &x in &self.0 { if r == 0 { out.push(x); } else { out.push((x << r) | carry); carry = x >> (32 - r); } } if r > 0 && carry != 0 { out.push(carry); } let mut b = Big2(out); b.trim(); b }
     fn inc(&mut self) { let mut c = 1u64; for x in &mut self.0 { let t = *x as u64 + c; *x = t as u32; c = t >> 32; if c == 0 { break; } } if c > 0 { self.0.push(c as u32); } }

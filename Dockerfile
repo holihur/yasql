@@ -4,6 +4,7 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock build.rs ./
 COPY src ./src
 COPY crates ./crates
+COPY tests/redis ./tests/redis
 RUN cargo build --release
 
 # ---- runtime ----
