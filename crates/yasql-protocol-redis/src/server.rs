@@ -1,10 +1,10 @@
 //! Redis RESP2/RESP3 protocol adapter over `yasql-ir` and `yasql-storage-api`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -163,6 +163,7 @@ pub fn accept_loop(
     shutdown: Arc<AtomicBool>,
     signal: Arc<dyn Fn() -> bool + Send + Sync>,
 ) {
+    if let Ok(a) = listener.local_addr() { crate::config::set_listening_port(a.port()); }
     let _ = listener.set_nonblocking(true);
     // Active expiration loop (100ms cadence) keeps expired keys reclaimed
     // even on connections that never touch them again.
@@ -396,9 +397,22 @@ fn evict_if_needed(storage: &Arc<dyn Storage>) {
     loop {
         let (total, items) = collect_usage(storage, now);
         if total <= max || items.is_empty() { break; }
+        let is_volatile = policy.starts_with("volatile-");
         let idx = match policy.as_str() {
             "volatile-ttl" => items.iter().enumerate().filter(|(_, x)| x.3.is_some()).min_by_key(|(_, x)| x.3).map(|(i, _)| i),
-            p if p.starts_with("volatile-") => items.iter().position(|x| x.3.is_some()),
+            "allkeys-lru" | "volatile-lru" => items.iter().enumerate()
+                .filter(|(_, x)| !is_volatile || x.3.is_some())
+                .min_by_key(|(_, x)| (yasql_ir::key_access_meta(x.0, &x.1).0, x.1.clone()))
+                .map(|(i, _)| i),
+            "allkeys-lfu" | "volatile-lfu" => items.iter().enumerate()
+                .filter(|(_, x)| !is_volatile || x.3.is_some())
+                .min_by_key(|(_, x)| { let (t, f) = yasql_ir::key_access_meta(x.0, &x.1); (f, t, x.1.clone()) })
+                .map(|(i, _)| i),
+            "allkeys-random" | "volatile-random" => {
+                let candidates: Vec<usize> = items.iter().enumerate()
+                    .filter(|(_, x)| !is_volatile || x.3.is_some()).map(|(i, _)| i).collect();
+                if candidates.is_empty() { None } else { Some(candidates[(now.unsigned_abs() as usize + total) % candidates.len()]) }
+            }
             _ => Some((now.unsigned_abs() as usize + total) % items.len()),
         };
         let Some(idx) = idx else { break; };
@@ -552,7 +566,6 @@ fn handle_connection(
     let addr = stream.peer_addr().map(|a| a.to_string()).unwrap_or_default();
     let laddr = stream.local_addr().map(|a| a.to_string()).unwrap_or_default();
     let writer = Arc::new(Mutex::new(stream.try_clone()?));
-    let reg_stream = writer.lock().unwrap_or_else(|e| e.into_inner()).try_clone().ok();
     let mut reader = BufReader::new(stream);
     crate::stats::connection_open();
     struct StatsGuard;
@@ -562,7 +575,7 @@ fn handle_connection(
     let _stats_guard = StatsGuard;
     let mut client = ConnState::new(conn_id as u64, &cfg.password, addr, laddr);
     let _client_id_guard = ClientIdGuard(client.id);
-    crate::commands::client_opened(&client, reg_stream);
+    crate::commands::client_opened(&client, Some(writer.clone()));
     let _pubsub_guard = PubSubGuard::new(client.id);
     let mut monitor_guard: Option<MonitorGuard> = None;
     let mut pending_slow: Option<(Vec<Vec<u8>>, Instant)> = None;
@@ -570,6 +583,7 @@ fn handle_connection(
         if let Some((prev, t0)) = pending_slow.take() {
             let dur = t0.elapsed().as_micros() as i64;
             crate::commands::slowlog_record(dur, &prev, &client.addr, client.name.as_deref());
+            crate::commands::latency_record("command", (dur / 1000).max(0));
         }
         crate::commands::client_sync(&client);
         let args = match read_command(&mut reader) {
@@ -622,6 +636,10 @@ fn handle_connection(
         if let Some(reply) = crate::commands::acl_check(&client, &resolved, &args) {
             write_reply_ctl(&writer, &reply, &mut client)?;
             continue;
+        }
+        if top != "CLIENT" {
+            let is_write = resolved.spec.flag_list().iter().any(|f| f.eq_ignore_ascii_case("write"));
+            crate::commands::wait_if_paused(is_write);
         }
         if top == "SHUTDOWN" {
             let mut abort = false;
@@ -782,6 +800,16 @@ fn handle_connection(
             evict_if_needed(&storage);
             r
         };
+        if !matches!(reply, RespValue::Error(_)) {
+            crate::commands::touch_command_keys(client.db, &args);
+            let is_write = resolved.spec.flag_list().iter().any(|f| f.eq_ignore_ascii_case("write"));
+            if is_write {
+                crate::commands::notify_tracking(client.id, &args);
+            } else {
+                crate::commands::track_read_command(&mut client, &resolved, &args);
+            }
+        }
+        crate::commands::client_sync(&client);
         write_reply_ctl(&writer, &reply, &mut client)?;
         if top == "QUIT" {
             return Ok(());
@@ -903,6 +931,21 @@ fn timeout_for(args: &[Vec<u8>], top: &str) -> Result<Option<f64>, RespValue> {
     }
 }
 
+fn blocked_clients() -> &'static Mutex<HashMap<u64, u8>> {
+    static BLOCKED: OnceLock<Mutex<HashMap<u64, u8>>> = OnceLock::new();
+    BLOCKED.get_or_init(|| Mutex::new(HashMap::new()))
+}
+pub(crate) fn request_unblock(id: u64, error_mode: bool) -> bool {
+    let mut m = blocked_clients().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(v) = m.get_mut(&id) {
+        *v = if error_mode { 2 } else { 1 };
+        true
+    } else { false }
+}
+struct BlockGuard(u64);
+impl Drop for BlockGuard {
+    fn drop(&mut self) { blocked_clients().lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0); }
+}
 fn handle_blocking(
     args: &[Vec<u8>],
     top: &str,
@@ -919,6 +962,8 @@ fn handle_blocking(
         Err(e) => return Some(e),
     };
     let deadline = if timeout == 0.0 { None } else { Some(Instant::now() + Duration::from_secs_f64(timeout)) };
+    let _block_guard = BlockGuard(client.id);
+    blocked_clients().lock().unwrap_or_else(|e| e.into_inner()).insert(client.id, 0);
     let attempt_args = if top == "XREAD" {
         let mut a = args.to_vec();
         if let Some(pos) = a.iter().position(|x| x.eq_ignore_ascii_case(b"STREAMS")) {
@@ -940,6 +985,9 @@ fn handle_blocking(
         args.to_vec()
     };
     loop {
+        let sig = blocked_clients().lock().unwrap_or_else(|e| e.into_inner()).get(&client.id).copied().unwrap_or(0);
+        if sig == 1 { return Some(RespValue::Array(None)); }
+        if sig == 2 { return Some(RespValue::Error("UNBLOCKED client unblocked via CLIENT UNBLOCK".into())); }
         let reply = {
             let _guard = cfg.ir_runtime.kv_lock_handle().lock().unwrap_or_else(|e| e.into_inner());
             let r = execute_inner(&attempt_args, client, cfg, storage);

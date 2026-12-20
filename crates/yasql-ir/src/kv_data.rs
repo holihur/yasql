@@ -1,11 +1,53 @@
 //! Redis data-command execution over the byte-oriented `KvStore` trait.
 //! Values are stored as opaque encoded `KvValue`s in the generic KV layer.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 use yasql_core::types::{MysqlError, SqlResult};
 use crate::kv::{decode_value, encode_value, now_ms, HashField, KvEntry, KvRawOp, KvStore, KvValue, PendingEntry, RespValue, StreamConsumer, StreamData, StreamEntry, StreamGroup};
 
+pub(crate) fn rand_u64() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static C: AtomicU64 = AtomicU64::new(0x9e3779b97f4a7c15);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
+    let mut z = now ^ C.fetch_add(0x9e3779b97f4a7c15, Ordering::Relaxed);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+    z ^ (z >> 31)
+}
+pub(crate) fn rand_index(n: usize) -> usize {
+    if n == 0 { 0 } else { (rand_u64() as usize) % n }
+}
+pub(crate) fn rand_unique_indices(n: usize, count: usize) -> Vec<usize> {
+    let take = count.min(n);
+    let mut idx: Vec<usize> = (0..n).collect();
+    for i in 0..take {
+        let j = i + rand_index(n - i);
+        idx.swap(i, j);
+    }
+    idx.truncate(take);
+    idx
+}
+type AccessInfo = (i64, u64);
+type AccessMap = HashMap<(u32, Vec<u8>), AccessInfo>;
+fn access_map() -> &'static Mutex<AccessMap> {
+    static M: OnceLock<Mutex<AccessMap>> = OnceLock::new();
+    M.get_or_init(|| Mutex::new(HashMap::new()))
+}
+pub fn touch_key(db: u32, key: &[u8]) {
+    let now = now_ms();
+    let mut m = access_map().lock().unwrap_or_else(|e| e.into_inner());
+    let e = m.entry((db, key.to_vec())).or_insert((now, 0));
+    e.0 = now;
+    e.1 = e.1.saturating_add(1);
+}
+pub fn key_access_meta(db: u32, key: &[u8]) -> (i64, u64) {
+    access_map().lock().unwrap_or_else(|e| e.into_inner()).get(&(db, key.to_vec())).copied().unwrap_or((0, 0))
+}
+fn key_idle_seconds(db: u32, key: &[u8]) -> Option<i64> {
+    let m = access_map().lock().unwrap_or_else(|e| e.into_inner());
+    m.get(&(db, key.to_vec())).map(|(t, _)| ((now_ms() - *t).max(0)) / 1000)
+}
 pub(crate) fn error(msg: impl Into<String>) -> MysqlError {
     MysqlError::new(1105, "HY000", msg.into())
 }
@@ -545,7 +587,7 @@ fn cmd_scan(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
 fn cmd_randomkey(store: &mut dyn KvStore) -> SqlResult<RespValue> {
     let keys = live_keys(store)?;
     if keys.is_empty() { return Ok(RespValue::Bulk(None)); }
-    Ok(bulk(&keys[(now_ms().unsigned_abs() as usize) % keys.len()]))
+    Ok(bulk(&keys[rand_index(keys.len())]))
 }
 fn cmd_rename(store: &mut dyn KvStore, args: &[Vec<u8>], nx: bool) -> SqlResult<RespValue> {
     let Some(e) = live_entry(store, &args[0])? else { return Err(error("ERR no such key")); };
@@ -1280,6 +1322,7 @@ fn cmd_object(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue>
                     KvValue::Stream(_) => "stream",
                 })),
                 "REFCOUNT" => Ok(RespValue::Integer(1)),
+                "IDLETIME" => Ok(RespValue::Integer(key_idle_seconds(db, &args[1]).unwrap_or(0))),
                 "FREQ" => {
                     if !LFU_POLICY.load(Ordering::Relaxed) {
                         return Err(error("ERR An LFU maxmemory policy is not selected, access frequency not tracked. Please note that when switching between policies at runtime LRU and LFU data will take some time to adjust."));
@@ -2143,27 +2186,22 @@ fn cmd_hrandfield(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespVa
     let with_values = args.get(2).is_some_and(|a| eqi(a, "WITHVALUES"));
     let Some(count_b) = args.get(1) else {
         if h.is_empty() { return Ok(RespValue::Bulk(None)); }
-        return Ok(bulk(&h[(now_ms().unsigned_abs() as usize) % h.len()].field));
+        return Ok(bulk(&h[rand_index(h.len())].field));
     };
     let n = parse_i64(count_b)?;
-    if n == 0 { return Ok(RespValue::Array(Some(vec![]))); }
-    if h.is_empty() { return Ok(RespValue::Array(Some(vec![]))); }
+    if n == 0 || h.is_empty() { return Ok(RespValue::Array(Some(vec![]))); }
+    let mut chosen: Vec<&HashField> = Vec::new();
+    if n > 0 {
+        for i in rand_unique_indices(h.len(), n as usize) { chosen.push(&h[i]); }
+    } else {
+        let cnt = n.unsigned_abs() as usize;
+        for _ in 0..cnt { chosen.push(&h[rand_index(h.len())]); }
+    }
     if with_values {
-        let mut pairs = Vec::new();
-        if n > 0 {
-            for f in h.iter().take(n as usize) { pairs.push((f.field.clone(), f.value.clone())); }
-        } else {
-            for i in 0..(-n) as usize { let f = &h[i % h.len()]; pairs.push((f.field.clone(), f.value.clone())); }
-        }
+        let pairs = chosen.into_iter().map(|f| (f.field.clone(), f.value.clone())).collect();
         return Ok(RespValue::FieldPairs(pairs));
     }
-    let mut out = Vec::new();
-    if n > 0 {
-        for f in h.iter().take(n as usize) { out.push(bulk(&f.field)); }
-    } else {
-        for i in 0..(-n) as usize { out.push(bulk(&h[i % h.len()].field)); }
-    }
-    Ok(RespValue::Array(Some(out)))
+    Ok(RespValue::Array(Some(chosen.into_iter().map(|f| bulk(&f.field)).collect())))
 }
 fn cmd_hscan(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
     let cursor = parse_cursor(&args[1])? as usize;
@@ -2743,14 +2781,17 @@ fn cmd_spop(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
     }
     match count {
         None => {
-            let m = s.remove((now_ms().unsigned_abs() as usize) % s.len());
+            let m = s.remove(rand_index(s.len()));
             save_nonempty(store, &args[0], &KvValue::Set(s), exp, false)?;
             Ok(bulk(m))
         }
         Some(c) => {
             let take = (c as usize).min(s.len());
-            let mut out = Vec::new();
-            for _ in 0..take { out.push(bulk(s.remove(0))); }
+            let mut out = Vec::with_capacity(take);
+            for _ in 0..take {
+                let i = rand_index(s.len());
+                out.push(bulk(s.remove(i)));
+            }
             save_nonempty(store, &args[0], &KvValue::Set(s), exp, false)?;
             Ok(RespValue::Set(out))
         }
@@ -2761,15 +2802,15 @@ fn cmd_srandmember(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespV
     let count = args.get(1).map(|a| parse_i64(a)).transpose()?;
     match count {
         None => {
-            if s.is_empty() { Ok(RespValue::Bulk(None)) } else { Ok(bulk(&s[(now_ms().unsigned_abs() as usize) % s.len()])) }
+            if s.is_empty() { Ok(RespValue::Bulk(None)) } else { Ok(bulk(&s[rand_index(s.len())])) }
         }
         Some(c) => {
-            if s.is_empty() { return Ok(RespValue::Array(Some(vec![]))); }
+            if c == 0 || s.is_empty() { return Ok(RespValue::Array(Some(vec![]))); }
             let mut out = Vec::new();
-            if c >= 0 {
-                for m in s.iter().take(c as usize) { out.push(bulk(m)); }
+            if c > 0 {
+                for i in rand_unique_indices(s.len(), c as usize) { out.push(bulk(&s[i])); }
             } else {
-                for i in 0..(-c) as usize { out.push(bulk(&s[i % s.len()])); }
+                for _ in 0..c.unsigned_abs() as usize { out.push(bulk(&s[rand_index(s.len())])); }
             }
             Ok(RespValue::Array(Some(out)))
         }

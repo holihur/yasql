@@ -13,6 +13,7 @@ fn defaults() -> HashMap<String, String> {
         ("replica-read-only", "yes"), ("save", ""), ("tcp-keepalive", "300"),
         ("timeout", "0"), ("hz", "10"), ("slowlog-log-slower-than", "10000"),
         ("slowlog-max-len", "128"),
+        ("appendfsync", "everysec"), ("latency-monitor-threshold", "0"), ("port", "0"),
     ] { m.insert(k.to_string(), v.to_string()); }
     m
 }
@@ -22,6 +23,9 @@ fn map() -> &'static Mutex<HashMap<String, String>> {
 }
 pub fn get(name: &str) -> Option<String> {
     map().lock().unwrap_or_else(|e| e.into_inner()).get(&name.to_ascii_lowercase()).cloned()
+}
+pub fn set_listening_port(port: u16) {
+    map().lock().unwrap_or_else(|e| e.into_inner()).insert("port".to_string(), port.to_string());
 }
 pub fn all() -> Vec<(String, String)> {
     let m = map().lock().unwrap_or_else(|e| e.into_inner());
@@ -52,8 +56,19 @@ pub fn set(name: &str, value: &str) -> Result<(), String> {
             }
             value.to_string()
         }
-        "timeout" | "tcp-keepalive" | "databases" | "lua-time-limit" | "hz" | "slowlog-max-len" | "slowlog-log-slower-than" => {
+        "timeout" | "tcp-keepalive" | "databases" | "lua-time-limit" | "hz" | "slowlog-max-len" | "slowlog-log-slower-than" | "port" => {
             value.parse::<i64>().map_err(|_| format!("ERR CONFIG SET failed (possibly related to argument '{}') - argument couldn't be parsed into an integer", name))?;
+            value.to_string()
+        }
+        "appendfsync" => {
+            if !matches!(value, "always" | "everysec" | "no") {
+                return Err(format!("ERR CONFIG SET failed (possibly related to argument '{}') - argument must be one of the following: always, everysec, no", name));
+            }
+            value.to_string()
+        }
+        "latency-monitor-threshold" => {
+            let v: i64 = value.parse().map_err(|_| format!("ERR CONFIG SET failed (possibly related to argument '{}') - argument couldn't be parsed into an integer", name))?;
+            if v < 0 { return Err(format!("ERR CONFIG SET failed (possibly related to argument '{}') - argument must be >= 0", name)); }
             value.to_string()
         }
         _ => value.to_string(),

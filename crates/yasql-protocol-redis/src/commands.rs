@@ -1,7 +1,7 @@
 //! Redis 8.0 command metadata registry, arity/error handling and
 //! connection/framework commands (HELLO, CLIENT, COMMAND, INFO, ...).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -325,6 +325,9 @@ pub struct ConnState {
     pub user: String,
     pub tracking: bool,
     pub tracking_mode: u8,
+    pub tracking_bcast: bool,
+    pub tracking_noloop: bool,
+    pub tracked_keys: HashSet<Vec<u8>>,
     pub tracking_redirect: i64,
     pub tracking_prefixes: Vec<Vec<u8>>,
     pub reply_mode: u8,
@@ -356,6 +359,9 @@ impl ConnState {
             user: "default".to_string(),
             tracking: false,
             tracking_mode: 0,
+            tracking_bcast: false,
+            tracking_noloop: false,
+            tracked_keys: HashSet::new(),
             tracking_redirect: -1,
             tracking_prefixes: Vec::new(),
             reply_mode: 0,
@@ -401,6 +407,13 @@ fn parse_i64_arg(bytes: &[u8]) -> Result<i64, RespValue> {
     Ok(v)
 }
 
+#[derive(Debug, Clone, Default)]
+struct AclSelector {
+    commands: String,
+    keys: String,
+    channels: String,
+}
+
 #[derive(Debug, Clone)]
 struct AclUser {
     enabled: bool,
@@ -410,6 +423,7 @@ struct AclUser {
     commands: String,
     keys: String,
     channels: String,
+    selectors: Vec<AclSelector>,
 }
 
 impl AclUser {
@@ -422,6 +436,7 @@ impl AclUser {
             commands: "-@all".to_string(),
             keys: String::new(),
             channels: String::new(),
+            selectors: Vec::new(),
         }
     }
 }
@@ -441,6 +456,7 @@ fn acl_get_user(name: &str) -> Option<AclUser> {
             commands: "+@all".to_string(),
             keys: "~*".to_string(),
             channels: "&*".to_string(),
+            selectors: Vec::new(),
         });
     }
     acl_users()
@@ -582,19 +598,57 @@ pub(crate) fn glob_match(pattern: &[u8], text: &[u8]) -> bool {
 
 struct ClientReg {
     line: String,
-    stream: Option<TcpStream>,
+    stream: Option<Arc<Mutex<TcpStream>>>,
+    proto: u8,
+    tracking: bool,
+    bcast: bool,
+    noloop: bool,
+    prefixes: Vec<Vec<u8>>,
+    tracked_keys: HashSet<Vec<u8>>,
+    redirect: i64,
+    user: String,
+    addr: String,
+    laddr: String,
+    created: Instant,
 }
 fn clients() -> &'static Mutex<HashMap<u64, ClientReg>> {
     static CLIENTS: OnceLock<Mutex<HashMap<u64, ClientReg>>> = OnceLock::new();
     CLIENTS.get_or_init(|| Mutex::new(HashMap::new()))
 }
-pub fn client_opened(state: &ConnState, stream: Option<TcpStream>) {
+fn client_reg(state: &ConnState, stream: Option<Arc<Mutex<TcpStream>>>) -> ClientReg {
+    ClientReg {
+        line: client_line(state),
+        stream,
+        proto: state.proto,
+        tracking: state.tracking,
+        bcast: state.tracking_bcast,
+        noloop: state.tracking_noloop,
+        prefixes: state.tracking_prefixes.clone(),
+        tracked_keys: state.tracked_keys.clone(),
+        redirect: state.tracking_redirect,
+        user: state.user.clone(),
+        addr: state.addr.clone(),
+        laddr: state.laddr.clone(),
+        created: state.created,
+    }
+}
+pub fn client_opened(state: &ConnState, stream: Option<Arc<Mutex<TcpStream>>>) {
     clients().lock().unwrap_or_else(|e| e.into_inner())
-        .insert(state.id, ClientReg { line: client_line(state), stream });
+        .insert(state.id, client_reg(state, stream));
 }
 pub fn client_sync(state: &ConnState) {
     if let Some(e) = clients().lock().unwrap_or_else(|e| e.into_inner()).get_mut(&state.id) {
         e.line = client_line(state);
+        e.proto = state.proto;
+        e.tracking = state.tracking;
+        e.bcast = state.tracking_bcast;
+        e.noloop = state.tracking_noloop;
+        e.prefixes = state.tracking_prefixes.clone();
+        e.tracked_keys = state.tracked_keys.clone();
+        e.redirect = state.tracking_redirect;
+        e.user = state.user.clone();
+        e.addr = state.addr.clone();
+        e.laddr = state.laddr.clone();
     }
 }
 pub fn client_closed(id: u64) {
@@ -604,9 +658,108 @@ fn client_exists(id: u64) -> bool {
     clients().lock().unwrap_or_else(|e| e.into_inner()).contains_key(&id)
 }
 fn client_kill(id: u64) -> bool {
-    let Some(reg) = clients().lock().unwrap_or_else(|e| e.into_inner()).remove(&id) else { return false; };
-    if let Some(stream) = reg.stream { let _ = stream.shutdown(Shutdown::Both); }
+    let reg = {
+        let mut reg = clients().lock().unwrap_or_else(|e| e.into_inner());
+        reg.remove(&id)
+    };
+    let Some(reg) = reg else { return false; };
+    if let Some(stream) = reg.stream {
+        if let Ok(s) = stream.lock() { let _ = s.shutdown(Shutdown::Both); }
+    }
     true
+}
+fn command_keys_for(args: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    let mut wrapped = Vec::with_capacity(args.len() + 2);
+    wrapped.push(b"COMMAND".to_vec());
+    wrapped.push(b"GETKEYS".to_vec());
+    wrapped.extend_from_slice(args);
+    match command_get_keys(&wrapped, false) {
+        RespValue::Array(Some(items)) => items.into_iter().filter_map(|x| match x { RespValue::Bulk(Some(b)) => Some(b), _ => None }).collect(),
+        _ => Vec::new(),
+    }
+}
+pub fn touch_command_keys(db: u32, args: &[Vec<u8>]) {
+    if args.len() >= 2 && args[0].eq_ignore_ascii_case(b"OBJECT")
+        && (args[1].eq_ignore_ascii_case(b"IDLETIME") || args[1].eq_ignore_ascii_case(b"FREQ"))
+    {
+        return;
+    }
+    for k in command_keys_for(args) { yasql_ir::touch_key(db, &k); }
+}
+pub fn track_read_command(state: &mut ConnState, resolved: &Resolved, args: &[Vec<u8>]) {
+    if !state.tracking || state.tracking_bcast { return; }
+    let flags = resolved.spec.flag_list();
+    if !flags.iter().any(|f| f.eq_ignore_ascii_case("readonly")) { return; }
+    let mut changed = false;
+    for k in command_keys_for(args) {
+        if state.tracked_keys.insert(k) { changed = true; }
+    }
+    if changed { client_sync(state); }
+}
+type TrackingDelivery = (Arc<Mutex<TcpStream>>, u8, Vec<Vec<u8>>);
+pub fn notify_tracking(modifier_id: u64, args: &[Vec<u8>]) {
+    let keys = command_keys_for(args);
+    if keys.is_empty() { return; }
+    let mut deliveries: Vec<TrackingDelivery> = Vec::new();
+    {
+        let mut reg = clients().lock().unwrap_or_else(|e| e.into_inner());
+        for (id, c) in reg.iter_mut() {
+            if !c.tracking { continue; }
+            let mut matched: Vec<Vec<u8>> = Vec::new();
+            if c.bcast {
+                for k in &keys {
+                    if c.prefixes.is_empty() || c.prefixes.iter().any(|p| k.starts_with(p.as_slice())) {
+                        matched.push(k.clone());
+                    }
+                }
+            } else {
+                for k in &keys {
+                    if c.tracked_keys.remove(k) { matched.push(k.clone()); }
+                }
+            }
+            if matched.is_empty() { continue; }
+            if c.noloop && *id == modifier_id { continue; }
+            if let Some(stream) = &c.stream {
+                deliveries.push((stream.clone(), c.proto, matched));
+            }
+        }
+    }
+    for (stream, proto, matched) in deliveries {
+        let msg = RespValue::Push(vec![
+            RespValue::Bulk(Some(b"invalidate".to_vec())),
+            RespValue::Array(Some(matched.into_iter().map(|k| RespValue::Bulk(Some(k))).collect())),
+        ]);
+        let mut out = Vec::new();
+        crate::resp::encode_reply_proto(&msg, proto, &mut out);
+        if let Ok(mut s) = stream.lock() {
+            let _ = s.write_all(&out);
+            let _ = s.flush();
+        }
+    }
+}
+fn pause_state() -> &'static Mutex<Option<(Instant, bool)>> {
+    static PAUSE: OnceLock<Mutex<Option<(Instant, bool)>>> = OnceLock::new();
+    PAUSE.get_or_init(|| Mutex::new(None))
+}
+pub fn set_pause_ms(ms: u64, all: bool) {
+    *pause_state().lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now() + Duration::from_millis(ms), all));
+}
+pub fn clear_pause() {
+    *pause_state().lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+pub fn wait_if_paused(is_write: bool) {
+    loop {
+        let cur = *pause_state().lock().unwrap_or_else(|e| e.into_inner());
+        let Some((until, all)) = cur else { return; };
+        if !(all || is_write) { return; }
+        let now = Instant::now();
+        if now >= until {
+            let mut g = pause_state().lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(*g, Some((u, _)) if u <= Instant::now()) { *g = None; }
+            return;
+        }
+        std::thread::sleep((until - now).min(Duration::from_millis(10)));
+    }
 }
 
 struct SlowEntry { id: u64, ts: i64, dur: i64, argv: Vec<Vec<u8>>, addr: String, name: Vec<u8> }
@@ -681,9 +834,10 @@ fn handle_client(args: &[Vec<u8>], state: &mut ConnState, resolved: &Resolved) -
                     return err(format!("ERR Unknown argument '{}'", opt));
                 }
             }
+            let fresh = client_reg(state, None);
             let mut reg = clients().lock().unwrap_or_else(|e| e.into_inner());
             if let std::collections::hash_map::Entry::Vacant(e) = reg.entry(state.id) {
-                e.insert(ClientReg { line: client_line(state), stream: None });
+                e.insert(fresh);
             } else if let Some(e) = reg.get_mut(&state.id) { e.line = client_line(state); }
             let mut lines: Vec<(u64, String)> = reg.iter().map(|(id, e)| (*id, e.line.clone())).collect();
             drop(reg);
@@ -694,22 +848,89 @@ fn handle_client(args: &[Vec<u8>], state: &mut ConnState, resolved: &Resolved) -
         "GETREDIR" => RespValue::Integer(if state.tracking { state.tracking_redirect } else { -1 }),
         "KILL" => {
             if args.len() < 3 { return err("ERR wrong number of arguments for 'client|kill' command"); }
-            let first = String::from_utf8_lossy(&args[2]).to_ascii_uppercase();
-            if first == "ID" {
-                if args.len() != 4 { return err("ERR syntax error"); }
-                let raw = String::from_utf8_lossy(&args[3]);
-                let id = match raw.parse::<u64>() {
-                    Ok(v) if v > 0 && v.to_string() == raw => v,
-                    _ => return err("ERR client-id should be greater than 0"),
+            if args.len() == 3 {
+                let addr = String::from_utf8_lossy(&args[2]).into_owned();
+                if !addr.contains(':') { return err("ERR No such client"); }
+                let ids: Vec<u64> = {
+                    let reg = clients().lock().unwrap_or_else(|e| e.into_inner());
+                    reg.iter().filter(|(_, c)| c.addr == addr && !c.laddr.is_empty()).map(|(id, _)| *id).collect()
                 };
-                if id == state.id { return RespValue::Integer(1); }
-                return RespValue::Integer(if client_kill(id) { 1 } else { 0 });
+                let mut n = 0i64;
+                for id in ids { if client_kill(id) { n += 1; } }
+                return RespValue::Integer(n);
             }
-            if args.len() == 3 { return err("ERR No such client"); }
-            if !matches!(first.as_str(), "LADDR" | "ADDR" | "TYPE" | "USER" | "SKIPME" | "MAXAGE") {
-                return err("ERR syntax error");
+            let mut id_filter: Option<u64> = None;
+            let mut type_filter: Option<String> = None;
+            let mut user_filter: Option<String> = None;
+            let mut addr_filter: Option<String> = None;
+            let mut laddr_filter: Option<String> = None;
+            let mut skipme = true;
+            let mut maxage: Option<u64> = None;
+            let mut i = 2usize;
+            while i < args.len() {
+                if i + 1 >= args.len() { return err("ERR syntax error"); }
+                let opt = String::from_utf8_lossy(&args[i]).to_ascii_uppercase();
+                let val = String::from_utf8_lossy(&args[i + 1]).into_owned();
+                match opt.as_str() {
+                    "ID" => {
+                        let v = val.parse::<u64>().ok().filter(|v| *v > 0);
+                        if let Some(v) = v { id_filter = Some(v); } else { return err("ERR client-id should be greater than 0"); }
+                    }
+                    "TYPE" => {
+                        let t = val.to_ascii_lowercase();
+                        if !matches!(t.as_str(), "normal" | "master" | "replica" | "pubsub") {
+                            return err(format!("ERR Unknown client type '{}'", val));
+                        }
+                        type_filter = Some(t);
+                    }
+                    "USER" => user_filter = Some(val),
+                    "ADDR" => addr_filter = Some(val),
+                    "LADDR" => laddr_filter = Some(val),
+                    "SKIPME" => {
+                        let v = val.to_ascii_lowercase();
+                        if v == "yes" { skipme = true; }
+                        else if v == "no" { skipme = false; }
+                        else { return err("ERR syntax error"); }
+                    }
+                    "MAXAGE" => {
+                        let v = match val.parse::<u64>() {
+                            Ok(v) => v,
+                            Err(_) => return err("ERR maxage is not an integer or out of range"),
+                        };
+                        maxage = Some(v);
+                    }
+                    _ => return err("ERR syntax error"),
+                }
+                i += 2;
             }
-            RespValue::Integer(0)
+            let now = Instant::now();
+            let mut ids: Vec<u64> = Vec::new();
+            {
+                let reg = clients().lock().unwrap_or_else(|e| e.into_inner());
+                for (id, c) in reg.iter() {
+                    if let Some(v) = id_filter { if *id != v { continue; } }
+                    if let Some(t) = &type_filter {
+                        let is_pubsub = crate::pubsub::global().subscription_count(*id) > 0;
+                        let ok = match t.as_str() {
+                            "normal" => !is_pubsub,
+                            "pubsub" => is_pubsub,
+                            _ => false,
+                        };
+                        if !ok { continue; }
+                    }
+                    if let Some(u) = &user_filter { if &c.user != u { continue; } }
+                    if let Some(a) = &addr_filter { if &c.addr != a { continue; } }
+                    if let Some(l) = &laddr_filter { if &c.laddr != l { continue; } }
+                    if skipme && *id == state.id { continue; }
+                    if let Some(m) = maxage {
+                        if now.duration_since(c.created).as_secs() < m { continue; }
+                    }
+                    ids.push(*id);
+                }
+            }
+            let mut n = 0i64;
+            for id in ids { if client_kill(id) { n += 1; } }
+            RespValue::Integer(n)
         }
         "REPLY" => {
             if args.len() != 3 {
@@ -736,13 +957,14 @@ fn handle_client(args: &[Vec<u8>], state: &mut ConnState, resolved: &Resolved) -
             let mut redirect: Option<u64> = None;
             let mut prefixes: Vec<Vec<u8>> = Vec::new();
             let mut bcast = false;
+            let mut noloop = false;
             let mut i = 3usize;
             while i < args.len() {
                 match String::from_utf8_lossy(&args[i]).to_ascii_uppercase().as_str() {
                     "OPTIN" => { mode = 1; i += 1; }
                     "OPTOUT" => { mode = 2; i += 1; }
                     "BCAST" => { bcast = true; i += 1; }
-                    "NOLOOP" => { i += 1; }
+                    "NOLOOP" => { noloop = true; i += 1; }
                     "REDIRECT" => {
                         if i + 1 >= args.len() { return err("ERR syntax error"); }
                         let raw = String::from_utf8_lossy(&args[i + 1]);
@@ -773,14 +995,20 @@ fn handle_client(args: &[Vec<u8>], state: &mut ConnState, resolved: &Resolved) -
                     }
                     state.tracking = true;
                     state.tracking_mode = mode;
+                    state.tracking_bcast = bcast;
+                    state.tracking_noloop = noloop;
                     state.tracking_prefixes = prefixes;
+                    state.tracked_keys.clear();
                 }
                 "OFF" => {
                     if !args[3..].is_empty() { return err("ERR syntax error"); }
                     state.tracking = false;
                     state.tracking_mode = 0;
+                    state.tracking_bcast = false;
+                    state.tracking_noloop = false;
                     state.tracking_redirect = -1;
                     state.tracking_prefixes.clear();
+                    state.tracked_keys.clear();
                 }
                 _ => unreachable!(),
             }
@@ -840,18 +1068,21 @@ fn handle_client(args: &[Vec<u8>], state: &mut ConnState, resolved: &Resolved) -
                 Err(_) => return err("ERR timeout is not an integer or out of range"),
             };
             if timeout < 0 { return err("ERR timeout is negative"); }
-            if args.len() == 4 {
+            let all = if args.len() == 4 {
                 let mode = String::from_utf8_lossy(&args[3]).to_ascii_uppercase();
                 if !matches!(mode.as_str(), "WRITE" | "ALL") {
                     return err("ERR CLIENT PAUSE mode must be WRITE or ALL");
                 }
-            }
+                mode == "ALL"
+            } else { true };
+            set_pause_ms(timeout as u64, all);
             simple("OK")
         }
         "UNPAUSE" => {
             if args.len() != 2 {
                 return err("ERR wrong number of arguments for 'client|unpause' command");
             }
+            clear_pause();
             simple("OK")
         }
         "TRACKINGINFO" => {
@@ -861,6 +1092,8 @@ fn handle_client(args: &[Vec<u8>], state: &mut ConnState, resolved: &Resolved) -
                 let mut f = vec![bulk_str("on")];
                 if state.tracking_mode == 1 { f.push(bulk_str("optin")); }
                 if state.tracking_mode == 2 { f.push(bulk_str("optout")); }
+                if state.tracking_bcast { f.push(bulk_str("bcast")); }
+                if state.tracking_noloop { f.push(bulk_str("noloop")); }
                 f
             };
             let prefixes = state.tracking_prefixes.iter().map(bulk_str).collect();
@@ -870,7 +1103,24 @@ fn handle_client(args: &[Vec<u8>], state: &mut ConnState, resolved: &Resolved) -
                 (bulk_str("prefixes"), RespValue::Array(Some(prefixes))),
             ])
         }
-        "UNBLOCK" => RespValue::Integer(0),
+        "UNBLOCK" => {
+            if args.len() < 3 || args.len() > 4 {
+                return err("ERR wrong number of arguments for 'client|unblock' command");
+            }
+            let raw = String::from_utf8_lossy(&args[2]).into_owned();
+            let id = match raw.parse::<u64>() {
+                Ok(v) if v > 0 && v.to_string() == raw => v,
+                _ => return err("ERR Invalid client ID"),
+            };
+            let error_mode = if args.len() == 4 {
+                match String::from_utf8_lossy(&args[3]).to_ascii_uppercase().as_str() {
+                    "TIMEOUT" => false,
+                    "ERROR" => true,
+                    _ => return err("ERR CLIENT UNBLOCK mode must be TIMEOUT or ERROR"),
+                }
+            } else { false };
+            RespValue::Integer(if crate::server::request_unblock(id, error_mode) { 1 } else { 0 })
+        },
         "HELP" => help_reply("client|help"),
         other => err(format!("ERR Unknown subcommand or wrong number of arguments for '{}'. Try CLIENT HELP.", other)),
     }
@@ -1216,6 +1466,9 @@ fn handle_reset(state: &mut ConnState, cfg: &RedisConfig) -> RespValue {
     state.user = "default".to_string();
     state.tracking = false;
     state.tracking_mode = 0;
+    state.tracking_bcast = false;
+    state.tracking_noloop = false;
+    state.tracked_keys.clear();
     state.tracking_redirect = -1;
     state.tracking_prefixes.clear();
     state.reply_mode = 0;
@@ -1243,13 +1496,20 @@ fn acl_user_map(user: &AclUser) -> RespValue {
     if user.nopass { flags.push(bulk_str("nopass")); }
     if user.sanitize_payload { flags.push(bulk_str("sanitize-payload")); }
     let passwords: Vec<RespValue> = user.passwords.iter().map(bulk_str).collect();
+    let selectors: Vec<RespValue> = user.selectors.iter().map(|sel| {
+        RespValue::Map(vec![
+            (bulk_str("commands"), bulk_str(if sel.commands.is_empty() { "-@all" } else { &sel.commands })),
+            (bulk_str("keys"), bulk_str(&sel.keys)),
+            (bulk_str("channels"), bulk_str(&sel.channels)),
+        ])
+    }).collect();
     RespValue::Map(vec![
         (bulk_str("flags"), RespValue::Set(flags)),
         (bulk_str("passwords"), RespValue::Array(Some(passwords))),
         (bulk_str("commands"), bulk_str(if user.commands.is_empty() { "-@all" } else { &user.commands })),
         (bulk_str("keys"), bulk_str(&user.keys)),
         (bulk_str("channels"), bulk_str(&user.channels)),
-        (bulk_str("selectors"), RespValue::Array(Some(Vec::new()))),
+        (bulk_str("selectors"), RespValue::Array(Some(selectors))),
     ])
 }
 fn acl_list_line(name: &str, u: &AclUser, is_default: bool) -> String {
@@ -1266,6 +1526,14 @@ fn acl_list_line(name: &str, u: &AclUser, is_default: bool) -> String {
         parts.push(if u.channels.is_empty() { "resetchannels".into() } else { u.channels.clone() });
     }
     parts.push(if u.commands.is_empty() { "-@all".into() } else { u.commands.clone() });
+    for sel in &u.selectors {
+        let mut p: Vec<String> = Vec::new();
+        if sel.keys.is_empty() { p.push("resetkeys".into()); } else { p.push(sel.keys.clone()); }
+        p.push("resetchannels".into());
+        if !sel.channels.is_empty() { p.push(sel.channels.clone()); }
+        p.push(if sel.commands.is_empty() { "-@all".into() } else { sel.commands.clone() });
+        parts.push(format!("({})", p.join(" ")));
+    }
     parts.join(" ")
 }
 fn handle_acl(args: &[Vec<u8>], resolved: &Resolved, state: &ConnState) -> RespValue {
@@ -1312,9 +1580,56 @@ fn handle_acl(args: &[Vec<u8>], resolved: &Resolved, state: &ConnState) -> RespV
             let mut users = acl_users().lock().unwrap_or_else(|e| e.into_inner());
             let user = users.entry(name).or_insert_with(AclUser::new);
             let mut i = 3;
+            let mut cur_sel: Option<AclSelector> = None;
             while i < args.len() {
                 let tok = String::from_utf8_lossy(&args[i]).into_owned();
                 let lower = tok.to_ascii_lowercase();
+                if tok == "(" {
+                    if cur_sel.is_some() { return err("ERR Unmatched parenthesis in ACL SETUSER"); }
+                    cur_sel = Some(AclSelector { commands: "-@all".into(), keys: String::new(), channels: String::new() });
+                    i += 1;
+                    continue;
+                }
+                if tok == ")" {
+                    let Some(sel) = cur_sel.take() else { return err("ERR Unmatched parenthesis in ACL SETUSER"); };
+                    user.selectors.push(sel);
+                    i += 1;
+                    continue;
+                }
+                if let Some(sel) = cur_sel.as_mut() {
+                    let applied = match lower.as_str() {
+                        "allkeys" => { sel.keys = "~*".into(); true }
+                        "allchannels" => { sel.channels = "&*".into(); true }
+                        "resetkeys" => { sel.keys.clear(); true }
+                        "resetchannels" => { sel.channels.clear(); true }
+                        "allcommands" => { sel.commands = "+@all".into(); true }
+                        "nocommands" => { sel.commands = "-@all".into(); true }
+                        _ if tok.starts_with('+') || tok.starts_with('-') => {
+                            if sel.commands.is_empty() { sel.commands = "-@all".into(); }
+                            sel.commands.push(' ');
+                            sel.commands.push_str(&tok);
+                            true
+                        }
+                        _ if tok.starts_with('~') => {
+                            if !sel.keys.split_whitespace().any(|x| x == tok) {
+                                if !sel.keys.is_empty() { sel.keys.push(' '); }
+                                sel.keys.push_str(&tok);
+                            }
+                            true
+                        }
+                        _ if tok.starts_with('&') => {
+                            if !sel.channels.split_whitespace().any(|x| x == tok) {
+                                if !sel.channels.is_empty() { sel.channels.push(' '); }
+                                sel.channels.push_str(&tok);
+                            }
+                            true
+                        }
+                        _ => false,
+                    };
+                    if !applied { return err(format!("ERR Error in ACL SETUSER modifier '{}': Syntax error", tok)); }
+                    i += 1;
+                    continue;
+                }
                 match lower.as_str() {
                     "on" => user.enabled = true,
                     "off" => user.enabled = false,
@@ -1324,7 +1639,7 @@ fn handle_acl(args: &[Vec<u8>], resolved: &Resolved, state: &ConnState) -> RespV
                     "reset" => {
                         user.enabled = false; user.nopass = false; user.sanitize_payload = true;
                         user.passwords.clear(); user.commands = "-@all".to_string();
-                        user.keys.clear(); user.channels.clear();
+                        user.keys.clear(); user.channels.clear(); user.selectors.clear();
                     }
                     "allkeys" => user.keys = "~*".to_string(),
                     "allchannels" => user.channels = "&*".to_string(),
@@ -1377,6 +1692,7 @@ fn handle_acl(args: &[Vec<u8>], resolved: &Resolved, state: &ConnState) -> RespV
                 }
                 i += 1;
             }
+            if cur_sel.is_some() { return err("ERR Unmatched parenthesis in ACL SETUSER"); }
             simple("OK")
         }
         "DELUSER" => {
@@ -1410,36 +1726,12 @@ fn handle_acl(args: &[Vec<u8>], resolved: &Resolved, state: &ConnState) -> RespV
                 Err(_) => return err(format!("ERR Command '{}' not found", cmd_name)),
             };
             if let Err(e) = validate_arity(resolved.spec, inner.len()) { return e; }
-            if !acl_command_allowed(&user, &resolved) {
-                return bulk_str(format!("User {} has no permissions to run the '{}' command", name, resolved.display_lower));
+            match acl_authorize(&user, &resolved, &inner) {
+                Ok(()) => simple("OK"),
+                Err(AclDeny::Command) => bulk_str(format!("User {} has no permissions to run the '{}' command", name, resolved.display_lower)),
+                Err(AclDeny::Key(key)) => bulk_str(format!("User {} has no permissions to access the '{}' key", name, String::from_utf8_lossy(&key))),
+                Err(AclDeny::Channel(ch)) => bulk_str(format!("User {} has no permissions to access the '{}' channel", name, String::from_utf8_lossy(&ch))),
             }
-            let mut wrapped = Vec::with_capacity(inner.len() + 2);
-            wrapped.push(b"COMMAND".to_vec());
-            wrapped.push(b"GETKEYS".to_vec());
-            wrapped.extend_from_slice(&inner);
-            if let RespValue::Array(Some(items)) = command_get_keys(&wrapped, false) {
-                for item in items {
-                    if let RespValue::Bulk(Some(key)) = item {
-                        if !acl_key_allowed(&user, &key) {
-                            return bulk_str(format!("User {} has no permissions to access the '{}' key", name, String::from_utf8_lossy(&key)));
-                        }
-                    }
-                }
-            }
-            let channel_args: &[Vec<u8>] = match resolved.top {
-                "PUBLISH" | "SPUBLISH" => inner.get(1..2).unwrap_or(&[]),
-                "SUBSCRIBE" | "PSUBSCRIBE" | "SSUBSCRIBE" => inner.get(1..).unwrap_or(&[]),
-                _ => &[],
-            };
-            if !channel_args.is_empty() {
-                let patterns: Vec<&str> = user.channels.split_whitespace().filter_map(|t| t.strip_prefix('&')).collect();
-                for ch in channel_args {
-                    if patterns.is_empty() || !patterns.iter().any(|p| glob_match(p.as_bytes(), ch)) {
-                        return bulk_str(format!("User {} has no permissions to access the '{}' channel", name, String::from_utf8_lossy(ch)));
-                    }
-                }
-            }
-            simple("OK")
         }
         "HELP" => help_reply("acl|help"),
         other => err(format!("ERR Unknown subcommand '{}' for ACL", other)),
@@ -1512,17 +1804,85 @@ fn handle_slowlog(args: &[Vec<u8>], resolved: &Resolved) -> RespValue {
         _ => err("ERR Unknown subcommand for SLOWLOG"),
     }
 }
+#[derive(Clone, Copy)]
+struct LatPoint { ts: i64, ms: i64 }
+fn latency_state() -> &'static Mutex<HashMap<String, VecDeque<LatPoint>>> {
+    static L: OnceLock<Mutex<HashMap<String, VecDeque<LatPoint>>>> = OnceLock::new();
+    L.get_or_init(|| Mutex::new(HashMap::new()))
+}
+pub fn latency_record(event: &str, ms: i64) {
+    let threshold = crate::config::get("latency-monitor-threshold").and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
+    if threshold <= 0 || ms < threshold { return; }
+    let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+    let mut m = latency_state().lock().unwrap_or_else(|e| e.into_inner());
+    let q = m.entry(event.to_ascii_lowercase()).or_default();
+    q.push_back(LatPoint { ts, ms });
+    while q.len() > 160 { q.pop_front(); }
+}
 fn handle_latency(args: &[Vec<u8>], resolved: &Resolved) -> RespValue {
-    match resolved.sub.unwrap_or("") {
-        "LATEST" => RespValue::Array(Some(vec![])),
-        "HISTORY" | "GRAPH" | "HISTOGRAM" => {
-            if args.len() != 3 {
-                return err(format!("ERR wrong number of arguments for 'latency|{}' command", resolved.sub.unwrap_or("").to_ascii_lowercase()));
+    let sub = resolved.sub.unwrap_or("");
+    match sub {
+        "LATEST" => {
+            if args.len() != 2 { return err("ERR wrong number of arguments for 'latency|latest' command"); }
+            let m = latency_state().lock().unwrap_or_else(|e| e.into_inner());
+            let mut keys: Vec<&String> = m.keys().collect();
+            keys.sort();
+            let out: Vec<RespValue> = keys.into_iter().map(|k| {
+                let q = &m[k];
+                let last = q.back().map(|p| p.ms).unwrap_or(0);
+                let max = q.iter().map(|p| p.ms).max().unwrap_or(0);
+                let ts = q.back().map(|p| p.ts).unwrap_or(0);
+                RespValue::Array(Some(vec![bulk_str(k), RespValue::Integer(ts), RespValue::Integer(last), RespValue::Integer(max)]))
+            }).collect();
+            RespValue::Array(Some(out))
+        }
+        "HISTORY" => {
+            if args.len() != 3 { return err("ERR wrong number of arguments for 'latency|history' command"); }
+            let event = String::from_utf8_lossy(&args[2]).to_ascii_lowercase();
+            let m = latency_state().lock().unwrap_or_else(|e| e.into_inner());
+            let out: Vec<RespValue> = m.get(&event).map(|q| q.iter().map(|p| RespValue::Array(Some(vec![
+                RespValue::Integer(p.ts), RespValue::Integer(p.ms)
+            ]))).collect()).unwrap_or_default();
+            RespValue::Array(Some(out))
+        }
+        "GRAPH" => {
+            if args.len() != 3 { return err("ERR wrong number of arguments for 'latency|graph' command"); }
+            let event = String::from_utf8_lossy(&args[2]).to_ascii_lowercase();
+            let m = latency_state().lock().unwrap_or_else(|e| e.into_inner());
+            let Some(q) = m.get(&event) else {
+                return err(format!("ERR No samples available for event '{}'", String::from_utf8_lossy(&args[2])));
+            };
+            let max = q.iter().map(|p| p.ms).max().unwrap_or(0).max(1);
+            let mut out = format!("{} - high {} ms, low {} ms ({} samples)\n", event, max, q.iter().map(|p| p.ms).min().unwrap_or(0), q.len());
+            for p in q.iter().rev().take(20) {
+                let bars = ((p.ms * 30) / max).max(1) as usize;
+                out.push_str(&format!("{}\n", "#".repeat(bars)));
             }
+            RespValue::Bulk(Some(out.into_bytes()))
+        }
+        "DOCTOR" => {
+            let threshold = crate::config::get("latency-monitor-threshold").and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
+            if threshold <= 0 {
+                bulk_str("I'm sorry, Dave, I can't do that. Latency monitoring is disabled in this Redis instance. You may use \"CONFIG SET latency-monitor-threshold <milliseconds>.\" in order to enable it. If we weren't in a deep space mission I'd suggest to take a look at https://redis.io/docs/latest/operate/oss_and_stack/management/optimization/latency-monitor.\n")
+            } else {
+                let has = !latency_state().lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+                if has {
+                    bulk_str("Dave, I have observed latency spikes in this Redis instance. You don't mind talking about it, do you Dave?\n")
+                } else {
+                    bulk_str("Dave, no latency spike was observed during the lifetime of this Redis instance, not in the slightest bit. I honestly think you ought to sit down calmly, take a stress pill, and think things over.\n")
+                }
+            }
+        }
+        "RESET" => {
+            let mut m = latency_state().lock().unwrap_or_else(|e| e.into_inner());
+            let n = m.len() as i64;
+            m.clear();
+            RespValue::Integer(n)
+        }
+        "HISTOGRAM" => {
+            if args.len() < 2 { return err("ERR wrong number of arguments for 'latency|histogram' command"); }
             RespValue::Array(Some(vec![]))
         }
-        "DOCTOR" => bulk_str("I'm sorry, Dave, I can't do that. Latency monitoring is disabled in this Redis instance. You may use \"CONFIG SET latency-monitor-threshold <milliseconds>.\" in order to enable it. If we weren't in a deep space mission I'd suggest to take a look at https://redis.io/docs/latest/operate/oss_and_stack/management/optimization/latency-monitor.\n"),
-        "RESET" => RespValue::Integer(0),
         "HELP" => help_reply("latency|help"),
         _ => err("ERR Unknown subcommand for LATENCY"),
     }
@@ -1553,11 +1913,11 @@ fn handle_module(_args: &[Vec<u8>], resolved: &Resolved) -> RespValue {
     }
 }
 
-fn acl_command_allowed(user: &AclUser, resolved: &Resolved) -> bool {
+fn acl_command_allowed_rule(commands: &str, resolved: &Resolved) -> bool {
     let full = resolved.display_lower.to_ascii_lowercase();
     let top = resolved.top.to_ascii_lowercase();
     let mut allowed = false;
-    for tok in user.commands.split_whitespace() {
+    for tok in commands.split_whitespace() {
         let (add, name) = if let Some(t) = tok.strip_prefix('+') { (true, t) }
             else if let Some(t) = tok.strip_prefix('-') { (false, t) }
             else { continue };
@@ -1576,10 +1936,62 @@ fn acl_command_allowed(user: &AclUser, resolved: &Resolved) -> bool {
     allowed
 }
 
-fn acl_key_allowed(user: &AclUser, key: &[u8]) -> bool {
-    let patterns: Vec<&str> = user.keys.split_whitespace().filter_map(|t| t.strip_prefix('~')).collect();
+fn acl_key_allowed_rule(keys: &str, key: &[u8]) -> bool {
+    let patterns: Vec<&str> = keys.split_whitespace().filter_map(|t| t.strip_prefix('~')).collect();
     if patterns.is_empty() { return false; }
     patterns.iter().any(|p| glob_match(p.as_bytes(), key))
+}
+
+fn acl_channel_allowed_rule(channels: &str, ch: &[u8]) -> bool {
+    let patterns: Vec<&str> = channels.split_whitespace().filter_map(|t| t.strip_prefix('&')).collect();
+    if patterns.is_empty() { return false; }
+    patterns.iter().any(|p| glob_match(p.as_bytes(), ch))
+}
+
+enum AclDeny { Command, Key(Vec<u8>), Channel(Vec<u8>) }
+
+fn acl_rule_key_ok(keys: &str, key_args: &[Vec<u8>]) -> bool {
+    key_args.iter().all(|k| acl_key_allowed_rule(keys, k))
+}
+fn acl_rule_channel_ok(channels: &str, channel_args: &[Vec<u8>]) -> bool {
+    channel_args.iter().all(|ch| acl_channel_allowed_rule(channels, ch))
+}
+
+fn acl_authorize(user: &AclUser, resolved: &Resolved, args: &[Vec<u8>]) -> Result<(), AclDeny> {
+    let key_args = command_keys_for(args);
+    let channel_args: Vec<Vec<u8>> = match resolved.top {
+        "PUBLISH" | "SPUBLISH" => args.get(1..2).unwrap_or(&[]).to_vec(),
+        "SUBSCRIBE" | "PSUBSCRIBE" | "SSUBSCRIBE" => args.get(1..).unwrap_or(&[]).to_vec(),
+        _ => Vec::new(),
+    };
+    let mut rules: Vec<(&str, &str, &str)> = Vec::new();
+    rules.push((&user.commands, &user.keys, &user.channels));
+    for sel in &user.selectors { rules.push((&sel.commands, &sel.keys, &sel.channels)); }
+    let command_rules: Vec<(&str, &str, &str)> = rules.into_iter()
+        .filter(|(commands, _, _)| acl_command_allowed_rule(commands, resolved))
+        .collect();
+    if command_rules.is_empty() { return Err(AclDeny::Command); }
+    let key_ok_rules: Vec<(&str, &str, &str)> = command_rules.iter().copied()
+        .filter(|(_, keys, _)| acl_rule_key_ok(keys, &key_args)).collect();
+    if key_ok_rules.is_empty() {
+        let bad = key_args.iter().find(|k| !command_rules.iter().any(|(_, keys, _)| acl_key_allowed_rule(keys, k)))
+            .cloned().unwrap_or_default();
+        return Err(AclDeny::Key(bad));
+    }
+    if key_args.is_empty() && command_rules.len() == 1 {
+        let (_, _, channels) = command_rules[0];
+        if !acl_rule_channel_ok(channels, &channel_args) {
+            let bad = channel_args.iter().find(|ch| !acl_channel_allowed_rule(channels, ch)).cloned().unwrap_or_default();
+            return Err(AclDeny::Channel(bad));
+        }
+        return Ok(());
+    }
+    if channel_args.iter().all(|ch| key_ok_rules.iter().any(|(_, _, channels)| acl_channel_allowed_rule(channels, ch))) {
+        return Ok(());
+    }
+    let bad = channel_args.iter().find(|ch| !key_ok_rules.iter().any(|(_, _, channels)| acl_channel_allowed_rule(channels, ch)))
+        .cloned().unwrap_or_default();
+    Err(AclDeny::Channel(bad))
 }
 
 pub fn acl_check(state: &ConnState, resolved: &Resolved, args: &[Vec<u8>]) -> Option<RespValue> {
@@ -1591,39 +2003,15 @@ pub fn acl_check(state: &ConnState, resolved: &Resolved, args: &[Vec<u8>]) -> Op
     if !user.enabled {
         return Some(err("NOPERM User is disabled"));
     }
-    if !acl_command_allowed(&user, resolved) {
-        return Some(err(format!(
+    match acl_authorize(&user, resolved, args) {
+        Ok(()) => None,
+        Err(AclDeny::Command) => Some(err(format!(
             "NOPERM User {} has no permissions to run the '{}' command",
             state.user, resolved.display_lower
-        )));
+        ))),
+        Err(AclDeny::Key(_)) => Some(err("NOPERM No permissions to access a key")),
+        Err(AclDeny::Channel(_)) => Some(err("NOPERM No permissions to access a channel")),
     }
-    let mut wrapped = Vec::with_capacity(args.len() + 2);
-    wrapped.push(b"COMMAND".to_vec());
-    wrapped.push(b"GETKEYS".to_vec());
-    wrapped.extend_from_slice(args);
-    if let RespValue::Array(Some(items)) = command_get_keys(&wrapped, false) {
-        for item in items {
-            if let RespValue::Bulk(Some(key)) = item {
-                if !acl_key_allowed(&user, &key) {
-                    return Some(err("NOPERM No permissions to access a key"));
-                }
-            }
-        }
-    }
-    let channel_args: &[Vec<u8>] = match resolved.top {
-        "PUBLISH" | "SPUBLISH" => args.get(1..2).unwrap_or(&[]),
-        "SUBSCRIBE" | "PSUBSCRIBE" | "SSUBSCRIBE" => args.get(1..).unwrap_or(&[]),
-        _ => &[],
-    };
-    if !channel_args.is_empty() {
-        let patterns: Vec<&str> = user.channels.split_whitespace().filter_map(|t| t.strip_prefix('&')).collect();
-        for ch in channel_args {
-            if patterns.is_empty() || !patterns.iter().any(|p| glob_match(p.as_bytes(), ch)) {
-                return Some(err("NOPERM No permissions to access a channel"));
-            }
-        }
-    }
-    None
 }
 
 fn resp_write_cmd(stream: &mut TcpStream, args: &[Vec<u8>]) -> std::io::Result<()> {

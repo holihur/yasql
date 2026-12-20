@@ -410,27 +410,20 @@ fn cmd_zrandmember(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespV
     let z = get_zset(store, &args[0])?.map(|(z, _)| z).unwrap_or_default();
     let Some(count_b) = args.get(1) else {
         if z.is_empty() { return Ok(RespValue::Bulk(None)); }
-        let (m, s) = &z[(now_ms().unsigned_abs() as usize) % z.len()];
+        let (m, s) = &z[crate::kv_data::rand_index(z.len())];
         return Ok(if withscores { RespValue::ScorePairs(vec![(m.clone(), *s)]) } else { bulk(m) });
     };
     let n = parse_i64(count_b)?;
     if n == 0 || z.is_empty() { return Ok(RespValue::Array(Some(vec![]))); }
-    if withscores {
-        let mut pairs = Vec::new();
-        if n > 0 {
-            for (m, s) in z.iter().take(n as usize) { pairs.push((m.clone(), *s)); }
-        } else {
-            for i in 0..(-n) as usize { let (m, s) = &z[i % z.len()]; pairs.push((m.clone(), *s)); }
-        }
-        return Ok(RespValue::ScorePairs(pairs));
-    }
-    let mut out = Vec::new();
+    let mut picked: Vec<&(Vec<u8>, f64)> = Vec::new();
     if n > 0 {
-        for (m, _) in z.iter().take(n as usize) { out.push(bulk(m)); }
+        let take = (n as usize).min(z.len());
+        for i in crate::kv_data::rand_unique_indices(z.len(), take) { picked.push(&z[i]); }
     } else {
-        for i in 0..(-n) as usize { let (m, _) = &z[i % z.len()]; out.push(bulk(m)); }
+        for _ in 0..n.unsigned_abs() as usize { picked.push(&z[crate::kv_data::rand_index(z.len())]); }
     }
-    Ok(RespValue::Array(Some(out)))
+    if withscores { return Ok(RespValue::ScorePairs(picked.into_iter().map(|(m,s)|(m.clone(),*s)).collect())); }
+    Ok(RespValue::Array(Some(picked.into_iter().map(|(m,_)| bulk(m)).collect())))
 }
 fn cmd_zremrangebyrank(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
     let start = parse_i64(&args[1])?;
@@ -467,7 +460,7 @@ fn cmd_zremrangebylex(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<Re
 }
 #[derive(Clone, Copy)]
 enum ZSetOp { Union, Inter, Diff }
-fn zsetop(store: &mut dyn KvStore, args: &[Vec<u8>], op: ZSetOp, start: usize, cmd: &str) -> SqlResult<Vec<(Vec<u8>, f64)>> {
+fn zsetop(store: &mut dyn KvStore, args: &[Vec<u8>], op: ZSetOp, start: usize, cmd: &str, allow_withscores: bool) -> SqlResult<Vec<(Vec<u8>, f64)>> {
     let n = parse_i64(&args[start])?;
     if n <= 0 {
         return Err(error(format!("ERR at least 1 input key is needed for '{}' command", cmd)));
@@ -497,7 +490,7 @@ fn zsetop(store: &mut dyn KvStore, args: &[Vec<u8>], op: ZSetOp, start: usize, c
                 if !matches!(aggregate.as_str(), "SUM" | "MIN" | "MAX") { return Err(syntax()); }
                 i += 2;
             }
-            "WITHSCORES" => i += 1,
+            "WITHSCORES" => { if !allow_withscores { return Err(syntax()); } i += 1; }
             _ => return Err(syntax()),
         }
     }
@@ -545,12 +538,12 @@ fn zsetop(store: &mut dyn KvStore, args: &[Vec<u8>], op: ZSetOp, start: usize, c
 }
 fn cmd_zsetop(store: &mut dyn KvStore, args: &[Vec<u8>], op: ZSetOp, cmd: &str) -> SqlResult<RespValue> {
     let withscores = args.iter().any(|a| eqi(a, "WITHSCORES"));
-    let out = zsetop(store, args, op, 0, cmd)?;
+    let out = zsetop(store, args, op, 0, cmd, true)?;
     if withscores { return Ok(RespValue::ScorePairs(out)); }
     Ok(RespValue::Array(Some(out.into_iter().map(|(m, _)| bulk(m)).collect())))
 }
 fn cmd_zsetop_store(store: &mut dyn KvStore, args: &[Vec<u8>], op: ZSetOp, cmd: &str) -> SqlResult<RespValue> {
-    let out = zsetop(store, args, op, 1, cmd)?;
+    let out = zsetop(store, args, op, 1, cmd, false)?;
     let n = out.len() as i64;
     if out.is_empty() { store.del_raw(&args[0])?; } else { save(store, &args[0], &KvValue::ZSet(out), None)?; }
     Ok(RespValue::Integer(n))
@@ -1281,9 +1274,38 @@ fn stream_entry_resp(e: &StreamEntry) -> RespValue {
     for (k, v) in &e.fields { f.push(bulk(k)); f.push(bulk(v)); }
     RespValue::Array(Some(vec![bulk(format!("{}-{}", e.id.0, e.id.1)), RespValue::Array(Some(f))]))
 }
+fn approx_maxlen(entries: &mut Vec<StreamEntry>, maxlen: usize, limit: Option<usize>) -> usize {
+    let max_remove = limit.unwrap_or(100 * 100);
+    let mut removed = 0usize;
+    while entries.len() > removed {
+        let chunk = (entries.len() - removed).min(100);
+        if entries.len() - removed - chunk < maxlen { break; }
+        if max_remove > 0 && removed + chunk > max_remove { break; }
+        removed += chunk;
+    }
+    if removed > 0 {
+        let removed_max = entries[..removed].iter().map(|e| e.id).max().unwrap_or((0, 0));
+        let _ = removed_max;
+        entries.drain(..removed);
+    }
+    removed
+}
+fn approx_minid(entries: &mut Vec<StreamEntry>, minid: (u64, u64), limit: Option<usize>) -> usize {
+    let max_remove = limit.unwrap_or(100 * 100);
+    let mut removed = 0usize;
+    while entries.len() > removed {
+        let chunk = (entries.len() - removed).min(100);
+        let last_id = entries[removed + chunk - 1].id;
+        if last_id >= minid { break; }
+        if max_remove > 0 && removed + chunk > max_remove { break; }
+        removed += chunk;
+    }
+    if removed > 0 { entries.drain(..removed); }
+    removed
+}
 fn cmd_xadd(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
     let key = &args[0];
-    let (mut nomkstream, mut maxlen, mut minid, mut approx_trim) = (false, None::<usize>, None::<(u64, u64)>, false);
+    let (mut nomkstream, mut maxlen, mut minid, mut approx_trim, mut trim_limit) = (false, None::<usize>, None::<(u64, u64)>, false, None::<usize>);
     let mut i = 1usize;
     while i < args.len() {
         match upper(&args[i]).as_str() {
@@ -1308,7 +1330,7 @@ fn cmd_xadd(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
                 if i < args.len() && eqi(&args[i], "LIMIT") {
                     if !approx { return Err(error("ERR syntax error, LIMIT cannot be used without the special ~ option")); }
                     if i + 1 >= args.len() { return Err(syntax()); }
-                    let _ = parse_u64(&args[i + 1])?;
+                    trim_limit = Some(parse_u64(&args[i + 1])? as usize);
                     i += 2;
                 }
             }
@@ -1353,7 +1375,10 @@ fn cmd_xadd(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
     stream.entries.push(StreamEntry { id, fields });
     stream.last_id = id;
     stream.entries_added += 1;
-    if !approx_trim {
+    if approx_trim {
+        if let Some(n) = maxlen { let _ = approx_maxlen(&mut stream.entries, n, trim_limit); }
+        if let Some(mid) = minid { let _ = approx_minid(&mut stream.entries, mid, trim_limit); }
+    } else {
         if let Some(n) = maxlen {
             if stream.entries.len() > n {
                 let drop = stream.entries.len() - n;
@@ -1423,11 +1448,12 @@ fn cmd_xtrim(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> 
     if i >= args.len() { return Err(syntax()); }
     let threshold = args[i].clone();
     i += 1;
+    let mut trim_limit: Option<usize> = None;
     if i < args.len() {
         if eqi(&args[i], "LIMIT") {
             if !approx { return Err(error("ERR syntax error, LIMIT cannot be used without the special ~ option")); }
             if i + 1 >= args.len() { return Err(syntax()); }
-            let _ = parse_u64(&args[i + 1])?;
+            trim_limit = Some(parse_u64(&args[i + 1])? as usize);
             i += 2;
         } else {
             return Err(syntax());
@@ -1439,7 +1465,9 @@ fn cmd_xtrim(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> 
     match mode.as_str() {
         "MAXLEN" => {
             let n = parse_u64(&threshold)? as usize;
-            if !approx && s.entries.len() > n {
+            if approx {
+                let _ = approx_maxlen(&mut s.entries, n, trim_limit);
+            } else if s.entries.len() > n {
                 let drop = s.entries.len() - n;
                 let removed_max = s.entries[..drop].iter().map(|e| e.id).max().unwrap_or((0, 0));
                 if removed_max > s.max_deleted_entry_id { s.max_deleted_entry_id = removed_max; }
@@ -1448,7 +1476,9 @@ fn cmd_xtrim(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> 
         }
         "MINID" => {
             let (ms, seq, _) = parse_stream_id_part(&threshold, 0, false)?;
-            if !approx {
+            if approx {
+                let _ = approx_minid(&mut s.entries, (ms, seq), trim_limit);
+            } else {
                 let before = s.entries.clone();
                 s.entries.retain(|e| e.id >= (ms, seq));
                 if let Some(m) = before.iter().filter(|e| e.id < (ms, seq)).map(|e| e.id).max() {
@@ -1596,18 +1626,30 @@ fn cmd_xgroup(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue>
             Ok(simple("OK"))
         }
         "SETID" => {
-            if args.len() < 4 { return Err(syntax()); }
+            let err_setid = error("ERR unknown subcommand or wrong number of arguments for 'SETID'. Try XGROUP HELP.");
+            if args.len() < 4 || args.len() == 5 || args.len() > 6 { return Err(err_setid); }
+            let mut has_entriesread = false;
+            let mut entries_read = None;
+            if args.len() == 6 {
+                if !eqi(&args[4], "ENTRIESREAD") { return Err(err_setid); }
+                let raw = String::from_utf8_lossy(&args[5]);
+                let n: i64 = raw.parse().map_err(|_| error("ERR value is not an integer or out of range"))?;
+                if n < -1 { return Err(error("ERR value for ENTRIESREAD must be positive or -1")); }
+                entries_read = if n == -1 { None } else { Some(n as u64) };
+                has_entriesread = true;
+            }
             let key_name = String::from_utf8_lossy(&args[1]).into_owned();
             let group_name = String::from_utf8_lossy(&args[2]).into_owned();
+            let last_id = if args[3] == b"$" { None } else { let (a,b,_) = parse_stream_id_part(&args[3], 0, false)?; Some((a,b)) };
             let Some((mut s, exp)) = get_stream(store, &args[1])? else {
                 return Err(error("ERR The XGROUP subcommand requires the key to exist. Note that for CREATE you may want to use the MKSTREAM option to create an empty stream automatically."));
             };
+            let resolved_last = last_id.unwrap_or(s.last_id);
             let Some(g) = s.groups.iter_mut().find(|g| g.name == args[2]) else {
                 return Err(error(format!("NOGROUP No such consumer group '{}' for key name '{}'", group_name, key_name)));
             };
-            let last_id = if args[3] == b"$" { s.last_id } else { let (a,b,_) = parse_stream_id_part(&args[3], 0, false)?; (a,b) };
-            g.last_id = last_id;
-            g.entries_read = if args.len() >= 6 && eqi(&args[4], "ENTRIESREAD") { Some(parse_u64(&args[5])?) } else { None };
+            g.last_id = resolved_last;
+            if has_entriesread { g.entries_read = entries_read; } else { g.entries_read = None; }
             save(store, &args[1], &KvValue::Stream(s), exp)?;
             Ok(simple("OK"))
         }
@@ -1835,16 +1877,33 @@ fn cmd_xclaim(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue>
         ids.push((ms, seq));
         i += 1;
     }
-    let (mut justid, mut retry, mut idle, mut force) = (false, None::<u64>, None::<u64>, false);
+    let (mut justid, mut retry, mut idle, mut time, mut force) = (false, None::<i64>, None::<i64>, None::<i64>, false);
+    let mut lastid: Option<(u64,u64)> = None;
     while i < args.len() {
-        match upper(&args[i]).as_str() {
-            "IDLE" => { if i + 1 >= args.len() { return Err(syntax()); } idle = Some(parse_u64(&args[i + 1])?); i += 2; }
-            "TIME" => { i += 2; }
-            "RETRYCOUNT" => { if i + 1 >= args.len() { return Err(syntax()); } retry = Some(parse_u64(&args[i + 1])?); i += 2; }
+        let opt = upper(&args[i]);
+        match opt.as_str() {
+            "IDLE" | "TIME" => {
+                if i + 1 >= args.len() { return Err(syntax()); }
+                let v: i64 = String::from_utf8_lossy(&args[i + 1]).parse().map_err(|_| error(format!("ERR Invalid {} option argument for XCLAIM", opt)))?;
+                if opt == "IDLE" { idle = Some(v); } else { time = Some(v); }
+                i += 2;
+            }
+            "RETRYCOUNT" => {
+                if i + 1 >= args.len() { return Err(syntax()); }
+                let v: i64 = String::from_utf8_lossy(&args[i + 1]).parse().map_err(|_| error("ERR Invalid RETRYCOUNT option argument for XCLAIM"))?;
+                if v < 0 { return Err(error("ERR Invalid RETRYCOUNT option argument for XCLAIM")); }
+                retry = Some(v);
+                i += 2;
+            }
             "FORCE" => { force = true; i += 1; }
             "JUSTID" => { justid = true; i += 1; }
-            "LASTID" => { i += 2; }
-            _ => return Err(syntax()),
+            "LASTID" => {
+                if i + 1 >= args.len() { return Err(syntax()); }
+                let (ms, seq, _) = parse_stream_id_part(&args[i + 1], 0, false)?;
+                lastid = Some((ms, seq));
+                i += 2;
+            }
+            _ => return Err(error(format!("ERR Unrecognized XCLAIM option '{}'", String::from_utf8_lossy(&args[i])))),
         }
     }
     let key_name = String::from_utf8_lossy(key).into_owned();
@@ -1856,32 +1915,45 @@ fn cmd_xclaim(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue>
         return Err(error(format!("NOGROUP No such key '{}' or consumer group '{}'", key_name, group_name)));
     };
     let now = now_ms().max(0) as u64;
-    let mut out = Vec::new();
+    let delivery_time = if let Some(t) = time {
+        if t < 0 || t > now as i64 { now } else { t as u64 }
+    } else if let Some(idle_val) = idle {
+        let t = (now as i64).saturating_sub(idle_val);
+        if t < 0 || t > now as i64 { now } else { t as u64 }
+    } else { now };
     let entries: Vec<StreamEntry> = s.entries.clone();
     let g = &mut s.groups[gi];
+    if let Some(lid) = lastid { if lid > g.last_id { g.last_id = lid; } }
+    let mut out = Vec::new();
+    let mut claimed = false;
     for id in ids {
-        let idle_ms = now.saturating_sub(g.pending.iter().find(|p| p.id == id).map(|p| p.delivery_time_ms).unwrap_or(now));
-        let exists = entries.iter().any(|e| e.id == id);
-        let eligible = g.pending.iter().any(|p| p.id == id) && (idle_ms >= min_idle || force);
-        if !exists || !eligible { continue; }
-        if let Some(p) = g.pending.iter_mut().find(|p| p.id == id) {
+        let pos = g.pending.iter().position(|p| p.id == id);
+        let Some(entry) = entries.iter().find(|e| e.id == id) else {
+            if let Some(pos) = pos { g.pending.remove(pos); }
+            continue;
+        };
+        if let Some(pos) = pos {
+            if min_idle > 0 && now.saturating_sub(g.pending[pos].delivery_time_ms) < min_idle { continue; }
+            let p = &mut g.pending[pos];
             p.consumer = consumer.clone();
-            p.delivery_time_ms = idle.map(|i| now.saturating_sub(i)).unwrap_or(now);
-            if let Some(r) = retry { p.delivery_count = r; } else { p.delivery_count += 1; }
-        } else if force {
-            g.pending.push(PendingEntry { id, consumer: consumer.clone(), delivery_time_ms: now, delivery_count: retry.unwrap_or(1) });
+            p.delivery_time_ms = delivery_time;
+            if let Some(r) = retry { p.delivery_count = r as u64; }
+            else if !justid { p.delivery_count += 1; }
+        } else {
+            if !force { continue; }
+            let delivery_count = if justid { 1 } else { retry.unwrap_or(0) as u64 + 1 };
+            g.pending.push(PendingEntry { id, consumer: consumer.clone(), delivery_time_ms: delivery_time, delivery_count });
         }
         let c = stream_consumer_mut(g, consumer);
         c.seen_time_ms = now;
+        c.active_time_ms = Some(now);
         if justid { out.push(bulk(format!("{}-{}", id.0, id.1))); }
-        else if let Some(e) = entries.iter().find(|e| e.id == id) { out.push(stream_entry_resp(e)); }
+        else { out.push(stream_entry_resp(entry)); }
+        claimed = true;
     }
-    let _ = idle;
     let c = stream_consumer_mut(g, consumer);
     c.seen_time_ms = now;
-    if !out.is_empty() {
-        c.active_time_ms = Some(now);
-    }
+    if claimed { c.active_time_ms = Some(now); }
     save(store, key, &KvValue::Stream(s), exp)?;
     Ok(RespValue::Array(Some(out)))
 }
@@ -1917,29 +1989,52 @@ fn cmd_xautoclaim(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespVa
     let now = now_ms().max(0) as u64;
     let entries = s.entries.clone();
     let g = &mut s.groups[gi];
+    let mut old = std::mem::take(&mut g.pending);
+    old.sort_by_key(|p| p.id);
+    let mut keep = Vec::new();
     let mut claimed = Vec::new();
+    let mut deleted = Vec::new();
     let mut next = (0u64, 0u64);
-    let mut done = 0usize;
-    for p in g.pending.iter_mut().filter(|p| p.id >= start) {
-        if done >= count { next = p.id; break; }
-        if now.saturating_sub(p.delivery_time_ms) < min_idle { continue; }
-        p.consumer = consumer.clone();
-        p.delivery_time_ms = now;
-        p.delivery_count += 1;
+    let mut remaining = count;
+    let mut attempts = count.saturating_mul(10);
+    let mut idx = 0usize;
+    while idx < old.len() {
+        let p = &old[idx];
+        if p.id < start { keep.push(p.clone()); idx += 1; continue; }
+        if remaining == 0 || attempts == 0 {
+            next = p.id;
+            keep.extend(old[idx..].iter().cloned());
+            break;
+        }
+        attempts -= 1;
+        let Some(entry) = entries.iter().find(|e| e.id == p.id) else {
+            deleted.push(bulk(format!("{}-{}", p.id.0, p.id.1)));
+            remaining -= 1;
+            idx += 1;
+            continue;
+        };
+        if min_idle > 0 && now.saturating_sub(p.delivery_time_ms) < min_idle {
+            keep.push(p.clone()); idx += 1; continue;
+        }
+        let mut np = p.clone();
+        np.consumer = consumer.clone();
+        np.delivery_time_ms = now;
+        if !justid { np.delivery_count += 1; }
         if justid { claimed.push(bulk(format!("{}-{}", p.id.0, p.id.1))); }
-        else if let Some(e) = entries.iter().find(|e| e.id == p.id) { claimed.push(stream_entry_resp(e)); }
-        done += 1;
+        else { claimed.push(stream_entry_resp(entry)); }
+        keep.push(np);
+        remaining -= 1;
+        idx += 1;
     }
+    g.pending = keep;
     let c = stream_consumer_mut(g, consumer);
     c.seen_time_ms = now;
-    if !claimed.is_empty() {
-        c.active_time_ms = Some(now);
-    }
+    if !claimed.is_empty() { c.active_time_ms = Some(now); }
     save(store, key, &KvValue::Stream(s), exp)?;
     Ok(RespValue::Array(Some(vec![
         bulk(format!("{}-{}", next.0, next.1)),
         RespValue::Array(Some(claimed)),
-        RespValue::Array(Some(vec![])),
+        RespValue::Array(Some(deleted)),
     ])))
 }
 fn cmd_xinfo(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
@@ -2024,7 +2119,7 @@ fn cmd_xinfo(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> 
                 (bulk("radix-tree-keys"), RespValue::Integer(if s.entries.is_empty() { 0 } else { 1 })),
                 (bulk("radix-tree-nodes"), RespValue::Integer(if s.entries.is_empty() { 1 } else { 2 })),
                 (bulk("last-generated-id"), bulk(format!("{}-{}", s.last_id.0, s.last_id.1))),
-                (bulk("max-deleted-entry-id"), bulk("0-0")),
+                (bulk("max-deleted-entry-id"), bulk(format!("{}-{}", s.max_deleted_entry_id.0, s.max_deleted_entry_id.1))),
                 (bulk("entries-added"), RespValue::Integer(s.entries_added as i64)),
                 (bulk("recorded-first-entry-id"), bulk(s.entries.first().map(|e| format!("{}-{}", e.id.0, e.id.1)).unwrap_or_else(|| "0-0".into()))),
                 (bulk("entries"), RespValue::Array(Some(entries))),

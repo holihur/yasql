@@ -1397,6 +1397,125 @@ def latest_round_checks(r, rp):
     ok(r, "FLUSHALL")
 
 
+def final_round_checks(r, rp):
+    ok(r, "SELECT", "0")
+    ok(r, "FLUSHALL")
+    def flat(res):
+        d = {}
+        for i in range(0, len(res[1]), 2):
+            k = res[1][i][1] if isinstance(res[1][i], tuple) else res[1][i]
+            d[k] = res[1][i + 1]
+        return d
+    # Stream FULL max-deleted / XAUTOCLAIM deleted PEL / approximate trim / TIME / LASTID / SETID.
+    ok(r, "FLUSHALL")
+    assert bulk(r, "XADD", "sf8", "1-1", "a", "1") == b"1-1"
+    assert integer(r, "XDEL", "sf8", "1-1") == 1
+    full = flat(r.cmd("XINFO", "STREAM", "sf8", "FULL"))
+    assert full[b"max-deleted-entry-id"][1] == b"1-1", full
+    ok(r, "FLUSHALL")
+    assert bulk(r, "XADD", "sa8", "1-1", "a", "1") == b"1-1"
+    assert bulk(r, "XADD", "sa8", "2-2", "b", "2") == b"2-2"
+    ok(r, "XGROUP", "CREATE", "sa8", "g", "0")
+    r.cmd("XREADGROUP", "GROUP", "g", "c", "STREAMS", "sa8", ">")
+    assert integer(r, "XDEL", "sa8", "1-1") == 1
+    ac = r.cmd("XAUTOCLAIM", "sa8", "g", "c2", "0", "0")
+    assert ac[0] == "*" and ac[1][2] == ("*", [("$", b"1-1")]), ac
+    ok(r, "FLUSHALL")
+    for i in range(1, 201):
+        assert bulk(r, "XADD", "trim8", f"{i}-1", "f", f"v{i}") == f"{i}-1".encode()
+    assert integer(r, "XTRIM", "trim8", "MAXLEN", "~", "10") == 100
+    assert integer(r, "XLEN", "trim8") == 100
+    ok(r, "FLUSHALL")
+    for i in range(1, 101):
+        bulk(r, "XADD", "trim8", f"{i}-1", "f", f"v{i}")
+    assert bulk(r, "XADD", "trim8", "MAXLEN", "~", "10", "111-1", "f", "v") == b"111-1"
+    assert integer(r, "XLEN", "trim8") == 101
+    ok(r, "FLUSHALL")
+    assert bulk(r, "XADD", "sc8", "1-1", "a", "1") == b"1-1"
+    ok(r, "XGROUP", "CREATE", "sc8", "g", "0")
+    r.cmd("XREADGROUP", "GROUP", "g", "c", "STREAMS", "sc8", ">")
+    assert r.cmd("XCLAIM", "sc8", "g", "c2", "0", "1-1", "TIME", "1000")[0] == "*"
+    pe = r.cmd("XPENDING", "sc8", "g", "-", "+", "10")
+    assert int(pe[1][0][1][2][1]) > 1_000_000, pe
+    assert r.cmd("XCLAIM", "sc8", "g", "c2", "0", "1-1", "LASTID", "5-0")[0] == "*"
+    grp = flat(r.cmd("XINFO", "GROUPS", "sc8")[1][0])
+    assert grp[b"last-delivered-id"][1] == b"5-0", grp
+    assert r.cmd("XGROUP", "SETID", "sc8", "g", "0", "BOGUS") == (
+        "-", "ERR unknown subcommand or wrong number of arguments for 'SETID'. Try XGROUP HELP."
+    )
+    # ZSet store variants reject WITHSCORES.
+    ok(r, "FLUSHALL")
+    assert integer(r, "ZADD", "zs8", "1", "a") == 1
+    for cmd in ("ZUNIONSTORE", "ZINTERSTORE", "ZDIFFSTORE"):
+        assert r.cmd(cmd, "zd8", "1", "zs8", "WITHSCORES") == ("-", "ERR syntax error"), cmd
+    # Random commands vary across calls.
+    ok(r, "FLUSHALL")
+    assert integer(r, "HSET", "hr8", "a", "1", "b", "2", "c", "3", "d", "4") == 4
+    assert len({str(r.cmd("HRANDFIELD", "hr8", "2")) for _ in range(20)}) > 1
+    assert integer(r, "SADD", "sr8", "a", "b", "c", "d") == 4
+    assert len({str(r.cmd("SRANDMEMBER", "sr8", "2")) for _ in range(20)}) > 1
+    assert integer(r, "ZADD", "zr8", "1", "a", "2", "b", "3", "c", "4", "d") == 4
+    assert len({str(r.cmd("ZRANDMEMBER", "zr8", "2")) for _ in range(20)}) > 1
+    # ACL selector enforcement / GETUSER / DRYRUN.
+    r.cmd("ACL", "DELUSER", "sel8")
+    ok(r, "ACL", "SETUSER", "sel8", "on", "nopass", "-@all", "+ping", "~root:*", "&*",
+       "(", "+get", "~allowed:*", "&chan:*", ")")
+    gu = r.cmd("ACL", "GETUSER", "sel8")
+    assert b"allowed:*" in str(gu).encode() and b"selectors" in str(gu).encode()
+    assert r.cmd("ACL", "DRYRUN", "sel8", "GET", "allowed:1") == ("+", "OK")
+    assert b"no permissions" in str(r.cmd("ACL", "DRYRUN", "sel8", "GET", "other")).encode()
+    assert integer(r, "ACL", "DELUSER", "sel8") == 1
+    # CLIENT tracking invalidations (normal + BCAST PREFIX), TRACKINGINFO.
+    c1 = Resp(rp); c2 = Resp(rp)
+    try:
+        c1.cmd("HELLO", "3")
+        ok(c1, "CLIENT", "TRACKING", "ON")
+        assert c1.cmd("GET", "tk8") in (("_", None), ("$", None))
+        ok(c2, "SET", "tk8", "v1")
+        c1.s.settimeout(1.5)
+        push = c1.read()
+        assert push[0] == ">" and b"invalidate" in str(push).encode() and b"tk8" in str(push).encode(), push
+        c1.s.settimeout(5)
+        ok(c1, "CLIENT", "TRACKING", "ON", "BCAST", "PREFIX", "p8:")
+        ok(c2, "SET", "p8:x", "v")
+        c1.s.settimeout(1.5)
+        push = c1.read()
+        assert push[0] == ">" and b"p8:x" in str(push).encode(), push
+        c1.s.settimeout(5)
+        ti = c1.cmd("CLIENT", "TRACKINGINFO")
+        assert b"bcast" in str(ti).encode() and b"p8:" in str(ti).encode(), ti
+        ok(c1, "CLIENT", "TRACKING", "OFF")
+    finally:
+        c1.close(); c2.close()
+    # CLIENT PAUSE delays another connection; UNPAUSE releases it.
+    a = Resp(rp); b = Resp(rp)
+    try:
+        ok(a, "CLIENT", "PAUSE", "180", "ALL")
+        t0 = time.time()
+        assert b.cmd("PING") == ("+", "PONG")
+        assert time.time() - t0 >= 0.10
+        ok(a, "CLIENT", "UNPAUSE")
+    finally:
+        a.close(); b.close()
+    # CONFIG port / appendfsync / latency-monitor-threshold + LATENCY events + OBJECT IDLETIME.
+    assert r.cmd("CONFIG", "GET", "port")[1][1][1] == str(rp).encode()
+    ok(r, "CONFIG", "SET", "appendfsync", "everysec")
+    ok(r, "CONFIG", "SET", "latency-monitor-threshold", "1")
+    ok(r, "FLUSHALL")
+    r.cmd("EVAL", "local x=0 for i=1,2000000 do x=x+i end return x", "0")
+    time.sleep(0.05)
+    latest = r.cmd("LATENCY", "LATEST")
+    assert latest[0] == "*" and any(b"command" in str(x).encode() for x in latest[1]), latest
+    hist = r.cmd("LATENCY", "HISTORY", "command")
+    assert hist[0] == "*" and len(hist[1]) >= 1, hist
+    assert int(r.cmd("LATENCY", "RESET")[1]) >= 1
+    ok(r, "CONFIG", "SET", "latency-monitor-threshold", "0")
+    ok(r, "SET", "idle8", "v")
+    time.sleep(1.10)
+    assert int(r.cmd("OBJECT", "IDLETIME", "idle8")[1]) >= 1
+    ok(r, "FLUSHALL")
+
+
 def redis_behavior_checks(rp):
     r = Resp(rp)
     try:
@@ -1412,5 +1531,6 @@ def redis_behavior_checks(rp):
         latest_audit_checks(r, rp)
         final_audit_checks(r, rp)
         latest_round_checks(r, rp)
+        final_round_checks(r, rp)
     finally:
         r.close()

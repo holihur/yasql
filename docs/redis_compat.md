@@ -123,6 +123,16 @@
   `DEBUG`（默认拒绝）、`SLOWLOG GET`、`ACL SAVE/LOAD`（无 ACL 文件错误）、`MEMORY`/
   `MODULE`/`LATENCY` 输出与 `MSET`/`EXEC`/`HELLO`/`COMMAND GETKEYS`/`CONFIG SET`/
   `HSETEX`/`GEOADD`/`ZUNIONSTORE WEIGHTS` 错误格式对齐。
+- 第二轮真实 Redis 8 差分校准：Stream `XINFO STREAM FULL` 输出真实 `max-deleted-entry-id`、
+  `XAUTOCLAIM` 返回已删除 PEL ID 并清理 pending、`XTRIM MAXLEN ~`（200→100 的节点边界）与
+  `XADD MAXLEN ~` 近似裁剪、`XCLAIM TIME/LASTID/JUSTID` 时间戳与 last-delivered-id 更新、
+  `XGROUP SETID` 选项校验；`ZUNIONSTORE/ZINTERSTORE/ZDIFFSTORE` 拒绝 `WITHSCORES`；
+  `HRANDFIELD`/`SRANDMEMBER`/`ZRANDMEMBER`/`SPOP`/`RANDOMKEY` 使用伪随机选择；
+  `CLIENT TRACKING` 实现普通读追踪与 `BCAST PREFIX` 失效推送、`TRACKINGINFO` 返回
+  `bcast/noloop`，`CLIENT PAUSE` 实际阻塞、`CLIENT KILL` 过滤分支与 `CLIENT UNBLOCK`；
+  `CONFIG GET port` 返回监听端口并支持 `appendfsync`/`latency-monitor-threshold`；
+  `LATENCY LATEST/HISTORY/GRAPH/RESET` 记录 `command` 延迟事件；`OBJECT IDLETIME`
+  记录访问时间；ACL selectors 解析并在鉴权/`GETUSER`/`ACL LIST`/`ACL DRYRUN` 中执行。
 - 管理命令：`MIGRATE` 实际建连目标实例，按 `SELECT/AUTH/AUTH2/RESTORE` 迁移键（支持
   `COPY/REPLACE/KEYS` 与 TTL），成功后删除源键；`SLOWLOG` 与多连接 `CLIENT LIST/KILL`
   真实生效。
@@ -221,18 +231,19 @@
 - 不包含 Redis 内置模块命令（JSON/Query/TimeSeries/概率结构等）和动态 `MODULE LOAD`；
   Cluster/Sentinel/主从复制同步协议不实现，相关命令返回明确未启用/不支持错误。
 - `ACL` 提供用户/密码（SHA-256）/元数据/`AUTH` 认证，并对命令规则（`+/-` 与 `@category`）、
-  key 模式（`~pattern`）与 channel 模式（`&pattern`）执行 `NOPERM` 过滤；选择器（selectors）
-  仅解析并在 `GETUSER` 中以空列表暴露，不执行嵌套 selector 优先级。
+  key 模式（`~pattern`）与 channel 模式（`&pattern`）执行 `NOPERM` 过滤；括号 selector
+  以独立规则集解析、在 `GETUSER`/`ACL LIST` 中暴露，并参与命令/key/channel 鉴权与 `ACL DRYRUN`。
 - `FUNCTION` 库/函数注册表以通用 KV 接口隐藏命名空间 `u32::MAX` 持久化到引擎存储，
   随 `memory`/`wal`/`wal-fast` 及 `kill -9` 恢复（`FUNCTION LOAD/DELETE/FLUSH/RESTORE`
   同步写删）；`SCRIPT` 缓存仍在进程内 `IrRuntime`。`FUNCTION LOAD` 校验 shebang/元数据与 `no-writes`/`allow-oom`/
   `allow-stale`/`no-cluster` flags，重名函数/库按官方错误拒绝，`no-writes` 在普通
   `FCALL` 与 `FCALL_RO` 下均阻止写命令。
 - `SLOWLOG` 真实记录命令（`slowlog-log-slower-than`/`slowlog-max-len` 可配置），
-  `SLOWLOG GET/LEN/RESET` 返回客户端地址/名称与参数；`LATENCY` 仍提供空历史/重置/
-  查询接口，尚未记录完整延迟事件分布；`INFO` 部分进程内存字段为近似；`CLIENT LIST`
-  列出所有活动连接，`CLIENT KILL ID` 会实际关闭目标连接套接字；`CLIENT REPLY OFF/SKIP`
-  在连接层抑制回复。
+  `SLOWLOG GET/LEN/RESET` 返回客户端地址/名称与参数；`LATENCY` 在配置
+  `latency-monitor-threshold` 后记录 `command` 事件并支持 `LATEST/HISTORY/GRAPH/DOCTOR/RESET`；
+  `INFO` 部分进程内存字段为 KV 行估算口径；`CLIENT LIST` 列出所有活动连接，
+  `CLIENT KILL` 支持 ID/TYPE/USER/ADDR/LADDR/SKIPME/MAXAGE 过滤并关闭目标连接，
+  `CLIENT REPLY OFF/SKIP` 在连接层抑制回复，`CLIENT UNBLOCK` 可解除阻塞命令。
 - 集合/哈希/流等复合值当前以整值编码写入通用 KV 接口（非 Redis 内部 listpack/quicklist/
   skiplist 增量结构）；大集合单键反复改写会重写整值，`asynq` 内部 `internal/rdb`
   的超大 `TestArchiveTrim` 种子测试因此耗时较长，默认门禁运行 asynq 根包全量 123/123（含子测试）与
@@ -242,8 +253,8 @@
   含 listpack 条目/消费组，可与真实 Redis 跨实例 RESTORE，并支持 `IDLETIME`/`FREQ`
   选项校验）；`HLL` 使用独立 dense 实现并在同实现间往返；`OBJECT ENCODING` 对
   List/Stream 与真实 Redis 8 返回一致，`PFDEBUG GETREG` 后 HLL 编码标记为 dense。
-- 阻塞命令采用短间隔轮询（约 10ms）而非事件驱动唤醒；`maxmemory` 采用近似键内存统计
-  与简化 LRU/LFU 策略选择，不追求官方 Redis 精确内存分配器计数。
+- 阻塞命令采用短间隔轮询（约 10ms）而非事件驱动唤醒；`maxmemory` 使用通用 KV 行体积
+  统计（不依赖 Redis 私有 allocator），并按访问时间/频次维护 LRU/LFU/TTL/random 策略选择。
 - 性能、持久化与主门禁仍以 `cargo test --workspace`、`tests/pg_redis_test.sh`、
   `tests/redis_compat_test.sh`、Go/MySQL 与 ORM 门禁为准。
 
