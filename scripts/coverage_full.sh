@@ -18,13 +18,14 @@ export CARGO_LLVM_COV_BUILD_DIR="$ROOT/target/llvm-cov-target"
 export LLVM_PROFILE_FILE="$ROOT/target/llvm-cov-target/yasql-%p-%2m.profraw"
 
 echo "== coverage: Rust workspace tests =="
+cargo test --workspace --no-run --message-format=json > target/coverage-test-artifacts.jsonl
 cargo test --workspace
 
 echo "== coverage: instrumented yasql binary =="
-BUILT_BIN="$(cargo build --locked --bin yasql --message-format=json | python3 -c '
+cargo build --locked --bin yasql --message-format=json > target/coverage-bin-artifacts.jsonl
+BUILT_BIN="$(python3 -c '
 import json
-import sys
-for line in sys.stdin:
+for line in open("target/coverage-bin-artifacts.jsonl", encoding="utf-8"):
     try:
         msg = json.loads(line)
     except ValueError:
@@ -145,6 +146,41 @@ if { [ "${GITHUB_EVENT_NAME:-}" = "push" ] && [ "${GITHUB_REF:-}" = "refs/heads/
 fi
 
 echo "== coverage: exporting LCOV report =="
-cargo llvm-cov report --lcov --output-path lcov.info
+python3 - "$YASQL_BIN" > target/coverage-objects.txt <<'PYOBJ'
+import json
+import os
+import sys
+
+built = os.path.realpath(sys.argv[1])
+paths = set()
+for fn in ("target/coverage-test-artifacts.jsonl", "target/coverage-bin-artifacts.jsonl"):
+    with open(fn, encoding="utf-8") as f:
+        for line in f:
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            if msg.get("reason") != "compiler-artifact":
+                continue
+            exe = msg.get("executable")
+            if not exe:
+                continue
+            kind = msg.get("target", {}).get("kind") or []
+            if "custom-build" in kind:
+                continue
+            if os.path.realpath(exe) == built:
+                continue
+            paths.add(exe)
+for path in sorted(paths):
+    print(path)
+PYOBJ
+OBJ_ARGS=()
+while IFS= read -r obj; do
+    if [ -n "$obj" ] && [ -x "$obj" ]; then
+        OBJ_ARGS+=(--object "$obj")
+    fi
+done < target/coverage-objects.txt
+echo "passing ${#OBJ_ARGS[@]} object args to llvm-cov report"
+cargo llvm-cov report --lcov --output-path lcov.info "${OBJ_ARGS[@]}"
 test -s lcov.info
 wc -l lcov.info
