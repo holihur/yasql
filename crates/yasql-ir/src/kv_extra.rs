@@ -340,9 +340,9 @@ fn cmd_zrangebylex(store: &mut dyn KvStore, args: &[Vec<u8>], rev: bool) -> SqlR
     while i < args.len() {
         if eqi(&args[i], "LIMIT") {
             if i + 2 >= args.len() { return Err(syntax()); }
-            let off = parse_i64(&args[i + 1])?.max(0) as usize;
+            let off = parse_i64(&args[i + 1])?;
             let cnt = parse_i64(&args[i + 2])?;
-            limit = Some((off, if cnt < 0 { usize::MAX } else { cnt as usize }));
+            limit = Some(if off < 0 { (usize::MAX, 0) } else { (off as usize, if cnt < 0 { usize::MAX } else { cnt as usize }) });
             i += 3;
         } else { return Err(syntax()); }
     }
@@ -385,7 +385,10 @@ fn cmd_zrank(store: &mut dyn KvStore, args: &[Vec<u8>], rev: bool) -> SqlResult<
 }
 fn cmd_zpop(store: &mut dyn KvStore, args: &[Vec<u8>], min: bool) -> SqlResult<RespValue> {
     let explicit_count = args.get(1).is_some();
-    let count = args.get(1).map(|a| parse_i64(a)).transpose()?.unwrap_or(1);
+    let count = match args.get(1) {
+        Some(a) => parse_i64(a).map_err(|_| error("ERR value is out of range, must be positive"))?,
+        None => 1,
+    };
     if count < 0 { return Err(error("ERR value is out of range, must be positive")); }
     let Some((mut z, exp)) = get_zset(store, &args[0])? else { return Ok(RespValue::Array(Some(vec![]))); };
     let take = (count as usize).min(z.len());
@@ -606,17 +609,19 @@ fn cmd_zmpop(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> 
 fn cmd_zscan(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
     let cursor = parse_cursor(&args[1])? as usize;
     let mut pattern: Option<Vec<u8>> = None;
-    let mut count = 10usize;
+    let mut count_raw = 10i64;
     let mut i = 2;
     while i < args.len() {
         match upper(&args[i]).as_str() {
             "MATCH" => { if i + 1 >= args.len() { return Err(syntax()); } pattern = Some(args[i + 1].clone()); i += 2; }
-            "COUNT" => { if i + 1 >= args.len() { return Err(syntax()); } count = parse_i64(&args[i + 1])?.max(1) as usize; i += 2; }
+            "COUNT" => { if i + 1 >= args.len() { return Err(syntax()); } count_raw = parse_i64(&args[i + 1])?; i += 2; }
             "NOVALUES" => return Err(error("ERR NOVALUES option can only be used in HSCAN")),
             _ => return Err(syntax()),
         }
     }
     let z = get_zset(store, &args[0])?.map(|(z, _)| z).unwrap_or_default();
+    if count_raw <= 0 { return Err(syntax()); }
+    let count = count_raw as usize;
     if cursor >= z.len() { return Ok(RespValue::Array(Some(vec![bulk("0"), RespValue::Array(Some(vec![]))]))); }
     let end = (cursor + count).min(z.len());
     let next = if end < z.len() { end.to_string() } else { "0".to_string() };

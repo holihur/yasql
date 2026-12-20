@@ -21,22 +21,33 @@ pub(crate) fn format_double(n: f64) -> String {
     if n == 0.0 { return "0".into(); }
     let neg = n.is_sign_negative();
     let a = n.abs();
+    // Rust's shortest decimal digits, formatted using Redis 8 fpconv_dtoa's
+    // emit_digits layout rules.
     let sci = format!("{:e}", a);
     let (mant, exp_s) = sci.split_once('e').unwrap_or((&sci, "0"));
     let exp: i32 = exp_s.parse().unwrap_or(0);
-    let body = if !(-6..19).contains(&exp) {
-        let m = mant.trim_end_matches('0').trim_end_matches('.');
-        if exp >= 0 { format!("{}e+{}", m, exp) } else { format!("{}e{}", m, exp) }
-    } else {
-        let digits = mant.replace('.', "");
-        let pos = exp + 1;
-        if pos <= 0 {
-            format!("0.{}{}", "0".repeat((-pos) as usize), digits)
-        } else if pos as usize >= digits.len() {
-            format!("{}{}", digits, "0".repeat(pos as usize - digits.len()))
+    let digits: String = mant.chars().filter(|c| *c != '.').collect();
+    let nd = digits.len() as i32;
+    if nd == 0 { return "0".into(); }
+    let k = exp - (nd - 1);
+    let exp_abs = (k + nd - 1).abs();
+    let body = if k >= 0 && exp_abs < nd + 7 {
+        format!("{}{}", digits, "0".repeat(k as usize))
+    } else if k < 0 && (k > -7 || exp_abs < 4) {
+        let offset = nd + k;
+        if offset <= 0 {
+            let off = (-offset) as usize;
+            format!("0.{}{}", "0".repeat(off), digits)
         } else {
-            format!("{}.{}", &digits[..pos as usize], &digits[pos as usize..])
+            let off = offset as usize;
+            format!("{}.{}", &digits[..off], &digits[off..])
         }
+    } else {
+        let maxd = 18 - if neg { 1 } else { 0 };
+        let d = if digits.len() > maxd { &digits[..maxd] } else { &digits[..] };
+        let m = if d.len() > 1 { format!("{}.{}", &d[..1], &d[1..]) } else { d.to_string() };
+        let sign = if exp < 0 { '-' } else { '+' };
+        format!("{}e{}{}", m, sign, exp.abs())
     };
     if neg { format!("-{}", body) } else { body }
 }

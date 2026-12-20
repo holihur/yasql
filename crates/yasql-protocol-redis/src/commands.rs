@@ -717,6 +717,7 @@ pub fn notify_tracking(modifier_id: u64, args: &[Vec<u8>]) {
                 c.tracked_keys.clear();
                 if !c.bcast { continue; }
                 if c.noloop && modifier_id == *id { continue; }
+                if c.proto < 3 { continue; }
                 if let Some(stream) = &c.stream { deliveries.push((stream.clone(), c.proto)); }
             }
             drop(reg);
@@ -751,6 +752,7 @@ pub fn notify_tracking(modifier_id: u64, args: &[Vec<u8>]) {
             }
             if matched.is_empty() { continue; }
             if c.noloop && *id == modifier_id { continue; }
+            if c.proto < 3 { continue; }
             if let Some(stream) = &c.stream {
                 deliveries.push((stream.clone(), c.proto, matched));
             }
@@ -860,10 +862,36 @@ fn handle_client(args: &[Vec<u8>], state: &mut ConnState, resolved: &Resolved) -
         }
         "INFO" => RespValue::Verbatim("txt".into(), client_line(state).into_bytes()),
         "LIST" => {
-            if args.len() > 2 {
-                let opt = String::from_utf8_lossy(&args[2]).to_ascii_uppercase();
-                if !matches!(opt.as_str(), "TYPE" | "ID") {
-                    return err(format!("ERR Unknown argument '{}'", opt));
+            let mut type_filter: Option<String> = None;
+            let mut id_filter: Option<HashSet<u64>> = None;
+            let mut i = 2usize;
+            while i < args.len() {
+                match String::from_utf8_lossy(&args[i]).to_ascii_uppercase().as_str() {
+                    "TYPE" => {
+                        if i + 1 >= args.len() { return err("ERR syntax error"); }
+                        let raw = String::from_utf8_lossy(&args[i + 1]).into_owned();
+                        let t = raw.to_ascii_lowercase();
+                        if !matches!(t.as_str(), "normal" | "master" | "replica" | "pubsub") {
+                            return err(format!("ERR Unknown client type '{}'", raw));
+                        }
+                        type_filter = Some(t);
+                        i += 2;
+                    }
+                    "ID" => {
+                        i += 1;
+                        if i >= args.len() { return err("ERR syntax error"); }
+                        let mut ids = HashSet::new();
+                        while i < args.len() {
+                            let raw = String::from_utf8_lossy(&args[i]).into_owned();
+                            match raw.parse::<i64>() {
+                                Ok(v) if v.to_string() == raw => { if v > 0 { ids.insert(v as u64); } i += 1; }
+                                Ok(_) => { i += 1; }
+                                Err(_) => return err("ERR Invalid client ID"),
+                            }
+                        }
+                        id_filter = Some(ids);
+                    }
+                    _ => return err("ERR syntax error"),
                 }
             }
             let fresh = client_reg(state, None);
@@ -871,11 +899,28 @@ fn handle_client(args: &[Vec<u8>], state: &mut ConnState, resolved: &Resolved) -
             if let std::collections::hash_map::Entry::Vacant(e) = reg.entry(state.id) {
                 e.insert(fresh);
             } else if let Some(e) = reg.get_mut(&state.id) { e.line = client_line(state); }
-            let mut lines: Vec<(u64, String)> = reg.iter().map(|(id, e)| (*id, e.line.clone())).collect();
+            let mut lines: Vec<(u64, String)> = reg.iter().filter_map(|(id, e)| {
+                if let Some(ids) = &id_filter {
+                    if !ids.contains(id) { return None; }
+                }
+                if let Some(t) = &type_filter {
+                    let sub = crate::pubsub::global().subscription_count(*id) > 0;
+                    let keep = match t.as_str() {
+                        "normal" => !sub,
+                        "pubsub" => sub,
+                        "master" | "replica" => false,
+                        _ => false,
+                    };
+                    if !keep { return None; }
+                }
+                Some((*id, e.line.clone()))
+            }).collect();
             drop(reg);
             lines.sort_by_key(|x| x.0);
-            let joined = lines.into_iter().map(|x| x.1).collect::<Vec<_>>().join("\n");
-            RespValue::Verbatim("txt".into(), format!("{}\n", joined).into_bytes())
+            let joined = if lines.is_empty() { String::new() } else {
+                format!("{}\n", lines.into_iter().map(|x| x.1).collect::<Vec<_>>().join("\n"))
+            };
+            RespValue::Verbatim("txt".into(), joined.into_bytes())
         }
         "GETREDIR" => RespValue::Integer(if state.tracking { state.tracking_redirect } else { -1 }),
         "KILL" => {
@@ -1141,7 +1186,11 @@ fn handle_client(args: &[Vec<u8>], state: &mut ConnState, resolved: &Resolved) -
                 if state.tracking_noloop { f.push(bulk_str("noloop")); }
                 f
             };
-            let prefixes = state.tracking_prefixes.iter().map(bulk_str).collect();
+            let prefixes: Vec<RespValue> = if state.tracking_bcast && state.tracking_prefixes.is_empty() {
+                vec![bulk_str("")]
+            } else {
+                state.tracking_prefixes.iter().map(bulk_str).collect()
+            };
             RespValue::Map(vec![
                 (bulk_str("flags"), RespValue::Set(flags)),
                 (bulk_str("redirect"), RespValue::Integer(state.tracking_redirect)),
@@ -2339,6 +2388,217 @@ fn handle_migrate(args: &[Vec<u8>], state: &ConnState, storage: &Arc<dyn Storage
     simple("OK")
 }
 
+struct WutRng(u64);
+impl WutRng {
+    fn new() -> Self {
+        let t = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos() as u64;
+        let pid = std::process::id() as u64;
+        WutRng(t ^ (pid << 32) ^ 0x9e3779b97f4a7c15)
+    }
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e3779b97f4a7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+        z ^ (z >> 31)
+    }
+    fn rand(&mut self) -> i32 { (self.next() % 0x7fff_ffff) as i32 }
+}
+struct LwCanvas { width: i32, height: i32, px: Vec<u8> }
+impl LwCanvas {
+    fn new(width: i32, height: i32, bg: u8) -> Self {
+        LwCanvas { width, height, px: vec![bg; (width.max(0) * height.max(0)) as usize] }
+    }
+    fn get(&self, x: i32, y: i32) -> u8 {
+        if x < 0 || x >= self.width || y < 0 || y >= self.height { 0 }
+        else { self.px[(x + y * self.width) as usize] }
+    }
+    fn set(&mut self, x: i32, y: i32, color: u8) {
+        if x >= 0 && x < self.width && y >= 0 && y < self.height {
+            let w = self.width as usize;
+            self.px[x as usize + y as usize * w] = color;
+        }
+    }
+    fn line(&mut self, mut x1: i32, mut y1: i32, x2: i32, y2: i32, color: u8) {
+        let dx = (x2 - x1).abs();
+        let dy = (y2 - y1).abs();
+        let sx = if x1 < x2 { 1 } else { -1 };
+        let sy = if y1 < y2 { 1 } else { -1 };
+        let mut err = dx - dy;
+        loop {
+            self.set(x1, y1, color);
+            if x1 == x2 && y1 == y2 { break; }
+            let e2 = err * 2;
+            if e2 > -dy { err -= dy; x1 += sx; }
+            if e2 < dx { err += dx; y1 += sy; }
+        }
+    }
+    fn square(&mut self, x: i32, y: i32, size: f32, angle: f32, color: u8) {
+        let size = (size / std::f32::consts::SQRT_2).round();
+        let mut k = std::f32::consts::PI / 4.0 + angle;
+        let mut px = [0i32; 4];
+        let mut py = [0i32; 4];
+        for j in 0..4 {
+            px[j] = (k.sin() * size).round() as i32 + x;
+            py[j] = (k.cos() * size).round() as i32 + y;
+            k += std::f32::consts::PI / 2.0;
+        }
+        for j in 0..4 { self.line(px[j], py[j], px[(j + 1) % 4], py[(j + 1) % 4], color); }
+    }
+}
+fn lolwut5(args: &[Vec<u8>], rng: &mut WutRng) -> RespValue {
+    let parse = |i: usize, default: i64| -> Result<i64, RespValue> {
+        match args.get(i) {
+            None => Ok(default),
+            Some(b) => match String::from_utf8_lossy(b).parse::<i64>() {
+                Ok(v) => Ok(v),
+                Err(_) => Err(err("ERR value is not an integer or out of range")),
+            },
+        }
+    };
+    let mut cols = match parse(0, 66) { Ok(v) => v, Err(e) => return e }.clamp(1, 1000) as i32;
+    let spr = match parse(1, 8) { Ok(v) => v, Err(e) => return e }.clamp(1, 200) as i32;
+    let spc = match parse(2, 12) { Ok(v) => v, Err(e) => return e }.clamp(1, 200) as i32;
+    if cols < 1 { cols = 1; }
+    let width = cols * 2;
+    let padding = if width > 4 { 2 } else { 0 };
+    let square_side = (width - padding * 2) as f32 / spr as f32;
+    let height = (square_side * spc as f32 + (padding * 2) as f32) as i32;
+    let mut canvas = LwCanvas::new(width, height, 0);
+    for y in 0..spc {
+        for x in 0..spr {
+            let mut sx = (x as f32 * square_side + square_side / 2.0 + padding as f32) as i32;
+            let mut sy = (y as f32 * square_side + square_side / 2.0 + padding as f32) as i32;
+            let mut angle = 0.0f32;
+            if y > 1 {
+                let mut r = || rng.rand() as f32 / 0x7fff_ffffu32 as f32;
+                let mut r1 = r() / spc as f32 * y as f32;
+                let mut r2 = r() / spc as f32 * y as f32;
+                let mut r3 = r() / spc as f32 * y as f32;
+                if rng.rand() % 2 != 0 { r1 = -r1; }
+                if rng.rand() % 2 != 0 { r2 = -r2; }
+                if rng.rand() % 2 != 0 { r3 = -r3; }
+                angle = r1;
+                sx += (r2 * square_side / 3.0) as i32;
+                sy += (r3 * square_side / 3.0) as i32;
+            }
+            canvas.square(sx, sy, square_side, angle, 1);
+        }
+    }
+    let mut text = String::new();
+    let mut y = 0;
+    while y < canvas.height {
+        let mut x = 0;
+        while x < canvas.width {
+            let mut byte = 0u32;
+            if canvas.get(x, y) != 0 { byte |= 1 << 0; }
+            if canvas.get(x, y + 1) != 0 { byte |= 1 << 1; }
+            if canvas.get(x, y + 2) != 0 { byte |= 1 << 2; }
+            if canvas.get(x + 1, y) != 0 { byte |= 1 << 3; }
+            if canvas.get(x + 1, y + 1) != 0 { byte |= 1 << 4; }
+            if canvas.get(x + 1, y + 2) != 0 { byte |= 1 << 5; }
+            if canvas.get(x, y + 3) != 0 { byte |= 1 << 6; }
+            if canvas.get(x + 1, y + 3) != 0 { byte |= 1 << 7; }
+            if let Some(ch) = char::from_u32(0x2800 + byte) { text.push(ch); }
+            x += 2;
+        }
+        if y + 4 < canvas.height { text.push('\n'); }
+        y += 4;
+    }
+    text.push_str("\nGeorg Nees - schotter, plotter on paper, 1968. Redis ver. 8.0.0\n");
+    RespValue::Verbatim("txt".into(), text.into_bytes())
+}
+fn lolwut6(args: &[Vec<u8>], rng: &mut WutRng) -> RespValue {
+    let parse = |i: usize, default: i64| -> Result<i64, RespValue> {
+        match args.get(i) {
+            None => Ok(default),
+            Some(b) => match String::from_utf8_lossy(b).parse::<i64>() {
+                Ok(v) => Ok(v),
+                Err(_) => Err(err("ERR value is not an integer or out of range")),
+            },
+        }
+    };
+    let cols = match parse(0, 80) { Ok(v) => v, Err(e) => return e }.clamp(1, 1000) as i32;
+    let rows = match parse(1, 20) { Ok(v) => v, Err(e) => return e }.clamp(1, 1000) as i32;
+    let mut canvas = LwCanvas::new(cols, rows, 3);
+    for color in (1..=2i32).rev() {
+        let mut offset = -10i32;
+        while offset < canvas.width {
+            offset += rng.rand() % 8;
+            let xoff = offset;
+            let width = 10 + rng.rand() % 9;
+            let height = if color == 2 { canvas.height / 2 + rng.rand() % (canvas.height / 2).max(1) }
+                else { canvas.height / 2 + rng.rand() % (canvas.height / 3).max(1) };
+            let starty = canvas.height - 1;
+            for yy in (starty - height + 1)..=starty {
+                for xx in xoff..(xoff + width) {
+                    canvas.set(xx, yy, color as u8);
+                }
+            }
+            offset += if color == 2 { width / 2 } else { width + 1 };
+        }
+    }
+    let mut offset = -10i32;
+    while offset < canvas.width {
+        offset += rng.rand() % 8;
+        let xoff = offset;
+        let width = 5 + rng.rand() % 14;
+        let height = canvas.height / 3 + rng.rand() % (canvas.height / 2).max(1);
+        let starty = canvas.height - 1;
+        let endy = starty - height + 1;
+        for yy in endy..=starty {
+            for xx in xoff..(xoff + width) {
+                if yy == endy && (xx <= xoff + 1 || xx >= xoff + width - 2) { continue; }
+                let mut color = 0u8;
+                if xx > xoff + 1 && xx < xoff + width - 2 && yy > endy + 1 && yy < starty - 1 {
+                    let relx = xx - (xoff + 1);
+                    let rely = yy - (endy + 1);
+                    if (relx / 2) % 2 != 0 && rely % 2 != 0 {
+                        color = if rng.rand() % 2 == 0 { 1 } else { 2 };
+                    }
+                }
+                canvas.set(xx, yy, color);
+            }
+        }
+        offset += width + 5;
+    }
+    let escapes = ["0;30;40m", "0;90;100m", "0;37;47m", "0;97;107m"];
+    let mut text = String::new();
+    for y in 0..canvas.height {
+        for x in 0..canvas.width {
+            let c = canvas.get(x, y).min(3) as usize;
+            text.push_str("\x1b[");
+            text.push_str(escapes[c]);
+            text.push_str(" \x1b[0m");
+        }
+        if y + 1 < canvas.height { text.push('\n'); }
+    }
+    text.push_str("\nDedicated to the 8 bit game developers of past and present.\nOriginal 8 bit image from Plaguemon by hikikomori. Redis ver. 8.0.0\n");
+    RespValue::Verbatim("txt".into(), text.into_bytes())
+}
+fn handle_lolwut(args: &[Vec<u8>]) -> RespValue {
+    let mut ver = "8.0.0".to_string();
+    let mut start = 1usize;
+    if args.len() >= 3 && args[1].eq_ignore_ascii_case(b"version") {
+        let raw = String::from_utf8_lossy(&args[2]).into_owned();
+        let v: i64 = match raw.parse::<i64>() {
+            Ok(v) => v,
+            Err(_) => return err("ERR value is not an integer or out of range"),
+        };
+        ver = format!("{}.0.0", v as u32);
+        start = 3;
+    }
+    let rest = &args[start.min(args.len())..];
+    let mut rng = WutRng::new();
+    if (ver.starts_with("5.") && !ver.starts_with("5.9")) || ver.starts_with("4.9") {
+        lolwut5(rest, &mut rng)
+    } else if (ver.starts_with("6.") && !ver.starts_with("6.9")) || ver.starts_with("5.9") {
+        lolwut6(rest, &mut rng)
+    } else {
+        RespValue::Verbatim("txt".into(), b"Redis ver. 8.0.0\n".to_vec())
+    }
+}
+
 /// Handle connection/command-framework commands. Returns `None` for data
 /// commands that continue into the `yasql-ir` KV VM.
 pub fn handle_framework(
@@ -2384,7 +2644,7 @@ pub fn handle_framework(
         "LATENCY" => Some(handle_latency(args, resolved)),
         "DEBUG" => Some(handle_debug(args, resolved)),
         "MODULE" => Some(handle_module(args, resolved)),
-        "LOLWUT" => Some(RespValue::Verbatim("txt".into(), b"Redis ver. 8.0.0\n".to_vec())),
+        "LOLWUT" => Some(handle_lolwut(args)),
         "LASTSAVE" => Some(RespValue::Integer(SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64)),
         "MIGRATE" => Some(handle_migrate(args, state, storage)),
         "FUNCTION" => Some(crate::script::handle_function(&cfg.ir_runtime, storage, state.db, args, resolved)),
@@ -2440,6 +2700,25 @@ pub fn handle_framework(
                 Ok(_) => simple("OK"),
                 Err(e) => err(format!("ERR {}", e.msg)),
             })
+        }
+        "WAITAOF" => {
+            let numlocal = match parse_i64_arg(&args[1]) { Ok(v) => v, Err(e) => return Some(e) };
+            if !(0..=1).contains(&numlocal) {
+                return Some(err("ERR value is out of range, value must between 0 and 1"));
+            }
+            let numreplicas = match parse_i64_arg(&args[2]) { Ok(v) => v, Err(e) => return Some(e) };
+            if numreplicas < 0 {
+                return Some(err("ERR value is out of range, must be positive"));
+            }
+            let timeout = match parse_i64_arg(&args[3]) { Ok(v) => v, Err(e) => return Some(e) };
+            if timeout < 0 {
+                return Some(err("ERR timeout is negative"));
+            }
+            let aof_on = crate::config::get("appendonly").is_some_and(|v| v.eq_ignore_ascii_case("yes"));
+            if numlocal == 1 && !aof_on {
+                return Some(err("ERR WAITAOF cannot be used when numlocal is set but appendonly is disabled."));
+            }
+            Some(RespValue::Array(Some(vec![RespValue::Integer(0), RespValue::Integer(0)])))
         }
         _ => None,
     }

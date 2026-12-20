@@ -143,6 +143,13 @@
   不可变/`slowlog-max-len` 范围；`INFO server` 真实端口/run_id/uptime 与 `INFO keyspace`
   `subexpiry=0`；`LATENCY HISTOGRAM` 真实直方图；`MEMORY USAGE` 选项、`XTRIM MAXLEN 0`
   保留空 stream、空白/`inf` 浮点与 `XGROUP DESTROY` 错误文本对齐。
+- 第四轮真实 Redis 8 差分校准：RESP2 连接不接收 `invalidate` 推送（仅 RESP3 支持）；
+  `INCRBYFLOAT`/`HINCRBYFLOAT` 使用 80-bit 风格长双精度尾数与 `%.17Lf` 输出，支持
+  缺失键、十六进制浮点输入与 `1e999` 等大正指数；`HSCAN/SSCAN/ZSCAN COUNT<=0` 语法错误、
+  `ZRANGEBYLEX/ZREVRANGEBYLEX` 负 `LIMIT offset` 空结果；`CLIENT LIST TYPE/ID` 校验与过滤、
+  `TRACKINGINFO` `bcast` 默认空前缀；RESP double 按 `fpconv_dtoa` `emit_digits` 规则输出
+  Geo 坐标；`WAITAOF` 参数/`appendonly` 校验；Lua `redis.acl_check_cmd` 返回 boolean 与
+  非法命令错误；`ZPOPMAX/ZPOPMIN` 错误文本、`LOLWUT VERSION 5/6` 画布与 trailer 对齐。
 - 管理命令：`MIGRATE` 实际建连目标实例，按 `SELECT/AUTH/AUTH2/RESTORE` 迁移键（支持
   `COPY/REPLACE/KEYS` 与 TTL），成功后删除源键；`SLOWLOG` 与多连接 `CLIENT LIST/KILL`
   真实生效。

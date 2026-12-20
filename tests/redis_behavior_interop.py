@@ -1621,6 +1621,115 @@ def final_round_checks(r, rp):
     ok(r, "FLUSHALL")
 
 
+def latest_audit_round_checks(r, rp):
+    # RESP2 connections must not receive out-of-band invalidate frames.
+    c1 = Resp(rp)
+    c2 = Resp(rp)
+    try:
+        ok(c2, "FLUSHALL")
+        ok(c1, "CLIENT", "TRACKING", "ON")
+        c1.cmd("GET", "r2track")
+        ok(c2, "SET", "r2track", "v")
+        c1.s.settimeout(0.15)
+        data = b""
+        try:
+            data = c1.s.recv(4096)
+        except (TimeoutError, OSError):
+            data = b""
+        assert not data, data
+        c1.s.settimeout(5)
+        ok(c1, "CLIENT", "TRACKING", "OFF")
+        ok(c1, "CLIENT", "TRACKING", "ON", "BCAST")
+        ok(c2, "FLUSHDB")
+        c1.s.settimeout(0.15)
+        data = b""
+        try:
+            data = c1.s.recv(4096)
+        except (TimeoutError, OSError):
+            data = b""
+        assert not data, data
+        c1.s.settimeout(5)
+        ok(c1, "CLIENT", "TRACKING", "OFF")
+    finally:
+        c1.close()
+        c2.close()
+    # INCRBYFLOAT/HINCRBYFLOAT official long-double parsing/formatting.
+    r.cmd("DEL", "fb9")
+    assert r.cmd("INCRBYFLOAT", "fb9", "1e100") == (
+        "$", b"9999999999999999999669353532207342619498699019828496079271391541752018669482644324418977840117055488")
+    r.cmd("DEL", "fa9")
+    assert r.cmd("INCRBYFLOAT", "fa9", "0x10") == ("$", b"16")
+    ok(r, "SET", "fh9", "0x10")
+    assert r.cmd("INCRBYFLOAT", "fh9", "1") == ("$", b"17")
+    r.cmd("DEL", "f999")
+    v999 = r.cmd("INCRBYFLOAT", "f999", "1e999")
+    assert v999[0] == "$" and len(v999[1]) == 1000 and v999[1].startswith(b"1000000000000000000030087767474952398"), v999[:120]
+    assert integer(r, "HSET", "h9", "f", "1") == 1
+    assert r.cmd("HINCRBYFLOAT", "h9", "f", "0x10") == ("$", b"17")
+    r.cmd("DEL", "h999")
+    hv999 = r.cmd("HINCRBYFLOAT", "h999", "f", "1e999")
+    assert hv999[0] == "$" and len(hv999[1]) == 1000 and hv999[1].startswith(b"1000000000000000000030087767474952398"), hv999[:120]
+    r.cmd("DEL", "fneg9")
+    assert r.cmd("INCRBYFLOAT", "fneg9", "1e-100") == ("$", b"0")
+    # Container scan COUNT validation and legacy ZRANGEBYLEX negative LIMIT.
+    assert integer(r, "HSET", "hs9", "a", "1", "b", "2") == 2
+    assert r.cmd("HSCAN", "hs9", "0", "COUNT", "0") == ("-", "ERR syntax error")
+    assert r.cmd("HSCAN", "hs9", "0", "COUNT", "-1") == ("-", "ERR syntax error")
+    assert integer(r, "SADD", "ss9", "a", "b") == 2
+    assert r.cmd("SSCAN", "ss9", "0", "COUNT", "0") == ("-", "ERR syntax error")
+    assert r.cmd("SSCAN", "ss9", "0", "COUNT", "-1") == ("-", "ERR syntax error")
+    assert integer(r, "ZADD", "zs9", "1", "a") == 1
+    assert r.cmd("ZSCAN", "zs9", "0", "COUNT", "0") == ("-", "ERR syntax error")
+    assert r.cmd("ZSCAN", "zs9", "0", "COUNT", "-1") == ("-", "ERR syntax error")
+    assert integer(r, "ZADD", "zl9", "0", "a", "0", "b", "0", "c") == 3
+    assert r.cmd("ZRANGEBYLEX", "zl9", "-", "+", "LIMIT", "-1", "1") == ("*", [])
+    assert r.cmd("ZREVRANGEBYLEX", "zl9", "+", "-", "LIMIT", "-1", "1") == ("*", [])
+    assert len(r.cmd("ZRANGEBYLEX", "zl9", "-", "+", "LIMIT", "0", "-1")[1]) == 3
+    # CLIENT LIST TYPE/ID validation and filtering.
+    assert r.cmd("CLIENT", "LIST", "TYPE", "bad") == ("-", "ERR Unknown client type 'bad'")
+    assert r.cmd("CLIENT", "LIST", "TYPE", "master") == ("$", b"")
+    assert r.cmd("CLIENT", "LIST", "TYPE", "replica") == ("$", b"")
+    assert r.cmd("CLIENT", "LIST", "TYPE", "pubsub") == ("$", b"")
+    assert r.cmd("CLIENT", "LIST", "TYPE") == ("-", "ERR syntax error")
+    assert r.cmd("CLIENT", "LIST", "ID") == ("-", "ERR syntax error")
+    assert r.cmd("CLIENT", "LIST", "ID", "abc") == ("-", "ERR Invalid client ID")
+    assert r.cmd("CLIENT", "LIST", "ID", "999") == ("$", b"")
+    normal = r.cmd("CLIENT", "LIST", "TYPE", "normal")
+    assert normal[0] == "$" and b"id=" in normal[1], normal
+    # Geo coordinate shortest-decimal / scientific formatting matches fpconv_dtoa.
+    r.cmd("DEL", "gg9")
+    assert integer(r, "GEOADD", "gg9", "0.000002682209014892578", "0.0000012673605809254695", "a") == 1
+    assert r.cmd("GEOPOS", "gg9", "a") == (
+        "*", [("*", [("$", b"2.682209014892578e-6"), ("$", b"1.2673605809254695e-6")])])
+    # WAITAOF validation and result.
+    assert r.cmd("WAITAOF", "1", "0", "0") == (
+        "-", "ERR WAITAOF cannot be used when numlocal is set but appendonly is disabled.")
+    assert r.cmd("WAITAOF", "0", "0", "0") == ("*", [(":", "0"), (":", "0")])
+    assert r.cmd("WAITAOF", "-1", "0", "0") == ("-", "ERR value is out of range, value must between 0 and 1")
+    assert r.cmd("WAITAOF", "1", "-1", "0") == ("-", "ERR value is out of range, must be positive")
+    assert r.cmd("WAITAOF", "1", "0", "-1") == ("-", "ERR timeout is negative")
+    # Lua redis.acl_check_cmd boolean return and official validation errors.
+    assert r.cmd("EVAL", "return type(redis.acl_check_cmd('PING'))", "0") == ("$", b"boolean")
+    assert r.cmd("EVAL", "return redis.acl_check_cmd('GET')", "0") == (":", "1")
+    bad_cmd = r.cmd("EVAL", "return redis.acl_check_cmd('NOPE')", "0")
+    assert bad_cmd[0] == "-" and bad_cmd[1].startswith("ERR Invalid command passed to redis.acl_check_cmd()"), bad_cmd
+    no_arg = r.cmd("EVAL", "return redis.acl_check_cmd()", "0")
+    assert no_arg[0] == "-" and no_arg[1].startswith("ERR Please specify at least one argument for this redis lib call"), no_arg
+    # ZPOP count error text, TRACKINGINFO BCAST default prefix, LOLWUT version art.
+    assert integer(r, "ZADD", "zp9", "1", "a") == 1
+    assert r.cmd("ZPOPMAX", "zp9", "abc") == ("-", "ERR value is out of range, must be positive")
+    assert r.cmd("ZPOPMIN", "zp9", "abc") == ("-", "ERR value is out of range, must be positive")
+    ok(r, "CLIENT", "TRACKING", "OFF")
+    ok(r, "CLIENT", "TRACKING", "ON", "BCAST")
+    ti = r.cmd("CLIENT", "TRACKINGINFO")
+    assert "('$', b'prefixes'), ('*', [('$', b'')])" in str(ti), ti
+    ok(r, "CLIENT", "TRACKING", "OFF")
+    lw = r.cmd("LOLWUT", "VERSION", "5")
+    assert lw[0] == "$" and len(lw[1]) > 1000 and b"Georg Nees - schotter" in lw[1], len(lw[1]) if lw[0] == "$" else lw
+    assert r.cmd("LOLWUT") == ("$", b"Redis ver. 8.0.0\n")
+    ok(r, "FLUSHALL")
+
+
 def redis_behavior_checks(rp):
     r = Resp(rp)
     try:
@@ -1637,5 +1746,6 @@ def redis_behavior_checks(rp):
         final_audit_checks(r, rp)
         latest_round_checks(r, rp)
         final_round_checks(r, rp)
+        latest_audit_round_checks(r, rp)
     finally:
         r.close()

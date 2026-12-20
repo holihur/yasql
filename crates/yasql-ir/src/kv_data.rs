@@ -1554,9 +1554,40 @@ fn cmd_incrby_arg(store: &mut dyn KvStore, args: &[Vec<u8>], sign: i64) -> SqlRe
     let d = delta.checked_mul(sign).ok_or_else(|| error("ERR decrement would overflow"))?;
     incrby_impl(store, &args[0], d)
 }
+fn parse_hex_float_str(s: &str) -> Option<f64> {
+    let (neg, rest) = if let Some(r) = s.strip_prefix('-') { (true, r) }
+        else if let Some(r) = s.strip_prefix('+') { (false, r) } else { (false, s) };
+    let body = rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X"))?;
+    let (mant, pexp) = match body.find(['p', 'P']) {
+        Some(pos) => (&body[..pos], body[pos + 1..].parse::<i32>().ok()?),
+        None => (body, 0),
+    };
+    if mant.is_empty() { return None; }
+    let mut val = 0.0f64;
+    let mut frac = 0i32;
+    let mut dot = false;
+    let mut any = false;
+    for ch in mant.chars() {
+        if ch == '.' { if dot { return None; } dot = true; continue; }
+        let d = ch.to_digit(16)? as f64;
+        any = true;
+        val = val * 16.0 + d;
+        if dot { frac += 1; }
+    }
+    if !any { return None; }
+    let mut v = val * 16.0f64.powi(-frac) * 2.0f64.powi(pexp);
+    if neg { v = -v; }
+    Some(v)
+}
 fn parse_float_input(b: &[u8]) -> SqlResult<f64> {
     let s = std::str::from_utf8(b).map_err(|_| error("ERR value is not a valid float"))?;
-    let v = s.parse::<f64>().map_err(|_| error("ERR value is not a valid float"))?;
+    let t = s.strip_prefix('-').or_else(|| s.strip_prefix('+')).unwrap_or(s);
+    let is_hex = t.starts_with("0x") || t.starts_with("0X");
+    let v = if is_hex {
+        parse_hex_float_str(s).ok_or_else(|| error("ERR value is not a valid float"))?
+    } else {
+        s.parse::<f64>().map_err(|_| error("ERR value is not a valid float"))?
+    };
     if v.is_nan() { return Err(error("ERR value is not a valid float")); }
     Ok(v)
 }
@@ -1573,6 +1604,7 @@ impl Big2 {
     fn trim(&mut self) { while self.0.len() > 1 && *self.0.last().unwrap() == 0 { self.0.pop(); } }
     fn is_zero(&self) -> bool { self.0.iter().all(|x| *x == 0) }
     fn mul_add10(&mut self, d: u32) { let mut carry = d as u64; for x in &mut self.0 { let t = *x as u64 * 10 + carry; *x = t as u32; carry = t >> 32; } if carry > 0 { self.0.push(carry as u32); } }
+    fn mul_add16(&mut self, d: u32) { let mut carry = d as u64; for x in &mut self.0 { let t = *x as u64 * 16 + carry; *x = t as u32; carry = t >> 32; } if carry > 0 { self.0.push(carry as u32); } }
     fn mul10(&mut self) { self.mul_add10(0); }
     fn bit_len(&self) -> usize { let mut i = self.0.len(); while i > 0 && self.0[i-1] == 0 { i -= 1; } if i == 0 { 0 } else { (i-1)*32 + (32 - self.0[i-1].leading_zeros() as usize) } }
     fn bit(&self, i: usize) -> bool { let w = i / 32; w < self.0.len() && ((self.0[w] >> (i % 32)) & 1) != 0 }
@@ -1604,11 +1636,66 @@ impl Big2 {
 #[derive(Clone)]
 struct Ext { neg: bool, m: u64, exp: i32 }
 fn ext_zero() -> Ext { Ext { neg: false, m: 0, exp: 0 } }
+fn ext_from_big2(mut b: Big2, bin_exp: i64, neg: bool) -> Option<Ext> {
+    b.trim();
+    if b.is_zero() { return Some(ext_zero()); }
+    let bl = b.bit_len();
+    if bl > 17000 { return None; }
+    let (m, exp) = if bl >= 64 {
+        let shift = bl - 64;
+        let mut m = 0u64;
+        for i in 0..64 { if b.bit(shift + i) { m |= 1u64 << i; } }
+        let half = b.bit(shift - 1);
+        let lower = b.any_below(shift - 1);
+        let mut exp = bin_exp + shift as i64;
+        if half && (lower || (m & 1) == 1) {
+            let (m2, o) = m.overflowing_add(1);
+            if o { m = 1u64 << 63; exp += 1; } else { m = m2; }
+        }
+        (m, exp)
+    } else {
+        let v = b.to_u64();
+        let sh = (64 - bl) as i64;
+        (v << sh, bin_exp - sh)
+    };
+    if !(-17000..=17000).contains(&exp) { return None; }
+    if m == 0 { return Some(ext_zero()); }
+    Some(Ext { neg, m, exp: exp as i32 })
+}
+fn parse_hex_ext(raw: &str, neg: bool) -> Option<Ext> {
+    let (mant, pexp) = match raw.find(['p', 'P']) {
+        Some(pos) => (&raw[..pos], raw[pos + 1..].parse::<i32>().ok()?),
+        None => (raw, 0),
+    };
+    if mant.is_empty() { return None; }
+    let mut digits: Vec<u32> = Vec::new();
+    let mut frac = 0i64;
+    let mut dot = false;
+    for ch in mant.chars() {
+        if ch == '.' { if dot { return None; } dot = true; continue; }
+        if ch == '_' { return None; }
+        let d = ch.to_digit(16)?;
+        digits.push(d);
+        if dot { frac += 1; }
+    }
+    if digits.is_empty() { return None; }
+    let first = match digits.iter().position(|&d| d != 0) {
+        Some(p) => p,
+        None => return Some(ext_zero()),
+    };
+    let mut b = Big2(vec![0]);
+    for &d in &digits[first..] { b.mul_add16(d); }
+    let bexp = pexp as i64 - 4 * frac;
+    ext_from_big2(b, bexp, neg)
+}
 fn parse_ext_exact(s: &str) -> Option<Ext> {
     if s.is_empty() || s.trim() != s { return None; }
     let mut raw = s;
     let neg = raw.starts_with('-');
     if raw.starts_with('+') || raw.starts_with('-') { raw = &raw[1..]; }
+    if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+        return parse_hex_ext(hex, neg);
+    }
     let (mant, sexp) = match raw.find(['e', 'E']) {
         Some(pos) => (&raw[..pos], raw[pos+1..].parse::<i32>().ok()?),
         None => (raw, 0),
@@ -1624,7 +1711,7 @@ fn parse_ext_exact(s: &str) -> Option<Ext> {
     }
     if digits.is_empty() { return None; }
     let exp10 = sexp as i64 - frac as i64;
-    if !(-27..=400).contains(&exp10) { return None; }
+    if !(-27..=4932).contains(&exp10) { return None; }
     let trimmed = digits.trim_start_matches('0');
     if trimmed.is_empty() { return Some(ext_zero()); }
     if exp10 < 0 {
@@ -1664,26 +1751,9 @@ fn parse_ext_exact(s: &str) -> Option<Ext> {
     }
     let mut b = Big2::from_digits(trimmed.as_bytes());
     for _ in 0..exp10 { b.mul10(); }
-    let bl = b.bit_len();
-    if bl == 0 { return Some(ext_zero()); }
-    if bl > 20000 { return None; }
-    if bl >= 64 {
-        let shift = bl - 64;
-        let mut m = 0u64;
-        for i in 0..64 { if b.bit(shift + i) { m |= 1u64 << i; } }
-        if b.bit(shift - 1) {
-            let (m2, o) = m.overflowing_add(1);
-            if o { return Some(Ext { neg, m: 1u64 << 63, exp: (shift + 1) as i32 }); }
-            m = m2;
-        }
-        Some(Ext { neg, m, exp: shift as i32 })
-    } else {
-        let mut v = 0u64;
-        for i in 0..64 { if b.bit(i) { v |= 1u64 << i; } }
-        let shift = 64 - bl;
-        Some(Ext { neg, m: v << shift, exp: -(shift as i32) })
-    }
+    ext_from_big2(b, 0, neg)
 }
+
 fn add_ext(a: &Ext, b: &Ext) -> Ext {
     if a.m == 0 { return b.clone(); }
     if b.m == 0 { return a.clone(); }
@@ -1752,7 +1822,8 @@ fn cmd_incrbyfloat(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespV
     let delta = parse_float_input(&args[1])?;
     let cur = get_string(store, &args[0])?;
     let exp = cur.as_ref().and_then(|(_, e)| *e);
-    if let Some(text) = cur.as_ref().and_then(|(s, _)| try_ext_incr(s, &args[1])) {
+    let old_bytes = cur.as_ref().map(|(s, _)| s.clone()).unwrap_or_else(|| b"0".to_vec());
+    if let Some(text) = try_ext_incr(&old_bytes, &args[1]) {
         store.set_raw(&args[0], encode_value(&KvValue::Str(text.clone().into_bytes())), exp)?;
         return Ok(bulk(text));
     }
@@ -2159,7 +2230,6 @@ fn cmd_hincrby(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue
     Ok(RespValue::Integer(new))
 }
 fn cmd_hincrbyfloat(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
-    let delta = parse_float_arg(&args[2])?;
     let (mut h, exp) = load_hash(store, &args[0])?.unwrap_or((Vec::new(), live_entry_exp(store, &args[0])?));
     let old_bytes = h.iter().find(|f| f.field == args[1]).map(|f| f.value.clone()).unwrap_or_else(|| b"0".to_vec());
     if let Some(text) = try_ext_incr(&old_bytes, &args[2]) {
@@ -2169,6 +2239,7 @@ fn cmd_hincrbyfloat(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<Resp
         save(store, &args[0], &KvValue::Hash(h), exp)?;
         return Ok(bulk(text));
     }
+    let delta = parse_float_arg(&args[2])?;
     let old = match h.iter().find(|f| f.field == args[1]) {
         Some(f) => parse_float_input(&f.value).map_err(|_| error("ERR hash value is not a float"))?,
         None => 0.0,
@@ -2211,18 +2282,20 @@ fn cmd_hrandfield(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespVa
 fn cmd_hscan(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
     let cursor = parse_cursor(&args[1])? as usize;
     let mut pattern: Option<Vec<u8>> = None;
-    let mut count = 10usize;
+    let mut count_raw = 10i64;
     let mut novalues = false;
     let mut i = 2;
     while i < args.len() {
         match upper(&args[i]).as_str() {
             "MATCH" => { if i + 1 >= args.len() { return Err(syntax()); } pattern = Some(args[i + 1].clone()); i += 2; }
-            "COUNT" => { if i + 1 >= args.len() { return Err(syntax()); } count = parse_i64(&args[i + 1])?.max(1) as usize; i += 2; }
+            "COUNT" => { if i + 1 >= args.len() { return Err(syntax()); } count_raw = parse_i64(&args[i + 1])?; i += 2; }
             "NOVALUES" => { novalues = true; i += 1; }
             _ => return Err(syntax()),
         }
     }
     let h = load_hash(store, &args[0])?.map(|(h, _)| h).unwrap_or_default();
+    if count_raw <= 0 { return Err(syntax()); }
+    let count = count_raw as usize;
     if cursor >= h.len() { return Ok(RespValue::Array(Some(vec![bulk("0"), RespValue::Array(Some(vec![]))]))); }
     let end = (cursor + count).min(h.len());
     let next = if end < h.len() { end.to_string() } else { "0".to_string() };
@@ -2884,17 +2957,19 @@ fn cmd_sintercard(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespVa
 fn cmd_sscan(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
     let cursor = parse_cursor(&args[1])? as usize;
     let mut pattern: Option<Vec<u8>> = None;
-    let mut count = 10usize;
+    let mut count_raw = 10i64;
     let mut i = 2;
     while i < args.len() {
         match upper(&args[i]).as_str() {
             "MATCH" => { if i + 1 >= args.len() { return Err(syntax()); } pattern = Some(args[i + 1].clone()); i += 2; }
-            "COUNT" => { if i + 1 >= args.len() { return Err(syntax()); } count = parse_i64(&args[i + 1])?.max(1) as usize; i += 2; }
+            "COUNT" => { if i + 1 >= args.len() { return Err(syntax()); } count_raw = parse_i64(&args[i + 1])?; i += 2; }
             "NOVALUES" => return Err(error("ERR NOVALUES option can only be used in HSCAN")),
             _ => return Err(syntax()),
         }
     }
     let s = get_set(store, &args[0])?.map(|(s, _)| s).unwrap_or_default();
+    if count_raw <= 0 { return Err(syntax()); }
+    let count = count_raw as usize;
     if cursor >= s.len() { return Ok(RespValue::Array(Some(vec![bulk("0"), RespValue::Array(Some(vec![]))]))); }
     let end = (cursor + count).min(s.len());
     let next = if end < s.len() { end.to_string() } else { "0".to_string() };

@@ -898,19 +898,26 @@ fn eval_lua(
     if let Ok(f) = lua.create_function(|_, _args: MultiValue| Ok(LuaValue::Nil)) {
         let _ = redis_tbl.set("debug", f);
     }
-    let acl_check = lua.create_function(|_, args: MultiValue| -> mlua::Result<i64> {
+    let acl_check = lua.create_function(|_, args: MultiValue| -> mlua::Result<LuaValue> {
         let vals: Vec<LuaValue> = args.into_iter().collect();
-        if vals.is_empty() { return Ok(0); }
+        if vals.is_empty() {
+            return Err(mlua::Error::RuntimeError(
+                "ERR Please specify at least one argument for this redis lib call".into(),
+            ));
+        }
         let mut argv = Vec::with_capacity(vals.len());
         for v in &vals {
             match lua_arg_bytes(v) {
                 Ok(b) => argv.push(b),
-                Err(_) => return Ok(0),
+                Err(msg) => return Err(mlua::Error::RuntimeError(msg)),
             }
         }
-        let Ok(resolved) = crate::commands::resolve_command(&argv) else { return Ok(0); };
-        if crate::commands::validate_arity(resolved.spec, argv.len()).is_err() { return Ok(0); }
-        Ok(1)
+        if crate::commands::resolve_command(&argv).is_err() {
+            return Err(mlua::Error::RuntimeError(
+                "ERR Invalid command passed to redis.acl_check_cmd()".into(),
+            ));
+        }
+        Ok(LuaValue::Boolean(true))
     });
     if let Ok(f) = acl_check { let _ = redis_tbl.set("acl_check_cmd", f); }
     let _ = redis_tbl.set("LOG_DEBUG", 0);
