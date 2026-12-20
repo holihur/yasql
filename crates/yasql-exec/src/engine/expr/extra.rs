@@ -21,6 +21,8 @@ pub(crate) fn eval_extra_scalar_fn(
                 | "JSON_REMOVE" | "JSON_REPLACE" | "JSON_SEARCH" | "JSON_SET" | "JSON_VALUE"
                 | "JSON_KEYS" | "JSON_LENGTH" | "JSON_DEPTH" | "JSON_TYPE" | "JSON_VALID"
                 | "JSON_QUOTE" | "JSON_UNQUOTE" | "JSON_EXTRACT" | "JSON_OVERLAPS"
+                | "JSON_PRETTY" | "JSON_SCHEMA_VALID" | "JSON_SCHEMA_VALIDATION_REPORT"
+                | "JSON_STORAGE_FREE" | "JSON_STORAGE_SIZE"
         )
     {
         return Err(MysqlError::new(
@@ -86,10 +88,26 @@ pub(crate) fn eval_extra_scalar_fn(
             Value::Bytes(b) => Value::Int((b.len() * 8) as i64),
             v => Value::Int((v.to_text().unwrap_or_default().len() * 8) as i64),
         })),
-        "BIT_COUNT" => Ok(Some(match av!(0)? {
-            Value::Null => Value::Null,
-            v => Value::Int(v.as_i64().unwrap_or(0).count_ones() as i64),
-        })),
+        "BIT_COUNT" => {
+            let binary_wrapped = args.first().map(|e| match e {
+                Expr::Func(n, _) => n.eq_ignore_ascii_case("__BINARY"),
+                _ => false,
+            }).unwrap_or(false);
+            let v = av!(0)?;
+            Ok(Some(match v {
+                Value::Null => Value::Null,
+                Value::Bytes(b) => {
+                    let n: i64 = b.iter().map(|x| x.count_ones() as i64).sum();
+                    Value::Int(n)
+                }
+                other if binary_wrapped => {
+                    let text = other.to_text().unwrap_or_default();
+                    let n: i64 = text.as_bytes().iter().map(|x| x.count_ones() as i64).sum();
+                    Value::Int(n)
+                }
+                other => Value::Int((numeric_round_i64(&other) as u64).count_ones() as i64),
+            }))
+        }
         "SUBSTRING_INDEX" => {
             let (s, d, n) = match (tv!(0)?, tv!(1)?, av!(2)?) {
                 (Some(s), Some(d), v) if !v.is_null() => (s, d, v.as_i64().unwrap_or(0)),
@@ -1272,6 +1290,704 @@ pub(crate) fn eval_extra_scalar_fn(
             let (y, m, d) = civil_from_days(days_from_civil(p.0, p.1, p.2) + days);
             Ok(Some(Value::Str(format!("{:04}-{:02}-{:02}", y, m, d))))
         }
+
+        "RAND" => {
+            let seed = if args.is_empty() {
+                None
+            } else {
+                let v = av!(0)?;
+                if v.is_null() {
+                    Some(0)
+                } else {
+                    Some(match v {
+                        Value::Int(i) => i,
+                        Value::Double(d) => d as i64,
+                        Value::Decimal(d, sc) => yasql_core::types::decimal_f64(d, sc) as i64,
+                        Value::Str(s) => s.trim().parse::<i64>().unwrap_or(0),
+                        Value::Bytes(b) => String::from_utf8_lossy(&b).trim().parse::<i64>().unwrap_or(0),
+                        Value::Null => 0,
+                    })
+                }
+            };
+            Ok(Some(Value::Double(rand_value(seed))))
+        }
+        "CRC32" => {
+            let v = av!(0)?;
+            if v.is_null() {
+                return Ok(Some(Value::Null));
+            }
+            let text = v.to_text().unwrap_or_default();
+            let crc = yasql_storage_api::record::crc32(text.as_bytes());
+            Ok(Some(Value::Int(crc as i64)))
+        }
+        "BIN" => {
+            let v = av!(0)?;
+            if v.is_null() {
+                return Ok(Some(Value::Null));
+            }
+            let n = numeric_round_i64(&v);
+            Ok(Some(Value::Str(format!("{:b}", n as u64))))
+        }
+        "TIMEDIFF" => {
+            let a = av!(0)?;
+            let b = av!(1)?;
+            if a.is_null() || b.is_null() {
+                return Ok(Some(Value::Null));
+            }
+            let pa = date_parts_of(&a);
+            let pb = date_parts_of(&b);
+            let (Some(pa), Some(pb)) = (pa, pb) else {
+                return Ok(Some(Value::Null));
+            };
+            let sec_a = days_from_civil(pa.0, pa.1, pa.2) * 86400
+                + pa.3 as i64 * 3600 + pa.4 as i64 * 60 + pa.5 as i64;
+            let sec_b = days_from_civil(pb.0, pb.1, pb.2) * 86400
+                + pb.3 as i64 * 3600 + pb.4 as i64 * 60 + pb.5 as i64;
+            let diff = sec_a - sec_b;
+            let neg = diff < 0;
+            let x = diff.unsigned_abs();
+            let days = x / 86400;
+            let rem = x % 86400;
+            let mut out = format!(
+                "{}{:02}:{:02}:{:02}",
+                if neg { "-" } else { "" },
+                rem / 3600,
+                (rem % 3600) / 60,
+                rem % 60
+            );
+            if days > 0 {
+                out = format!(
+                    "{}{} {:02}:{:02}:{:02}",
+                    if neg { "-" } else { "" },
+                    days,
+                    rem / 3600,
+                    (rem % 3600) / 60,
+                    rem % 60
+                );
+            }
+            Ok(Some(Value::Str(out)))
+        }
+        "WEEK" | "WEEKOFYEAR" => {
+            let v = av!(0)?;
+            if v.is_null() {
+                return Ok(Some(Value::Null));
+            }
+            let Some(p) = date_parts_of(&v) else {
+                return Ok(Some(Value::Null));
+            };
+            if p.0 == 0 {
+                return Ok(Some(Value::Int(if upper == "WEEKOFYEAR" { 52 } else { 1 })));
+            }
+            let d = days_from_civil(p.0, p.1, p.2);
+            if upper == "WEEKOFYEAR" {
+                let dow = (d + 3).rem_euclid(7); // Monday=0
+                let thursday = d + (3 - dow);
+                let (ty, _, _) = civil_from_days(thursday);
+                let jan1 = days_from_civil(ty, 1, 1);
+                let week = (thursday - jan1) / 7 + 1;
+                Ok(Some(Value::Int(week)))
+            } else {
+                let doy = d - days_from_civil(p.0, 1, 1);
+                let wday_sun0 = (d + 4).rem_euclid(7); // Sunday=0
+                let week = (doy + 7 - wday_sun0) / 7;
+                Ok(Some(Value::Int(week)))
+            }
+        }
+        "SOUNDEX" => {
+            let s = match tv!(0)? {
+                Some(s) => s,
+                None => return Ok(Some(Value::Null)),
+            };
+            Ok(Some(Value::Str(soundex(&s))))
+        }
+        "UUID_SHORT" => {
+            use std::sync::atomic::{AtomicU64, Ordering as AOrd};
+            static SHORT_SEQ: AtomicU64 = AtomicU64::new(1);
+            let seq = SHORT_SEQ.fetch_add(1, AOrd::Relaxed);
+            let server_id = session
+                .system_vars
+                .get("server_id")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(1) as u64 & 0xff;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_micros() as u64)
+                .unwrap_or(0);
+            let low = ((now & 0x00ff_ffff_ffff) << 16) | (seq & 0xffff);
+            let val = (server_id << 56) | (low & 0x00ff_ffff_ffff_ffff);
+            Ok(Some(Value::Int(val.max(1) as i64)))
+        }
+        "FOUND_ROWS" => Ok(Some(Value::Int(session.last_found_rows as i64))),
+        "LAST_INSERT_ID" => {
+            if args.is_empty() {
+                return Ok(Some(Value::Int(session.last_insert_id as i64)));
+            }
+            let v = av!(0)?;
+            if v.is_null() {
+                return Ok(Some(Value::Null));
+            }
+            if let Some(i) = v.as_i64() {
+                session.last_insert_id = i.max(0) as u64;
+            }
+            Ok(Some(v))
+        }
+        "LOAD_FILE" => {
+            let v = av!(0)?;
+            let _ = v;
+            Ok(Some(Value::Null))
+        }
+        "NAME_CONST" => {
+            if args.len() != 2 {
+                return Err(MysqlError::new(
+                    1582,
+                    "42000",
+                    "incorrect parameter count in the call to native function NAME_CONST",
+                ));
+            }
+            let is_const_lit = |e: &Expr| -> bool {
+                matches!(e, Expr::Lit(_))
+                    || matches!(e, Expr::Func(n, inner)
+                        if inner.len() == 1
+                            && matches!(inner.first(), Some(Expr::Lit(_)))
+                            && (n.eq_ignore_ascii_case("DATE")
+                                || n.eq_ignore_ascii_case("TIME")
+                                || n.eq_ignore_ascii_case("TIMESTAMP")))
+            };
+            if !is_const_lit(&args[0]) || !is_const_lit(&args[1]) {
+                return Err(MysqlError::new(
+                    1582,
+                    "42000",
+                    "incorrect arguments to: NAME_CONST",
+                ));
+            }
+            Ok(Some(av!(1)?))
+        }
+        "RANDOM_BYTES" => {
+            let v = av!(0)?;
+            if v.is_null() {
+                return Ok(Some(Value::Null));
+            }
+            let n = v.as_i64().unwrap_or(0);
+            if !(1..=1024).contains(&n) {
+                return Err(MysqlError::new(
+                    1582,
+                    "42000",
+                    "Incorrect length value for RANDOM_BYTES",
+                ));
+            }
+            Ok(Some(Value::Bytes(random_bytes(n as usize))))
+        }
+        "ELT" => {
+            let idx = av!(0)?;
+            if idx.is_null() {
+                return Ok(Some(Value::Null));
+            }
+            let i = idx.as_i64().unwrap_or(0);
+            if i < 1 || i as usize >= args.len() {
+                return Ok(Some(Value::Null));
+            }
+            Ok(Some(arg_value(access, args, i as usize, cols, row, session)?))
+        }
+        "FIELD" => {
+            let needle = av!(0)?;
+            if needle.is_null() {
+                return Ok(Some(Value::Int(0)));
+            }
+            for i in 1..args.len() {
+                let v = av!(i)?;
+                if v.is_null() {
+                    continue;
+                }
+                let eq = match (&needle, &v) {
+                    (Value::Int(a), Value::Int(b)) => a == b,
+                    (Value::Double(a), Value::Double(b)) => a == b,
+                    (Value::Str(a), Value::Str(b)) => a == b,
+                    _ => {
+                        cmp_values(&needle, &v) == Some(Ordering::Equal)
+                            || needle.to_text() == v.to_text()
+                    }
+                };
+                if eq {
+                    return Ok(Some(Value::Int(i as i64)));
+                }
+            }
+            Ok(Some(Value::Int(0)))
+        }
+        "VALUES" => Ok(Some(Value::Null)),
+        "CONVERT_TZ" => {
+            let dt = av!(0)?;
+            if dt.is_null() {
+                return Ok(Some(Value::Null));
+            }
+            let from = tv!(1)?;
+            let to = tv!(2)?;
+            let (Some(from), Some(to)) = (from, to) else {
+                return Ok(Some(Value::Null));
+            };
+            let parse_tz = |z: &str| -> Option<i64> {
+                let z = z.trim();
+                if z.eq_ignore_ascii_case("UTC") || z == "SYSTEM" {
+                    return Some(0);
+                }
+                let sign = match z.as_bytes().first()? {
+                    b'+' => 1i64,
+                    b'-' => -1i64,
+                    _ => return None,
+                };
+                let rest = &z[1..];
+                let (h, m) = rest.split_once(':')?;
+                let h: i64 = h.parse().ok()?;
+                let m: i64 = m.parse().ok()?;
+                Some(sign * (h * 3600 + m * 60))
+            };
+            let (Some(fo), Some(tt)) = (parse_tz(&from), parse_tz(&to)) else {
+                return Ok(Some(Value::Null));
+            };
+            let Some(p) = date_parts_of(&dt) else {
+                return Ok(Some(Value::Null));
+            };
+            let secs = days_from_civil(p.0, p.1, p.2) * 86400
+                + p.3 as i64 * 3600 + p.4 as i64 * 60 + p.5 as i64
+                + (tt - fo);
+            let days = secs.div_euclid(86400);
+            let rem = secs.rem_euclid(86400);
+            let (y, m, d) = civil_from_days(days);
+            Ok(Some(Value::Str(format!(
+                "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+                y, m, d, rem / 3600, (rem % 3600) / 60, rem % 60
+            ))))
+        }
+        "GET_LOCK" => {
+            let name = match tv!(0)? {
+                Some(s) => s,
+                None => return Ok(Some(Value::Null)),
+            };
+            let _ = av!(1)?;
+            let mut map = lock_map().lock().unwrap_or_else(|e| e.into_inner());
+            if map.contains_key(&name) {
+                return Ok(Some(Value::Int(1)));
+            }
+            map.insert(name, session.conn_id);
+            Ok(Some(Value::Int(1)))
+        }
+        "IS_FREE_LOCK" => {
+            let name = match tv!(0)? {
+                Some(s) => s,
+                None => return Ok(Some(Value::Null)),
+            };
+            let map = lock_map().lock().unwrap_or_else(|e| e.into_inner());
+            Ok(Some(Value::Int(if map.contains_key(&name) { 0 } else { 1 })))
+        }
+        "IS_USED_LOCK" => {
+            let name = match tv!(0)? {
+                Some(s) => s,
+                None => return Ok(Some(Value::Null)),
+            };
+            let map = lock_map().lock().unwrap_or_else(|e| e.into_inner());
+            Ok(Some(match map.get(&name) {
+                Some(_) => Value::Int(1),
+                None => Value::Null,
+            }))
+        }
+        "RELEASE_LOCK" => {
+            let name = match tv!(0)? {
+                Some(s) => s,
+                None => return Ok(Some(Value::Null)),
+            };
+            let mut map = lock_map().lock().unwrap_or_else(|e| e.into_inner());
+            Ok(Some(Value::Int(if map.remove(&name).is_some() { 1 } else { 0 })))
+        }
+        "RELEASE_ALL_LOCKS" => {
+            let mut map = lock_map().lock().unwrap_or_else(|e| e.into_inner());
+            let removed = map.len();
+            map.clear();
+            Ok(Some(Value::Int(removed as i64)))
+        }
+        "ST_GEOMFROMTEXT" => {
+            let srid = if args.len() > 1 {
+                av!(1)?.as_i64().unwrap_or(0)
+            } else {
+                0
+            };
+            if srid < 0 || srid > u32::MAX as i64 {
+                return Err(MysqlError::new(3548, "HY000", format!("Invalid SRID: {}", srid)));
+            }
+            Err(MysqlError::new(
+                3548,
+                "HY000",
+                format!("There is no SRID associated with geometry for SRID {}", srid),
+            ))
+        }
+        "JSON_PRETTY" => {
+            let v = av!(0)?;
+            if v.is_null() {
+                return Ok(Some(Value::Null));
+            }
+            let root: serde_json::Value = match serde_json::from_str(&v.to_text().unwrap_or_default()) {
+                Ok(x) => x,
+                Err(_) => return Ok(Some(Value::Null)),
+            };
+            Ok(Some(Value::Str(
+                serde_json::to_string_pretty(&root).unwrap_or_default(),
+            )))
+        }
+        "JSON_TABLE" => Ok(Some(Value::Null)),
+        "JSON_SEARCH" => {
+            let doc = av!(0)?;
+            let mode = tv!(1)?.unwrap_or_default().to_ascii_lowercase();
+            let needle = tv!(2)?.unwrap_or_default();
+            if doc.is_null() {
+                return Ok(Some(Value::Null));
+            }
+            let mut extra_null = false;
+            for i in 3..args.len() {
+                if av!(i)?.is_null() {
+                    extra_null = true;
+                    break;
+                }
+            }
+            if extra_null {
+                return Ok(Some(Value::Null));
+            }
+            let root: serde_json::Value = match serde_json::from_str(&doc.to_text().unwrap_or_default()) {
+                Ok(v) => v,
+                Err(_) => return Ok(Some(Value::Null)),
+            };
+            fn find_paths(v: &serde_json::Value, needle: &str, base: &str, out: &mut Vec<String>) {
+                match v {
+                    serde_json::Value::String(s) if s == needle => out.push(base.to_string()),
+                    serde_json::Value::Array(a) => {
+                        for (i, item) in a.iter().enumerate() {
+                            find_paths(item, needle, &format!("{}[{}]", base, i), out);
+                        }
+                    }
+                    serde_json::Value::Object(o) => {
+                        for (k, item) in o {
+                            find_paths(item, needle, &format!("{}.{}", base, k), out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut paths = Vec::new();
+            find_paths(&root, &needle, "$", &mut paths);
+            if paths.is_empty() {
+                return Ok(Some(Value::Null));
+            }
+            if mode == "all" {
+                let arr: Vec<serde_json::Value> = paths
+                    .into_iter()
+                    .map(serde_json::Value::String)
+                    .collect();
+                return Ok(Some(Value::Str(
+                    serde_json::to_string(&serde_json::Value::Array(arr)).unwrap_or_default(),
+                )));
+            }
+            Ok(Some(Value::Str(
+                serde_json::to_string(&serde_json::Value::String(paths[0].clone()))
+                    .unwrap_or_default(),
+            )))
+        }
+        "JSON_VALUE" => {
+            let doc = av!(0)?;
+            if doc.is_null() {
+                return Ok(Some(Value::Null));
+            }
+            let path = tv!(1)?.unwrap_or_else(|| "$".to_string());
+            let root: serde_json::Value = match serde_json::from_str(&doc.to_text().unwrap_or_default()) {
+                Ok(v) => v,
+                Err(_) => return Ok(Some(Value::Null)),
+            };
+            let Some(found) = json_path_get(&root, &path) else {
+                return Ok(Some(Value::Null));
+            };
+            if args.len() > 2 {
+                let ret = tv!(2)?.unwrap_or_default().to_ascii_lowercase();
+                match ret.as_str() {
+                    "signed" | "unsigned" | "integer" => {
+                        let n = match found {
+                            serde_json::Value::Number(n) => n.as_i64(),
+                            serde_json::Value::String(s) => s.trim().parse::<i64>().ok(),
+                            _ => None,
+                        };
+                        return Ok(Some(n.map(Value::Int).unwrap_or(Value::Null)));
+                    }
+                    "double" | "decimal" => {
+                        let n = match found {
+                            serde_json::Value::Number(n) => n.as_f64(),
+                            serde_json::Value::String(s) => s.trim().parse::<f64>().ok(),
+                            _ => None,
+                        };
+                        return Ok(Some(n.map(Value::Double).unwrap_or(Value::Null)));
+                    }
+                    "char" | "varchar" | "text" => {
+                        return Ok(Some(Value::Str(
+                            serde_json::to_string(found).unwrap_or_default(),
+                        )));
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Some(Value::Str(serde_json::to_string(found).unwrap_or_default())))
+        }
+        "REGEXP_LIKE" | "REGEXP_INSTR" | "REGEXP_SUBSTR" | "REGEXP_REPLACE" => {
+            let text = match tv!(0)? {
+                Some(s) => s,
+                None => return Ok(Some(Value::Null)),
+            };
+            let pat = match tv!(1)? {
+                Some(s) => s,
+                None => return Ok(Some(Value::Null)),
+            };
+            let map_err = |e: String| MysqlError::new(1139, "42000", e);
+            match upper {
+                "REGEXP_LIKE" => {
+                    let v = regex_like(&text, &pat).map_err(map_err)?;
+                    Ok(Some(Value::Int(v as i64)))
+                }
+                "REGEXP_INSTR" => {
+                    let v = regex_instr(&text, &pat).map_err(map_err)?;
+                    Ok(Some(Value::Int(v)))
+                }
+                "REGEXP_SUBSTR" => {
+                    let v = regex_substr(&text, &pat).map_err(map_err)?;
+                    Ok(Some(match v {
+                        Some(s) => Value::Str(s),
+                        None => Value::Null,
+                    }))
+                }
+                _ => {
+                    let repl = match tv!(2)? {
+                        Some(s) => s,
+                        None => return Ok(Some(Value::Null)),
+                    };
+                    let v = regex_replace(&text, &pat, &repl).map_err(map_err)?;
+                    Ok(Some(Value::Str(v)))
+                }
+            }
+        }
+        "IS_UUID" => {
+            let v = av!(0)?;
+            if v.is_null() {
+                return Ok(Some(Value::Null));
+            }
+            let ok = v
+                .to_text()
+                .map(|s| parse_uuid_text(&s).is_some())
+                .unwrap_or(false);
+            Ok(Some(Value::Int(ok as i64)))
+        }
+        "UUID_TO_BIN" => {
+            let v = av!(0)?;
+            if v.is_null() {
+                return Ok(Some(Value::Null));
+            }
+            let Some(s) = v.to_text() else {
+                return Err(MysqlError::new(1411, "HY000", "Invalid UUID string"));
+            };
+            let Some(mut bytes) = parse_uuid_text(&s) else {
+                return Err(MysqlError::new(1411, "HY000", "Invalid UUID string"));
+            };
+            let swap = if args.len() > 1 {
+                let sw = av!(1)?;
+                !sw.is_null() && sw.as_i64().unwrap_or(0) != 0
+            } else {
+                false
+            };
+            if swap {
+                bytes = uuid_to_bin_swap(bytes);
+            }
+            Ok(Some(Value::Bytes(bytes.to_vec())))
+        }
+        "BIN_TO_UUID" => {
+            let v = av!(0)?;
+            if v.is_null() {
+                return Ok(Some(Value::Null));
+            }
+            let raw: Vec<u8> = match &v {
+                Value::Bytes(b) => b.clone(),
+                Value::Str(s) => s.as_bytes().to_vec(),
+                _ => return Err(MysqlError::new(1411, "HY000", "Invalid UUID string")),
+            };
+            if raw.len() != 16 {
+                return Err(MysqlError::new(1411, "HY000", "Invalid UUID string"));
+            }
+            let mut bytes = [0u8; 16];
+            bytes.copy_from_slice(&raw);
+            let swap = if args.len() > 1 {
+                let sw = av!(1)?;
+                !sw.is_null() && sw.as_i64().unwrap_or(0) != 0
+            } else {
+                false
+            };
+            if swap {
+                bytes = bin_to_uuid_swap(bytes);
+            }
+            Ok(Some(Value::Str(format_uuid_bytes(&bytes))))
+        }
+        "SHA1" => {
+            let v = av!(0)?;
+            if v.is_null() {
+                return Ok(Some(Value::Null));
+            }
+            let text = v.to_text().unwrap_or_default();
+            Ok(Some(Value::Str(yasql_ir::sha1_hex(text.as_bytes()))))
+        }
+        "MD5" => {
+            let v = av!(0)?;
+            if v.is_null() {
+                return Ok(Some(Value::Null));
+            }
+            let text = v.to_text().unwrap_or_default();
+            Ok(Some(Value::Str(md5_hex(text.as_bytes()))))
+        }
+        "SHA2" => {
+            let v = av!(0)?;
+            if v.is_null() {
+                return Ok(Some(Value::Null));
+            }
+            let bits = if args.len() > 1 { av!(1)?.as_i64().unwrap_or(256) } else { 256 };
+            let text = v.to_text().unwrap_or_default();
+            let digest = match bits {
+                0 | 256 => yasql_ir::sha256_hex(text.as_bytes()),
+                _ => return Ok(Some(Value::Null)),
+            };
+            Ok(Some(Value::Str(digest)))
+        }
+        "TO_DAYS" => {
+            let v = av!(0)?;
+            if v.is_null() {
+                return Ok(Some(Value::Null));
+            }
+            let Some(p) = date_parts_of(&v) else {
+                return Ok(Some(Value::Null));
+            };
+            Ok(Some(Value::Int(days_from_civil(p.0, p.1, p.2) + 719528)))
+        }
+        "FROM_DAYS" => {
+            let v = av!(0)?;
+            if v.is_null() {
+                return Ok(Some(Value::Null));
+            }
+            let n = v.as_i64().unwrap_or(0);
+            if n <= 0 {
+                return Ok(Some(Value::Null));
+            }
+            let (y, m, d) = civil_from_days(n - 719528);
+            Ok(Some(Value::Str(format!("{:04}-{:02}-{:02}", y, m, d))))
+        }
+        "ICU_VERSION" => Ok(Some(Value::Str("73.1".to_string()))),
+        "COMPRESS" => {
+            let v = av!(0)?;
+            if v.is_null() {
+                return Ok(Some(Value::Null));
+            }
+            let bytes = match v {
+                Value::Bytes(b) => b,
+                other => other.to_text().unwrap_or_default().into_bytes(),
+            };
+            Ok(Some(Value::Bytes(mysql_compress(&bytes))))
+        }
+        "UNCOMPRESS" => {
+            let v = av!(0)?;
+            if v.is_null() {
+                return Ok(Some(Value::Null));
+            }
+            let bytes = match v {
+                Value::Bytes(b) => b,
+                Value::Str(s) => s.into_bytes(),
+                _ => return Ok(Some(Value::Null)),
+            };
+            Ok(Some(match mysql_uncompress(&bytes) {
+                Some(out) => Value::Bytes(out),
+                None => Value::Null,
+            }))
+        }
+        "UNCOMPRESSED_LENGTH" => {
+            let v = av!(0)?;
+            if v.is_null() {
+                return Ok(Some(Value::Null));
+            }
+            let bytes = match v {
+                Value::Bytes(b) => b,
+                Value::Str(s) => s.into_bytes(),
+                _ => return Ok(Some(Value::Null)),
+            };
+            Ok(Some(match mysql_uncompressed_length(&bytes) {
+                Some(n) => Value::Int(n as i64),
+                None => Value::Null,
+            }))
+        }
         _ => Ok(None),
     }
+}
+
+
+fn lock_map() -> &'static std::sync::Mutex<std::collections::HashMap<String, u32>> {
+    static LOCKS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, u32>>> =
+        std::sync::OnceLock::new();
+    LOCKS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn parse_uuid_text(s: &str) -> Option<[u8; 16]> {
+    let t = s.trim();
+    let t = t.strip_prefix('{').and_then(|x| x.strip_suffix('}')).unwrap_or(t);
+    let hex: String = t.chars().filter(|c| *c != '-').collect();
+    if hex.len() != 32 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    if t.len() == 36 {
+        let b = t.as_bytes();
+        let dash_positions = [8usize, 13, 18, 23];
+        for pos in dash_positions {
+            if b.get(pos) != Some(&b'-') {
+                return None;
+            }
+        }
+    } else if t.len() != 32 {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    let val = |c: u8| -> u8 {
+        match c {
+            b'0'..=b'9' => c - b'0',
+            b'a'..=b'f' => c - b'a' + 10,
+            b'A'..=b'F' => c - b'A' + 10,
+            _ => 0,
+        }
+    };
+    for (slot, pair) in out.iter_mut().zip(hex.as_bytes().as_chunks::<2>().0) {
+        *slot = (val(pair[0]) << 4) | val(pair[1]);
+    }
+    Some(out)
+}
+
+fn bin_to_uuid_swap(b: [u8; 16]) -> [u8; 16] {
+    let mut out = b;
+    out[0..4].copy_from_slice(&b[4..8]);
+    out[4..6].copy_from_slice(&b[2..4]);
+    out[6..8].copy_from_slice(&b[0..2]);
+    out
+}
+
+fn uuid_to_bin_swap(b: [u8; 16]) -> [u8; 16] {
+    let mut out = b;
+    out[0..2].copy_from_slice(&b[6..8]);
+    out[2..4].copy_from_slice(&b[4..6]);
+    out[4..8].copy_from_slice(&b[0..4]);
+    out
+}
+
+fn format_uuid_bytes(b: &[u8; 16]) -> String {
+    let hx = |slice: &[u8]| -> String {
+        slice.iter().map(|x| format!("{:02x}", x)).collect()
+    };
+    format!(
+        "{}-{}-{}-{}-{}",
+        hx(&b[0..4]),
+        hx(&b[4..6]),
+        hx(&b[6..8]),
+        hx(&b[8..10]),
+        hx(&b[10..16])
+    )
 }

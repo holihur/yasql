@@ -140,6 +140,22 @@ impl GroupCheck<'_> {
     }
 }
 
+fn filter_eq_col_lit(e: &Expr, name: &str) -> bool {
+    match e {
+        Expr::Bin(l, BinOp::Eq, r) => {
+            (matches!(&**l, Expr::Col(c) if c.eq_ignore_ascii_case(name)) && matches!(&**r, Expr::Lit(_)))
+                || (matches!(&**r, Expr::Col(c) if c.eq_ignore_ascii_case(name)) && matches!(&**l, Expr::Lit(_)))
+                || filter_eq_col_lit(l, name)
+                || filter_eq_col_lit(r, name)
+        }
+        Expr::Bin(l, BinOp::And, r) | Expr::Bin(l, BinOp::Or, r) => {
+            filter_eq_col_lit(l, name) || filter_eq_col_lit(r, name)
+        }
+        Expr::Not(x) => filter_eq_col_lit(x, name),
+        _ => false,
+    }
+}
+
 pub(crate) fn validate_only_full_group_by(
     session: &Session,
     sel: &SelectStmt,
@@ -209,7 +225,10 @@ pub(crate) fn validate_only_full_group_by(
             continue;
         }
         if let Ok(idx) = resolve_column(src_cols, name) {
-            if !pk_dependent && !check.group_cols.contains(&idx) {
+            if !pk_dependent
+                && !check.group_cols.contains(&idx)
+                && !filter_eq_col_lit(sel.filter.as_ref().unwrap_or(&Expr::Lit(Value::Null)), name)
+            {
                 return Err(group_by_error(name));
             }
         }
@@ -665,7 +684,7 @@ pub(crate) fn exec_select_single(
                         && sel.offset == 0
                         && sel.order.len() == 1
                         && sel.limit.is_some()
-                        && aggregate_specs(&sel.items, &sel.having).is_empty()
+                        && select_aggregate_specs(sel).is_empty()
                     {
                         let (oname, asc) = &sel.order[0];
                         if !oname.starts_with("__expr:") {
@@ -1015,7 +1034,7 @@ pub(crate) fn exec_select_single(
         }
         matched = fresh_rows;
     }
-    let specs = aggregate_specs(&sel.items, &sel.having);
+    let specs = select_aggregate_specs(sel);
     let grouped = !sel.group_by.is_empty() || !specs.is_empty();
     validate_only_full_group_by(
         session,
@@ -1191,6 +1210,7 @@ pub(crate) fn exec_select_single(
     // Row that ORDER BY evaluates against for each output row (the source row,
     // or the group's first row for grouped queries).
     let mut origin_rows: Vec<Vec<Value>> = Vec::with_capacity(matched.len());
+    let mut row_aggs: Vec<Option<HashMap<String, Value>>> = Vec::with_capacity(matched.len());
 
     if grouped {
         let group_exprs = resolve_group_by(&sel.group_by, &sel.items)?;
@@ -1232,7 +1252,8 @@ pub(crate) fn exec_select_single(
                 aggs.insert(expr_text(spec), v);
             }
             if let Some(h) = &sel.having {
-                let rewritten = substitute_aggs(h, &aggs);
+                let h = substitute_select_aliases(h, &sel.items, &src_cols);
+                let rewritten = substitute_aggs(&h, &aggs);
                 if !eval_bool(access, &rewritten, &src_cols, &first, session)? {
                     continue;
                 }
@@ -1270,6 +1291,7 @@ pub(crate) fn exec_select_single(
             }
             out_rows.push(out);
             origin_rows.push(ctx.first.clone());
+            row_aggs.push(Some(ctx.aggs.clone()));
         }
     } else {
         for (ri, row) in matched.iter().enumerate() {
@@ -1286,6 +1308,7 @@ pub(crate) fn exec_select_single(
             }
             out_rows.push(out);
             origin_rows.push(row.values.clone());
+            row_aggs.push(None);
         }
     }
 
@@ -1295,6 +1318,8 @@ pub(crate) fn exec_select_single(
         if let Some(h) = &sel.having {
             let mut kept_rows = Vec::with_capacity(out_rows.len());
             let mut kept_origin = Vec::with_capacity(origin_rows.len());
+            let mut kept_aggs = Vec::with_capacity(row_aggs.len());
+            let old_aggs = std::mem::take(&mut row_aggs);
             for (i, row) in out_rows.into_iter().enumerate() {
                 let keep = match eval_bool(access, h, &out_cols, &row, session) {
                     Ok(v) => v,
@@ -1303,10 +1328,12 @@ pub(crate) fn exec_select_single(
                 if keep {
                     kept_rows.push(row);
                     kept_origin.push(origin_rows[i].clone());
+                    kept_aggs.push(old_aggs.get(i).cloned().flatten());
                 }
             }
             out_rows = kept_rows;
             origin_rows = kept_origin;
+            row_aggs = kept_aggs;
         }
     }
 
@@ -1314,7 +1341,10 @@ pub(crate) fn exec_select_single(
     if sel.distinct {
         let mut seen = std::collections::HashSet::new();
         let mut unique = Vec::with_capacity(out_rows.len());
-        for row in out_rows.drain(..) {
+        let mut unique_origin = Vec::with_capacity(origin_rows.len());
+        let mut unique_aggs = Vec::with_capacity(row_aggs.len());
+        let old_aggs = std::mem::take(&mut row_aggs);
+        for (ri, row) in out_rows.drain(..).enumerate() {
             let mut key = Vec::with_capacity(row.len());
             for (i, v) in row.iter().enumerate() {
                 let coll = match proj.get(i) {
@@ -1340,9 +1370,13 @@ pub(crate) fn exec_select_single(
             }
             if seen.insert(key) {
                 unique.push(row);
+                unique_origin.push(origin_rows[ri].clone());
+                unique_aggs.push(old_aggs.get(ri).cloned().flatten());
             }
         }
         out_rows = unique;
+        origin_rows = unique_origin;
+        row_aggs = unique_aggs;
     }
 
     // Sort.
@@ -1359,6 +1393,7 @@ pub(crate) fn exec_select_single(
                     out_row,
                     &src_cols,
                     &origin_rows[i],
+                    row_aggs.get(i).and_then(|x| x.as_ref()),
                 )?);
             }
             keys.push(row_keys);
@@ -1386,6 +1421,7 @@ pub(crate) fn exec_select_single(
         out_rows = sorted;
     }
 
+    let total_rows_before_limit = out_rows.len() as u64;
     // OFFSET / LIMIT.
     let offset = sel.offset as usize;
     if offset > 0 {
@@ -1399,6 +1435,11 @@ pub(crate) fn exec_select_single(
         out_rows.truncate(limit as usize);
     }
 
+    session.last_found_rows = if sel.calc_found_rows {
+        total_rows_before_limit
+    } else {
+        out_rows.len() as u64
+    };
     refine_dynamic_types(&dyn_cols, &mut out_cols, &out_rows);
     Ok(Outcome::Rows {
         columns: out_cols,

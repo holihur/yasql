@@ -120,6 +120,7 @@ impl Parser {
                 left_branch: Some(Box::new(left)),
                 items: Vec::new(),
                 distinct: false,
+                calc_found_rows: false,
                 table: None,
                 derived: None,
                 values: None,
@@ -247,6 +248,7 @@ impl Parser {
             left_branch: None,
             items: vec![SelectItem::Star],
             distinct: false,
+            calc_found_rows: false,
             table: None,
             derived: None,
             values: Some(rows),
@@ -269,6 +271,7 @@ impl Parser {
     pub(super) fn parse_select_core(&mut self) -> SqlResult<SelectStmt> {
         self.expect_word("SELECT")?;
         let mut distinct = false;
+        let mut calc_found_rows = false;
         loop {
             if self.eat_word("DISTINCT") || self.eat_word("DISTINCTROW") {
                 distinct = true;
@@ -283,6 +286,12 @@ impl Parser {
                 "SQL_BIG_RESULT",
                 "SQL_BUFFER_RESULT",
             ]) {
+                if self.toks.get(self.pos.saturating_sub(1)).map(|t| match t {
+                    Tok::Word(w) => w.eq_ignore_ascii_case("SQL_CALC_FOUND_ROWS"),
+                    _ => false,
+                }).unwrap_or(false) {
+                    calc_found_rows = true;
+                }
             } else {
                 break;
             }
@@ -406,6 +415,7 @@ impl Parser {
             left_branch: None,
             items,
             distinct,
+            calc_found_rows,
             table,
             derived,
             values,

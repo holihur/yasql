@@ -218,6 +218,7 @@ pub(crate) fn resolve_select(
         left_branch,
         items,
         distinct: sel.distinct,
+        calc_found_rows: sel.calc_found_rows,
         table: sel.table.clone(),
         derived: match &sel.derived {
             Some(d) => Some(Box::new(resolve_select(access, session, d, &virtuals)?)),

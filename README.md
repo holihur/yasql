@@ -145,7 +145,7 @@ cargo build --release
 | [`docs/protocol.md`](docs/protocol.md) | 协议支持矩阵、认证、TLS、预处理参数绑定、多库与 `information_schema`、错误码 |
 | [`docs/operations.md`](docs/operations.md) | CLI 选项、配置文件、日志、优雅关闭/信号、备份恢复、Docker 部署、压测基线 |
 | [`docs/concurrency.md`](docs/concurrency.md) | 并发模型、组提交/MVCC、专用 `wal-fast` 引擎 10k QPS 优化、压测历史与后续路线 |
-| [`docs/testing.md`](docs/testing.md) | 241 项测试清单、门禁脚本（含 TLS、视图/触发器/存储程序、JOIN/子查询、外键、索引/优化器、多库/权限、隔离/锁/死锁 WAL 重启、Docker 卷持久化）、自撰 mtr 套件、官方 mysql-test 子集与 go-mysql-server 移植套件、CI |
+| [`docs/testing.md`](docs/testing.md) | 242 项测试清单、门禁脚本（含 TLS、视图/触发器/存储程序、JOIN/子查询、外键、索引/优化器、多库/权限、隔离/锁/死锁 WAL 重启、Docker 卷持久化）、自撰 mtr 套件、官方 mysql-test 子集与 go-mysql-server 移植套件、CI |
 | [`docs/orm_compatibility.md`](docs/orm_compatibility.md) | 主流语言 ORM 与 MySQL 驱动真实客户端兼容质量报告（GORM/XORM/go-sql-driver/mysql/SQLAlchemy/Prisma/Hibernate/Laravel，机器可读 `reports/orm_compatibility.{json,tsv}`，每周 CI 更新） |
 | [`COMPATIBILITY.md`](COMPATIBILITY.md) | 自动生成的兼容性矩阵、覆盖统计与明确产品边界 |
 | [`docs/security.md`](docs/security.md) / [`SECURITY.md`](SECURITY.md) | 威胁模型、默认安全行为、部署加固与漏洞私密报告流程 |
@@ -192,7 +192,7 @@ cargo build --release
 ## 测试
 
 ```bash
-cargo test --workspace               # 241 项单元/集成/并发/协议/fuzz 测试（workspace 全 crate）
+cargo test --workspace               # 242 项单元/集成/并发/协议/fuzz 测试（workspace 全 crate）
 tests/recovery_drill.sh 3307         # WAL 崩溃恢复演练（3 轮，12/12）
 tests/kill9_load.sh 3370             # 并发 kill -9 持久性（7/7）
 tests/interop.sh 3306                # 真实 mysql/mariadb 客户端（23/23）
@@ -214,8 +214,8 @@ python3 tests/sqlalchemy_interop.py 3306    # SQLAlchemy
 
 更多测试说明、CI 配置与排查见 [`docs/testing.md`](docs/testing.md)。go-mysql-server
 上游兼容性套件固定 commit `d483d117d2d7e7624c86f3d21afd2b1657d21221`（Apache-2.0），
-当前 6201 条候选中启用 **3445** 条全部通过、**2756** 条逐条分类 skip/xfail，累计历史
-通过门禁 **3445** 个 ID；自动生成矩阵见 [`COMPATIBILITY.md`](COMPATIBILITY.md)。
+当前 6201 条候选中启用 **3527** 条全部通过、**2674** 条逐条分类 skip/xfail，累计历史
+通过门禁 **3527** 个 ID；自动生成矩阵见 [`COMPATIBILITY.md`](COMPATIBILITY.md)。
 
 ## 依赖与许可
 

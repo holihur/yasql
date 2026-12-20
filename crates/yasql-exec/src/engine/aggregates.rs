@@ -3,7 +3,7 @@ use super::*;
 pub(crate) fn is_aggregate_name(name: &str) -> bool {
     matches!(
         name.to_ascii_uppercase().as_str(),
-        "COUNT" | "SUM" | "AVG" | "MIN" | "MAX"
+        "COUNT" | "SUM" | "AVG" | "MIN" | "MAX" | "FIRST" | "LAST"
             | "STD" | "STDDEV" | "STDDEV_POP" | "STDDEV_SAMP" | "VARIANCE" | "VAR_POP"
             | "VAR_SAMP" | "BIT_AND" | "BIT_OR" | "BIT_XOR" | "GROUP_CONCAT"
     )
@@ -188,6 +188,100 @@ pub(crate) fn aggregate_specs(items: &[SelectItem], having: &Option<Expr>) -> Ve
     specs
 }
 
+/// Aggregate calls from SELECT items, HAVING and expression ORDER BY keys.
+pub(crate) fn select_aggregate_specs(sel: &SelectStmt) -> Vec<Expr> {
+    let mut specs = aggregate_specs(&sel.items, &sel.having);
+    for (name, _) in &sel.order {
+        if name.starts_with("__expr:") {
+            if let Ok(e) = yasql_sql::parser::parse_order_expr_sql(name) {
+                collect_aggs(&e, &mut specs);
+            }
+        }
+    }
+    specs
+}
+
+
+/// Replace select-list aliases in HAVING/GROUP expressions when they do not
+/// resolve as source columns (MySQL allows aliases in HAVING).
+pub(crate) fn substitute_select_aliases(e: &Expr, items: &[SelectItem], cols: &[Column]) -> Expr {
+    match e {
+        Expr::Col(name) => {
+            if resolve_column(cols, name).is_err() {
+                if let Some(expr) = items.iter().find_map(|it| match it {
+                    SelectItem::Expr(ex, Some(alias)) if alias.eq_ignore_ascii_case(name) => {
+                        Some(ex.clone())
+                    }
+                    _ => None,
+                }) {
+                    return expr;
+                }
+            }
+            e.clone()
+        }
+        Expr::Func(n, args) => Expr::Func(
+            n.clone(),
+            args.iter()
+                .map(|a| substitute_select_aliases(a, items, cols))
+                .collect(),
+        ),
+        Expr::Bin(l, op, r) => Expr::Bin(
+            Box::new(substitute_select_aliases(l, items, cols)),
+            *op,
+            Box::new(substitute_select_aliases(r, items, cols)),
+        ),
+        Expr::Not(x) => Expr::Not(Box::new(substitute_select_aliases(x, items, cols))),
+        Expr::Neg(x) => Expr::Neg(Box::new(substitute_select_aliases(x, items, cols))),
+        Expr::IsNull(x, n) => Expr::IsNull(Box::new(substitute_select_aliases(x, items, cols)), *n),
+        Expr::Like(a, b, n) => Expr::Like(
+            Box::new(substitute_select_aliases(a, items, cols)),
+            Box::new(substitute_select_aliases(b, items, cols)),
+            *n,
+        ),
+        Expr::In(a, list, n) => Expr::In(
+            Box::new(substitute_select_aliases(a, items, cols)),
+            list.iter()
+                .map(|i| substitute_select_aliases(i, items, cols))
+                .collect(),
+            *n,
+        ),
+        Expr::Between(a, b, c, n) => Expr::Between(
+            Box::new(substitute_select_aliases(a, items, cols)),
+            Box::new(substitute_select_aliases(b, items, cols)),
+            Box::new(substitute_select_aliases(c, items, cols)),
+            *n,
+        ),
+        Expr::Case { operand, whens, default } => Expr::Case {
+            operand: operand
+                .as_ref()
+                .map(|o| Box::new(substitute_select_aliases(o, items, cols))),
+            whens: whens
+                .iter()
+                .map(|(c, v)| {
+                    (
+                        substitute_select_aliases(c, items, cols),
+                        substitute_select_aliases(v, items, cols),
+                    )
+                })
+                .collect(),
+            default: default
+                .as_ref()
+                .map(|d| Box::new(substitute_select_aliases(d, items, cols))),
+        },
+        Expr::Cast(x, ty) => Expr::Cast(
+            Box::new(substitute_select_aliases(x, items, cols)),
+            *ty,
+        ),
+        Expr::Row(items2) => Expr::Row(
+            items2
+                .iter()
+                .map(|it| substitute_select_aliases(it, items, cols))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
 pub(crate) fn resolve_group_by(group_by: &[Expr], items: &[SelectItem]) -> SqlResult<Vec<Expr>> {
     let mut out = Vec::with_capacity(group_by.len());
     for e in group_by {
@@ -338,6 +432,27 @@ pub(crate) fn compute_aggregate(
                     Ok(Value::Double(sum / values.len() as f64))
                 }
             }
+        }
+        "FIRST" | "LAST" => {
+            let e = match args.first() {
+                Some(Expr::Func(f, inner)) if f == "__DISTINCT" => {
+                    inner.first().unwrap_or(&Expr::Star)
+                }
+                Some(e) => e,
+                None => return Ok(Value::Null),
+            };
+            let iter: Box<dyn Iterator<Item = &usize>> = if name == "FIRST" {
+                Box::new(idxs.iter())
+            } else {
+                Box::new(idxs.iter().rev())
+            };
+            for i in iter {
+                let v = eval_expr(access, e, cols, &rows[*i].values, session)?;
+                if !v.is_null() {
+                    return Ok(v);
+                }
+            }
+            Ok(Value::Null)
         }
         "STD" | "STDDEV" | "STDDEV_POP" | "STDDEV_SAMP" | "VARIANCE" | "VAR_POP"
         | "VAR_SAMP" => {

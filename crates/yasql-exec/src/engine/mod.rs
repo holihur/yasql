@@ -42,6 +42,10 @@ pub struct Session {
     pub tls: bool,
     /// CLIENT_FOUND_ROWS: UPDATE reports matched instead of changed rows.
     pub found_rows: bool,
+    /// Last auto-generated id for `LAST_INSERT_ID()`.
+    pub last_insert_id: u64,
+    /// Pre-LIMIT row count for `FOUND_ROWS()` with SQL_CALC_FOUND_ROWS.
+    pub last_found_rows: u64,
     /// Results collected while a stored procedure body runs.
     pub captured_results: Vec<Outcome>,
     /// Per-server IR runtime/cache (falls back to process runtime in tests).
@@ -92,6 +96,8 @@ impl Session {
             txn_read_only: false,
             tls: false,
             found_rows: false,
+            last_insert_id: 0,
+            last_found_rows: 0,
             captured_results: Vec::new(),
             ir_runtime: None,
         }

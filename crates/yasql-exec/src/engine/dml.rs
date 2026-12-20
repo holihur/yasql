@@ -106,10 +106,13 @@ pub(crate) fn exec_insert(
                         let generated = yasql_storage_api::needs_auto_value(row.get(ai));
                         let outcome = access.insert_auto(table_name, vec![row], ai)?;
                         let last_insert_id = if generated {
-                            outcome.auto_ids.first().copied().unwrap_or(0).max(0) as u64
+                            outcome.auto_ids.first().copied().unwrap_or(0) as u64
                         } else {
-                            outcome.auto_ids.last().copied().unwrap_or(0).max(0) as u64
+                            outcome.auto_ids.last().copied().unwrap_or(0) as u64
                         };
+                        if generated {
+                            session.last_insert_id = last_insert_id;
+                        }
                         Ok(Outcome::ok(1, last_insert_id))
                     }
                     None => {
@@ -229,7 +232,7 @@ pub(crate) fn exec_insert(
                         }
                     }
                 }
-                last_auto = row[ai].as_i64().unwrap_or(0).max(0) as u64;
+                last_auto = row[ai].as_i64().unwrap_or(0) as u64;
             }
             let mut before_slot = Some(row.clone());
             if triggers_active {
@@ -255,6 +258,9 @@ pub(crate) fn exec_insert(
         } else {
             last_auto
         };
+        if first_generated != 0 {
+            session.last_insert_id = first_generated;
+        }
         return Ok(Outcome::ok(count, last_insert_id));
     }
 
@@ -269,8 +275,12 @@ pub(crate) fn exec_insert(
             // INSERT (GORM and other ORMs derive the remaining ids from it).
             let last_insert_id = first_generated
                 .and_then(|pos| outcome.auto_ids.get(pos).copied())
-                .unwrap_or_else(|| outcome.auto_ids.last().copied().unwrap_or(0))
-                .max(0) as u64;
+                .unwrap_or_else(|| outcome.auto_ids.last().copied().unwrap_or(0)) as u64;
+            if let Some(pos) = first_generated {
+                if let Some(id) = outcome.auto_ids.get(pos) {
+                    session.last_insert_id = (*id).max(0) as u64;
+                }
+            }
             Ok(Outcome::ok(affected, last_insert_id))
         }
         None => {
@@ -435,7 +445,41 @@ pub(crate) fn exec_insert_on_dup(
             Err(e) => return Err(e),
         }
     }
+    if last_insert_id == 0 && updates.iter().any(|(_, e)| expr_has_last_insert_id(e)) {
+        last_insert_id = session.last_insert_id;
+    }
     Ok(Outcome::ok(affected, last_insert_id))
+}
+
+fn expr_has_last_insert_id(e: &Expr) -> bool {
+    match e {
+        Expr::Func(n, args) => {
+            n.eq_ignore_ascii_case("LAST_INSERT_ID")
+                || args.iter().any(expr_has_last_insert_id)
+        }
+        Expr::Bin(l, _, r) => expr_has_last_insert_id(l) || expr_has_last_insert_id(r),
+        Expr::Not(x) | Expr::Neg(x) | Expr::IsNull(x, _) | Expr::Cast(x, _) => {
+            expr_has_last_insert_id(x)
+        }
+        Expr::Like(a, b, _) => expr_has_last_insert_id(a) || expr_has_last_insert_id(b),
+        Expr::In(a, list, _) => {
+            expr_has_last_insert_id(a) || list.iter().any(expr_has_last_insert_id)
+        }
+        Expr::Between(a, b, c, _) => {
+            expr_has_last_insert_id(a)
+                || expr_has_last_insert_id(b)
+                || expr_has_last_insert_id(c)
+        }
+        Expr::Case { operand, whens, default } => {
+            operand.as_deref().map(expr_has_last_insert_id).unwrap_or(false)
+                || whens.iter().any(|(c, v)| {
+                    expr_has_last_insert_id(c) || expr_has_last_insert_id(v)
+                })
+                || default.as_deref().map(expr_has_last_insert_id).unwrap_or(false)
+        }
+        Expr::Row(items) => items.iter().any(expr_has_last_insert_id),
+        _ => false,
+    }
 }
 
 pub(crate) fn qualified_schema_columns(schema: &TableSchema, table_name: &str) -> Vec<Column> {
@@ -467,6 +511,7 @@ pub(crate) fn exec_delete_join(
         left_branch: None,
         items: vec![SelectItem::Star],
         distinct: false,
+        calc_found_rows: false,
         table: Some(base_table.to_string()),
         derived: None,
         values: None,
@@ -568,6 +613,7 @@ pub(crate) fn exec_update_join(
         left_branch: None,
         items: vec![SelectItem::Star],
         distinct: false,
+        calc_found_rows: false,
         table: Some(base_table.to_string()),
         derived: None,
         values: None,
@@ -779,6 +825,74 @@ fn increment_specs(
     Some(out)
 }
 
+fn reject_update_aggregate(e: &Expr) -> SqlResult<()> {
+    match e {
+        Expr::Func(name, args) if is_aggregate_name(name) => {
+            if args.iter().any(|a| matches!(a, Expr::Star)) {
+                Err(MysqlError::syntax(format!(
+                    "You have an error in your SQL syntax near '{}(*)'",
+                    name.to_ascii_uppercase()
+                )))
+            } else {
+                Err(MysqlError::new(
+                    1235,
+                    "42000",
+                    "This version of MySQL doesn't yet support 'aggregation in UPDATE'",
+                ))
+            }
+        }
+        Expr::Func(_, args) => {
+            for a in args {
+                reject_update_aggregate(a)?;
+            }
+            Ok(())
+        }
+        Expr::Bin(l, _, r) => {
+            reject_update_aggregate(l)?;
+            reject_update_aggregate(r)
+        }
+        Expr::Not(x) | Expr::Neg(x) | Expr::IsNull(x, _) | Expr::Cast(x, _) => {
+            reject_update_aggregate(x)
+        }
+        Expr::Like(a, b, _) => {
+            reject_update_aggregate(a)?;
+            reject_update_aggregate(b)
+        }
+        Expr::In(a, list, _) => {
+            reject_update_aggregate(a)?;
+            for x in list {
+                reject_update_aggregate(x)?;
+            }
+            Ok(())
+        }
+        Expr::Between(a, b, c, _) => {
+            reject_update_aggregate(a)?;
+            reject_update_aggregate(b)?;
+            reject_update_aggregate(c)
+        }
+        Expr::Case { operand, whens, default } => {
+            if let Some(o) = operand {
+                reject_update_aggregate(o)?;
+            }
+            for (c, v) in whens {
+                reject_update_aggregate(c)?;
+                reject_update_aggregate(v)?;
+            }
+            if let Some(d) = default {
+                reject_update_aggregate(d)?;
+            }
+            Ok(())
+        }
+        Expr::Row(items) => {
+            for it in items {
+                reject_update_aggregate(it)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
 pub(crate) fn exec_update(
     access: &mut dyn TableAccess,
     session: &mut Session,
@@ -796,6 +910,7 @@ pub(crate) fn exec_update(
     let mut targets = Vec::with_capacity(sets.len());
     for (name, expr) in sets {
         validate_expr(expr, cols)?;
+        reject_update_aggregate(expr)?;
         let idx = find_column(cols, name).ok_or_else(|| unknown_column(name))?;
         targets.push((idx, expr));
     }
@@ -887,6 +1002,7 @@ pub(crate) fn exec_update(
                             &row.values,
                             cols,
                             &row.values,
+                            None,
                         )?);
                     }
                     keyed.push((keys, row));

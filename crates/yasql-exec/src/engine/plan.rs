@@ -645,6 +645,7 @@ pub(crate) fn explain_dummy_sel() -> SelectStmt {
         left_branch: None,
         items: vec![SelectItem::Star],
         distinct: false,
+        calc_found_rows: false,
         table: None,
         derived: None,
         values: None,

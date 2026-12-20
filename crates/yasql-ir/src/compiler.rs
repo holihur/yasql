@@ -478,6 +478,7 @@ mod tests {
             left_branch: None,
             items: vec![SelectItem::Expr(expr, None)],
             distinct: false,
+            calc_found_rows: false,
             table: None,
             derived: None,
             values: None,

@@ -23,7 +23,7 @@ AI 的优势是快速生成候选与批量改写，但必须配合**短反馈+�
 - 单一事实源：`tests/go_mysql_server/manifest.tsv`（逐条分类+原因）、
   `history_pass.tsv`（累计历史通过 ID）、`inventory.json`（库存）、
   `COMPATIBILITY.md`（从上述文件+源码测试数自动生成）。
-- 用分诊命令把 2756 条 skip/xfail 归并为可执行工作包：
+- 用分诊命令把 2674 条 skip/xfail 归并为可执行工作包：
   ```bash
   python3 scripts/iterate.py triage --top 20
   ```

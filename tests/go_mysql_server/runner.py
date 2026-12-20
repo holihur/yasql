@@ -611,6 +611,10 @@ def value_match(exp, act):
             if act[0] == "str":
                 return canonical_time_str(act[1]) == want
             return False
+        if exp.get("$call") == "types.MustJSON" and "args" in exp:
+            args = exp.get("args") or []
+            if len(args) == 1:
+                return act[0] == "str" and act[1] == str(args[0])
         return False
     if exp is None:
         return act[0] == "null"

@@ -160,10 +160,10 @@ behavior and durability/ACK semantics. See [docs/architecture.md](docs/architect
   fixtures. The real `mysql-connector-python` runner uses strict comparison of
   column names/order, typed row values, NULL/BLOB/temporal values, error codes,
   affected rows and insert IDs.
-- Current coverage: **241** Rust tests (`cargo test --workspace`, including protocol, fuzz and
-  concurrency suites), and **3445 enabled / 0 failing** of **6201** upstream
-  candidates with **2756** individually classified skip/xfail entries and a
-  cumulative **3445-ID historical-pass regression gate**.
+- Current coverage: **242** Rust tests (`cargo test --workspace`, including protocol, fuzz and
+  concurrency suites), and **3527 enabled / 0 failing** of **6201** upstream
+  candidates with **2674** individually classified skip/xfail entries and a
+  cumulative **3527-ID historical-pass regression gate**.
 - Gates include cargo test, clippy `-D warnings`, crash recovery, kill -9
   durability, real mysql/mariadb client interop, TLS, views/triggers/routines (both `wal` and `wal-fast` crash-recovery drills),
   joins/subqueries, foreign keys (both engines), indexes/optimizer/EXPLAIN,

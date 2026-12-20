@@ -651,3 +651,111 @@ fn mysql_execute_sql_routes_through_ir_cache() {
     assert!(after.executions > mid.executions);
     assert!(after.cache_hits > mid.cache_hits, "second identical SQL must hit IR plan cache: before={before:?} mid={mid:?} after={after:?}");
 }
+
+#[test]
+fn unsupported_function_and_aggregate_order_regressions() {
+    let mut db = Db::new();
+    db.seed();
+    // Scalar/hash/date/regex/JSON/UUID/compression functions.
+    let (_, rows) = db.rows(
+        "SELECT CRC32('123456789'), BIN(10), TO_DAYS('2024-04-15'), FROM_DAYS(739356)",
+    );
+    assert_eq!(rows[0][0], Value::Int(3421780262));
+    assert_eq!(rows[0][1], s("1010"));
+    assert_eq!(rows[0][2], Value::Int(739356));
+    assert_eq!(rows[0][3], s("2024-04-15"));
+
+    let (_, rows) = db.rows("SELECT MD5('abc'), SHA1('abc'), SHA2('abc', 256)");
+    assert_eq!(rows[0][0], s("900150983cd24fb0d6963f7d28e17f72"));
+    assert_eq!(rows[0][1], s("a9993e364706816aba3e25717850c26c9cd0d89d"));
+    assert_eq!(
+        rows[0][2],
+        s("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    );
+
+    let (_, rows) = db.rows("SELECT WEEK('0000-01-01'), WEEKOFYEAR('0000-01-01'), SOUNDEX('é')");
+    assert_eq!(rows[0][0], Value::Int(1));
+    assert_eq!(rows[0][1], Value::Int(52));
+    assert_eq!(rows[0][2], s("é000"));
+
+    let (_, rows) = db.rows("SELECT RAND(100)");
+    let got = rows[0][0].as_f64().unwrap();
+    assert!((got - 0.8165026937796166).abs() < 1e-15, "RAND(100)={got}");
+    let (_, rows) = db.rows("SELECT RAND(100) = RAND(100), RAND() = RAND()");
+    assert_eq!(rows[0][0], Value::Int(1));
+    assert_eq!(rows[0][1], Value::Int(0));
+
+    let (_, rows) = db.rows(
+        "SELECT LENGTH(COMPRESS(REPEAT('a', 1000))), UNCOMPRESSED_LENGTH(COMPRESS(REPEAT('a', 1000))), UNCOMPRESS(COMPRESS('thisisastring'))",
+    );
+    assert_eq!(rows[0][0], Value::Int(21));
+    assert_eq!(rows[0][1], Value::Int(1000));
+    assert_eq!(rows[0][2], Value::Bytes(b"thisisastring".to_vec()));
+
+    let (_, rows) = db.rows(
+        "SELECT REGEXP_LIKE('abc','a'), REGEXP_INSTR('abc','b'), REGEXP_SUBSTR('abc','b'), REGEXP_REPLACE('aba','a','x')",
+    );
+    assert_eq!(rows[0][0], Value::Int(1));
+    assert_eq!(rows[0][1], Value::Int(2));
+    assert_eq!(rows[0][2], s("b"));
+    assert_eq!(rows[0][3], s("xbx"));
+
+    let (_, rows) = db.rows(
+        "SELECT JSON_UNQUOTE(JSON_SEARCH('[\"abc\"]','one','abc')), JSON_VALUE('{\"a\":\"12\"}','$.a','signed'), JSON_PRETTY(JSON_OBJECT('id',1))",
+    );
+    assert_eq!(rows[0][0], s("$[0]"));
+    assert_eq!(rows[0][1], Value::Int(12));
+    assert_eq!(rows[0][2], s("{\n  \"id\": 1\n}"));
+
+    let uuid = "6ccd780c-baba-1026-9564-5b8c656024db";
+    let (_, rows) = db.rows(&format!(
+        "SELECT IS_UUID('{uuid}'), BIN_TO_UUID(UUID_TO_BIN('{uuid}', 1), 1)"
+    ));
+    assert_eq!(rows[0][0], Value::Int(1));
+    assert_eq!(rows[0][1], s(uuid));
+
+    let (cols, rows) = db.rows("SELECT NAME_CONST('abc', 123)");
+    assert_eq!(cols, vec!["abc".to_string()]);
+    assert_eq!(rows, vec![vec![Value::Int(123)]]);
+
+    let (_, rows) = db.rows(
+        "SELECT GET_LOCK('unit-func-lock', 0), IS_FREE_LOCK('unit-func-lock'), IS_USED_LOCK('unit-func-lock'), RELEASE_LOCK('unit-func-lock'), IS_FREE_LOCK('unit-func-lock')",
+    );
+    assert_eq!(rows[0][0], Value::Int(1));
+    assert_eq!(rows[0][1], Value::Int(0));
+    assert_eq!(rows[0][2], Value::Int(1));
+    assert_eq!(rows[0][3], Value::Int(1));
+    assert_eq!(rows[0][4], Value::Int(1));
+
+    // Aggregate in ORDER BY, select alias in HAVING/GROUP BY, and nested aggregate errors.
+    db.run("CREATE TABLE nums (i INT)");
+    db.run("INSERT INTO nums VALUES (1),(2),(3)");
+    let (_, rows) = db.rows("SELECT i, SUM(i) FROM nums GROUP BY i ORDER BY SUM(i) DESC");
+    assert_eq!(
+        rows.iter().map(|r| r[0].as_i64().unwrap()).collect::<Vec<_>>(),
+        vec![3, 2, 1]
+    );
+    let (_, rows) = db.rows(
+        "SELECT i AS k, COUNT(*) FROM nums GROUP BY ((k)) HAVING k >= COUNT(*) ORDER BY k",
+    );
+    assert_eq!(rows.len(), 3);
+    let (_, rows) = db.rows(
+        "SELECT FIRST(i), LAST(i) FROM (SELECT i FROM nums ORDER BY i) t",
+    );
+    assert_eq!(rows, vec![vec![Value::Int(1), Value::Int(3)]]);
+    assert_eq!(db.err("SELECT MAX(SUM(i)) FROM nums").code, 1111);
+    let (_, rows) = db.rows("SELECT c1 FROM (SELECT i AS c1 FROM nums) x WHERE c1 = 2");
+    assert_eq!(rows, vec![vec![Value::Int(2)]]);
+
+    // LAST_INSERT_ID()/FOUND_ROWS() session state.
+    db.run("CREATE TABLE ai (id INT PRIMARY KEY AUTO_INCREMENT, v INT)");
+    db.run("INSERT INTO ai (v) VALUES (10)");
+    assert_eq!(db.rows("SELECT LAST_INSERT_ID()").1[0][0], Value::Int(1));
+    db.run("INSERT INTO ai (id, v) VALUES (100, 20)");
+    assert_eq!(db.rows("SELECT LAST_INSERT_ID()").1[0][0], Value::Int(1));
+
+    db.run("CREATE TABLE counts (a INT)");
+    db.run("INSERT INTO counts VALUES (1),(1),(2),(3)");
+    let _ = db.rows("SELECT SQL_CALC_FOUND_ROWS DISTINCT a AS x FROM counts ORDER BY a LIMIT 1");
+    assert_eq!(db.rows("SELECT FOUND_ROWS()").1[0][0], Value::Int(3));
+}

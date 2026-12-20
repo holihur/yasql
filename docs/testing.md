@@ -2,13 +2,13 @@
 
 ## 测试清单
 
-`cargo test --workspace` 共 **241** 项（含 next-key/gap 锁、插入意向锁与 ReadViewPool/GC 新增回归；当前按 workspace crate 分布）：
+`cargo test --workspace` 共 **242** 项（含 next-key/gap 锁、插入意向锁与 ReadViewPool/GC 新增回归；当前按 workspace crate 分布）：
 
 | 测试 | 内容 |
 | --- | --- |
 | `yasql` lib 单元测试（10） | 存储 conformance/恢复/撕裂尾部/幂等重放/自增、MVCC 快照与 GC、事务提交/冲突、SQL 解析与执行（聚合/JOIN/子查询/函数/类型/DECIMAL/DATE/TIME/BLOB/rows_scanned/日期）、RIGHT/NATURAL/USING JOIN 与相关子查询、视图/触发器/存储过程与函数/用户变量、外键约束与级联、显式索引/优化器/ONLY_FULL_GROUP_BY（覆盖索引、真实 ICP、索引序扫描、JOIN 逐表 EXPLAIN/内表索引嵌套循环、代价选择、LEFT/RIGHT JOIN WHERE 空值拒绝与反连接回归）、SHOW TABLES FROM 与集合运算公共类型/括号分支 LIMIT、数据库目录与用户/GRANT/REVOKE、四种隔离级别（RU 脏读/RC/RR/SERIALIZABLE）、行/表/gap/next-key 锁与插入意向锁、1205 超时、等待图死锁 1213、SAVEPOINT 锁回滚、ReadViewPool 精确版本回收、并发 FOR UPDATE 递增无丢失更新、全局隔离级别 WAL 恢复、绑定参数、协议编解码、`wal-fast` 专用引擎快速路径、MVCC/索引/批量校验、WAL 记录编解码、视图/触发器/存储程序/用户元数据重放、checkpoint 与撕裂尾部恢复、并行 ACK 队列批次屏障/单连接 FIFO、延迟 ACK gate 阻塞语义、零拷贝 visitor 与错误传播、fast-wal 并发一致性等 |
 | `src/main.rs`（6） | CLI 参数、配置文件默认值与 CLI 覆盖 |
-| `crates/yasql-exec`（80） | Session/事务/MVCC/隔离锁/DDL/DML/查询/表达式/存储层错误与 SQL 执行回归（原 engine 单测迁入） |
+| `crates/yasql-exec`（81） | Session/事务/MVCC/隔离锁/DDL/DML/查询/表达式/存储层错误与 SQL 执行回归（原 engine 单测迁入） |
 | `crates/yasql-sql`（15） | 词法/解析器/AST 语法与类型解析回归（原 parser 测试迁入） |
 | `crates/yasql-core`（5） | 字符集/collation 目录、38 字符集矩阵 roundtrip/非法输入、binary 无损、主流 collation 比较/LIKE 核心规则 |
 | `crates/yasql-ir`（6） | IR lowering/校验/常量折叠、SQL 形状缓存与错误传播、KV VM 命令与形状缓存、SHA-1 向量、全数据类型 KV 编解码往返 |
@@ -47,7 +47,7 @@ multidb/shutdown 门禁，确保 10k 门禁采用的专用引擎同样通过真�
 | `tests/redis_compat_test.sh` | Redis 8.0 兼容门禁：`tests/redis/commands_8.0_full.json`（真实 Redis 8.0.0 `COMMAND`/`COMMAND DOCS`/`COMMAND LIST`/`ACL CAT` 快照：`COMMAND COUNT=265`、`COMMAND LIST=394`、ACL 21 类别）与 yasql 回复逐项一致（含嵌套子命令、key_specs、flags、文档）；368 条安全命令/子命令可执行探针（无 not-implemented/unknown 回退）；官方测试子集 `tests/redis_official_subset.py`；对真实 `redis-server`（优先 Redis 8.0，回退系统 Redis 7）的 RESP2/RESP3 协议值差分 `tests/redis_differential.py`（覆盖最新审计语义/错误/ACL/FUNCTION/Lua/RESP3）、存储引擎依赖隔离、真实 `redis-cli`（RESP2/RESP3/`--pipe`）与 `redis-benchmark`、三引擎行为/事务/PubSub/阻塞/Lua/`kill -9` 回归，以及 asynq v0.25.1 Go 客户端测试套件 `tests/redis_asynq_test.sh`（根包 123/123（含子测试）通过、`x/rate` 17/17 通过） | PASS |
 | `tests/fast_wal_parallel_ack_test.sh 3403` | 真实 mysql-connector 并发读写 + 并行 ACK worker/FIFO/增量 apply、reactor 延迟移交断连锁/读视图清理、CPU 亲和默认与 opt-out、taskset/SCHED_RR 回退路径 | 6+6 checks + fallback |
 | `tests/mtr_subset.sh 3340` | 自撰 mtr 形态套件（34 例）+ **官方 MySQL mysql-test 子集**（33 例，diff 官方 `.result`） | 34/34；官方 30/30 通过 + 3 skip（9%） |
-| `tests/go_mysql_server_test.sh 3391` | vendor 自 dolthub/go-mysql-server 固定 commit 的 `enginetest/queries` 6201 条候选（真实 mysql-connector 严格比较；结构化 manifest 逐条 skip/xfail 原因；enabled 用例 0 失败） | 3445 enabled 全过，2756 逐条分类 skip/xfail |
+| `tests/go_mysql_server_test.sh 3391` | vendor 自 dolthub/go-mysql-server 固定 commit 的 `enginetest/queries` 6201 条候选（真实 mysql-connector 严格比较；结构化 manifest 逐条 skip/xfail 原因；enabled 用例 0 失败） | 3527 enabled 全过，2674 逐条分类 skip/xfail |
 | `tests/orm/run_{gorm,xorm,gomysql_driver,sqlalchemy,prisma,hibernate,laravel}.sh` | 七套真实 MySQL 协议客户端门禁：GORM/XORM 上游全量、go-sql-driver/mysql 上游全量（含 TLS/LOAD DATA/存储过程/BIT/时间精度）、SQLAlchemy、Prisma、Hibernate ORM、Laravel Eloquent；全部连接 `--storage memory` 临时实例，依赖/源码/缓存位于临时目录 | 全过，报告见 `docs/orm_compatibility.md` |
 | `.github/workflows/orm-weekly.yml` | 每周日 03:00 UTC + 手动触发：在 runner 临时目录准备 Go/Node/Java/PHP/Python 与各 ORM 套件，运行七套门禁、生成/校验 `reports/orm_compatibility.{json,tsv}` 与 `docs/orm_compatibility.md` 并清理全部临时数据（不占本地存储） | 7/7 客户端门禁全过、报告自动刷新 |
 | `tests/shutdown_test.sh 3331` | `SHUTDOWN` / SIGTERM 优雅关闭、退出码 0、checkpoint 后重启一致 | 13/13 |
@@ -64,7 +64,7 @@ multidb/shutdown 门禁，确保 10k 门禁采用的专用引擎同样通过真�
 
 ```bash
 cargo bench                             # 协议编解码 / 词法语法 / 引擎 / 存储原语
-cargo test --workspace                  # 全部 workspace crate 测试（241 项）
+cargo test --workspace                  # 全部 workspace crate 测试（242 项）
 YASQL_FUZZ_ITERS=200000 cargo test --workspace --test fuzz_it   # 放大 fuzz 轮次
 cargo llvm-cov --lib --tests            # 覆盖率（需 cargo-llvm-cov）
 ```
@@ -118,8 +118,8 @@ cargo llvm-cov --lib --tests            # 覆盖率（需 cargo-llvm-cov）
   行值类型与内容、NULL、BLOB、日期时间、影响行数/InsertID 与错误码（Go error kind
   到 MySQL errno 映射表显式维护）；仅对 SQL 无顶层 ORDER BY 时的结果行做 multiset
   比较、`bool ↔ 0/1`、Go time/Timespan/OkResult 字面量做明确文档化归一化。
-- 门禁与清单：`manifest.tsv` 记录 2756 条 skip/xfail（每行 `id<TAB>category<TAB>reason`），
-  不在 manifest 的 3445 条 enabled 用例门禁要求 **0 失败**；当前分类主要包括
+- 门禁与清单：`manifest.tsv` 记录 2674 条 skip/xfail（每行 `id<TAB>category<TAB>reason`），
+  不在 manifest 的 3527 条 enabled 用例门禁要求 **0 失败**；当前分类主要包括
   `out-of-scope-feature` 610（GIS/JSON/全文/向量/事件/charset-collation 矩阵/
   Load Data/生成列/表函数/时态表）、`unsupported-syntax` 115、`result-mismatch` 620、
   `unexpected-error` 161、`expected-error-not-raised` 128、`setup-error` 191、
@@ -127,7 +127,7 @@ cargo llvm-cov --lib --tests            # 覆盖率（需 cargo-llvm-cov）
   `unsupported-warning-assertions` 300、`upstream-plan-assertion` 58、
   `go-unsupported-expr` 179、`upstream-write-info-assertion` 75、
   `upstream-skip` 85、`unmapped-expected-error` 22 等；每条原因保留具体错误/差异/SQL 摘要。
-  历史启用回归门禁：`history_pass.tsv` 固定曾通过用例（当前 3445 条），`--mode gate`
+  历史启用回归门禁：`history_pass.tsv` 固定曾通过用例（当前 3527 条），`--mode gate`
   禁止这些 ID 进入 manifest 或被静态 skip，且必须执行并通过，否则报 `history-regression`。
 - 同步落地的产品修复：RFC3339/紧凑数字日期解析、BOOLEAN 别名、外键非唯一父索引、
   索引前缀语法、DUAL、`IF/DATE/TIME/STR_TO_DATE/UNIX_TIMESTAMP/FROM_UNIXTIME/
@@ -180,12 +180,12 @@ cargo llvm-cov --lib --tests            # 覆盖率（需 cargo-llvm-cov）
 ## 原 143 项测试保留与断言迁移说明（t8 验收）
 
 新目标开始前（旧里程碑 HEAD `d856145`）的 **143 项测试用例全部保留**（测试函数名与
-覆盖点均在当前 `cargo test` 的 241 项中，未删除、未改名；新增 36 项）。仅因补齐
+覆盖点均在当前 `cargo test` 的 242 项中，未删除、未改名；新增 36 项）。仅因补齐
 此前"未支持/限制"能力而按 MySQL 语义更新了以下断言，并在对应里程碑的 CHANGELOG
 与新增回归中重复覆盖：
 
 - **相关子查询 / JOIN**：原先断言 `ERROR 1235` 或静态展开的子查询改用外层作用域
-  求值（结果一致并新增 `1241`/`1242`/三值逻辑断言）；`RIGHT`/`NATURAL`/`USING`
+  求值（结果一致并新增 `1242`/`1242`/三值逻辑断言）；`RIGHT`/`NATURAL`/`USING`
   JOIN 从拒绝/旧语义改为真实外连接与列合并；`SELECT t.col` 输出列名按 MySQL
   规则改为不带限定符（同步更新自撰 mtr `.result`）。
 - **事务/锁**：`SELECT ... FOR UPDATE/SHARE/LOCK IN SHARE MODE` 从"解析忽略"改为

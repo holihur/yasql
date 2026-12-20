@@ -149,7 +149,33 @@ pub fn infer_type(e: &Expr, cols: &[Column]) -> DataType {
                 "JSON_TYPE" | "JSON_EXTRACT" | "JSON_UNQUOTE" | "JSON_QUOTE" | "JSON_OBJECT"
                 | "JSON_ARRAY" | "JSON_KEYS" | "JSON_PRETTY" => return DataType::VarChar(1024),
                 "JSON_VALID" | "JSON_CONTAINS" | "JSON_OVERLAPS" | "JSON_LENGTH"
-                | "JSON_DEPTH" => return DataType::BigInt,
+                | "JSON_DEPTH" | "IS_UUID" | "CRC32" | "FOUND_ROWS"
+                | "TO_DAYS" | "WEEK" | "WEEKOFYEAR" | "FIELD"
+                | "GET_LOCK" | "IS_FREE_LOCK" | "IS_USED_LOCK" | "RELEASE_LOCK"
+                | "RELEASE_ALL_LOCKS" | "UNCOMPRESSED_LENGTH" => return DataType::BigInt,
+                "UUID_SHORT" => return DataType::BigInt,
+                "RAND" => return DataType::Double,
+                "COMPRESS" | "UNCOMPRESS" | "RANDOM_BYTES" | "UUID_TO_BIN" => return DataType::Blob,
+                "NAME_CONST" => {
+                    return args.get(1).map(|a| infer_type(a, cols)).unwrap_or(DataType::VarChar(255));
+                }
+                "FIRST" | "LAST" => {
+                    return args.first().map(|a| infer_type(a, cols)).unwrap_or(DataType::VarChar(255));
+                }
+                "ELT" => {
+                    return args.get(1).map(|a| infer_type(a, cols)).unwrap_or(DataType::VarChar(255));
+                }
+                "JSON_VALUE" => {
+                    if let Some(Expr::Lit(Value::Str(t))) = args.get(2) {
+                        match t.to_ascii_lowercase().as_str() {
+                            "signed" | "unsigned" | "integer" => return DataType::BigInt,
+                            "double" | "decimal" => return DataType::Double,
+                            _ => return DataType::VarChar(1024),
+                        }
+                    }
+                    return DataType::VarChar(1024);
+                }
+                "JSON_SEARCH" | "JSON_ARRAYAGG" => return DataType::VarChar(1024),
                 "TIME" => return DataType::Time,
                 "FROM_UNIXTIME" | "STR_TO_DATE" => return DataType::VarChar(64),
                 "FROM_BASE64" => return DataType::Blob,

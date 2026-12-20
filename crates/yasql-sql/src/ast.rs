@@ -168,6 +168,8 @@ pub struct SelectStmt {
     pub left_branch: Option<Box<SelectStmt>>,
     pub items: Vec<SelectItem>,
     pub distinct: bool,
+    /// `SQL_CALC_FOUND_ROWS`: remember the pre-LIMIT row count for FOUND_ROWS().
+    pub calc_found_rows: bool,
     pub table: Option<String>,
     /// `FROM (SELECT ...) alias` derived table.
     pub derived: Option<Box<SelectStmt>>,

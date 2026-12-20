@@ -148,7 +148,33 @@ pub(crate) fn plan_projection(
             },
             SelectItem::Expr(expr, alias) => {
                 validate_expr(expr, src_cols)?;
-                let name = alias.clone().unwrap_or_else(|| expr_text(expr));
+                let name = alias.clone().unwrap_or_else(|| {
+                    if let Expr::Func(fname, args) = expr {
+                        if fname.eq_ignore_ascii_case("NAME_CONST") {
+                            match args.first() {
+                                Some(Expr::Lit(v)) => {
+                                    if let Some(text) = v.to_text() {
+                                        return text;
+                                    }
+                                }
+                                Some(Expr::Func(n, inner))
+                                    if (n.eq_ignore_ascii_case("DATE")
+                                        || n.eq_ignore_ascii_case("TIME")
+                                        || n.eq_ignore_ascii_case("TIMESTAMP"))
+                                        && inner.len() == 1 =>
+                                {
+                                    if let Some(Expr::Lit(v)) = inner.first() {
+                                        if let Some(text) = v.to_text() {
+                                            return text;
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    expr_text(expr)
+                });
                 let mut out_col = Column::new(&name, infer_type(expr, src_cols));
                 if let Expr::Func(fname, args) = expr {
                     if matches!(fname.as_str(), "__CAST_TIME_FSP" | "__CAST_DATETIME_FSP")

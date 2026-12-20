@@ -6,7 +6,7 @@ set -uo pipefail
 PORT="${1:-3391}"
 HOST="127.0.0.1"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-BIN="$ROOT/target/release/yasql"
+BIN="${YASQL_BIN:-$ROOT/target/release/yasql}"
 LOG="$(mktemp -t yasql-gms.XXXXXX.log)"
 SRV=""
 cleanup() {

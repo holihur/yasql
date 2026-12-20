@@ -11,7 +11,7 @@ set -uo pipefail
 HOST="127.0.0.1"
 PORT="${1:-${PORT:-3306}}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-BIN="$ROOT/target/release/yasql"
+BIN="${YASQL_BIN:-$ROOT/target/release/yasql}"
 LOG="$(mktemp -t yasql-interop.XXXXXX.log)"
 
 CLIENT="${MYSQL_CLIENT:-mysql}"
@@ -145,6 +145,19 @@ done
 for pid in "${conc_pids[@]}"; do wait "$pid"; done
 out=$(M -e "SELECT owner FROM conc ORDER BY id" | tail -n +2 | sort | uniq -c | awk '{print $1" "$2}' | tr '\n' ' ')
 assert_eq "20 concurrent inserts from 4 clients" "5 c1 5 c2 5 c3 5 c4 " "$out"
+
+echo "== scalar/aggregate compatibility =="
+out=$(M -N -e "SELECT CRC32('123456789'), BIN(10), TO_DAYS('2024-04-15'), MD5('abc'), SHA2('abc', 256), REGEXP_LIKE('abc','a'), JSON_UNQUOTE(JSON_SEARCH('[\"abc\"]','one','abc'))")
+expected=$(printf '3421780262\t1010\t739356\t900150983cd24fb0d6963f7d28e17f72\tba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\t1\t$[0]')
+assert_eq "scalar/aggregate compatibility functions" "$expected" "$out"
+
+out=$(M -N -e "SELECT LENGTH(COMPRESS(REPEAT('a',1000))), UNCOMPRESSED_LENGTH(COMPRESS(REPEAT('a',1000))), UNCOMPRESS(COMPRESS('thisisastring'))")
+assert_eq "compress/uncompress" "$(printf '21\t1000\tthisisastring')" "$out"
+
+M -e "CREATE TABLE fn_agg (i INT); INSERT INTO fn_agg VALUES (1),(2),(3);" >/dev/null
+out=$(M -N -e "SELECT i, SUM(i) FROM fn_agg GROUP BY i ORDER BY SUM(i) DESC")
+assert_eq "aggregate ORDER BY" "$(printf '3\t3\n2\t2\n1\t1')" "$out"
+M -e "DROP TABLE fn_agg" >/dev/null
 
 echo "== prepared / binary protocol (success criterion 4) =="
 if python3 -c "import mysql.connector" >/dev/null 2>&1; then

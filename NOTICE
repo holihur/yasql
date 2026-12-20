@@ -16,3 +16,10 @@ Third-party Rust crates
 yasql links third-party crates listed in Cargo.lock. Direct dependencies are rustls,
 rustls-pemfile, serde_json and mlua (with their transitive dependencies pinned in Cargo.lock).
 See THIRD_PARTY_LICENSES.md and the generated SBOM in release artifacts.
+
+Go standard library math/rand port
+----------------------------------
+crates/yasql-exec/src/engine/expr/gorand.rs derives the deterministic RAND(seed)
+algorithm and cooked seed table from Go's math/rand package (Copyright (c) 2009
+The Go Authors), licensed under BSD-3-Clause. The full license text is included in
+THIRD_PARTY_LICENSES.md.

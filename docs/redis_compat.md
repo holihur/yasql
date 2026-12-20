@@ -2,7 +2,7 @@
 
 ## 验收基线
 
-- 上游版本：`redis/redis` tag **8.0.0**（commit `e91a340e241cf0abe3c6a0c254214fbe4aa1d95f`），
+- 上游版本：`redis/redis` tag **8.0.0**（commit `e91a340e242cf0abe3c6a0c254214fbe4aa1d95f`），
   运行期元数据基准为从真实 Redis 8.0.0 实例采集的完整快照 `tests/redis/commands_8.0_full.json`（`COMMAND`/`COMMAND DOCS`/`COMMAND LIST`/`ACL CAT`）：`COMMAND COUNT=265` 个顶层命令、`COMMAND LIST=394` 个命令名（含子命令）、21 个 ACL 类别；`tests/redis/commands_8.0.tsv` 是该快照的紧凑投影（供 IR VM 校验 arity/容器）。
 - 纳入：Redis 8.0 standalone 核心 server 命令、RESP2/RESP3、Lua 5.1
   `EVAL`/`EVALSHA`/`SCRIPT`/`FUNCTION`、事务 `MULTI/EXEC/WATCH`、Pub/Sub、阻塞命令、
@@ -265,7 +265,7 @@
   Lua/FUNCTION/HLL/SORT/SCAN/CLIENT/COMMAND/ACL/管理命令）、`tests/redis_data_interop.py`、
   `tests/redis_tx_pubsub_interop.py`、`tests/redis_compat_gate.py`。
 - Rust 回归：`tests/redis_storage_interface_it.rs` 与 `yasql-protocol-redis` 单测覆盖
-  通用存储接口、框架命令、RESP3 类型转换与 Lua；`cargo test --workspace` 共 241 项。
+  通用存储接口、框架命令、RESP3 类型转换与 Lua；`cargo test --workspace` 共 242 项。
 
 ## 已知边界
 

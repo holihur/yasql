@@ -33,23 +33,40 @@ yasql，使用真实 MySQL 协议客户端（`mysql-connector-python`）验证�
   `query_error` 209、`generic_error` 46；覆盖 177 个声明；24 个自定义结构/非目标
   声明和 2 个含函数字面量的声明不转换为 QueryTest 形态，列入 inventory 统计）。
 - 产品级门禁（`tests/go_mysql_server_test.sh 3391`，`--mode gate`）：
-  - 启用用例 **3445 条全部通过，0 失败、0 unexpected error**；
-  - manifest 记录 **2756 条 skip/xfail**，逐条包含 category 与具体原因；
+  - 启用用例 **3527 条全部通过，0 失败、0 unexpected error**；
+  - manifest 记录 **2674 条 skip/xfail**，逐条包含 category 与具体原因；
   - 全量 baseline 复跑耗时约 2 分钟，gate 约 1 分钟（内存引擎、真实 socket）。
 - 主要显式边界类别（manifest 中逐条有原因）：
   - `out-of-scope-feature`（610）：当前产品边界外的 GIS/JSON/全文/向量/事件/
     charset-collation 矩阵/Load Data/生成列/表函数/时态表等；
   - `unsupported-syntax`（115）、`result-mismatch`（620）、`unexpected-error`（161）、
     `expected-error-not-raised`（128）、`setup-error`（191）、`missing-table-or-fixture`
-    （28）、`unsupported-function:<name>`（按函数名分类）等；
+    （28）等；原 82 条 `unsupported-function:*` 已在最新一轮全部实现并通过；
   - `unsupported-warning-assertions`（300）、`upstream-plan-assertion`（58）、
     `go-unsupported-expr`（179）、`upstream-write-info-assertion`（75）、
     `upstream-skip`（85）、`unmapped-expected-error`（22）等上游专用断言。
 - 边界说明：yasql 不宣称通过全部上游用例；未启用的都是结构化 xfail/skip，
   不允许静默丢弃，历史通过用例的 ID 不得回退。每条 manifest 原因保留复现所需
   的错误码/差异/SQL 摘要。
-- 当前仓库 `cargo test --workspace` 共 **241** 项（根 `yasql` lib 10、`yasql-core` 5、`yasql-exec` 80、`yasql-sql` 15、`yasql-ir` 6、`yasql-storage-api` 15、`yasql-storage-fast` 11、`yasql-storage-memory` 4、`yasql-storage-wal` 17、`yasql-protocol-mysql` 10、`yasql-protocol-redis` 4、main 6、concurrency 7、fuzz 17、wire 30、redis_storage_interface 4），
-  本套件统计保持 enabled 3445、manifest 2756。
+- 当前仓库 `cargo test --workspace` 共 **242** 项（根 `yasql` lib 10、`yasql-core` 5、`yasql-exec` 81、`yasql-sql` 15、`yasql-ir` 6、`yasql-storage-api` 15、`yasql-storage-fast` 11、`yasql-storage-memory` 4、`yasql-storage-wal` 17、`yasql-protocol-mysql` 10、`yasql-protocol-redis` 4、main 6、concurrency 7、fuzz 17、wire 30、redis_storage_interface 4），
+  本套件统计保持 enabled 3527、manifest 2674。
+
+## 最新修复（2096-12-20）：未支持函数与聚合排序
+
+- 补齐 82 条 `unsupported-function:*` 用例涉及的函数与语义：聚合函数出现在
+  `ORDER BY`/嵌套错误 1111、`UPDATE` 聚合拒绝 1234/1064、`FIRST`/`LAST`、
+  `NAME_CONST` 列名与常量校验、`RAND(seed)`/无种子 RAND、`CRC32`/`BIN`/
+  `MD5`/`SHA1`/`SHA2`、`WEEK`/`WEEKOFYEAR`/`TIMEDIFF`/`TO_DAYS`/`FROM_DAYS`/
+  `CONVERT_TZ`、`SOUNDEX`、`ELT`/`FIELD`、`UUID_SHORT`/`IS_UUID`/`UUID_TO_BIN`/
+  `BIN_TO_UUID`、`LAST_INSERT_ID`/`FOUND_ROWS`（含 `SQL_CALC_FOUND_ROWS`）、
+  `LOAD_FILE`/`VALUES`/`ICU_VERSION`、`GET_LOCK`/`RELEASE_*`/`IS_*_LOCK`、
+  `COMPRESS`/`UNCOMPRESS`/`UNCOMPRESSED_LENGTH`（固定 Huffman zlib，与标准
+  zlib 双向可解码）、`REGEXP_LIKE/INSTR/SUBSTR/REPLACE`、`JSON_PRETTY`/
+  `JSON_SEARCH`/`JSON_VALUE`/`JSON_ARRAYAGG` 及错误参数校验、`ST_GEOM*` 错误
+  语义和常量/星号参数语法错误。
+- 82 条用例从 manifest 移入累计 `history_pass.tsv`；当前 enabled **3527**、
+  manifest **2674**；新增引擎单测与真实 mysql 客户端回归，`cargo test --workspace`
+  共 **242** 项。
 
 ## 比较规则与归一化边界
 

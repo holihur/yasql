@@ -716,6 +716,22 @@ where
                             }
                         }
                     }
+                    "JSON_ARRAYAGG" => {
+                        let (_, e) = window_agg_arg(&fname, fargs)?;
+                        let mut parts: Vec<String> = Vec::new();
+                        if lo <= hi {
+                            for p in lo..=hi {
+                                let tr = okv[p as usize].0;
+                                let v = eval(e, tr)?;
+                                if v.is_null() {
+                                    continue;
+                                }
+                                let jv = json_value_from_operand(&v);
+                                parts.push(serde_json::to_string(&jv).unwrap_or_default());
+                            }
+                        }
+                        Value::Str(format!("[{}]", parts.join(", ")))
+                    }
                     other => {
                         return Err(MysqlError::new(
                             1305,

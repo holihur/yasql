@@ -7,12 +7,12 @@
 ## Snapshot
 
 - Product scope: **single-node MySQL-protocol-compatible SQL server** (not a drop-in MySQL replacement).
-- Rust test suite: **241** tests (`cargo test --workspace`; see [`docs/testing.md`](docs/testing.md)).
+- Rust test suite: **242** tests (`cargo test --workspace`; see [`docs/testing.md`](docs/testing.md)).
 - Upstream compatibility suite: **6201** candidate cases extracted from `dolthub/go-mysql-server` commit `d483d117d2d7e7624c86f3d21afd2b1657d21221` (Apache-2.0; files vendored unmodified).
-- Enabled and passing: **3445** cases, **0** failures, **0** unexpected errors.
-- Structured skip/xfail manifest: **2756** cases, each with category and reason (`tests/go_mysql_server/manifest.tsv`).
-- Cumulative historical-pass regression gate: **3445** IDs (`tests/go_mysql_server/history_pass.tsv`); a historical ID cannot enter the manifest, become statically skipped, or fail without failing the gate.
-- Reported total accounting: `3445 enabled + 2756 manifest = 6201 candidates`.
+- Enabled and passing: **3527** cases, **0** failures, **0** unexpected errors.
+- Structured skip/xfail manifest: **2674** cases, each with category and reason (`tests/go_mysql_server/manifest.tsv`).
+- Cumulative historical-pass regression gate: **3527** IDs (`tests/go_mysql_server/history_pass.tsv`); a historical ID cannot enter the manifest, become statically skipped, or fail without failing the gate.
+- Reported total accounting: `3527 enabled + 2674 manifest = 6201 candidates`.
 
 ## Capability matrix
 
@@ -53,7 +53,6 @@
 | `unsupported-syntax` | 115 |
 | `result-or-error-mismatch` | 101 |
 | `upstream-skip` | 85 |
-| `unsupported-function:*` | 82 |
 | `upstream-write-info-assertion` | 75 |
 | `upstream-plan-assertion` | 58 |
 | `missing-table-or-fixture` | 28 |

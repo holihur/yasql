@@ -237,8 +237,8 @@ WAL 记录类型：`CreateTable`、`DropTable`、`Truncate`、`Insert`（显式 
   加载声明级 setup fixture；`runner.py` 使用真实 `mysql-connector-python` 连接
   release 内存实例，严格比较列名/列序、类型化行值（整数/浮点/十进制/字符串/字节/
   NULL/日期时间）、错误码、影响行数/InsertID，仅对文档化非确定性值归一化。
-- **当前覆盖统计**：`cargo test --workspace` 共 241 项（根 `yasql` lib 10、`yasql-core` 5、`yasql-exec` 80、`yasql-sql` 15、`yasql-ir` 6、`yasql-storage-api` 15、`yasql-storage-fast` 11、`yasql-storage-memory` 4、`yasql-storage-wal` 17、`yasql-protocol-mysql` 10、`yasql-protocol-redis` 4、main 6、concurrency 7、fuzz 17、wire 30、redis_storage_interface 4）；go-mysql-server 6201 条候选中启用 **3445 条全部通过、0 失败、
-  0 unexpected error**，其余 **2756 条**逐条记录在 `tests/go_mysql_server/manifest.tsv`
+- **当前覆盖统计**：`cargo test --workspace` 共 242 项（根 `yasql` lib 10、`yasql-core` 5、`yasql-exec` 81、`yasql-sql` 15、`yasql-ir` 6、`yasql-storage-api` 15、`yasql-storage-fast` 11、`yasql-storage-memory` 4、`yasql-storage-wal` 17、`yasql-protocol-mysql` 10、`yasql-protocol-redis` 4、main 6、concurrency 7、fuzz 17、wire 30、redis_storage_interface 4）；go-mysql-server 6201 条候选中启用 **3527 条全部通过、0 失败、
+  0 unexpected error**，其余 **2674 条**逐条记录在 `tests/go_mysql_server/manifest.tsv`
   （`id<TAB>category<TAB>reason`）；主要边界类别为 result-mismatch 620、
   out-of-scope-feature 610、unsupported-warning-assertions 300、setup-error 191、
   go-unsupported-expr 179、unexpected-error 161、expected-error-not-raised 128、
@@ -247,7 +247,7 @@ WAL 记录类型：`CreateTable`、`DropTable`、`Truncate`、`Insert`（显式 
   missing-table-or-fixture 28、unmapped-expected-error 22 及按函数名分类的
   unsupported-function:* 等。
 - **历史回归门禁**：`tests/go_mysql_server/history_pass.tsv` 保存全部已提交 manifest
-  快照与当前基线的累计历史通过 ID（3445 条）；`runner.py --mode gate` 强制历史 ID
+  快照与当前基线的累计历史通过 ID（3527 条）；`runner.py --mode gate` 强制历史 ID
   不得进入 manifest、不得被静态 skip 且必须实际通过，否则以 `history-regression`
   失败退出；`tests/go_mysql_server_test.sh 3391` 已接入 CI `test` job。
 - **ORM 兼容质量报告**：GORM、XORM 与 go-sql-driver/mysql（Go，上游全量）、SQLAlchemy（Python）、Prisma（Node.js/TypeScript）、Hibernate ORM（Java）、Laravel Eloquent（PHP）七套真实 MySQL 协议套件通过 `--storage memory` 临时实例运行；`reports/orm_runs/*.json` 汇总生成 `reports/orm_compatibility.{json,tsv}` 与 `docs/orm_compatibility.md`（`scripts/generate_orm_report.py --check`），当前七套真实客户端用例 0 失败（GORM 16 条上游非 MySQL/已知方言跳过、go-sql-driver/mysql 6 条上游环境条件跳过逐条列明，合计统计见报告）；`.github/workflows/orm-weekly.yml` 每周日 UTC 03:00 + 手动触发，在 `RUNNER_TEMP` 内安装/克隆/缓存并清理，不占本地持久存储。

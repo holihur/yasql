@@ -382,6 +382,7 @@ pub(crate) fn cmp_for_sort_coll(a: &Value, b: &Value, collation: Option<&str>) -
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn order_key_value(
     access: &mut dyn TableAccess,
     session: &mut Session,
@@ -390,9 +391,13 @@ pub(crate) fn order_key_value(
     out_row: &[Value],
     src_cols: &[Column],
     src_row: &[Value],
+    aggs: Option<&HashMap<String, Value>>,
 ) -> SqlResult<Value> {
     if name.starts_with("__expr:") {
-        let e = yasql_sql::parser::parse_order_expr_sql(name)?;
+        let mut e = yasql_sql::parser::parse_order_expr_sql(name)?;
+        if let Some(map) = aggs {
+            e = substitute_aggs(&e, map);
+        }
         if let Ok(v) = eval_expr(access, &e, src_cols, src_row, session) {
             return Ok(v);
         }

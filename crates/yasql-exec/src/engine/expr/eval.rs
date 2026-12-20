@@ -1002,6 +1002,26 @@ pub(crate) fn eval_func(
     row: &[Value],
     session: &mut Session,
 ) -> SqlResult<Value> {
+    if args.iter().any(|a| matches!(a, Expr::Star)) {
+        let upper = name.to_ascii_uppercase();
+        if is_aggregate_name(&upper) && upper != "COUNT" {
+            return Err(MysqlError::syntax(format!(
+                "You have an error in your SQL syntax near '{}(*)'",
+                upper
+            )));
+        }
+        return Err(MysqlError::syntax(format!(
+            "You have an error in your SQL syntax near '{}'",
+            name
+        )));
+    }
+    if is_aggregate_name(name) {
+        return Err(MysqlError::new(
+            1111,
+            "HY000",
+            "Invalid use of group function",
+        ));
+    }
     if name.eq_ignore_ascii_case("__COLLATE") {
         let v = eval_expr(
             access,

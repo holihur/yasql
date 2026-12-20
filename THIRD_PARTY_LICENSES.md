@@ -29,7 +29,36 @@
 `sbom.cdx.json`。各 crate 的许可证以 crate 源包内 `LICENSE*` 文件与 crates.io 元数据
 为准；分发二进制时请保留发布包内本说明、`NOTICE` 与 SBOM。
 
-## 3. 构建系统
+## 3. Go math/rand PRNG 兼容端口（BSD-3-Clause）
+
+`crates/yasql-exec/src/engine/expr/gorand.rs` 为兼容上游 go-mysql-server 测试中
+`RAND(seed)` 的结果流，移植了 Go 标准库 `math/rand/rng.go` 的 seed/反馈算法与
+`rngCooked` 常量表（Copyright (c) 2009 The Go Authors）。原代码采用 BSD-3-Clause
+许可：
+
+> Redistribution and use in source and binary forms, with or without modification,
+> are permitted provided that the following conditions are met:
+> 1. Redistributions of source code must retain the above copyright notice, this
+>    list of conditions and the following disclaimer.
+> 2. Redistributions in binary form must reproduce the above copyright notice,
+>    this list of conditions and the following disclaimer in the documentation
+>    and/or other materials provided with the distribution.
+> 3. Neither the name of Google Inc. nor the names of its contributors may be used
+>    to endorse or promote products derived from this software without specific
+>    prior written permission.
+>
+> THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+> ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+> WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+> DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR
+> ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+> (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+> LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
+> ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+> (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+> SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+## 4. 构建系统
 
 `build.rs` 调用系统 `cc` 编译极小的 `src/signal_helper.c`（POSIX 信号注册）；
 不引入额外 crate 或 Rust `unsafe`。

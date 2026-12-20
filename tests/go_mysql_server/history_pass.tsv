@@ -1,6 +1,7 @@
 # id
 aggregation_queries.go:AggregationScriptTests:0
 aggregation_queries.go:AggregationScriptTests:1
+aggregation_queries.go:AggregationScriptTests:15
 aggregation_queries.go:AggregationScriptTests:16
 aggregation_queries.go:AggregationScriptTests:2
 aggregation_queries.go:AggregationScriptTests:21
@@ -15,7 +16,10 @@ aggregation_queries.go:AggregationScriptTests:7
 aggregation_queries.go:AggregationScriptTests:8
 aggregation_queries.go:GroupByScriptTests:10
 aggregation_queries.go:GroupByScriptTests:11
+aggregation_queries.go:GroupByScriptTests:12
 aggregation_queries.go:GroupByScriptTests:18
+aggregation_queries.go:GroupByScriptTests:2
+aggregation_queries.go:GroupByScriptTests:7
 aggregation_queries.go:GroupByScriptTests:9
 alter_table_queries.go:AddColumnScripts:0
 alter_table_queries.go:AlterTableScripts:12
@@ -924,6 +928,8 @@ enums_queries.go:EnumsScriptTests:16
 enums_queries.go:EnumsScriptTests:19
 enums_queries.go:EnumsScriptTests:3
 enums_queries.go:EnumsScriptTests:6
+expressions_queries.go:ExpressionsScriptTests:10
+expressions_queries.go:ExpressionsScriptTests:2
 expressions_queries.go:ExpressionsScriptTests:4
 expressions_queries.go:ExpressionsScriptTests:5
 expressions_queries.go:ExpressionsScriptTests:6
@@ -995,7 +1001,13 @@ function_queries.go:FunctionQueryTests:112
 function_queries.go:FunctionQueryTests:113
 function_queries.go:FunctionQueryTests:114
 function_queries.go:FunctionQueryTests:115
+function_queries.go:FunctionQueryTests:117
+function_queries.go:FunctionQueryTests:118
+function_queries.go:FunctionQueryTests:119
 function_queries.go:FunctionQueryTests:12
+function_queries.go:FunctionQueryTests:120
+function_queries.go:FunctionQueryTests:121
+function_queries.go:FunctionQueryTests:122
 function_queries.go:FunctionQueryTests:124
 function_queries.go:FunctionQueryTests:125
 function_queries.go:FunctionQueryTests:126
@@ -1008,11 +1020,13 @@ function_queries.go:FunctionQueryTests:131
 function_queries.go:FunctionQueryTests:132
 function_queries.go:FunctionQueryTests:133
 function_queries.go:FunctionQueryTests:134
+function_queries.go:FunctionQueryTests:135
 function_queries.go:FunctionQueryTests:136
 function_queries.go:FunctionQueryTests:137
 function_queries.go:FunctionQueryTests:138
 function_queries.go:FunctionQueryTests:139
 function_queries.go:FunctionQueryTests:14
+function_queries.go:FunctionQueryTests:140
 function_queries.go:FunctionQueryTests:141
 function_queries.go:FunctionQueryTests:142
 function_queries.go:FunctionQueryTests:143
@@ -1035,6 +1049,7 @@ function_queries.go:FunctionQueryTests:167
 function_queries.go:FunctionQueryTests:168
 function_queries.go:FunctionQueryTests:169
 function_queries.go:FunctionQueryTests:17
+function_queries.go:FunctionQueryTests:170
 function_queries.go:FunctionQueryTests:171
 function_queries.go:FunctionQueryTests:172
 function_queries.go:FunctionQueryTests:178
@@ -1417,6 +1432,10 @@ function_queries.go:FunctionQueryTests:741
 function_queries.go:FunctionQueryTests:742
 function_queries.go:FunctionQueryTests:743
 function_queries.go:FunctionQueryTests:744
+function_queries.go:FunctionQueryTests:745
+function_queries.go:FunctionQueryTests:746
+function_queries.go:FunctionQueryTests:747
+function_queries.go:FunctionQueryTests:748
 function_queries.go:FunctionQueryTests:749
 function_queries.go:FunctionQueryTests:75
 function_queries.go:FunctionQueryTests:750
@@ -1442,9 +1461,11 @@ function_queries.go:FunctionQueryTests:781
 function_queries.go:FunctionQueryTests:782
 function_queries.go:FunctionQueryTests:785
 function_queries.go:FunctionQueryTests:79
+function_queries.go:FunctionQueryTests:790
 function_queries.go:FunctionQueryTests:795
 function_queries.go:FunctionQueryTests:796
 function_queries.go:FunctionQueryTests:80
+function_queries.go:FunctionQueryTests:801
 function_queries.go:FunctionQueryTests:807
 function_queries.go:FunctionQueryTests:808
 function_queries.go:FunctionQueryTests:81
@@ -1540,6 +1561,8 @@ function_queries.go:FunctionQueryTests:955
 function_queries.go:FunctionQueryTests:957
 function_queries.go:FunctionQueryTests:958
 function_queries.go:FunctionQueryTests:96
+function_queries.go:FunctionQueryTests:960
+function_queries.go:FunctionQueryTests:961
 function_queries.go:FunctionQueryTests:962
 function_queries.go:FunctionQueryTests:963
 function_queries.go:FunctionQueryTests:964
@@ -1921,6 +1944,7 @@ null_range_tests.go:NullRangeTests:8
 null_range_tests.go:NullRangeTests:9
 numeric_queries.go:NumericErrorQueries:1
 numeric_queries.go:NumericScriptTests:15
+numeric_queries.go:NumericScriptTests:17
 numeric_queries.go:NumericScriptTests:18
 numeric_queries.go:NumericScriptTests:19
 numeric_queries.go:NumericScriptTests:21
@@ -1929,10 +1953,12 @@ numeric_queries.go:NumericScriptTests:4
 numeric_queries.go:NumericScriptTests:5
 numeric_queries.go:NumericScriptTests:8
 ordering_queries.go:OrderingScriptTests:11
+ordering_queries.go:OrderingScriptTests:12
 ordering_queries.go:OrderingScriptTests:3
 ordering_queries.go:OrderingScriptTests:5
 ordering_queries.go:OrderingScriptTests:6
 ordering_queries.go:OrderingScriptTests:7
+ordering_queries.go:OrderingScriptTests:8
 ordering_queries.go:OrderingScriptTests:9
 ordinal_ddl_queries.go:OrdinalDDLQueries:1
 ordinal_ddl_queries.go:OrdinalDDLQueries:3
@@ -1978,7 +2004,10 @@ procedure_queries.go:ProcedureLogicTests:7
 procedure_queries.go:ProcedureLogicTests:77
 procedure_queries.go:ProcedureLogicTests:78
 procedure_queries.go:ProcedureLogicTests:79
+queries.go:BrokenErrorQueries:10
 queries.go:BrokenErrorQueries:11
+queries.go:BrokenErrorQueries:12
+queries.go:BrokenErrorQueries:13
 queries.go:BrokenErrorQueries:14
 queries.go:BrokenErrorQueries:15
 queries.go:BrokenErrorQueries:16
@@ -1988,13 +2017,16 @@ queries.go:BrokenErrorQueries:19
 queries.go:BrokenErrorQueries:4
 queries.go:BrokenErrorQueries:5
 queries.go:BrokenErrorQueries:6
+queries.go:BrokenErrorQueries:7
 queries.go:BrokenErrorQueries:8
+queries.go:BrokenErrorQueries:9
 queries.go:BrokenQueries:18
 queries.go:BrokenQueries:19
 queries.go:BrokenQueries:21
 queries.go:BrokenQueries:23
 queries.go:BrokenQueries:24
 queries.go:BrokenQueries:4
+queries.go:BrokenQueries:7
 queries.go:DateParseQueries:1
 queries.go:DateParseQueries:14
 queries.go:DateParseQueries:18
@@ -2011,7 +2043,11 @@ queries.go:ErrorQueries:101
 queries.go:ErrorQueries:105
 queries.go:ErrorQueries:106
 queries.go:ErrorQueries:107
+queries.go:ErrorQueries:108
+queries.go:ErrorQueries:109
 queries.go:ErrorQueries:11
+queries.go:ErrorQueries:110
+queries.go:ErrorQueries:111
 queries.go:ErrorQueries:112
 queries.go:ErrorQueries:113
 queries.go:ErrorQueries:114
@@ -2145,6 +2181,7 @@ queries.go:QueryTests:1024
 queries.go:QueryTests:1025
 queries.go:QueryTests:1026
 queries.go:QueryTests:103
+queries.go:QueryTests:1030
 queries.go:QueryTests:1031
 queries.go:QueryTests:1032
 queries.go:QueryTests:1033
@@ -2178,6 +2215,8 @@ queries.go:QueryTests:1062
 queries.go:QueryTests:1063
 queries.go:QueryTests:1064
 queries.go:QueryTests:107
+queries.go:QueryTests:1071
+queries.go:QueryTests:1072
 queries.go:QueryTests:1073
 queries.go:QueryTests:1074
 queries.go:QueryTests:1075
@@ -2214,7 +2253,16 @@ queries.go:QueryTests:1114
 queries.go:QueryTests:1115
 queries.go:QueryTests:1116
 queries.go:QueryTests:1118
+queries.go:QueryTests:1119
 queries.go:QueryTests:112
+queries.go:QueryTests:1120
+queries.go:QueryTests:1121
+queries.go:QueryTests:1122
+queries.go:QueryTests:1123
+queries.go:QueryTests:1124
+queries.go:QueryTests:1125
+queries.go:QueryTests:1126
+queries.go:QueryTests:1127
 queries.go:QueryTests:1128
 queries.go:QueryTests:1129
 queries.go:QueryTests:1132
@@ -2338,7 +2386,11 @@ queries.go:QueryTests:1304
 queries.go:QueryTests:1305
 queries.go:QueryTests:1306
 queries.go:QueryTests:1307
+queries.go:QueryTests:1309
 queries.go:QueryTests:131
+queries.go:QueryTests:1310
+queries.go:QueryTests:1312
+queries.go:QueryTests:1313
 queries.go:QueryTests:1314
 queries.go:QueryTests:1316
 queries.go:QueryTests:1317
@@ -2372,7 +2424,10 @@ queries.go:QueryTests:1357
 queries.go:QueryTests:1358
 queries.go:QueryTests:1359
 queries.go:QueryTests:1364
+queries.go:QueryTests:1368
+queries.go:QueryTests:1369
 queries.go:QueryTests:137
+queries.go:QueryTests:1370
 queries.go:QueryTests:1371
 queries.go:QueryTests:1372
 queries.go:QueryTests:1373
@@ -2388,6 +2443,7 @@ queries.go:QueryTests:1387
 queries.go:QueryTests:1388
 queries.go:QueryTests:1389
 queries.go:QueryTests:1390
+queries.go:QueryTests:1391
 queries.go:QueryTests:1396
 queries.go:QueryTests:1398
 queries.go:QueryTests:1399
@@ -2454,6 +2510,9 @@ queries.go:QueryTests:1473
 queries.go:QueryTests:1474
 queries.go:QueryTests:1475
 queries.go:QueryTests:1476
+queries.go:QueryTests:1477
+queries.go:QueryTests:1478
+queries.go:QueryTests:1479
 queries.go:QueryTests:1480
 queries.go:QueryTests:1481
 queries.go:QueryTests:1482
@@ -2468,6 +2527,8 @@ queries.go:QueryTests:157
 queries.go:QueryTests:158
 queries.go:QueryTests:159
 queries.go:QueryTests:16
+queries.go:QueryTests:160
+queries.go:QueryTests:161
 queries.go:QueryTests:162
 queries.go:QueryTests:163
 queries.go:QueryTests:164
@@ -2590,6 +2651,7 @@ queries.go:QueryTests:315
 queries.go:QueryTests:317
 queries.go:QueryTests:318
 queries.go:QueryTests:319
+queries.go:QueryTests:32
 queries.go:QueryTests:320
 queries.go:QueryTests:321
 queries.go:QueryTests:322
@@ -2598,6 +2660,7 @@ queries.go:QueryTests:326
 queries.go:QueryTests:327
 queries.go:QueryTests:328
 queries.go:QueryTests:329
+queries.go:QueryTests:33
 queries.go:QueryTests:330
 queries.go:QueryTests:331
 queries.go:QueryTests:332
@@ -2864,6 +2927,8 @@ queries.go:QueryTests:691
 queries.go:QueryTests:692
 queries.go:QueryTests:693
 queries.go:QueryTests:694
+queries.go:QueryTests:695
+queries.go:QueryTests:696
 queries.go:QueryTests:697
 queries.go:QueryTests:698
 queries.go:QueryTests:699
@@ -2892,7 +2957,9 @@ queries.go:QueryTests:721
 queries.go:QueryTests:722
 queries.go:QueryTests:723
 queries.go:QueryTests:724
+queries.go:QueryTests:725
 queries.go:QueryTests:726
+queries.go:QueryTests:727
 queries.go:QueryTests:728
 queries.go:QueryTests:729
 queries.go:QueryTests:73
@@ -3010,6 +3077,9 @@ queries.go:QueryTests:882
 queries.go:QueryTests:883
 queries.go:QueryTests:884
 queries.go:QueryTests:886
+queries.go:QueryTests:887
+queries.go:QueryTests:888
+queries.go:QueryTests:889
 queries.go:QueryTests:89
 queries.go:QueryTests:890
 queries.go:QueryTests:891
@@ -3047,6 +3117,8 @@ queries.go:QueryTests:923
 queries.go:QueryTests:924
 queries.go:QueryTests:925
 queries.go:QueryTests:926
+queries.go:QueryTests:927
+queries.go:QueryTests:928
 queries.go:QueryTests:929
 queries.go:QueryTests:93
 queries.go:QueryTests:931
@@ -3140,6 +3212,8 @@ replace_queries.go:ReplaceQueries:4
 replace_queries.go:ReplaceQueries:5
 replace_queries.go:ReplaceQueries:6
 replace_queries.go:ReplaceQueries:7
+session_results_queries.go:SessionResultsScriptTests:1
+session_results_queries.go:SessionResultsScriptTests:2
 set_operations_queries.go:SetOperationsScriptTests:11
 set_operations_queries.go:SetOperationsScriptTests:2
 set_operations_queries.go:SetOperationsScriptTests:6
@@ -3150,9 +3224,11 @@ sets_queries.go:SetsScriptTests:2
 stats_queries.go:StatisticsQueries:4
 stats_queries.go:StatisticsQueries:5
 string_functions_queries.go:StringFunctionsScriptTests:2
+string_functions_queries.go:StringFunctionsScriptTests:6
 string_functions_queries.go:StringFunctionsScriptTests:7
 string_functions_queries.go:StringFunctionsScriptTests:8
 subqueries_queries.go:SubqueriesScriptTests:1
+subqueries_queries.go:SubqueriesScriptTests:10
 subqueries_queries.go:SubqueriesScriptTests:12
 subqueries_queries.go:SubqueriesScriptTests:16
 subqueries_queries.go:SubqueriesScriptTests:17
@@ -3272,6 +3348,8 @@ update_queries.go:GenericUpdateErrorTests:8
 update_queries.go:GenericUpdateErrorTests:9
 update_queries.go:SkippedUpdateTests:1
 update_queries.go:UpdateErrorTests:1
+update_queries.go:UpdateErrorTests:2
+update_queries.go:UpdateErrorTests:3
 update_queries.go:UpdateErrorTests:4
 update_queries.go:UpdateScriptTests:1
 update_queries.go:UpdateScriptTests:10
@@ -3395,6 +3473,7 @@ window_functions_queries.go:WindowFunctionsScriptTests:14
 window_functions_queries.go:WindowFunctionsScriptTests:16
 window_functions_queries.go:WindowFunctionsScriptTests:17
 window_functions_queries.go:WindowFunctionsScriptTests:19
+window_functions_queries.go:WindowFunctionsScriptTests:2
 window_functions_queries.go:WindowFunctionsScriptTests:20
 window_functions_queries.go:WindowFunctionsScriptTests:21
 window_functions_queries.go:WindowFunctionsScriptTests:22
@@ -3411,6 +3490,8 @@ window_functions_queries.go:WindowFunctionsScriptTests:32
 window_functions_queries.go:WindowFunctionsScriptTests:34
 window_functions_queries.go:WindowFunctionsScriptTests:35
 window_functions_queries.go:WindowFunctionsScriptTests:36
+window_functions_queries.go:WindowFunctionsScriptTests:37
+window_functions_queries.go:WindowFunctionsScriptTests:38
 window_functions_queries.go:WindowFunctionsScriptTests:39
 window_functions_queries.go:WindowFunctionsScriptTests:4
 window_functions_queries.go:WindowFunctionsScriptTests:40
@@ -3424,6 +3505,7 @@ window_functions_queries.go:WindowFunctionsScriptTests:47
 window_functions_queries.go:WindowFunctionsScriptTests:48
 window_functions_queries.go:WindowFunctionsScriptTests:49
 window_functions_queries.go:WindowFunctionsScriptTests:5
+window_functions_queries.go:WindowFunctionsScriptTests:51
 window_functions_queries.go:WindowFunctionsScriptTests:52
 window_functions_queries.go:WindowFunctionsScriptTests:53
 window_functions_queries.go:WindowFunctionsScriptTests:54
