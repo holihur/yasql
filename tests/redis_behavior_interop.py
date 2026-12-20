@@ -1730,6 +1730,102 @@ def latest_audit_round_checks(r, rp):
     ok(r, "FLUSHALL")
 
 
+def latest_stream_hll_metadata_checks(r, rp):
+    ok(r, "FLUSHALL")
+    # Stream trimming must not update max-deleted-entry-id; only XDEL/XSETID do.
+    assert bulk(r, "XADD", "trim11", "1-1", "f", "v") == b"1-1"
+    assert bulk(r, "XADD", "trim11", "2-2", "f", "v") == b"2-2"
+    assert integer(r, "XTRIM", "trim11", "MAXLEN", "1") == 1
+    xs = str(r.cmd("XINFO", "STREAM", "trim11"))
+    assert "('$', b'max-deleted-entry-id'), ('$', b'0-0')" in xs, xs
+    assert r.cmd("XSETID", "trim11", "0-1") == (
+        "-", "ERR The ID specified in XSETID is smaller than the target stream top item")
+    # HLL is stored as Redis HYLL string and works with String commands and RDB.
+    assert integer(r, "PFADD", "hll11", "a", "b") == 1
+    raw = bulk(r, "GET", "hll11")
+    assert raw[:4] == b"HYLL" and len(raw) == 24, (raw[:8], len(raw))
+    assert integer(r, "STRLEN", "hll11") == 24
+    assert bulk(r, "GETRANGE", "hll11", "0", "3") == b"HYLL"
+    assert integer(r, "PFCOUNT", "hll11") == 2
+    assert integer(r, "APPEND", "hll11", "x") == 25
+    assert integer(r, "PFCOUNT", "hll11") == 2  # cached cardinality remains valid
+    r.cmd("DEL", "hllbad")
+    assert integer(r, "PFADD", "hllbad", "a", "b") == 1
+    assert integer(r, "APPEND", "hllbad", "x") == 25
+    assert r.cmd("PFCOUNT", "hllbad") == ("-", "INVALIDOBJ Corrupted HLL object detected")
+    r.cmd("DEL", "hllcopy")
+    ok(r, "SET", "hllcopy", raw[:24])
+    assert integer(r, "PFCOUNT", "hllcopy") == 2
+    assert integer(r, "PFADD", "hllcopy", "c") == 1
+    assert integer(r, "PFCOUNT", "hllcopy") == 3
+    dump = r.cmd("DUMP", "hllcopy")[1]
+    assert dump[:1] == b"\x00"
+    r.cmd("DEL", "hllrestore")
+    ok(r, "RESTORE", "hllrestore", "0", dump)
+    assert integer(r, "PFCOUNT", "hllrestore") == 3
+    # CLIENT LIST validation/filter combinations.
+    cid = str(r.cmd("CLIENT", "ID")[1])
+    assert r.cmd("CLIENT", "LIST", "TYPE", "normal", "ID", cid) == ("-", "ERR syntax error")
+    assert r.cmd("CLIENT", "LIST", "TYPE", "normal", "TYPE", "normal") == ("-", "ERR syntax error")
+    assert r.cmd("CLIENT", "LIST", "ID", cid, "TYPE", "normal") == ("-", "ERR Invalid client ID")
+    assert r.cmd("CLIENT", "LIST", "TYPE", "bad") == ("-", "ERR Unknown client type 'bad'")
+    assert r.cmd("CLIENT", "LIST", "TYPE", "master") == ("$", b"")
+    listed = r.cmd("CLIENT", "LIST", "TYPE", "normal", "ID", cid)
+    # Cannot combine TYPE and ID: use ID alone to verify row.
+    listed = r.cmd("CLIENT", "LIST", "ID", cid)
+    assert listed[0] == "$" and b"id=" in listed[1], listed
+    # COMMAND GETKEYS flags for BITFIELD and not_key pubsub commands.
+    assert r.cmd("COMMAND", "GETKEYSANDFLAGS", "BITFIELD", "a", "GET", "u8", "0") == (
+        "*", [("*", [("$", b"a"), ("*", [("+", "RO"), ("+", "access")])])])
+    assert r.cmd("COMMAND", "GETKEYSANDFLAGS", "BITFIELD", "a", "SET", "u8", "0", "1") == (
+        "*", [("*", [("$", b"a"), ("*", [("+", "RW"), ("+", "access"), ("+", "update")])])])
+    for cmd in (("COMMAND", "GETKEYS", "SSUBSCRIBE", "ch"),
+                ("COMMAND", "GETKEYSANDFLAGS", "SSUBSCRIBE", "ch"),
+                ("COMMAND", "GETKEYS", "SPUBLISH", "ch", "m"),
+                ("COMMAND", "GETKEYS", "PUBLISH", "ch", "m")):
+        assert r.cmd(*cmd) == ("-", "ERR The command has no key arguments"), cmd
+    # OBJECT encoding listpackex / REFCOUNT shared integers.
+    assert integer(r, "HSET", "henc11", "f", "v") == 1
+    assert r.cmd("OBJECT", "ENCODING", "henc11") == ("$", b"listpack")
+    assert r.cmd("HEXPIRE", "henc11", "100", "FIELDS", "1", "f") == ("*", [(":", "1")])
+    assert r.cmd("OBJECT", "ENCODING", "henc11") == ("$", b"listpackex")
+    assert r.cmd("HPERSIST", "henc11", "FIELDS", "1", "f") == ("*", [(":", "1")])
+    assert r.cmd("OBJECT", "ENCODING", "henc11") == ("$", b"listpackex")
+    ok(r, "SET", "sharednum", "123")
+    assert integer(r, "OBJECT", "REFCOUNT", "sharednum") == 2147483647
+    ok(r, "SET", "plainstr", "hello")
+    assert integer(r, "OBJECT", "REFCOUNT", "plainstr") == 1
+    # BGSAVE/BGREWRITEAOF child scheduling replies.
+    assert r.cmd("BGSAVE") == ("+", "Background saving started")
+    assert r.cmd("BGREWRITEAOF") == ("+", "Background append only file rewriting scheduled")
+    # INFO sections expose commandstats/latencystats and real field names.
+    cs = bulk(r, "INFO", "commandstats").decode()
+    assert "# Commandstats" in cs and "cmdstat_" in cs, cs[:200]
+    ls = bulk(r, "INFO", "latencystats").decode()
+    assert "# Latencystats" in ls and "latency_percentiles_usec_" in ls, ls[:200]
+    for field in ("total_net_input_bytes", "instantaneous_ops_per_sec", "expired_subkeys"):
+        assert field in bulk(r, "INFO", "stats").decode(), field
+    for field in ("used_memory_rss", "used_memory_startup", "allocator_active"):
+        assert field in bulk(r, "INFO", "memory").decode(), field
+    for field in ("rdb_last_save_time", "aof_rewrites", "current_cow_peak"):
+        assert field in bulk(r, "INFO", "persistence").decode(), field
+    for field in ("tracking_clients", "pubsub_clients", "watching_clients"):
+        assert field in bulk(r, "INFO", "clients").decode(), field
+    # CONFIG GET * exposes 203 params incl. listpack/compress/HLL/LFU options.
+    cfg = r.cmd("CONFIG", "GET", "*")[1]
+    assert len(cfg) // 2 == 203, len(cfg) // 2
+    names = {cfg[i][1] for i in range(0, len(cfg), 2)}
+    for key in (b"list-compress-depth", b"lfu-decay-time", b"hll-sparse-max-bytes",
+                b"client-output-buffer-limit"):
+        assert key in names, key
+    assert r.cmd("CONFIG", "GET", "hll-sparse-max-bytes") == ("*", [("$", b"hll-sparse-max-bytes"), ("$", b"3000")])
+    # Lua numeric-to-RESP C cast semantics.
+    assert r.cmd("EVAL", "return 0/0", "0") == (":", "-9223372036854775808")
+    assert r.cmd("EVAL", "return 2^63", "0") == (":", "-9223372036854775808")
+    assert r.cmd("EVAL", "return 2^62", "0") == (":", "4611686018427387904")
+    ok(r, "FLUSHALL")
+
+
 def redis_behavior_checks(rp):
     r = Resp(rp)
     try:
@@ -1747,5 +1843,6 @@ def redis_behavior_checks(rp):
         latest_round_checks(r, rp)
         final_round_checks(r, rp)
         latest_audit_round_checks(r, rp)
+        latest_stream_hll_metadata_checks(r, rp)
     finally:
         r.close()

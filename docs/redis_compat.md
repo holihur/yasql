@@ -87,10 +87,12 @@
   错误并按 Redis 8 顺序解码坐标；`OBJECT ENCODING` 对 `SETRANGE`/`APPEND` 结果返回
   `raw`；`PUBSUB`/订阅计数将普通频道+模式订阅与 shard 订阅分开计数；`EXEC` 在已订阅
   RESP2 连接被拒绝时加 `EXECABORT Transaction discarded because of:` 前缀。
-- HLL 使用 16384 寄存器 HyperLogLog 与独立 64-bit hash，`PFADD`/`PFCOUNT`/
-  `PFMERGE` 具备实际基数估计收敛性（非成员列表），`PFDEBUG GETREG` 返回完整寄存器数组，
-  `PFDEBUG ENCODING` 返回官方 simple-string（小基数 `sparse`/大基数 `dense`），未知子命令
-  使用官方错误文本。
+- HLL 使用真实 Redis `HYLL` 字符串编码：16 字节 header + dense 6-bit/稀疏 opcode 寄存器
+  与 Redis `MurmurHash64A`（seed `0xadc83b19`）/Ertl 估计器/缓存基数；`PFADD`/`PFCOUNT`/
+  `PFMERGE`/`PFDEBUG` 与 String 命令 `GET`/`STRLEN`/`GETRANGE`/`APPEND`、`SET` 复制合法
+  `HYLL` 字符串可互通，`DUMP`/`RESTORE` 作为标准 RDB String 与真实 Redis 双向互通；
+  `PFDEBUG GETREG` 返回完整寄存器数组并将稀疏编码转 dense，`PFDEBUG ENCODING` 返回官方
+  simple-string（`sparse`/`dense`），未知子命令使用官方错误文本。
 - Stream：`XREADGROUP` 历史 ID（如 `0`）只返回该消费者 pending 条目而不是全部 stream；
   `XINFO STREAM FULL [COUNT n]` 输出 `entries`/`groups`/`pending`/`consumers` 官方结构；
   `XTRIM`/`XADD` 校验 `LIMIT` 仅能与 `~` 同用并拒绝尾随垃圾参数。
@@ -143,6 +145,13 @@
   不可变/`slowlog-max-len` 范围；`INFO server` 真实端口/run_id/uptime 与 `INFO keyspace`
   `subexpiry=0`；`LATENCY HISTOGRAM` 真实直方图；`MEMORY USAGE` 选项、`XTRIM MAXLEN 0`
   保留空 stream、空白/`inf` 浮点与 `XGROUP DESTROY` 错误文本对齐。
+- 第五轮真实 Redis 8 差分校准：Stream 裁剪不更新 `max-deleted-entry-id`（仅 `XDEL`/
+  `XSETID`）；HLL 以真实 `HYLL` 字符串存储并与 String/RDB 互通；`CLIENT LIST TYPE+ID`
+  拒绝组合/重复；`COMMAND GETKEYSANDFLAGS BITFIELD` 动态 `RO/RW` 标志与 `not_key` 命令
+  无 key 错误；`OBJECT ENCODING` 含字段 TTL 历史返回 `listpackex`、共享整数
+  `OBJECT REFCOUNT=2147483647`；`BGSAVE`/`BGREWRITEAOF` 子进程活动与 `MULTI/EXEC`
+  `scheduled` 语义；`INFO commandstats/latencystats` 与常用 stats/clients/memory/
+  persistence 字段；`CONFIG GET *` 203 参数；Lua 数值 C cast 溢出/NaN 语义。
 - 第四轮真实 Redis 8 差分校准：RESP2 连接不接收 `invalidate` 推送（仅 RESP3 支持）；
   `INCRBYFLOAT`/`HINCRBYFLOAT` 使用 80-bit 风格长双精度尾数与 `%.17Lf` 输出，支持
   缺失键、十六进制浮点输入与 `1e999` 等大正指数；`HSCAN/SSCAN/ZSCAN COUNT<=0` 语法错误、
@@ -268,8 +277,9 @@
 - `DUMP`/`RESTORE` 对 String/Hash/List/Set/ZSet/Stream 输出/解析 Redis RDB 兼容负载
   （RDB v10 + CRC64，支持 legacy type、listpack/intset、LZF 压缩字符串与 Stream type 21
   含 listpack 条目/消费组，可与真实 Redis 跨实例 RESTORE，并支持 `IDLETIME`/`FREQ`
-  选项校验）；`HLL` 使用独立 dense 实现并在同实现间往返；`OBJECT ENCODING` 对
-  List/Stream 与真实 Redis 8 返回一致，`PFDEBUG GETREG` 后 HLL 编码标记为 dense。
+  选项校验）；HLL 以标准 RDB String 负载（`HYLL` 数据）跨实例互通；`OBJECT ENCODING`
+  对 List/Stream/Hash（字段 TTL 的 `listpackex`）与真实 Redis 8 返回一致，`PFDEBUG GETREG`
+  后 HLL 编码转换为 dense。
 - 阻塞命令采用短间隔轮询（约 10ms）而非事件驱动唤醒；`maxmemory` 使用通用 KV 行体积
   统计（不依赖 Redis 私有 allocator），并按访问时间/频次维护 LRU/LFU/TTL/random 策略选择。
 - 性能、持久化与主门禁仍以 `cargo test --workspace`、`tests/pg_redis_test.sh`、

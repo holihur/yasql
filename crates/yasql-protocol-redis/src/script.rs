@@ -74,7 +74,14 @@ fn lua_to_resp(v: &LuaValue) -> Result<RespValue, String> {
         LuaValue::Boolean(true) => Ok(RespValue::Integer(1)),
         LuaValue::Boolean(false) => Ok(RespValue::Bulk(None)),
         LuaValue::Integer(n) => Ok(RespValue::Integer(*n)),
-        LuaValue::Number(n) => Ok(RespValue::Integer(*n as i64)),
+        LuaValue::Number(n) => {
+            let i = if n.is_finite() && *n >= -9223372036854775808.0 && *n < 9223372036854775808.0 {
+                *n as i64
+            } else {
+                i64::MIN
+            };
+            Ok(RespValue::Integer(i))
+        }
         LuaValue::String(s) => Ok(RespValue::Bulk(Some(s.as_bytes().to_vec()))),
         LuaValue::Table(t) => {
             if let Ok(LuaValue::String(err)) = t.raw_get::<LuaValue>("err") {

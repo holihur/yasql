@@ -635,71 +635,254 @@ fn cmd_zscan(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> 
 
 // -- hyperloglog -----------------------------------------------------------
 const HLL_M: usize = 16384;
-type HllKeySet = std::collections::HashSet<(u32, Vec<u8>)>;
-fn hll_dense_keys() -> &'static std::sync::Mutex<HllKeySet> {
-    static K: std::sync::OnceLock<std::sync::Mutex<HllKeySet>> = std::sync::OnceLock::new();
-    K.get_or_init(|| std::sync::Mutex::new(HllKeySet::new()))
+const HLL_HDR_SIZE: usize = 16;
+const HLL_DENSE_DATA: usize = 12288;
+const HLL_DENSE_SIZE: usize = HLL_HDR_SIZE + HLL_DENSE_DATA;
+const HLL_SPARSE_MAX_BYTES: usize = 3000;
+
+fn hll_header(enc: u8, len: usize) -> Vec<u8> {
+    let mut out = vec![0u8; len];
+    out[..4].copy_from_slice(b"HYLL");
+    out[4] = enc;
+    out[15] |= 0x80; // invalidate cached cardinality
+    out
 }
-fn mark_hll_dense(db: u32, key: &[u8]) {
-    hll_dense_keys().lock().unwrap_or_else(|e| e.into_inner()).insert((db, key.to_vec()));
+fn hll_dense_encode(regs: &[u8]) -> Vec<u8> {
+    let mut out = hll_header(0, HLL_DENSE_SIZE);
+    for (i, &r) in regs.iter().enumerate() {
+        let v = (r & 0x3f) as u16;
+        let bit = i * 6;
+        let byte = bit / 8;
+        let off = bit % 8;
+        out[HLL_HDR_SIZE + byte] |= (v << off) as u8;
+        if off > 2 && byte + 1 < HLL_DENSE_DATA {
+            out[HLL_HDR_SIZE + byte + 1] |= (v >> (8 - off)) as u8;
+        }
+    }
+    out
 }
-fn is_hll_dense(db: u32, key: &[u8]) -> bool {
-    hll_dense_keys().lock().unwrap_or_else(|e| e.into_inner()).contains(&(db, key.to_vec()))
+fn hll_sparse_encode(regs: &[u8]) -> Option<Vec<u8>> {
+    let mut data = Vec::new();
+    let mut i = 0usize;
+    while i < HLL_M {
+        let v = regs[i];
+        if v == 0 {
+            let mut run = 1usize;
+            while i + run < HLL_M && regs[i + run] == 0 { run += 1; }
+            if run > 64 {
+                let n = run - 1;
+                data.push((((n >> 8) as u8) & 0x3f) | 0x40);
+                data.push((n & 0xff) as u8);
+            } else {
+                data.push((run - 1) as u8);
+            }
+            i += run;
+        } else {
+            if v > 32 { return None; }
+            let mut run = 1usize;
+            while run < 4 && i + run < HLL_M && regs[i + run] == v { run += 1; }
+            data.push((((v - 1) << 2) | ((run - 1) as u8)) | 0x80);
+            i += run;
+        }
+    }
+    if HLL_HDR_SIZE + data.len() > HLL_SPARSE_MAX_BYTES { return None; }
+    let mut out = hll_header(1, HLL_HDR_SIZE + data.len());
+    out[HLL_HDR_SIZE..].copy_from_slice(&data);
+    Some(out)
 }
-pub(crate) fn clear_hll_dense(db: u32, key: &[u8]) {
-    hll_dense_keys().lock().unwrap_or_else(|e| e.into_inner()).remove(&(db, key.to_vec()));
+fn hll_decode_sparse(data: &[u8]) -> Option<Vec<u8>> {
+    let mut regs = vec![0u8; HLL_M];
+    let mut idx = 0usize;
+    let mut p = 0usize;
+    while p < data.len() {
+        let b = data[p];
+        if b & 0xc0 == 0 {
+            let run = (b & 0x3f) as usize + 1;
+            p += 1;
+            if idx + run > HLL_M { return None; }
+            idx += run;
+        } else if b & 0xc0 == 0x40 {
+            if p + 1 >= data.len() { return None; }
+            let run = ((((b & 0x3f) as usize) << 8) | data[p + 1] as usize) + 1;
+            p += 2;
+            if idx + run > HLL_M { return None; }
+            idx += run;
+        } else {
+            let run = (b & 0x03) as usize + 1;
+            let val = ((b >> 2) & 0x1f) + 1;
+            p += 1;
+            if idx + run > HLL_M { return None; }
+            for j in 0..run { regs[idx + j] = val; }
+            idx += run;
+        }
+    }
+    if idx != HLL_M { return None; }
+    Some(regs)
+}
+fn hll_decode(s: &[u8]) -> Result<(Vec<u8>, u8), &'static str> {
+    let invalid = "WRONGTYPE Key is not a valid HyperLogLog string value.";
+    if s.len() < HLL_HDR_SIZE || &s[..4] != b"HYLL" { return Err(invalid); }
+    match s[4] {
+        0 => {
+            if s.len() != HLL_DENSE_SIZE { return Err(invalid); }
+            let data = &s[HLL_HDR_SIZE..];
+            let mut regs = vec![0u8; HLL_M];
+            for (i, reg) in regs.iter_mut().enumerate() {
+                let bit = i * 6;
+                let byte = bit / 8;
+                let off = bit % 8;
+                let b0 = data[byte] as u16;
+                let b1 = if byte + 1 < HLL_DENSE_DATA { data[byte + 1] as u16 } else { 0 };
+                *reg = (((b0 >> off) | (b1 << (8 - off))) & 0x3f) as u8;
+            }
+            Ok((regs, 0))
+        }
+        1 => {
+            match hll_decode_sparse(&s[HLL_HDR_SIZE..]) {
+                Some(r) => Ok((r, 1)),
+                None => Err("INVALIDOBJ Corrupted HLL object detected"),
+            }
+        }
+        _ => Err(invalid),
+    }
+}
+fn hll_encode(regs: &[u8], prefer_dense: bool) -> Vec<u8> {
+    if !prefer_dense {
+        if let Some(s) = hll_sparse_encode(regs) { return s; }
+    }
+    hll_dense_encode(regs)
+}
+type HllLoaded = (Vec<u8>, Option<i64>, u8);
+fn load_hll(store: &mut dyn KvStore, key: &[u8]) -> SqlResult<Option<HllLoaded>> {
+    match load(store, key)? {
+        None => Ok(None),
+        Some((KvValue::Str(s), exp)) => match hll_decode(&s) {
+            Ok((r, enc)) => Ok(Some((r, exp, enc))),
+            Err(msg) => Err(error(msg)),
+        },
+        Some((KvValue::Hll(r), exp)) if r.len() == HLL_M => Ok(Some((r, exp, 1))),
+        Some(_) => Err(wrongtype()),
+    }
+}
+fn hll_murmur64a(data: &[u8], seed: u64) -> u64 {
+    const M: u64 = 0xc6a4a7935bd1e995;
+    const R: u32 = 47;
+    let mut h = seed ^ (data.len() as u64).wrapping_mul(M);
+    let blocks = data.len() / 8;
+    for i in 0..blocks {
+        let mut k = u64::from_le_bytes(data[i * 8..i * 8 + 8].try_into().unwrap());
+        k = k.wrapping_mul(M);
+        k ^= k >> R;
+        k = k.wrapping_mul(M);
+        h ^= k;
+        h = h.wrapping_mul(M);
+    }
+    let tail = &data[blocks * 8..];
+    if !tail.is_empty() {
+        let mut k = 0u64;
+        for (i, &b) in tail.iter().enumerate() { k |= (b as u64) << (8 * i); }
+        h ^= k;
+        h = h.wrapping_mul(M);
+    }
+    h ^= h >> R;
+    h = h.wrapping_mul(M);
+    h ^= h >> R;
+    h
 }
 fn hll_hash(bytes: &[u8]) -> (usize, u8) {
-    let d = crate::sha1::sha1(bytes);
-    let h = u64::from_le_bytes(d[..8].try_into().unwrap());
+    let h = hll_murmur64a(bytes, 0xadc83b19);
     let idx = (h & (HLL_M as u64 - 1)) as usize;
-    let rest = h >> 14;
-    let rank = if rest == 0 { 51 } else { (rest.leading_zeros() as u8 - 13).min(51) };
-    (idx, rank.max(1))
+    let rest = (h >> 14) | (1u64 << 50);
+    let rank = rest.trailing_zeros() as u8 + 1;
+    (idx, rank)
 }
-
+fn hll_sigma(mut x: f64) -> f64 {
+    if x == 1.0 { return f64::INFINITY; }
+    let mut y = 1.0f64;
+    let mut z = x;
+    loop {
+        x *= x;
+        let zp = z;
+        z += x * y;
+        y += y;
+        if zp == z { break; }
+    }
+    z
+}
+fn hll_tau(mut x: f64) -> f64 {
+    if x == 0.0 || x == 1.0 { return 0.0; }
+    let mut y = 1.0f64;
+    let mut z = 1.0 - x;
+    loop {
+        x = x.sqrt();
+        let zp = z;
+        y *= 0.5;
+        z -= (1.0 - x).powi(2) * y;
+        if zp == z { break; }
+    }
+    z / 3.0
+}
 fn hll_estimate(regs: &[u8]) -> i64 {
     let m = HLL_M as f64;
-    let zeros = regs.iter().filter(|&&r| r == 0).count();
-    if zeros > 0 {
-        let linear = m * (m / zeros as f64).ln();
-        if linear <= 2.5 * m { return linear.round() as i64; }
+    let mut hist = [0i64; 64];
+    for &r in regs {
+        let j = r as usize;
+        if j < 64 { hist[j] += 1; }
     }
-    let sum: f64 = regs.iter().map(|&r| 2f64.powi(-(r as i32))).sum();
-    let alpha = 0.7213 / (1.0 + 1.079 / m);
-    (alpha * m * m / sum).round() as i64
+    let mut z = m * hll_tau((m - hist[51] as f64) / m);
+    for j in (1..=50).rev() {
+        z += hist[j] as f64;
+        z *= 0.5;
+    }
+    z += m * hll_sigma(hist[0] as f64 / m);
+    (0.721_347_520_444_481_7 * m * m / z).round() as i64
 }
 fn cmd_pfadd(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
-    let loaded = load(store, &args[0])?;
+    let loaded = load_hll(store, &args[0])?;
     let created = loaded.is_none();
-    let exp = match &loaded { Some((_, e)) => *e, None => live_entry_exp(store, &args[0])? };
-    let mut regs = match &loaded {
-        None => vec![0u8; HLL_M],
-        Some((KvValue::Hll(r), _)) if r.len() == HLL_M => r.clone(),
-        Some((KvValue::Str(_), _)) => return Err(error("WRONGTYPE Key is not a valid HyperLogLog string value.")),
-        Some(_) => return Err(wrongtype()),
+    let (mut regs, exp, existing_enc) = match loaded {
+        Some((r, e, enc)) => (r, e, Some(enc)),
+        None => (vec![0u8; HLL_M], live_entry_exp(store, &args[0])?, None),
     };
     let mut changed = false;
     for v in &args[1..] {
         let (idx, rank) = hll_hash(v);
         if rank > regs[idx] { regs[idx] = rank; changed = true; }
     }
-    if created { clear_hll_dense(store.db(), &args[0]); }
-    let return_one = changed || (created && args.len() == 1);
-    save(store, &args[0], &KvValue::Hll(regs), exp)?;
-    Ok(RespValue::Integer(return_one as i64))
+    if created || changed {
+        let encoded = hll_encode(&regs, existing_enc == Some(0));
+        save(store, &args[0], &KvValue::Str(encoded), exp)?;
+    }
+    Ok(RespValue::Integer(if created || changed { 1 } else { 0 }))
 }
 fn cmd_pfcount(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
     if args.is_empty() { return Err(error("ERR wrong number of arguments for 'pfcount' command")); }
+    if args.len() == 1 {
+        return match load(store, &args[0])? {
+            None => Ok(RespValue::Integer(0)),
+            Some((KvValue::Str(mut raw), exp)) => {
+                let invalid_hdr = "WRONGTYPE Key is not a valid HyperLogLog string value.";
+                if raw.len() < HLL_HDR_SIZE || &raw[..4] != b"HYLL" { return Err(error(invalid_hdr)); }
+                let enc = raw[4];
+                if enc > 1 || (enc == 0 && raw.len() != HLL_DENSE_SIZE) { return Err(error(invalid_hdr)); }
+                if raw[15] & 0x80 == 0 {
+                    let card = u64::from_le_bytes(raw[8..16].try_into().unwrap()) as i64;
+                    return Ok(RespValue::Integer(card));
+                }
+                let (regs, _) = hll_decode(&raw).map_err(error)?;
+                let card = hll_estimate(&regs);
+                raw[8..16].copy_from_slice(&(card as u64).to_le_bytes());
+                save(store, &args[0], &KvValue::Str(raw), exp)?;
+                Ok(RespValue::Integer(card))
+            }
+            Some((KvValue::Hll(r), _)) if r.len() == HLL_M => Ok(RespValue::Integer(hll_estimate(&r))),
+            Some(_) => Err(wrongtype()),
+        };
+    }
     let mut merged = vec![0u8; HLL_M];
     for k in args {
-        match load(store, k)? {
-            None => {}
-            Some((KvValue::Hll(r), _)) if r.len() == HLL_M => {
-                for (a, b) in merged.iter_mut().zip(r) { if b > *a { *a = b; } }
-            }
-            Some((KvValue::Str(_), _)) => return Err(error("WRONGTYPE Key is not a valid HyperLogLog string value.")),
-            Some(_) => return Err(wrongtype()),
+        if let Some((r, _, _)) = load_hll(store, k)? {
+            for (a, b) in merged.iter_mut().zip(r) { if b > *a { *a = b; } }
         }
     }
     Ok(RespValue::Integer(hll_estimate(&merged)))
@@ -707,17 +890,16 @@ fn cmd_pfcount(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue
 fn cmd_pfmerge(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
     let dest = &args[0];
     let mut merged = vec![0u8; HLL_M];
+    let mut use_dense = false;
     for k in &args[1..] {
-        match load(store, k)? {
-            None => {}
-            Some((KvValue::Hll(r), _)) if r.len() == HLL_M => {
-                for (a, b) in merged.iter_mut().zip(r) { if b > *a { *a = b; } }
-            }
-            Some((KvValue::Str(_), _)) => return Err(error("WRONGTYPE Key is not a valid HyperLogLog string value.")),
-            Some(_) => return Err(wrongtype()),
+        if let Some((r, _, enc)) = load_hll(store, k)? {
+            if enc == 0 { use_dense = true; }
+            for (a, b) in merged.iter_mut().zip(r) { if b > *a { *a = b; } }
         }
     }
-    save(store, dest, &KvValue::Hll(merged), None)?;
+    let dest_exp = match load(store, dest)? { Some((_, e)) => e, None => None };
+    let encoded = hll_encode(&merged, use_dense);
+    save(store, dest, &KvValue::Str(encoded), dest_exp)?;
     Ok(simple("OK"))
 }
 fn cmd_pfdebug(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
@@ -726,29 +908,23 @@ fn cmd_pfdebug(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue
     }
     let sub = upper(&args[0]);
     let key = &args[1];
-    let db = store.db();
-    let loaded = load(store, key)?;
-    let Some((KvValue::Hll(regs), _)) = loaded else {
-        return match loaded {
-            None => Err(error("ERR The specified key does not exist")),
-            Some((KvValue::Str(_), _)) => Err(error("WRONGTYPE Key is not a valid HyperLogLog string value.")),
-            Some(_) => Err(wrongtype()),
-        };
+    let Some((regs, exp, enc)) = load_hll(store, key)? else {
+        return Err(error("ERR The specified key does not exist"));
     };
     match sub.as_str() {
         "GETREG" => {
-            mark_hll_dense(db, key);
+            if enc == 1 {
+                save(store, key, &KvValue::Str(hll_dense_encode(&regs)), exp)?;
+            }
             Ok(RespValue::Array(Some(regs.into_iter().map(|r| RespValue::Integer(r as i64)).collect())))
         }
-        "ENCODING" => {
-            let nonzero = regs.iter().filter(|r| **r > 0).count();
-            let dense = is_hll_dense(db, key) || nonzero > 128;
-            Ok(RespValue::Simple(if dense { "dense" } else { "sparse" }.into()))
-        }
+        "ENCODING" => Ok(RespValue::Simple(if enc == 0 { "dense" } else { "sparse" }.into())),
         "TODENSE" => {
-            let was_dense = is_hll_dense(db, key) || regs.iter().filter(|r| **r > 0).count() > 128;
-            mark_hll_dense(db, key);
-            Ok(RespValue::Integer(if was_dense { 0 } else { 1 }))
+            if enc == 0 { Ok(RespValue::Integer(0)) }
+            else {
+                save(store, key, &KvValue::Str(hll_dense_encode(&regs)), exp)?;
+                Ok(RespValue::Integer(1))
+            }
         }
         "DECODE" => Err(error("ERR HLL encoding is not sparse")),
         _ => Err(error(format!("ERR Unknown PFDEBUG subcommand '{}'", sub))),
@@ -1295,8 +1471,6 @@ fn approx_maxlen(entries: &mut Vec<StreamEntry>, maxlen: usize, limit: Option<us
         removed += chunk;
     }
     if removed > 0 {
-        let removed_max = entries[..removed].iter().map(|e| e.id).max().unwrap_or((0, 0));
-        let _ = removed_max;
         entries.drain(..removed);
     }
     removed
@@ -1393,17 +1567,11 @@ fn cmd_xadd(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
         if let Some(n) = maxlen {
             if stream.entries.len() > n {
                 let drop = stream.entries.len() - n;
-                let removed_max = stream.entries[..drop].iter().map(|e| e.id).max().unwrap_or((0, 0));
-                if removed_max > stream.max_deleted_entry_id { stream.max_deleted_entry_id = removed_max; }
                 stream.entries.drain(..drop);
             }
         }
         if let Some(mid) = minid {
-            let before = stream.entries.clone();
             stream.entries.retain(|e| e.id >= mid);
-            if let Some(m) = before.iter().filter(|e| e.id < mid).map(|e| e.id).max() {
-                if m > stream.max_deleted_entry_id { stream.max_deleted_entry_id = m; }
-            }
         }
     }
     save(store, key, &KvValue::Stream(stream), exp)?;
@@ -1480,8 +1648,6 @@ fn cmd_xtrim(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> 
                 let _ = approx_maxlen(&mut s.entries, n, trim_limit);
             } else if s.entries.len() > n {
                 let drop = s.entries.len() - n;
-                let removed_max = s.entries[..drop].iter().map(|e| e.id).max().unwrap_or((0, 0));
-                if removed_max > s.max_deleted_entry_id { s.max_deleted_entry_id = removed_max; }
                 s.entries.drain(..drop);
             }
         }
@@ -1490,11 +1656,7 @@ fn cmd_xtrim(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> 
             if approx {
                 let _ = approx_minid(&mut s.entries, (ms, seq), trim_limit);
             } else {
-                let before = s.entries.clone();
                 s.entries.retain(|e| e.id >= (ms, seq));
-                if let Some(m) = before.iter().filter(|e| e.id < (ms, seq)).map(|e| e.id).max() {
-                    if m > s.max_deleted_entry_id { s.max_deleted_entry_id = m; }
-                }
             }
         }
         _ => return Err(syntax()),

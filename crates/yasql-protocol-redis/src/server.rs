@@ -443,6 +443,7 @@ fn run_exec_with_overlay(client: &mut ConnState, cfg: &RedisConfig, storage: &Ar
     };
     let mut overlay = OverlayKvStore::new(base, client.db);
     let mut replies = Vec::with_capacity(queue.len());
+    crate::commands::set_in_exec(true);
     for argv in queue {
         let top = String::from_utf8_lossy(&argv[0]).to_ascii_uppercase();
         match top.as_str() {
@@ -478,6 +479,7 @@ fn run_exec_with_overlay(client: &mut ConnState, cfg: &RedisConfig, storage: &Ar
         }
         replies.push(execute_inner_with(&argv, client, cfg, storage, Some(&mut overlay)));
     }
+    crate::commands::set_in_exec(false);
     if let Err(e) = overlay.commit() {
         return RespValue::Error(format!("ERR {}", e.msg));
     }

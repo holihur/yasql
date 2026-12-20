@@ -677,6 +677,40 @@ LATEST_SCRIPT = [
     ("CLIENT", "TRACKING", "ON", "BCAST"),
     ("CLIENT", "TRACKINGINFO"),
     ("CLIENT", "TRACKING", "OFF"),
+    # Latest audit: Stream trim metadata, HYLL string encoding, metadata command flags.
+    ("XADD", "d:trim11", "1-1", "f", "v"),
+    ("XADD", "d:trim11", "2-2", "f", "v"),
+    ("XTRIM", "d:trim11", "MAXLEN", "1"),
+    ("XINFO", "STREAM", "d:trim11"),
+    ("XSETID", "d:trim11", "0-1"),
+    ("PFADD", "d:hll11", "a", "b"),
+    ("GET", "d:hll11"),
+    ("STRLEN", "d:hll11"),
+    ("GETRANGE", "d:hll11", "0", "3"),
+    ("PFCOUNT", "d:hll11"),
+    ("APPEND", "d:hll11", "x"),
+    ("PFCOUNT", "d:hll11"),
+    ("PFADD", "d:hllbad", "a", "b"),
+    ("APPEND", "d:hllbad", "x"),
+    ("PFCOUNT", "d:hllbad"),
+    ("HSET", "d:henc11", "f", "v"),
+    ("HEXPIRE", "d:henc11", "100", "FIELDS", "1", "f"),
+    ("OBJECT", "ENCODING", "d:henc11"),
+    ("HPERSIST", "d:henc11", "FIELDS", "1", "f"),
+    ("OBJECT", "ENCODING", "d:henc11"),
+    ("SET", "d:sharednum", "123"),
+    ("OBJECT", "REFCOUNT", "d:sharednum"),
+    ("SET", "d:plainstr", "hello"),
+    ("OBJECT", "REFCOUNT", "d:plainstr"),
+    ("COMMAND", "GETKEYSANDFLAGS", "BITFIELD", "a", "GET", "u8", "0"),
+    ("COMMAND", "GETKEYSANDFLAGS", "BITFIELD", "a", "SET", "u8", "0", "1"),
+    ("COMMAND", "GETKEYS", "SSUBSCRIBE", "ch"),
+    ("COMMAND", "GETKEYSANDFLAGS", "SSUBSCRIBE", "ch"),
+    ("COMMAND", "GETKEYS", "SPUBLISH", "ch", "m"),
+    ("COMMAND", "GETKEYS", "PUBLISH", "ch", "m"),
+    ("EVAL", "return 0/0", "0"),
+    ("EVAL", "return 2^63", "0"),
+    ("EVAL", "return 2^62", "0"),
 ]
 
 
@@ -774,6 +808,7 @@ def differential_checks(yasql_port):
                         ([("RPUSH", "rbx", "a", "b")], [("LRANGE", "rbx", "0", "-1")]),
                         ([("SADD", "rbx", "a", "b")], [("SCARD", "rbx"), ("SISMEMBER", "rbx", "a"), ("SISMEMBER", "rbx", "b")]),
                         ([("ZADD", "rbx", "1", "a", "2.5", "b")], [("ZRANGE", "rbx", "0", "-1", "WITHSCORES")]),
+                        ([("PFADD", "rbx", "a", "b", "c")], [("PFCOUNT", "rbx"), ("STRLEN", "rbx")]),
                     ):
                         ry.cmd("FLUSHALL"); rr.cmd("FLUSHALL")
                         for cmd in setup_cmds:

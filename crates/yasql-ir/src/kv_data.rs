@@ -152,6 +152,12 @@ pub(crate) fn load(store: &mut dyn KvStore, key: &[u8]) -> SqlResult<Option<(KvV
     }
 }
 pub(crate) fn save(store: &mut dyn KvStore, key: &[u8], value: &KvValue, exp: Option<i64>) -> SqlResult<()> {
+    match value {
+        KvValue::Hash(h) => {
+            if h.iter().any(|f| f.expire_at_ms.is_some()) { mark_listpackex(store.db(), key); }
+        }
+        _ => clear_listpackex(store.db(), key),
+    }
     store.set_raw(key, encode_value(value), exp)
 }
 pub(crate) fn save_nonempty(store: &mut dyn KvStore, key: &[u8], value: &KvValue, exp: Option<i64>, empty: bool) -> SqlResult<()> {
@@ -462,13 +468,27 @@ fn mark_raw_key(db: u32, key: &[u8]) {
 fn clear_raw_key(db: u32, key: &[u8]) {
     raw_keys().lock().unwrap_or_else(|e| e.into_inner()).remove(&(db, key.to_vec()));
 }
+type ListpackexKeySet = HashSet<(u32, Vec<u8>)>;
+fn listpackex_keys() -> &'static Mutex<ListpackexKeySet> {
+    static K: OnceLock<Mutex<ListpackexKeySet>> = OnceLock::new();
+    K.get_or_init(|| Mutex::new(HashSet::new()))
+}
+fn mark_listpackex(db: u32, key: &[u8]) {
+    listpackex_keys().lock().unwrap_or_else(|e| e.into_inner()).insert((db, key.to_vec()));
+}
+fn clear_listpackex(db: u32, key: &[u8]) {
+    listpackex_keys().lock().unwrap_or_else(|e| e.into_inner()).remove(&(db, key.to_vec()));
+}
+fn is_listpackex(db: u32, key: &[u8]) -> bool {
+    listpackex_keys().lock().unwrap_or_else(|e| e.into_inner()).contains(&(db, key.to_vec()))
+}
 
 // -- keyspace --------------------------------------------------------------
 fn cmd_del(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
     let db = store.db();
     let ops: Vec<KvRawOp> = args.iter().map(|key| KvRawOp::Del { db, key: key.clone() }).collect();
     let out = store.apply_raw(&ops)?;
-    for key in args { clear_raw_key(db, key); crate::kv_extra::clear_hll_dense(store.db(), key); }
+    for key in args { clear_raw_key(db, key); clear_listpackex(db, key); }
     Ok(RespValue::Integer(out.into_iter().filter(|b| *b).count() as i64))
 }
 fn cmd_exists(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
@@ -1296,20 +1316,18 @@ fn cmd_object(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue>
                 "ENCODING" => Ok(bulk(match &v {
                     KvValue::Str(s) => {
                         if is_raw_key(db, &args[1]) { "raw" }
-                        else {
-                            let text = std::str::from_utf8(s).ok();
-                            let is_int = text.and_then(|t| t.parse::<i64>().ok())
-                                .is_some_and(|n| text == Some(n.to_string().as_str()));
+                        else if let Ok(text) = std::str::from_utf8(s) {
+                            let is_int = text.parse::<i64>().ok().is_some_and(|n| text == n.to_string());
                             if is_int { "int" } else if s.len() <= 44 { "embstr" } else { "raw" }
-                        }
+                        } else { "raw" }
                     }
                     KvValue::Hll(s) => {
                         let text = std::str::from_utf8(s).ok();
                         let is_int = text.and_then(|t| t.parse::<i64>().ok())
                             .is_some_and(|n| text == Some(n.to_string().as_str()));
-                        if is_int { "int" } else if s.len() <= 44 { "embstr" } else { "raw" }
+                        if is_int { "int" } else if text.is_none() || s.len() > 44 { "raw" } else { "embstr" }
                     }
-                    KvValue::Hash(_) => "listpack",
+                    KvValue::Hash(h) => if h.iter().any(|f| f.expire_at_ms.is_some()) || is_listpackex(db, &args[1]) { "listpackex" } else { "listpack" },
                     KvValue::Set(s) => {
                         let all_ints = !s.is_empty() && s.iter().all(|m| {
                             let Ok(t) = std::str::from_utf8(m) else { return false; };
@@ -1321,7 +1339,15 @@ fn cmd_object(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue>
                     KvValue::ZSet(_) => "listpack",
                     KvValue::Stream(_) => "stream",
                 })),
-                "REFCOUNT" => Ok(RespValue::Integer(1)),
+                "REFCOUNT" => {
+                    let shared = match &v {
+                        KvValue::Str(s) => std::str::from_utf8(s).ok()
+                            .is_some_and(|t| t.parse::<i64>().ok()
+                                .is_some_and(|n| (0..10000).contains(&n) && t == n.to_string())),
+                        _ => false,
+                    };
+                    Ok(RespValue::Integer(if shared { 2147483647 } else { 1 }))
+                }
                 "IDLETIME" => Ok(RespValue::Integer(key_idle_seconds(db, &args[1]).unwrap_or(0))),
                 "FREQ" => {
                     if !LFU_POLICY.load(Ordering::Relaxed) {

@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -868,7 +869,7 @@ fn handle_client(args: &[Vec<u8>], state: &mut ConnState, resolved: &Resolved) -
             while i < args.len() {
                 match String::from_utf8_lossy(&args[i]).to_ascii_uppercase().as_str() {
                     "TYPE" => {
-                        if i + 1 >= args.len() { return err("ERR syntax error"); }
+                        if i + 1 >= args.len() || type_filter.is_some() { return err("ERR syntax error"); }
                         let raw = String::from_utf8_lossy(&args[i + 1]).into_owned();
                         let t = raw.to_ascii_lowercase();
                         if !matches!(t.as_str(), "normal" | "master" | "replica" | "pubsub") {
@@ -893,6 +894,9 @@ fn handle_client(args: &[Vec<u8>], state: &mut ConnState, resolved: &Resolved) -
                     }
                     _ => return err("ERR syntax error"),
                 }
+            }
+            if type_filter.is_some() && id_filter.is_some() {
+                return err("ERR syntax error");
             }
             let fresh = client_reg(state, None);
             let mut reg = clients().lock().unwrap_or_else(|e| e.into_inner());
@@ -1273,7 +1277,7 @@ fn command_get_keys(args: &[Vec<u8>], with_flags: bool) -> RespValue {
             items.iter().filter_map(parse_key_spec).collect(),
         _ => Vec::new(),
     };
-    let has_specs = !specs.is_empty();
+    let has_specs = specs.iter().any(|s| !s.flags.iter().any(|x| x.eq_ignore_ascii_case("not_key")));
     let argc = inner_args.len() as i64;
     let mut out: Vec<(Vec<u8>, Vec<String>)> = Vec::new();
     for spec in specs {
@@ -1352,6 +1356,17 @@ fn command_get_keys(args: &[Vec<u8>], with_flags: bool) -> RespValue {
         if spec.flags.iter().any(|x| x.eq_ignore_ascii_case("variable_flags")) && inner.spec.name.eq_ignore_ascii_case("SET") {
             let has_get = inner_args.iter().skip(2).any(|a| a.eq_ignore_ascii_case(b"GET"));
             flags = if has_get { vec!["RW".into(), "access".into(), "update".into()] } else { vec!["OW".into(), "update".into()] };
+        } else if spec.flags.iter().any(|x| x.eq_ignore_ascii_case("variable_flags")) && inner.spec.name.eq_ignore_ascii_case("BITFIELD") {
+            let mut write_op = false;
+            let mut i = 2usize;
+            while i < inner_args.len() {
+                let op = String::from_utf8_lossy(&inner_args[i]).to_ascii_uppercase();
+                if matches!(op.as_str(), "SET" | "INCRBY") { write_op = true; break; }
+                if op == "GET" {
+                    i += 3;
+                } else { i += 1; }
+            }
+            flags = if write_op { vec!["RW".into(), "access".into(), "update".into()] } else { vec!["RO".into(), "access".into()] };
         }
         for i in (first..=last).step_by(step as usize) {
             if i >= argc || i < first { continue; }
@@ -1557,24 +1572,53 @@ fn handle_info(args: &[Vec<u8>], state: &ConnState, storage: &Arc<dyn Storage>) 
     }
     if want("clients") {
         out.push_str(&format!(
-            "# Clients\r\nconnected_clients:{}\r\ncluster_connections:0\r\nmaxclients:10000\r\nblocked_clients:0\r\ntracking_clients:0\r\nclients_in_timeout_table:0\r\n\r\n",
+            "# Clients\r\nconnected_clients:{}\r\ncluster_connections:0\r\nmaxclients:10000\r\nclient_recent_max_input_buffer:0\r\nclient_recent_max_output_buffer:0\r\nblocked_clients:0\r\ntracking_clients:0\r\npubsub_clients:0\r\nwatching_clients:0\r\nclients_in_timeout_table:0\r\ntotal_watched_keys:0\r\ntotal_blocking_keys:0\r\ntotal_blocking_keys_on_nokey:0\r\n\r\n",
             st.active
         ));
     }
     if want("memory") {
         out.push_str(&format!(
-            "# Memory\r\nused_memory:{}\r\nused_memory_human:{}B\r\nused_memory_peak:{}\r\nused_memory_peak_human:{}B\r\nmaxmemory:{}\r\nmaxmemory_policy:{}\r\nmem_fragmentation_ratio:1.00\r\n\r\n",
-            used_mem, used_mem, used_mem, used_mem, crate::config::maxmemory(), crate::config::policy()
+            "# Memory\r\nused_memory:{}\r\nused_memory_human:{}B\r\nused_memory_rss:{}\r\nused_memory_rss_human:{}B\r\nused_memory_peak:{}\r\nused_memory_peak_human:{}B\r\nused_memory_peak_perc:100.00%\r\nused_memory_overhead:{}\r\nused_memory_startup:0\r\nused_memory_dataset:{}\r\nused_memory_dataset_perc:100.00%\r\nallocator_allocated:{}\r\nallocator_active:{}\r\nallocator_resident:{}\r\nallocator_muzzy:0\r\ntotal_system_memory:{}\r\ntotal_system_memory_human:{}B\r\nused_memory_lua:0\r\nused_memory_vm_eval:0\r\nused_memory_lua_human:0B\r\nused_memory_scripts_eval:0\r\nnumber_of_cached_scripts:0\r\nnumber_of_functions:0\r\nnumber_of_libraries:0\r\nused_memory_vm_functions:0\r\nused_memory_vm_total:0\r\nused_memory_vm_total_human:0B\r\nused_memory_functions:0\r\nused_memory_scripts:0\r\nused_memory_scripts_human:0B\r\nmaxmemory:{}\r\nmaxmemory_human:{}B\r\nmaxmemory_policy:{}\r\nallocator_frag_ratio:1.00\r\nallocator_frag_bytes:0\r\nallocator_rss_ratio:1.00\r\nallocator_rss_bytes:0\r\nrss_overhead_ratio:1.00\r\nrss_overhead_bytes:0\r\nmem_fragmentation_ratio:1.00\r\nmem_fragmentation_bytes:0\r\nmem_not_counted_for_evict:0\r\nmem_replication_backlog:0\r\nmem_total_replication_buffers:0\r\nmem_clients_slaves:0\r\nmem_clients_normal:0\r\nmem_cluster_links:0\r\nmem_aof_buffer:0\r\nmem_allocator:libc\r\nactive_defrag_running:0\r\nlazyfree_pending_objects:0\r\nlazyfreed_objects:0\r\n\r\n",
+            used_mem, used_mem, used_mem * 2, used_mem * 2, used_mem, used_mem, used_mem, used_mem,
+            used_mem, used_mem * 2, used_mem * 2, 16_913_285_120u64, 16_913_285_120u64,
+            crate::config::maxmemory(), crate::config::maxmemory(), crate::config::policy()
         ));
     }
     if want("persistence") {
-        out.push_str("# Persistence\r\nloading:0\r\nasync_loading:0\r\nrdb_changes_since_last_save:0\r\nrdb_bgsave_in_progress:0\r\naof_enabled:0\r\naof_rewrite_in_progress:0\r\naof_last_bgrewrite_status:ok\r\naof_last_write_status:ok\r\n\r\n");
+        out.push_str(&format!(
+            "# Persistence\r\nloading:0\r\nasync_loading:0\r\ncurrent_cow_peak:0\r\ncurrent_cow_size:0\r\ncurrent_cow_size_age:0\r\ncurrent_fork_perc:0.00\r\ncurrent_save_keys_processed:0\r\ncurrent_save_keys_total:0\r\nrdb_changes_since_last_save:0\r\nrdb_bgsave_in_progress:0\r\nrdb_last_save_time:{}\r\nrdb_last_bgsave_status:ok\r\nrdb_last_bgsave_time_sec:-1\r\nrdb_current_bgsave_time_sec:-1\r\nrdb_saves:0\r\nrdb_last_cow_size:0\r\nrdb_last_load_keys_expired:0\r\nrdb_last_load_keys_loaded:0\r\naof_enabled:0\r\naof_rewrite_in_progress:0\r\naof_rewrite_scheduled:0\r\naof_last_rewrite_time_sec:-1\r\naof_current_rewrite_time_sec:-1\r\naof_last_bgrewrite_status:ok\r\naof_rewrites:0\r\naof_rewrites_consecutive_failures:0\r\naof_last_write_status:ok\r\naof_last_cow_size:0\r\nmodule_fork_in_progress:0\r\nmodule_fork_last_cow_size:0\r\n\r\n",
+            now / 1000
+        ));
     }
     if want("stats") {
         out.push_str(&format!(
-            "# Stats\r\ntotal_connections_received:{}\r\ntotal_commands_processed:{}\r\nexpired_keys:{}\r\nevicted_keys:{}\r\nkeyspace_hits:{}\r\nkeyspace_misses:{}\r\npubsub_channels:0\r\npubsub_patterns:0\r\n\r\n",
-            st.connections, st.commands, st.expired, st.evicted, st.hits, st.misses
+            "# Stats\r\ntotal_connections_received:{}\r\ntotal_commands_processed:{}\r\ninstantaneous_ops_per_sec:0\r\ntotal_net_input_bytes:0\r\ntotal_net_output_bytes:0\r\ntotal_net_repl_input_bytes:0\r\ntotal_net_repl_output_bytes:0\r\ninstantaneous_input_kbps:0.00\r\ninstantaneous_output_kbps:0.00\r\ninstantaneous_input_repl_kbps:0.00\r\ninstantaneous_output_repl_kbps:0.00\r\nrejected_connections:0\r\nsync_full:0\r\nsync_partial_ok:0\r\nsync_partial_err:0\r\nexpired_subkeys:0\r\nexpired_keys:{}\r\nexpired_stale_perc:0.00\r\nexpired_time_cap_reached_count:0\r\nexpire_cycle_cpu_milliseconds:0\r\nevicted_keys:{}\r\nevicted_clients:0\r\nevicted_scripts:0\r\ntotal_eviction_exceeded_time:0\r\ncurrent_eviction_exceeded_time:0\r\nkeyspace_hits:{}\r\nkeyspace_misses:{}\r\npubsub_channels:0\r\npubsub_patterns:0\r\npubsubshard_channels:0\r\nlatest_fork_usec:0\r\ntotal_forks:0\r\nmigrate_cached_sockets:0\r\nslave_expires_tracked_keys:0\r\nactive_defrag_hits:0\r\nactive_defrag_misses:0\r\nactive_defrag_key_hits:0\r\nactive_defrag_key_misses:0\r\ntotal_active_defrag_time:0\r\ncurrent_active_defrag_time:0\r\ntracking_total_keys:0\r\ntracking_total_items:0\r\ntracking_total_prefixes:0\r\nunexpected_error_replies:0\r\ntotal_error_replies:0\r\ndump_payload_sanitizations:0\r\ntotal_reads_processed:{}\r\ntotal_writes_processed:{}\r\nio_threaded_reads_processed:0\r\nio_threaded_writes_processed:0\r\nclient_query_buffer_limit_disconnections:0\r\nclient_output_buffer_limit_disconnections:0\r\nreply_buffer_shrinks:0\r\nreply_buffer_expands:0\r\neventloop_cycles:0\r\neventloop_duration_sum:0\r\neventloop_duration_cmd_sum:0\r\ninstantaneous_eventloop_cycles_per_sec:0\r\ninstantaneous_eventloop_duration_usec:0\r\n\r\n",
+            st.connections, st.commands, st.expired, st.evicted, st.hits, st.misses, st.commands, st.commands
         ));
+    }
+    if want("commandstats") {
+        out.push_str("# Commandstats\r\n");
+        let h = hist_state().lock().unwrap_or_else(|e| e.into_inner());
+        let mut names: Vec<&String> = h.keys().collect();
+        names.sort();
+        for name in names {
+            let v = &h[name];
+            let per = if v.calls > 0 { v.total_us as f64 / v.calls as f64 } else { 0.0 };
+            out.push_str(&format!("cmdstat_{}:calls={},usec={},usec_per_call={:.2},rejected_calls=0,failed_calls=0\r\n", name, v.calls, v.total_us, per));
+        }
+        out.push_str("\r\n");
+    }
+    if want("latencystats") {
+        out.push_str("# Latencystats\r\n");
+        let h = hist_state().lock().unwrap_or_else(|e| e.into_inner());
+        let mut names: Vec<&String> = h.keys().collect();
+        names.sort();
+        for name in names {
+            let v = &h[name];
+            let avg = if v.calls > 0 { v.total_us as f64 / v.calls as f64 } else { 0.0 };
+            out.push_str(&format!("latency_percentiles_usec_{}:p50={:.3},p99={:.3},p99.9={:.3}\r\n", name, avg, avg, avg));
+        }
+        out.push_str("\r\n");
     }
     if want("replication") {
         out.push_str("# Replication\r\nrole:master\r\nconnected_slaves:0\r\nmaster_failover_state:no-failover\r\nmaster_replid:0000000000000000000000000000000000000000\r\nmaster_repl_offset:0\r\nsecond_repl_offset:-1\r\nrepl_backlog_active:0\r\n\r\n");
@@ -2022,7 +2066,7 @@ fn latency_state() -> &'static Mutex<HashMap<String, VecDeque<LatPoint>>> {
     L.get_or_init(|| Mutex::new(HashMap::new()))
 }
 #[derive(Default)]
-struct CommandHist { calls: u64, buckets: BTreeMap<i64, u64> }
+struct CommandHist { calls: u64, total_us: u64, buckets: BTreeMap<i64, u64> }
 fn hist_state() -> &'static Mutex<HashMap<String, CommandHist>> {
     static H: OnceLock<Mutex<HashMap<String, CommandHist>>> = OnceLock::new();
     H.get_or_init(|| Mutex::new(HashMap::new()))
@@ -2034,6 +2078,7 @@ pub fn histogram_record(name: &str, usec: i64) {
     let mut h = hist_state().lock().unwrap_or_else(|e| e.into_inner());
     let e = h.entry(name.to_ascii_lowercase()).or_default();
     e.calls += 1;
+    e.total_us = e.total_us.saturating_add(us as u64);
     *e.buckets.entry(bucket).or_insert(0) += 1;
 }
 pub fn latency_record(event: &str, ms: i64) {
@@ -2599,6 +2644,43 @@ fn handle_lolwut(args: &[Vec<u8>]) -> RespValue {
     }
 }
 
+type BgState = (Option<Instant>, Option<Instant>, bool);
+fn bg_timer() -> &'static Mutex<BgState> {
+    static B: OnceLock<Mutex<BgState>> = OnceLock::new();
+    B.get_or_init(|| Mutex::new((None, None, false)))
+}
+static IN_EXEC: AtomicBool = AtomicBool::new(false);
+pub fn set_in_exec(v: bool) { IN_EXEC.store(v, Ordering::Relaxed); }
+fn bg_active(slot: &Option<Instant>, now: Instant) -> bool {
+    slot.is_some_and(|t| now < t)
+}
+fn handle_bgsave() -> RespValue {
+    let now = Instant::now();
+    let mut st = bg_timer().lock().unwrap_or_else(|e| e.into_inner());
+    if bg_active(&st.1, now) {
+        return err("ERR Another child process is active (AOF?): can't BGSAVE right now. Use BGSAVE SCHEDULE in order to schedule a BGSAVE whenever possible.");
+    }
+    if bg_active(&st.0, now) {
+        st.2 = true;
+        return simple("Background saving scheduled");
+    }
+    st.0 = Some(now + Duration::from_millis(300));
+    simple("Background saving started")
+}
+fn handle_bgrewriteaof() -> RespValue {
+    let now = Instant::now();
+    let mut st = bg_timer().lock().unwrap_or_else(|e| e.into_inner());
+    if bg_active(&st.1, now) {
+        return err("ERR Background append only file rewriting already in progress");
+    }
+    if bg_active(&st.0, now) || IN_EXEC.load(Ordering::Relaxed) {
+        st.2 = true;
+        return simple("Background append only file rewriting scheduled");
+    }
+    st.1 = Some(now + Duration::from_millis(300));
+    simple("Background append only file rewriting started")
+}
+
 /// Handle connection/command-framework commands. Returns `None` for data
 /// commands that continue into the `yasql-ir` KV VM.
 pub fn handle_framework(
@@ -2658,8 +2740,8 @@ pub fn handle_framework(
             RespValue::Array(Some(vec![])),
         ]))),
         "SAVE" => Some(simple("OK")),
-        "BGSAVE" => Some(simple("Background saving started")),
-        "BGREWRITEAOF" => Some(simple("Background append only file rewriting started")),
+        "BGSAVE" => Some(handle_bgsave()),
+        "BGREWRITEAOF" => Some(handle_bgrewriteaof()),
         "REPLICAOF" | "SLAVEOF" | "FAILOVER" | "PSYNC" | "SYNC" | "REPLCONF" | "MONITOR" => {
             if resolved.top == "MONITOR" {
                 Some(simple("OK"))
