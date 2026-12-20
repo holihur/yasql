@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+# Build an instrumented yasql binary, run Rust tests plus all real-client /
+# protocol / recovery gates, then merge their LLVM profiles into lcov.info.
+# Must be invoked in an environment where cargo-llvm-cov and llvm-tools exist.
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+source <(cargo llvm-cov show-env --sh)
+cargo llvm-cov clean --workspace
+
+echo "== coverage: Rust workspace tests =="
+cargo test --workspace
+
+echo "== coverage: instrumented yasql binary =="
+cargo build --locked --bin yasql
+mkdir -p target/release
+cp target/debug/yasql target/release/yasql
+export YASQL_BIN="$ROOT/target/debug/yasql"
+export YASQL_SKIP_BUILD=1
+export ORM_PLATFORM="${ORM_PLATFORM:-github-actions}"
+
+run_gate() {
+    echo "== coverage gate: $* =="
+    "$@"
+}
+
+run_gate tests/go_mysql_server_test.sh 3391
+run_gate tests/pg_redis_test.sh
+run_gate tests/interop.sh 3306
+run_gate tests/tls_test.sh 3332
+run_gate tests/charset_test.sh 3411
+run_gate tests/daemon_service_test.sh
+run_gate tests/mtr_subset.sh 3340
+
+echo "== coverage gate: driver_interop + sqlalchemy_interop =="
+DRV_DATA="$(mktemp -d -t yasql-cov-driver.XXXXXX)"
+DRV_LOG="$(mktemp -t yasql-cov-driver.XXXXXX.log)"
+./target/release/yasql --port 3360 --storage wal --data-dir "$DRV_DATA" >"$DRV_LOG" 2>&1 &
+DRV_PID=$!
+cleanup_driver() {
+    if [ -n "${DRV_PID:-}" ] && kill -0 "$DRV_PID" 2>/dev/null; then
+        kill -TERM "$DRV_PID" 2>/dev/null || true
+        wait "$DRV_PID" 2>/dev/null || true
+    fi
+    rm -rf "$DRV_DATA" "$DRV_LOG"
+}
+trap cleanup_driver EXIT
+ready=0
+for _ in $(seq 1 100); do
+    if mysql -h 127.0.0.1 -P 3360 -u root -e "SELECT 1" >/dev/null 2>&1; then
+        ready=1
+        break
+    fi
+    sleep 0.1
+done
+if [ "$ready" -ne 1 ]; then
+    echo "coverage driver server failed to start:" >&2
+    cat "$DRV_LOG" >&2
+    exit 1
+fi
+python3 tests/driver_interop.py 3360
+python3 tests/sqlalchemy_interop.py 3360
+mysql -h 127.0.0.1 -P 3360 -u root -e "SHUTDOWN" >/dev/null 2>&1 || true
+wait "$DRV_PID" 2>/dev/null || true
+DRV_PID=""
+rm -rf "$DRV_DATA" "$DRV_LOG"
+trap - EXIT
+
+run_gate tests/recovery_drill.sh 3307
+run_gate tests/kill9_load.sh 3370
+run_gate tests/log_rotation_test.sh 3393
+run_gate tests/shutdown_test.sh 3331
+run_gate tests/dump_roundtrip.sh 3350 3351
+run_gate tests/schema_objects_test.sh 3385
+run_gate tests/joins_subquery_test.sh 3386
+run_gate tests/foreign_keys_test.sh 3387
+run_gate tests/indexes_test.sh 3388
+run_gate tests/multidb_permissions_test.sh 3389
+run_gate tests/isolation_locks_test.sh 3390
+
+echo "== coverage gate: fast-wal suite =="
+STORAGE=wal-fast tests/schema_objects_test.sh 3394
+STORAGE=wal-fast tests/recovery_drill.sh 3395
+STORAGE=wal-fast tests/kill9_load.sh 3396
+STORAGE=wal-fast tests/isolation_locks_test.sh 3397
+STORAGE=wal-fast tests/foreign_keys_test.sh 3398
+STORAGE=wal-fast tests/multidb_permissions_test.sh 3399
+STORAGE=wal-fast tests/shutdown_test.sh 3400
+STORAGE=wal-fast tests/fast_wal_cross_db_test.sh 3401
+STORAGE=wal tests/fast_wal_cross_db_test.sh 3402
+tests/fast_wal_parallel_ack_test.sh 3403
+
+run_gate tests/redis_compat_test.sh
+
+# Weekly external ORM suites are also included when running on main (or when
+# explicitly requested locally), best-effort so network/toolchain failures do
+# not throw away the already-collected coverage data.
+if { [ "${GITHUB_EVENT_NAME:-}" = "push" ] && [ "${GITHUB_REF:-}" = "refs/heads/main" ]; } || [ "${COVERAGE_RUN_ORM:-0}" = "1" ]; then
+    for suite in run_gorm run_xorm run_gomysql_driver run_sqlalchemy run_prisma run_hibernate run_laravel; do
+        echo "== coverage gate: ORM $suite =="
+        if ! "tests/orm/${suite}.sh"; then
+            echo "WARNING: optional ORM coverage gate ${suite} failed; continuing for this run" >&2
+        fi
+    done
+fi
+
+echo "== coverage: exporting LCOV report =="
+cargo llvm-cov report --lcov --output-path lcov.info
+test -s lcov.info
+wc -l lcov.info

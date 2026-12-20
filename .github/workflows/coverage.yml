@@ -12,9 +12,13 @@ permissions:
 jobs:
   coverage:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 90
     env:
       CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+      ORM_PLATFORM: github-actions
+      COMPOSER_NO_INTERACTION: "1"
+      COMPOSER_NO_AUDIT: "1"
+      COMPOSER_PROCESS_TIMEOUT: "0"
     steps:
       - uses: actions/checkout@v4
 
@@ -22,6 +26,34 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: llvm-tools-preview
+
+      - name: Go toolchain
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.x'
+          cache: false
+
+      - name: Node toolchain (main only, ORM coverage)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Java toolchain (main only, ORM coverage)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: PHP toolchain (main only, ORM coverage)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+          extensions: pdo_mysql, mbstring, curl, xml, zip
+          coverage: none
+          tools: composer
 
       - name: Cache cargo
         uses: actions/cache@v4
@@ -32,13 +64,24 @@ jobs:
             target
           key: ${{ runner.os }}-coverage-${{ hashFiles('Cargo.lock') }}
 
+      - name: Install real clients and coverage dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            mariadb-client python3-pip redis-server redis-tools openssl
+          python3 -m pip install --break-system-packages mysql-connector-python sqlalchemy || true
+
+      - name: Install ORM system dependencies (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: sudo apt-get install -y --no-install-recommends build-essential maven
+
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-llvm-cov
 
-      - name: Generate LCOV coverage
-        run: cargo llvm-cov --workspace --lcov --output-path lcov.info
+      - name: Run combined coverage suite
+        run: bash scripts/coverage_full.sh
 
       - name: Compute coverage summary and badge data
         run: |
@@ -88,6 +131,8 @@ jobs:
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
               summary.write(
                   f"## Coverage\n\nLine coverage: **{msg}** ({hit}/{found} instrumented lines).\n"
+                  "Coverage includes Rust tests, gms, real MySQL/PG/Redis clients, driver/SQLAlchemy, "
+                  "WAL/fast-WAL recovery gates, daemon/service, mtr, and ORM suites on main pushes. "
                   "LCOV report is attached as the `coverage-lcov` workflow artifact.\n"
               )
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as gh:
