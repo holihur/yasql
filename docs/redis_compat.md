@@ -145,6 +145,10 @@
   不可变/`slowlog-max-len` 范围；`INFO server` 真实端口/run_id/uptime 与 `INFO keyspace`
   `subexpiry=0`；`LATENCY HISTOGRAM` 真实直方图；`MEMORY USAGE` 选项、`XTRIM MAXLEN 0`
   保留空 stream、空白/`inf` 浮点与 `XGROUP DESTROY` 错误文本对齐。
+- 第六轮真实 Redis 8 差分校准：`BGSAVE`/`BGSAVE SCHEDULE`/`SAVE`/`BGREWRITEAOF` 按 RDB/AOF
+  子进程状态、`MULTI/EXEC` 上下文与参数校验返回官方 `started`/`scheduled`/`already in progress`
+  回复；`COMMAND INFO` 无参数返回全部 265 条顶层命令元数据；`CONFIG RESETSTAT` 同步清空
+  `INFO commandstats`/`latencystats` 统计。
 - 第五轮真实 Redis 8 差分校准：Stream 裁剪不更新 `max-deleted-entry-id`（仅 `XDEL`/
   `XSETID`）；HLL 以真实 `HYLL` 字符串存储并与 String/RDB 互通；`CLIENT LIST TYPE+ID`
   拒绝组合/重复；`COMMAND GETKEYSANDFLAGS BITFIELD` 动态 `RO/RW` 标志与 `not_key` 命令

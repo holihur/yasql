@@ -1403,6 +1403,7 @@ fn handle_command(args: &[Vec<u8>], resolved: &Resolved) -> RespValue {
     match sub {
         "COUNT" => RespValue::Integer(reg.top_indices.len() as i64),
         "INFO" => {
+            if args.len() == 2 { return reg.command_reply.clone(); }
             let mut out = Vec::new();
             for raw in args.iter().skip(2) {
                 let name = String::from_utf8_lossy(raw).to_ascii_lowercase();
@@ -1501,6 +1502,7 @@ fn handle_config(args: &[Vec<u8>], resolved: &Resolved) -> RespValue {
         "SET" => config_set(args),
         "RESETSTAT" => {
             crate::stats::reset();
+            hist_state().lock().unwrap_or_else(|e| e.into_inner()).clear();
             simple("OK")
         }
         "REWRITE" => err("ERR The server is running without a config file"),
@@ -2654,18 +2656,37 @@ pub fn set_in_exec(v: bool) { IN_EXEC.store(v, Ordering::Relaxed); }
 fn bg_active(slot: &Option<Instant>, now: Instant) -> bool {
     slot.is_some_and(|t| now < t)
 }
-fn handle_bgsave() -> RespValue {
+fn handle_bgsave(args: &[Vec<u8>]) -> RespValue {
+    let mut schedule = false;
+    if args.len() > 1 {
+        if args.len() == 2 && args[1].eq_ignore_ascii_case(b"SCHEDULE") {
+            schedule = true;
+        } else {
+            return err("ERR syntax error");
+        }
+    }
     let now = Instant::now();
     let mut st = bg_timer().lock().unwrap_or_else(|e| e.into_inner());
-    if bg_active(&st.1, now) {
-        return err("ERR Another child process is active (AOF?): can't BGSAVE right now. Use BGSAVE SCHEDULE in order to schedule a BGSAVE whenever possible.");
-    }
     if bg_active(&st.0, now) {
-        st.2 = true;
-        return simple("Background saving scheduled");
+        return err("ERR Background save already in progress");
+    }
+    if bg_active(&st.1, now) || IN_EXEC.load(Ordering::Relaxed) {
+        if schedule || IN_EXEC.load(Ordering::Relaxed) {
+            st.2 = true;
+            return simple("Background saving scheduled");
+        }
+        return err("ERR Another child process is active (AOF?): can't BGSAVE right now. Use BGSAVE SCHEDULE in order to schedule a BGSAVE whenever possible.");
     }
     st.0 = Some(now + Duration::from_millis(300));
     simple("Background saving started")
+}
+fn handle_save() -> RespValue {
+    let now = Instant::now();
+    let st = bg_timer().lock().unwrap_or_else(|e| e.into_inner());
+    if bg_active(&st.0, now) {
+        return err("ERR Background save already in progress");
+    }
+    simple("OK")
 }
 fn handle_bgrewriteaof() -> RespValue {
     let now = Instant::now();
@@ -2739,8 +2760,8 @@ pub fn handle_framework(
             RespValue::Integer(0),
             RespValue::Array(Some(vec![])),
         ]))),
-        "SAVE" => Some(simple("OK")),
-        "BGSAVE" => Some(handle_bgsave()),
+        "SAVE" => Some(handle_save()),
+        "BGSAVE" => Some(handle_bgsave(args)),
         "BGREWRITEAOF" => Some(handle_bgrewriteaof()),
         "REPLICAOF" | "SLAVEOF" | "FAILOVER" | "PSYNC" | "SYNC" | "REPLCONF" | "MONITOR" => {
             if resolved.top == "MONITOR" {

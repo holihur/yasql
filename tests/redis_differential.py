@@ -711,6 +711,8 @@ LATEST_SCRIPT = [
     ("EVAL", "return 0/0", "0"),
     ("EVAL", "return 2^63", "0"),
     ("EVAL", "return 2^62", "0"),
+    ("BGSAVE", "BOGUS"),
+    ("BGSAVE", "SCHEDULE", "x"),
 ]
 
 

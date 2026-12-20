@@ -1795,9 +1795,27 @@ def latest_stream_hll_metadata_checks(r, rp):
     assert integer(r, "OBJECT", "REFCOUNT", "sharednum") == 2147483647
     ok(r, "SET", "plainstr", "hello")
     assert integer(r, "OBJECT", "REFCOUNT", "plainstr") == 1
-    # BGSAVE/BGREWRITEAOF child scheduling replies.
+    # BGSAVE/BGREWRITEAOF child scheduling, validation and MULTI/EXEC behavior.
+    assert r.cmd("BGSAVE", "BOGUS") == ("-", "ERR syntax error")
+    assert r.cmd("BGSAVE", "SCHEDULE", "x") == ("-", "ERR syntax error")
     assert r.cmd("BGSAVE") == ("+", "Background saving started")
+    assert r.cmd("BGSAVE") == ("-", "ERR Background save already in progress")
+    assert r.cmd("BGSAVE", "SCHEDULE") == ("-", "ERR Background save already in progress")
+    assert r.cmd("SAVE") == ("-", "ERR Background save already in progress")
     assert r.cmd("BGREWRITEAOF") == ("+", "Background append only file rewriting scheduled")
+    time.sleep(0.35)
+    assert r.cmd("BGREWRITEAOF") == ("+", "Background append only file rewriting started")
+    assert r.cmd("BGSAVE") == (
+        "-", "ERR Another child process is active (AOF?): can't BGSAVE right now. Use BGSAVE SCHEDULE in order to schedule a BGSAVE whenever possible.")
+    assert r.cmd("BGSAVE", "SCHEDULE") == ("+", "Background saving scheduled")
+    time.sleep(0.35)
+    assert r.cmd("MULTI") == ("+", "OK")
+    assert r.cmd("BGSAVE") == ("+", "QUEUED")
+    assert r.cmd("EXEC") == ("*", [("+", "Background saving scheduled")])
+    # COMMAND INFO with no arguments returns all top-level command metadata.
+    all_info = r.cmd("COMMAND", "INFO")
+    assert all_info[0] == "*" and len(all_info[1]) == 265, len(all_info[1]) if all_info[0] == "*" else all_info
+    assert any(isinstance(e, tuple) and e[0] == "*" and isinstance(e[1], list) and ("$", b"get") in e[1] for e in all_info[1]), "COMMAND INFO missing get metadata"
     # INFO sections expose commandstats/latencystats and real field names.
     cs = bulk(r, "INFO", "commandstats").decode()
     assert "# Commandstats" in cs and "cmdstat_" in cs, cs[:200]
@@ -1811,6 +1829,15 @@ def latest_stream_hll_metadata_checks(r, rp):
         assert field in bulk(r, "INFO", "persistence").decode(), field
     for field in ("tracking_clients", "pubsub_clients", "watching_clients"):
         assert field in bulk(r, "INFO", "clients").decode(), field
+    # CONFIG RESETSTAT clears commandstats and latencystats.
+    ok(r, "SET", "resetstat11", "1")
+    assert bulk(r, "GET", "resetstat11") == b"1"
+    ok(r, "CONFIG", "RESETSTAT")
+    cs2 = bulk(r, "INFO", "commandstats").decode()
+    assert "cmdstat_set:" not in cs2 and "cmdstat_get:" not in cs2, cs2[:300]
+    assert "cmdstat_config|resetstat:" in cs2, cs2[:300]
+    ls2 = bulk(r, "INFO", "latencystats").decode()
+    assert "latency_percentiles_usec_set:" not in ls2 and "latency_percentiles_usec_get:" not in ls2, ls2[:300]
     # CONFIG GET * exposes 203 params incl. listpack/compress/HLL/LFU options.
     cfg = r.cmd("CONFIG", "GET", "*")[1]
     assert len(cfg) // 2 == 203, len(cfg) // 2
