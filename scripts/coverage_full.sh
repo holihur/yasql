@@ -9,9 +9,11 @@ cd "$ROOT"
 # Use cargo-llvm-cov's dedicated target directory (same as `cargo llvm-cov`)
 # so objects and profiles are not mixed with ordinary cached build artifacts.
 rm -rf target/llvm-cov-target
-export CARGO_LLVM_COV_TARGET_DIR="target/llvm-cov-target"
-export CARGO_LLVM_COV_BUILD_DIR="target/llvm-cov-target"
 source <(cargo llvm-cov show-env --sh)
+# show-env writes the metadata target dir back; re-apply the isolated dirs
+# after sourcing so build, profiles, and `report` all use the same tree.
+export CARGO_LLVM_COV_TARGET_DIR="$ROOT/target/llvm-cov-target"
+export CARGO_LLVM_COV_BUILD_DIR="$ROOT/target/llvm-cov-target"
 
 echo "== coverage: Rust workspace tests =="
 cargo test --workspace
