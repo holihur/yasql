@@ -1,6 +1,8 @@
 //! Redis data-command execution over the byte-oriented `KvStore` trait.
 //! Values are stored as opaque encoded `KvValue`s in the generic KV layer.
 
+use std::collections::HashSet;
+use std::sync::{Mutex, OnceLock};
 use yasql_core::types::{MysqlError, SqlResult};
 use crate::kv::{decode_value, encode_value, now_ms, HashField, KvEntry, KvRawOp, KvStore, KvValue, RespValue, StreamData};
 
@@ -404,11 +406,27 @@ pub fn set_lfu_policy(enabled: bool) {
     LFU_POLICY.store(enabled, Ordering::Relaxed);
 }
 
+type RawKeySet = HashSet<(u32, Vec<u8>)>;
+fn raw_keys() -> &'static Mutex<RawKeySet> {
+    static K: OnceLock<Mutex<RawKeySet>> = OnceLock::new();
+    K.get_or_init(|| Mutex::new(HashSet::new()))
+}
+fn is_raw_key(db: u32, key: &[u8]) -> bool {
+    raw_keys().lock().unwrap_or_else(|e| e.into_inner()).contains(&(db, key.to_vec()))
+}
+fn mark_raw_key(db: u32, key: &[u8]) {
+    raw_keys().lock().unwrap_or_else(|e| e.into_inner()).insert((db, key.to_vec()));
+}
+fn clear_raw_key(db: u32, key: &[u8]) {
+    raw_keys().lock().unwrap_or_else(|e| e.into_inner()).remove(&(db, key.to_vec()));
+}
+
 // -- keyspace --------------------------------------------------------------
 fn cmd_del(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
     let db = store.db();
     let ops: Vec<KvRawOp> = args.iter().map(|key| KvRawOp::Del { db, key: key.clone() }).collect();
     let out = store.apply_raw(&ops)?;
+    for key in args { clear_raw_key(db, key); }
     Ok(RespValue::Integer(out.into_iter().filter(|b| *b).count() as i64))
 }
 fn cmd_exists(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
@@ -596,8 +614,300 @@ fn cmd_swapdb(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue>
     Ok(simple("OK"))
 }
 const DUMP_MAGIC: &[u8] = b"YASQLDUMP1";
+const RDB_VERSION: u16 = 12;
+const RDB_DUMP_VERSION: u16 = 10;
+
+fn rdb_crc_reflect(mut data: u64, len: u32) -> u64 {
+    data = ((data >> 1) & 0x5555555555555555) | ((data & 0x5555555555555555) << 1);
+    data = ((data >> 2) & 0x3333333333333333) | ((data & 0x3333333333333333) << 2);
+    data = ((data >> 4) & 0x0F0F0F0F0F0F0F0F) | ((data & 0x0F0F0F0F0F0F0F0F) << 4);
+    data = data.swap_bytes();
+    data >> (64 - len)
+}
+fn rdb_crc64(data: &[u8]) -> u64 {
+    const POLY: u64 = 0xad93d23594c935a9;
+    let mut crc = 0u64;
+    for &c in data {
+        let mut i = 0x01u16;
+        while i & 0xff != 0 {
+            let bit = crc & 0x8000000000000000 != 0;
+            let b = if c as u16 & i != 0 { !bit } else { bit };
+            crc <<= 1;
+            if b { crc ^= POLY; }
+            i <<= 1;
+        }
+    }
+    rdb_crc_reflect(crc, 64)
+}
+fn rdb_write_len(out: &mut Vec<u8>, len: usize) {
+    if len < 64 { out.push(len as u8); }
+    else if len < 16384 { out.push(0x40 | ((len >> 8) as u8 & 0x3f)); out.push((len & 0xff) as u8); }
+    else if len <= u32::MAX as usize { out.push(0x80); out.extend_from_slice(&(len as u32).to_be_bytes()); }
+    else { out.push(0x81); out.extend_from_slice(&(len as u64).to_be_bytes()); }
+}
+fn rdb_write_str(out: &mut Vec<u8>, data: &[u8]) {
+    rdb_write_len(out, data.len());
+    out.extend_from_slice(data);
+}
+fn rdb_encode(v: &KvValue) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    match v {
+        KvValue::Str(s) => { out.push(0); rdb_write_str(&mut out, s); }
+        KvValue::List(l) => {
+            out.push(1); rdb_write_len(&mut out, l.len());
+            for e in l { rdb_write_str(&mut out, e); }
+        }
+        KvValue::Set(s) => {
+            out.push(2); rdb_write_len(&mut out, s.len());
+            for e in s { rdb_write_str(&mut out, e); }
+        }
+        KvValue::ZSet(z) => {
+            out.push(3); rdb_write_len(&mut out, z.len());
+            for (m, sc) in z {
+                rdb_write_str(&mut out, m);
+                let text = if sc.is_nan() { "nan".to_string() } else if *sc == f64::INFINITY { "inf".into() } else if *sc == f64::NEG_INFINITY { "-inf".into() } else { fmt_rdb_double(*sc) };
+                rdb_write_len(&mut out, text.len());
+                out.extend_from_slice(text.as_bytes());
+            }
+        }
+        KvValue::Hash(h) => {
+            out.push(4); rdb_write_len(&mut out, h.len());
+            for f in h { rdb_write_str(&mut out, &f.field); rdb_write_str(&mut out, &f.value); }
+        }
+        _ => return None,
+    }
+    Some(out)
+}
+fn redis_dump_encoded(encoded: &[u8]) -> Option<Vec<u8>> {
+    let v = decode_value(encoded).ok()?;
+    let mut out = rdb_encode(&v)?;
+    out.extend_from_slice(&RDB_DUMP_VERSION.to_le_bytes());
+    let crc = rdb_crc64(&out);
+    out.extend_from_slice(&crc.to_le_bytes());
+    Some(out)
+}
+fn fmt_rdb_double(v: f64) -> String { format!("{}", v) }
+fn rdb_read_len(data: &[u8], pos: &mut usize) -> Option<(usize, bool)> {
+    let b = *data.get(*pos)?;
+    *pos += 1;
+    if b & 0xc0 == 0xc0 { return Some(((b & 0x3f) as usize, true)); }
+    match b >> 6 {
+        0 => Some(((b & 0x3f) as usize, false)),
+        1 => { let b2 = *data.get(*pos)?; *pos += 1; Some(((((b & 0x3f) as usize) << 8) | b2 as usize, false)) }
+        2 => {
+            if b == 0x80 {
+                let a: [u8; 4] = data.get(*pos..*pos + 4)?.try_into().ok()?;
+                *pos += 4;
+                Some((u32::from_be_bytes(a) as usize, false))
+            } else if b == 0x81 {
+                let a: [u8; 8] = data.get(*pos..*pos + 8)?.try_into().ok()?;
+                *pos += 8;
+                Some((u64::from_be_bytes(a) as usize, false))
+            } else { None }
+        }
+        _ => None,
+    }
+}
+fn rdb_read_str(data: &[u8], pos: &mut usize) -> Option<Vec<u8>> {
+    let (len, enc) = rdb_read_len(data, pos)?;
+    if !enc {
+        let end = pos.checked_add(len)?;
+        if end > data.len() { return None; }
+        let out = data[*pos..end].to_vec();
+        *pos = end;
+        Some(out)
+    } else {
+        match len {
+            0 => { let b = *data.get(*pos)? as i8; *pos += 1; Some(b.to_string().into_bytes()) }
+            1 => { let a=[*data.get(*pos)?,*data.get(*pos+1)?]; *pos+=2; Some(i16::from_le_bytes(a).to_string().into_bytes()) }
+            2 => { let a:[u8;4] = data.get(*pos..*pos+4)?.try_into().ok()?; *pos+=4; Some(i32::from_le_bytes(a).to_string().into_bytes()) }
+            _ => None,
+        }
+    }
+}
+fn rdb_read_f64_text(data: &[u8], pos: &mut usize) -> Option<f64> {
+    let b = *data.get(*pos)?; *pos += 1;
+    if b == 253 { return Some(f64::NAN); }
+    if b == 254 { return Some(f64::INFINITY); }
+    if b == 255 { return Some(f64::NEG_INFINITY); }
+    let end = pos.checked_add(b as usize)?;
+    if end > data.len() { return None; }
+    let s = std::str::from_utf8(&data[*pos..end]).ok()?;
+    *pos = end;
+    s.parse::<f64>().ok()
+}
+fn listpack_decode(data: &[u8]) -> Option<Vec<Vec<u8>>> {
+    if data.len() < 7 { return None; }
+    let total = u32::from_le_bytes(data[0..4].try_into().ok()?) as usize;
+    if total != data.len() { return None; }
+    let mut pos = 6usize;
+    let mut out = Vec::new();
+    while pos < data.len() {
+        let b = data[pos];
+        if b == 0xFF { break; }
+        let start = pos;
+        let val: Vec<u8>;
+        if b & 0x80 == 0 {
+            val = ((b & 0x7f) as i64).to_string().into_bytes();
+            pos += 1;
+        } else if b & 0xC0 == 0x80 {
+            let len = (b & 0x3f) as usize;
+            pos += 1;
+            let end = pos.checked_add(len)?;
+            if end > data.len() { return None; }
+            val = data[pos..end].to_vec();
+            pos = end;
+        } else if b & 0xE0 == 0xC0 {
+            let raw = (((b & 0x1f) as u16) << 8) | *data.get(pos + 1)? as u16;
+            let v = if raw & 0x1000 != 0 { (raw as i32) - (1 << 13) } else { raw as i32 };
+            val = v.to_string().into_bytes();
+            pos += 2;
+        } else if b & 0xF0 == 0xE0 {
+            let len = (((b & 0x0f) as usize) << 8) | *data.get(pos + 1)? as usize;
+            pos += 2;
+            let end = pos.checked_add(len)?;
+            if end > data.len() { return None; }
+            val = data[pos..end].to_vec();
+            pos = end;
+        } else {
+            match b {
+                0xF0 => {
+                    let len = u32::from_le_bytes(data.get(pos + 1..pos + 5)?.try_into().ok()?) as usize;
+                    pos += 5;
+                    let end = pos.checked_add(len)?;
+                    if end > data.len() { return None; }
+                    val = data[pos..end].to_vec();
+                    pos = end;
+                }
+                0xF1 => { let v = i16::from_le_bytes(data.get(pos + 1..pos + 3)?.try_into().ok()?); val = v.to_string().into_bytes(); pos += 3; }
+                0xF2 => {
+                    let a = data.get(pos + 1..pos + 4)?;
+                    let mut raw = ((a[0] as u32) | ((a[1] as u32) << 8) | ((a[2] as u32) << 16)) as i32;
+                    if raw & 0x800000 != 0 { raw |= !0xFFFFFF; }
+                    val = raw.to_string().into_bytes(); pos += 4;
+                }
+                0xF3 => { let v = i32::from_le_bytes(data.get(pos + 1..pos + 5)?.try_into().ok()?); val = v.to_string().into_bytes(); pos += 5; }
+                0xF4 => { let v = i64::from_le_bytes(data.get(pos + 1..pos + 9)?.try_into().ok()?); val = v.to_string().into_bytes(); pos += 9; }
+                _ => return None,
+            }
+        }
+        let entry_len = pos - start;
+        let bl = if entry_len <= 127 { 1 } else if entry_len < 16383 { 2 } else if entry_len < 2097151 { 3 } else if entry_len < 268435455 { 4 } else { 5 };
+        if pos + bl > data.len() { return None; }
+        pos += bl;
+        out.push(val);
+    }
+    Some(out)
+}
+fn rdb_decode_object(data: &[u8], pos: &mut usize) -> Option<KvValue> {
+    let ty = *data.get(*pos)?; *pos += 1;
+    match ty {
+        0 => Some(KvValue::Str(rdb_read_str(data, pos)?)),
+        1 => {
+            let (n, enc) = rdb_read_len(data, pos)?; if enc { return None; }
+            let mut l = Vec::with_capacity(n.min(1024));
+            for _ in 0..n { l.push(rdb_read_str(data, pos)?); }
+            Some(KvValue::List(l))
+        }
+        2 => {
+            let (n, enc) = rdb_read_len(data, pos)?; if enc { return None; }
+            let mut s = Vec::with_capacity(n.min(1024));
+            for _ in 0..n { s.push(rdb_read_str(data, pos)?); }
+            Some(KvValue::Set(s))
+        }
+        3 | 5 => {
+            let (n, enc) = rdb_read_len(data, pos)?; if enc { return None; }
+            let mut z = Vec::with_capacity(n.min(1024));
+            for _ in 0..n {
+                let m = rdb_read_str(data, pos)?;
+                let sc = if ty == 5 {
+                    let a: [u8; 8] = data.get(*pos..*pos + 8)?.try_into().ok()?;
+                    *pos += 8;
+                    f64::from_le_bytes(a)
+                } else { rdb_read_f64_text(data, pos)? };
+                z.push((m, sc));
+            }
+            z.sort_by(|a,b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+            Some(KvValue::ZSet(z))
+        }
+        4 => {
+            let (n, enc) = rdb_read_len(data, pos)?; if enc { return None; }
+            let mut h = Vec::with_capacity(n.min(1024));
+            for _ in 0..n { let f = rdb_read_str(data, pos)?; let v = rdb_read_str(data, pos)?; h.push(HashField { field: f, value: v, expire_at_ms: None }); }
+            Some(KvValue::Hash(h))
+        }
+        16 => {
+            let raw = rdb_read_str(data, pos)?;
+            let els = listpack_decode(&raw)?;
+            if !els.len().is_multiple_of(2) { return None; }
+            let mut h = Vec::with_capacity(els.len() / 2);
+            for p in els.as_chunks::<2>().0 { h.push(HashField { field: p[0].clone(), value: p[1].clone(), expire_at_ms: None }); }
+            Some(KvValue::Hash(h))
+        }
+        17 => {
+            let raw = rdb_read_str(data, pos)?;
+            let els = listpack_decode(&raw)?;
+            if !els.len().is_multiple_of(2) { return None; }
+            let mut z = Vec::with_capacity(els.len() / 2);
+            for p in els.as_chunks::<2>().0 {
+                let sc = std::str::from_utf8(&p[1]).ok()?.parse::<f64>().ok()?;
+                z.push((p[0].clone(), sc));
+            }
+            z.sort_by(|a,b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+            Some(KvValue::ZSet(z))
+        }
+        20 => {
+            let raw = rdb_read_str(data, pos)?;
+            Some(KvValue::Set(listpack_decode(&raw)?))
+        }
+        18 => {
+            let (n, enc) = rdb_read_len(data, pos)?; if enc { return None; }
+            let mut l = Vec::new();
+            for _ in 0..n {
+                let (container, enc) = rdb_read_len(data, pos)?; if enc { return None; }
+                let raw = rdb_read_str(data, pos)?;
+                if container == 1 { l.push(raw); }
+                else if container == 2 { l.extend(listpack_decode(&raw)?); }
+                else { return None; }
+            }
+            Some(KvValue::List(l))
+        }
+        11 => {
+            let raw = rdb_read_str(data, pos)?;
+            if raw.len() < 8 { return None; }
+            let enc = u32::from_le_bytes(raw[0..4].try_into().ok()?);
+            let n = u32::from_le_bytes(raw[4..8].try_into().ok()?) as usize;
+            let w = enc as usize;
+            if !matches!(w, 2|4|8) || raw.len() < 8 + n * w { return None; }
+            let mut s = Vec::with_capacity(n);
+            for i in 0..n {
+                let p = 8 + i * w;
+                let v: i64 = match w { 2 => i16::from_le_bytes(raw[p..p+2].try_into().ok()?) as i64, 4 => i32::from_le_bytes(raw[p..p+4].try_into().ok()?) as i64, _ => i64::from_le_bytes(raw[p..p+8].try_into().ok()?) };
+                s.push(v.to_string().into_bytes());
+            }
+            Some(KvValue::Set(s))
+        }
+        _ => None,
+    }
+}
+fn redis_restore_encoded(data: &[u8]) -> Result<Vec<u8>, String> {
+    if data.len() < 10 { return Err("ERR DUMP payload version or checksum are wrong".into()); }
+    let body = &data[..data.len()-8];
+    let crc = u64::from_le_bytes(data[data.len()-8..].try_into().map_err(|_| "ERR DUMP payload version or checksum are wrong")?);
+    if rdb_crc64(body) != crc { return Err("ERR DUMP payload version or checksum are wrong".into()); }
+    let ver = u16::from_le_bytes(body[body.len()-2..].try_into().map_err(|_| "ERR DUMP payload version or checksum are wrong")?);
+    if ver == 0 || ver > RDB_VERSION { return Err("ERR DUMP payload version or checksum are wrong".into()); }
+    let obj = &body[..body.len()-2];
+    let mut pos = 0usize;
+    let v = rdb_decode_object(obj, &mut pos).ok_or_else(|| "ERR DUMP payload version or checksum are wrong".to_string())?;
+    if pos != obj.len() { return Err("ERR DUMP payload version or checksum are wrong".into()); }
+    Ok(encode_value(&v))
+}
 fn cmd_dump(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
     let Some(e) = live_entry(store, &args[0])? else { return Ok(RespValue::Bulk(None)); };
+    if let Some(dump) = redis_dump_encoded(&e.value) {
+        return Ok(RespValue::Bulk(Some(dump)));
+    }
     let mut out = DUMP_MAGIC.to_vec();
     out.extend_from_slice(&(e.value.len() as u64).to_le_bytes());
     out.extend_from_slice(&e.value);
@@ -619,16 +929,20 @@ fn cmd_restore(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue
         return Err(error("BUSYKEY Target key name already exists."));
     }
     let data = &args[2];
-    if !data.starts_with(DUMP_MAGIC) || data.len() < DUMP_MAGIC.len() + 8 {
-        return Err(error("ERR DUMP payload version or checksum are wrong"));
-    }
-    let p = DUMP_MAGIC.len();
-    let len = u64::from_le_bytes(data[p..p + 8].try_into().unwrap()) as usize;
-    if p + 8 + len != data.len() { return Err(error("ERR DUMP payload version or checksum are wrong")); }
-    let raw = data[p + 8..].to_vec();
-    decode_value(&raw)?;
+    let raw = if data.starts_with(DUMP_MAGIC) {
+        if data.len() < DUMP_MAGIC.len() + 8 { return Err(error("ERR DUMP payload version or checksum are wrong")); }
+        let p = DUMP_MAGIC.len();
+        let len = u64::from_le_bytes(data[p..p + 8].try_into().unwrap()) as usize;
+        if p + 8 + len != data.len() { return Err(error("ERR DUMP payload version or checksum are wrong")); }
+        let r = data[p + 8..].to_vec();
+        decode_value(&r)?;
+        r
+    } else {
+        redis_restore_encoded(data).map_err(error)?
+    };
     let exp = if ttl == 0 { None } else if absttl { Some(ttl) } else { Some(now_ms().saturating_add(ttl)) };
     store.set_raw(&args[0], raw, exp)?;
+    clear_raw_key(store.db(), &args[0]);
     Ok(simple("OK"))
 }
 fn cmd_object(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
@@ -637,10 +951,20 @@ fn cmd_object(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue>
         "HELP" => Ok(RespValue::Array(Some(vec![RespValue::Simple("OBJECT <subcommand> [<arg> [value] [opt] ...]. Subcommands are:".into()),RespValue::Simple("ENCODING <key>".into()),RespValue::Simple("    Return the kind of internal representation used in order to store the value".into()),RespValue::Simple("    associated with a <key>.".into()),RespValue::Simple("FREQ <key>".into()),RespValue::Simple("    Return the access frequency index of the <key>. The returned integer is".into()),RespValue::Simple("    proportional to the logarithm of the recent access frequency of the key.".into()),RespValue::Simple("IDLETIME <key>".into()),RespValue::Simple("    Return the idle time of the <key>, that is the approximated number of".into()),RespValue::Simple("    seconds elapsed since the last access to the key.".into()),RespValue::Simple("REFCOUNT <key>".into()),RespValue::Simple("    Return the number of references of the value associated with the specified".into()),RespValue::Simple("    <key>.".into()),RespValue::Simple("HELP".into()),RespValue::Simple("    Print this help.".into()),]))),
         "ENCODING" | "REFCOUNT" | "IDLETIME" | "FREQ" => {
             if args.len() != 2 { return Err(error("ERR wrong number of arguments for 'object|encoding' command")); }
+            let db = store.db();
             let Some((v, _)) = load(store, &args[1])? else { return Ok(RespValue::Bulk(None)); };
             match sub.as_str() {
                 "ENCODING" => Ok(bulk(match &v {
-                    KvValue::Str(s) | KvValue::Hll(s) => {
+                    KvValue::Str(s) => {
+                        if is_raw_key(db, &args[1]) { "raw" }
+                        else {
+                            let text = std::str::from_utf8(s).ok();
+                            let is_int = text.and_then(|t| t.parse::<i64>().ok())
+                                .is_some_and(|n| text == Some(n.to_string().as_str()));
+                            if is_int { "int" } else if s.len() <= 44 { "embstr" } else { "raw" }
+                        }
+                    }
+                    KvValue::Hll(s) => {
                         let text = std::str::from_utf8(s).ok();
                         let is_int = text.and_then(|t| t.parse::<i64>().ok())
                             .is_some_and(|n| text == Some(n.to_string().as_str()));
@@ -725,11 +1049,13 @@ fn cmd_set(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
     }
     let exp = if keepttl { old.as_ref().and_then(|e| e.expire_at_ms) } else { expire_at };
     store.set_raw(key, encode_value(&KvValue::Str(value)), exp)?;
+    clear_raw_key(store.db(), key);
     Ok(old_reply)
 }
 fn cmd_setnx(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
     if live_entry(store, &args[0])?.is_some() { return Ok(RespValue::Integer(0)); }
     store.set_raw(&args[0], encode_value(&KvValue::Str(args[1].clone())), None)?;
+    clear_raw_key(store.db(), &args[0]);
     Ok(RespValue::Integer(1))
 }
 fn cmd_setex(store: &mut dyn KvStore, args: &[Vec<u8>], ms: bool) -> SqlResult<RespValue> {
@@ -740,6 +1066,7 @@ fn cmd_setex(store: &mut dyn KvStore, args: &[Vec<u8>], ms: bool) -> SqlResult<R
     }
     let exp = now_ms().saturating_add(if ms { n } else { n.saturating_mul(1000) });
     store.set_raw(&args[0], encode_value(&KvValue::Str(args[2].clone())), Some(exp))?;
+    clear_raw_key(store.db(), &args[0]);
     Ok(simple("OK"))
 }
 fn cmd_getset(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
@@ -806,6 +1133,7 @@ fn cmd_append(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue>
     s.extend_from_slice(&args[1]);
     let len = s.len() as i64;
     store.set_raw(&args[0], encode_value(&KvValue::Str(s)), exp)?;
+    mark_raw_key(store.db(), &args[0]);
     Ok(RespValue::Integer(len))
 }
 fn cmd_strlen(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
@@ -837,6 +1165,7 @@ fn cmd_setrange(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValu
     s[off..off + args[2].len()].copy_from_slice(&args[2]);
     let n = s.len() as i64;
     store.set_raw(&args[0], encode_value(&KvValue::Str(s)), exp)?;
+    mark_raw_key(store.db(), &args[0]);
     Ok(RespValue::Integer(n))
 }
 fn cmd_mget(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue> {
@@ -1702,7 +2031,13 @@ fn cmd_hgetex(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue>
             _ => return Err(mandatory_fields_error()),
         }
     }
-    let fields = parse_fields_clause(args, i)?;
+    if i >= args.len() || !eqi(&args[i], "FIELDS") || i + 2 > args.len() {
+        return Err(mandatory_fields_error());
+    }
+    let nf = parse_i64(&args[i + 1])?;
+    if nf < 1 { return Err(error("ERR Number of fields must be a positive integer")); }
+    if i + 2 + nf as usize != args.len() { return Err(numfields_mismatch()); }
+    let fields = args[i + 2..].to_vec();
     let Some((mut h, key_exp)) = load_hash(store, &args[0])? else {
         return Ok(RespValue::Array(Some(fields.iter().map(|_| RespValue::Bulk(None)).collect())));
     };
@@ -1756,7 +2091,7 @@ fn cmd_hsetex(store: &mut dyn KvStore, args: &[Vec<u8>]) -> SqlResult<RespValue>
         return Err(mandatory_fields_error());
     }
     let nfields = parse_i64(&args[i + 1])?;
-    if nfields < 1 { return Err(error("ERR Parameter `numfields` should be greater than 0")); }
+    if nfields < 1 { return Err(error("ERR invalid number of fields")); }
     let need = nfields as usize * 2;
     if args.len() != i + 2 + need {
         return Err(error("ERR wrong number of arguments for 'hsetex' command"));

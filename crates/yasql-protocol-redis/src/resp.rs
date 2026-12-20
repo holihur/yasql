@@ -11,21 +11,35 @@ pub fn encode_reply(value: &RespValue, out: &mut Vec<u8>) {
 }
 
 fn fmt_plain(n: f64) -> String {
-    if n == 0.0 { "0".to_string() } else if n.is_infinite() { if n > 0.0 { "inf".into() } else { "-inf".into() } } else { format!("{}", n) }
+    format_double(n)
 }
 
-fn format_double(n: f64) -> String {
-    if n.is_nan() {
-        "nan".to_string()
-    } else if n == f64::INFINITY {
-        "inf".to_string()
-    } else if n == f64::NEG_INFINITY {
-        "-inf".to_string()
+pub(crate) fn format_double(n: f64) -> String {
+    if n.is_nan() { return "nan".into(); }
+    if n == f64::INFINITY { return "inf".into(); }
+    if n == f64::NEG_INFINITY { return "-inf".into(); }
+    if n == 0.0 { return "0".into(); }
+    let neg = n.is_sign_negative();
+    let a = n.abs();
+    let sci = format!("{:e}", a);
+    let (mant, exp_s) = sci.split_once('e').unwrap_or((&sci, "0"));
+    let exp: i32 = exp_s.parse().unwrap_or(0);
+    let body = if !(-6..19).contains(&exp) {
+        let m = mant.trim_end_matches('0').trim_end_matches('.');
+        if exp >= 0 { format!("{}e+{}", m, exp) } else { format!("{}e{}", m, exp) }
     } else {
-        format!("{}", n)
-    }
+        let digits = mant.replace('.', "");
+        let pos = exp + 1;
+        if pos <= 0 {
+            format!("0.{}{}", "0".repeat((-pos) as usize), digits)
+        } else if pos as usize >= digits.len() {
+            format!("{}{}", digits, "0".repeat(pos as usize - digits.len()))
+        } else {
+            format!("{}.{}", &digits[..pos as usize], &digits[pos as usize..])
+        }
+    };
+    if neg { format!("-{}", body) } else { body }
 }
-
 fn encode_bulk(data: &[u8], out: &mut Vec<u8>) {
     out.push(b'$');
     out.extend_from_slice(data.len().to_string().as_bytes());

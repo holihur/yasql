@@ -879,6 +879,84 @@ def latest_audit_checks(r, rp):
     assert len(first_match) == 3 and first_match[2] == (":", "4"), first_match
     mm = _array_entry_map(r.cmd("LCS", "lcs1", "lcs2", "IDX", "MINMATCHLEN", "4"))
     assert len(mm[b"matches"][1]) == 1, mm
+    # Latest audit: Lua ZSet score replies, cjson.null/number encoding, sandbox
+    # globals, ZSet double formatting, PubSub counters, geo/object/EXEC/RDB.
+    assert integer(r, "ZADD", "lua_z8", "0.1", "q") == 1
+    assert r.cmd("EVAL", "return redis.call('ZSCORE', KEYS[1], ARGV[1])", "1", "lua_z8", "q") == ("$", b"0.1")
+    assert r.cmd("EVAL", "local s=redis.call('ZSCORE',KEYS[1],ARGV[1]); return type(s)", "1", "lua_z8", "q") == ("$", b"string")
+    assert r.cmd("EVAL", "return redis.call('ZINCRBY', KEYS[1], '2.5', ARGV[1])", "1", "lua_z8", "m") == ("$", b"2.5")
+    assert r.cmd("EVAL", "return redis.call('ZMSCORE', KEYS[1], ARGV[1])", "1", "lua_z8", "m") == (
+        "*", [("$", b"2.5")]
+    )
+    assert r.cmd("EVAL", "return cjson.encode({redis.call('ZSCORE', KEYS[1], ARGV[1])})", "1", "lua_z8", "q") == (
+        "$", b'["0.1"]'
+    )
+    assert r.cmd("EVAL", "redis.setresp(3); local s=redis.call('ZSCORE',KEYS[1],ARGV[1]); return type(s)..':'..type(s.double)..':'..tostring(s.double)", "1", "lua_z8", "q") == (
+        "$", b"table:number:0.1"
+    )
+    assert r.cmd("EVAL", "return cjson.null", "0") == ("$", None)
+    assert r.cmd("EVAL", "return type(cjson.null)", "0") == ("$", b"userdata")
+    assert r.cmd("EVAL", "return type(cjson.decode('[null]')[1])", "0") == ("$", b"userdata")
+    assert r.cmd("EVAL", "return cjson.encode({1.0,2.5,-0.0,1e20,1e-7})", "0") == (
+        "$", b"[1,2.5,-0,1e+20,1e-07]"
+    )
+    assert r.cmd("EVAL", "return type(os)..':'..type(os.clock)..':'..tostring(os.time)..':'..tostring(os.date)..':'..tostring(os.getenv)", "0") == (
+        "$", b"table:function:nil:nil:nil"
+    )
+    for g in ("module", "print"):
+        res = r.cmd("EVAL", f"return {g}", "0")
+        assert res[0] == "-" and "nonexistent global variable" in res[1], res
+
+    for val, expected in (("1e-7", b"1e-7"), ("1e20", b"1e+20"), ("-0", b"0")):
+        r.cmd("DEL", "fmt_z8")
+        assert integer(r, "ZADD", "fmt_z8", val, "m") == 1
+        assert r.cmd("ZSCORE", "fmt_z8", "m") == ("$", expected), val
+        assert r.cmd("ZRANGE", "fmt_z8", "0", "-1", "WITHSCORES") == (
+            "*", [("$", b"m"), ("$", expected)]
+        )
+
+    sub8 = Resp(rp)
+    try:
+        assert sub8.cmd("SUBSCRIBE", "ch1")[1][0][1] == b"subscribe"
+        assert sub8.cmd("SUBSCRIBE", "ch2")[1][0][1] == b"subscribe"
+        assert sub8.cmd("SUBSCRIBE", "ch2")[1][0][1] == b"subscribe"
+        ps = sub8.cmd("PSUBSCRIBE", "p*")
+        assert ps[1][0][1] == b"psubscribe"
+        ss = sub8.cmd("SSUBSCRIBE", "sh1")
+        assert ss[1][0][1] == b"ssubscribe" and ss[1][2] == (":", "1")
+        assert sub8.cmd("SUNSUBSCRIBE", "sh1")[1][2] == (":", "0")
+        assert sub8.cmd("SUBSCRIBE", "ch3")[1][2] == (":", "4")
+        assert sub8.cmd("UNSUBSCRIBE", "ch1")[1][2] == (":", "3")
+    finally:
+        sub8.close()
+    # unsubscribe all / close frame reading needs reading each frame; read counters above are accurate for Redis 8.
+
+    assert integer(r, "GEOADD", "geo_u8", "13", "38", "m") == 1
+    assert r.cmd("GEOSEARCH", "geo_u8", "FROMLONLAT", "13", "38", "BYRADIUS", "nan", "km") == ("-", "ERR need numeric radius")
+    assert r.cmd("GEOSEARCH", "geo_u8", "FROMLONLAT", "13", "38", "BYRADIUS", "inf", "km")[0] == "*"
+    assert integer(r, "GEOADD", "geo_ulp8", "13.361389", "38.115556", "Palermo") == 1
+    assert r.cmd("GEOSEARCH", "geo_ulp8", "FROMLONLAT", "13", "38", "BYRADIUS", "200", "km", "ASC", "WITHCOORD") == (
+        "*", [("*", [("$", b"Palermo"), ("*", [("$", b"13.361389338970184"), ("$", b"38.1155563954963")])])]
+    )
+    assert r.cmd("HSETEX", "h0", "FIELDS", "-1", "a", "1") == ("-", "ERR invalid number of fields")
+    assert r.cmd("HGETEX", "h0", "FIELDS", "0", "EX", "10") == ("-", "ERR Number of fields must be a positive integer")
+    ok(r, "SET", "sr8", "123")
+    assert r.cmd("SETRANGE", "sr8", "0", "4") == (":", "3")
+    assert r.cmd("OBJECT", "ENCODING", "sr8") == ("$", b"raw")
+    subexec = Resp(rp)
+    try:
+        assert subexec.cmd("SUBSCRIBE", "x")[0] == "*"
+        assert subexec.cmd("EXEC") == (
+            "-", "EXECABORT Transaction discarded because of: Can't execute 'exec': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context"
+        )
+    finally:
+        subexec.close()
+    ok(r, "SET", "rb8", "hello")
+    dump8 = bulk(r, "DUMP", "rb8")
+    assert dump8 and dump8 != b"YASQLDUMP1"
+    ok(r, "RESTORE", "rb8_copy", "0", dump8)
+    assert r.cmd("GET", "rb8_copy") == ("$", b"hello")
+
     assert r.cmd("LCS", "lcs1", "lcs2", "IDX", "BAD") == ("-", "ERR syntax error")
     assert r.cmd("LCS", "lcs1", "lcs2", "IDX", "LEN") == (
         "-", "ERR If you want both the length and indexes, please just use IDX."

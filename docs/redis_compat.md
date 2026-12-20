@@ -82,6 +82,11 @@
   （52-bit geohash、`GEOPOS`/`GEOSEARCH`）、Stream（`XADD`/`XRANGE`/`XGROUP`/
   `XREADGROUP`/`XACK`/`XPENDING`/`XCLAIM`/`XAUTOCLAIM`/`XINFO`）、`SORT BY/GET/STORE`、
   `DUMP`/`RESTORE`。
+- ZSet 分数与 RESP3 double 使用 Redis 8 风格的短十进制/科学计数法格式（`1e-7`、
+  `1e+20`、`-0` 归一为 `0`）；Geo `GEOSEARCH` 校验负数/NaN/`ANY` 缺 `COUNT` 的官方
+  错误并按 Redis 8 顺序解码坐标；`OBJECT ENCODING` 对 `SETRANGE`/`APPEND` 结果返回
+  `raw`；`PUBSUB`/订阅计数将普通频道+模式订阅与 shard 订阅分开计数；`EXEC` 在已订阅
+  RESP2 连接被拒绝时加 `EXECABORT Transaction discarded because of:` 前缀。
 - HLL 使用 16384 寄存器 HyperLogLog 与独立 64-bit hash，`PFADD`/`PFCOUNT`/
   `PFMERGE` 具备实际基数估计收敛性（非成员列表），`PFDEBUG GETREG` 返回完整寄存器数组，
   `PFDEBUG ENCODING` 返回官方 simple-string（小基数 `sparse`/大基数 `dense`），未知子命令
@@ -139,7 +144,10 @@
   缺失全局变量读取报 `Script attempted to access nonexistent global variable 'x'`；
   提供 `redis.REPL_NONE/REPL_AOF/REPL_REPLICA/REPL_ALL`；脚本内可调用 `PUBSUB CHANNELS/
   NUMSUB/NUMPAT/SHARD*`；`register_function` 严格校验位置参数/表参数错误并返回官方文本；
-  `redis.setresp(3)` 按 Redis 语义暴露 `map` 字段（`x.map.foo`；`x["foo"]` 为 nil），
+  `redis.call` 返回的 ZSet 分数在 RESP2 为字符串（如 `"0.1"`）、`redis.setresp(3)` 下为
+  `{double=number}` 表，`ZINCRBY`/`ZMSCORE`/`cjson.encode` 与 Redis 8 一致；`cjson.null`
+  为 userdata 且序列化为 JSON `null`；`os` 提供受限表（仅 `clock` 函数），`module`/`print`
+  不在沙箱；`redis.setresp(3)` 按 Redis 语义暴露 `map` 字段（`x.map.foo`；`x["foo"]` 为 nil），
   直接返回时按协议编码为 map/嵌套 pair；`redis.error_reply` 对无空格消息补 `ERR ` 前缀；
   脚本编译/运行错误采用 `ERR ... script: <sha|name>, on @user_script:N.` 官方形状；
   Lua `pcall` 捕获的错误为字符串错误对象。
@@ -217,8 +225,10 @@
   skiplist 增量结构）；大集合单键反复改写会重写整值，`asynq` 内部 `internal/rdb`
   的超大 `TestArchiveTrim` 种子测试因此耗时较长，默认门禁运行 asynq 根包全量 123/123（含子测试）与
   `x/rate` 17/17（均通过）。
-- `DUMP`/`RESTORE` 使用 yasql 自身带 magic 的序列化格式（同实例/同实现间往返），
-  不承诺与官方 Redis RDB/DUMP 字节跨实现互换；`HLL` 亦为独立 dense 实现。
+- `DUMP`/`RESTORE` 对 String/Hash/List/Set/ZSet 输出/解析 Redis RDB 兼容负载
+  （RDB v10 + CRC64，含 legacy type 与 listpack/intset 解码，可与真实 Redis 跨实例
+  RESTORE）；`HLL`/Stream 仍使用内部编码（yasql magic 负载）并在同实现间往返；
+  `HLL` 亦为独立 dense 实现。
 - 阻塞命令采用短间隔轮询（约 10ms）而非事件驱动唤醒；`maxmemory` 采用近似键内存统计
   与简化 LRU/LFU 策略选择，不追求官方 Redis 精确内存分配器计数。
 - 性能、持久化与主门禁仍以 `cargo test --workspace`、`tests/pg_redis_test.sh`、

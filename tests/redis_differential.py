@@ -531,6 +531,36 @@ LATEST_SCRIPT = [
     ("GEOSEARCH", "d:geo8", "FROMLONLAT", "13", "38", "BYBOX", "-1", "1", "km"),
     ("GEOSEARCH", "d:geo8", "FROMLONLAT", "13", "38", "BYRADIUS", "1", "km", "ANY", "ASC"),
     ("HSETEX", "d:he8", "FIELDS", "3", "a", "1", "b", "2"),
+    ("ZADD", "d:lua_z", "0.1", "q"),
+    ("EVAL", "return redis.call('ZSCORE', KEYS[1], ARGV[1])", "1", "d:lua_z", "q"),
+    ("EVAL", "return redis.call('ZINCRBY', KEYS[1], '2.5', ARGV[1])", "1", "d:lua_z", "m"),
+    ("EVAL", "return redis.call('ZMSCORE', KEYS[1], ARGV[1])", "1", "d:lua_z", "m"),
+    ("EVAL", "return cjson.encode({redis.call('ZSCORE', KEYS[1], ARGV[1])})", "1", "d:lua_z", "q"),
+    ("EVAL", "redis.setresp(3); local s=redis.call('ZSCORE',KEYS[1],ARGV[1]); return type(s)..':'..type(s.double)..':'..tostring(s.double)", "1", "d:lua_z", "q"),
+    ("EVAL", "return cjson.null", "0"),
+    ("EVAL", "return type(cjson.null)", "0"),
+    ("EVAL", "return type(cjson.decode('[null]')[1])", "0"),
+    ("EVAL", "return cjson.encode({1.0,2.5,-0.0,1e20,1e-7})", "0"),
+    ("EVAL", "return type(os)..':'..type(os.clock)..':'..tostring(os.time)..':'..tostring(os.date)..':'..tostring(os.getenv)", "0"),
+    ("EVAL", "return type(module)", "0"),
+    ("EVAL", "return type(print)", "0"),
+    ("ZADD", "d:fmt_z", "1e-7", "m"),
+    ("ZSCORE", "d:fmt_z", "m"),
+    ("ZADD", "d:fmt_z", "1e20", "big"),
+    ("ZSCORE", "d:fmt_z", "big"),
+    ("ZADD", "d:fmt_z", "-0", "z"),
+    ("ZSCORE", "d:fmt_z", "z"),
+    ("ZRANGE", "d:fmt_z", "0", "-1", "WITHSCORES"),
+    ("GEOADD", "d:geo_nan", "13", "38", "m"),
+    ("GEOSEARCH", "d:geo_nan", "FROMLONLAT", "13", "38", "BYRADIUS", "nan", "km"),
+    ("GEOSEARCH", "d:geo_nan", "FROMLONLAT", "13", "38", "BYRADIUS", "inf", "km"),
+    ("GEOADD", "d:geo_ulp", "13.361389", "38.115556", "Palermo"),
+    ("GEOSEARCH", "d:geo_ulp", "FROMLONLAT", "13", "38", "BYRADIUS", "200", "km", "ASC", "WITHCOORD"),
+    ("HSETEX", "d:hfields", "FIELDS", "-1", "a", "1"),
+    ("HGETEX", "d:hfields", "FIELDS", "0", "EX", "10"),
+    ("SET", "d:sr_obj", "123"),
+    ("SETRANGE", "d:sr_obj", "0", "4"),
+    ("OBJECT", "ENCODING", "d:sr_obj"),
 ]
 
 
@@ -619,6 +649,29 @@ def differential_checks(yasql_port):
             finally:
                 ry.close()
                 rr.close()
+            if real_major >= 8:
+                ry = Resp(yasql_port); rr = Resp(real_port)
+                try:
+                    for setup_cmds, checks in (
+                        ([("SET", "rbx", "hello")], [("GET", "rbx")]),
+                        ([("HSET", "rbx", "a", "1", "b", "2")], [("HLEN", "rbx"), ("HGET", "rbx", "a"), ("HGET", "rbx", "b")]),
+                        ([("RPUSH", "rbx", "a", "b")], [("LRANGE", "rbx", "0", "-1")]),
+                        ([("SADD", "rbx", "a", "b")], [("SCARD", "rbx"), ("SISMEMBER", "rbx", "a"), ("SISMEMBER", "rbx", "b")]),
+                        ([("ZADD", "rbx", "1", "a", "2.5", "b")], [("ZRANGE", "rbx", "0", "-1", "WITHSCORES")]),
+                    ):
+                        ry.cmd("FLUSHALL"); rr.cmd("FLUSHALL")
+                        for cmd in setup_cmds:
+                            ry.cmd(*cmd); rr.cmd(*cmd)
+                        y_dump = ry.cmd("DUMP", "rbx")[1]
+                        r_dump = rr.cmd("DUMP", "rbx")[1]
+                        ry.cmd("DEL", "rbx"); rr.cmd("DEL", "rbx")
+                        assert rr.cmd("RESTORE", "rbx", "0", y_dump) == ("+", "OK")
+                        assert ry.cmd("RESTORE", "rbx", "0", r_dump) == ("+", "OK")
+                        for chk in checks:
+                            yv = ry.cmd(*chk); rv = rr.cmd(*chk)
+                            assert yv == rv, (chk, yv, rv)
+                finally:
+                    ry.close(); rr.close()
         # WATCH modify-then-restore must abort on both servers.
         for port in (yasql_port, real_port):
             r = Resp(port)

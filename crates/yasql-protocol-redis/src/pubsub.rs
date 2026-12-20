@@ -58,12 +58,21 @@ fn count_conn(inner: &Hub, conn: u64) -> i64 {
         + inner.shards.values().filter(|v| v.iter().any(|s| s.conn == conn)).count();
     c as i64
 }
+fn count_conn_kind(inner: &Hub, conn: u64, shard: bool) -> i64 {
+    if shard {
+        inner.shards.values().filter(|v| v.iter().any(|s| s.conn == conn)).count() as i64
+    } else {
+        (inner.channels.values().filter(|v| v.iter().any(|s| s.conn == conn)).count()
+            + inner.patterns.values().filter(|v| v.iter().any(|s| s.conn == conn)).count()) as i64
+    }
+}
 
 pub enum SubKind { Channel, Pattern, Shard }
 
 impl PubSubHub {
     pub fn subscribe(&self, conn: u64, kind: SubKind, names: &[Vec<u8>], writer: &Arc<Mutex<TcpStream>>, proto: u8) -> Vec<RespValue> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let is_shard = matches!(kind, SubKind::Shard);
         let mut out = Vec::new();
         for name in names {
             let list = match kind {
@@ -74,7 +83,7 @@ impl PubSubHub {
             if !list.iter().any(|s| s.conn == conn) {
                 list.push(Sub { conn, writer: writer.clone(), proto });
             }
-            let total = count_conn(&inner, conn);
+            let total = count_conn_kind(&inner, conn, is_shard);
             let label = match kind { SubKind::Channel => "subscribe", SubKind::Pattern => "psubscribe", SubKind::Shard => "ssubscribe" };
             out.push(frame(proto, vec![
                 RespValue::Bulk(Some(label.as_bytes().to_vec())),
@@ -87,6 +96,7 @@ impl PubSubHub {
 
     pub fn unsubscribe(&self, conn: u64, kind: SubKind, names: &[Vec<u8>], writer: &Arc<Mutex<TcpStream>>, proto: u8) -> Vec<RespValue> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let is_shard = matches!(kind, SubKind::Shard);
         let label = match kind { SubKind::Channel => "unsubscribe", SubKind::Pattern => "punsubscribe", SubKind::Shard => "sunsubscribe" };
         let mut out = Vec::new();
         let target_names: Vec<Vec<u8>> = if names.is_empty() {
@@ -98,7 +108,7 @@ impl PubSubHub {
             let mut keys: Vec<Vec<u8>> = map.iter().filter(|(_, v)| v.iter().any(|s| s.conn == conn)).map(|(k, _)| k.clone()).collect();
             keys.sort();
             if keys.is_empty() {
-                let total = count_conn(&inner, conn);
+                let total = count_conn_kind(&inner, conn, is_shard);
                 out.push(frame(proto, vec![
                     RespValue::Bulk(Some(label.as_bytes().to_vec())),
                     RespValue::Bulk(None),
@@ -120,7 +130,7 @@ impl PubSubHub {
                 if let Some(list) = map.get_mut(&name) { list.retain(|s| s.conn != conn); }
                 map.retain(|_, v| !v.is_empty());
             }
-            let total = count_conn(&inner, conn);
+            let total = count_conn_kind(&inner, conn, is_shard);
             out.push(frame(proto, vec![
                 RespValue::Bulk(Some(label.as_bytes().to_vec())),
                 RespValue::Bulk(Some(name)),

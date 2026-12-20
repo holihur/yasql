@@ -750,9 +750,11 @@ fn geo_decode(score: f64) -> (f64, f64) {
         lon_n |= ((v >> (2 * i + 1)) & 1) << i;
     }
     let denom = (1u64 << 26) as f64;
-    let lon = -180.0 + ((lon_n as f64 + 0.5) / denom) * 360.0;
-    let lat = -85.05112878 + ((lat_n as f64 + 0.5) / denom) * 170.10225756;
-    (lon, lat)
+    let lon_min = -180.0 + (lon_n as f64 * 1.0 / denom) * 360.0;
+    let lon_max = -180.0 + ((lon_n as f64 + 1.0) * 1.0 / denom) * 360.0;
+    let lat_min = -85.05112878 + (lat_n as f64 * 1.0 / denom) * 170.10225756;
+    let lat_max = -85.05112878 + ((lat_n as f64 + 1.0) * 1.0 / denom) * 170.10225756;
+    ((lon_min + lon_max) / 2.0, (lat_min + lat_max) / 2.0)
 }
 fn geo_dist(lon1: f64, lat1: f64, lon2: f64, lat2: f64) -> f64 {
     let r = 6372797.560856f64;
@@ -912,6 +914,12 @@ fn geo_reply(rows: Vec<(Vec<u8>, f64, f64)>, p: &GeoParams, storedist: bool) -> 
         RespValue::Array(Some(v))
     }).collect()
 }
+fn parse_geo_radius(b: &[u8]) -> SqlResult<f64> {
+    let s = std::str::from_utf8(b).map_err(|_| error("ERR need numeric radius"))?;
+    let v = s.parse::<f64>().map_err(|_| error("ERR need numeric radius"))?;
+    if v.is_nan() { return Err(error("ERR need numeric radius")); }
+    Ok(v)
+}
 fn parse_geosearch_args(args: &[Vec<u8>], start: usize, store_mode: bool, z: &[(Vec<u8>, f64)]) -> SqlResult<(f64, f64, GeoParams)> {
     let mut from_member: Option<Vec<u8>> = None;
     let mut from_lonlat: Option<(f64, f64)> = None;
@@ -940,7 +948,7 @@ fn parse_geosearch_args(args: &[Vec<u8>], start: usize, store_mode: bool, z: &[(
             }
             "BYRADIUS" => {
                 if i + 2 >= args.len() { return Err(syntax()); }
-                let raw_r = parse_f64(&args[i + 1])?;
+                let raw_r = parse_geo_radius(&args[i + 1])?;
                 if raw_r < 0.0 { return Err(error("ERR radius cannot be negative")); }
                 shape = "BYRADIUS".into();
                 unit = parse_geo_unit(&args[i + 2])?;

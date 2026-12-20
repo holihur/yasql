@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use mlua::{Lua, LuaOptions, MultiValue, StdLib, Table, Value as LuaValue};
+use mlua::{AnyUserData, Lua, LuaOptions, MultiValue, StdLib, Table, Value as LuaValue};
 use yasql_ir::{IrRuntime, KvCommand, RespValue};
 use yasql_storage_api::{KvStorage, Storage};
 
@@ -75,6 +75,14 @@ fn lua_to_resp(v: &LuaValue) -> Result<RespValue, String> {
                     }
                     return Ok(RespValue::Map(pairs));
                 }
+                if mt.raw_get::<bool>("__yasql_double").unwrap_or(false) {
+                    let d: LuaValue = t.raw_get("double").unwrap_or(LuaValue::Nil);
+                    return match d {
+                        LuaValue::Number(n) => Ok(RespValue::Double(n)),
+                        LuaValue::Integer(i) => Ok(RespValue::Double(i as f64)),
+                        _ => Err("ERR invalid double reply from Lua".into()),
+                    };
+                }
                 if mt.raw_get::<bool>("__yasql_pair").unwrap_or(false) {
                     let k: LuaValue = t.raw_get(1).map_err(|e| format!("ERR failed to convert pair: {}", e))?;
                     let v: LuaValue = t.raw_get(2).map_err(|e| format!("ERR failed to convert pair: {}", e))?;
@@ -100,6 +108,7 @@ fn lua_to_resp(v: &LuaValue) -> Result<RespValue, String> {
         }
         LuaValue::Function(_) => Err("ERR Lua script attempted to return a function".into()),
         LuaValue::Thread(_) => Err("ERR Lua script attempted to return a thread".into()),
+        LuaValue::UserData(ud) if ud.is::<CJsonNull>() => Ok(RespValue::Null),
         LuaValue::UserData(_) | LuaValue::LightUserData(_) => {
             Err("ERR Lua script attempted to return an unsupported value".into())
         }
@@ -108,10 +117,19 @@ fn lua_to_resp(v: &LuaValue) -> Result<RespValue, String> {
 }
 
 fn score_string(n: f64) -> String {
-    if n.is_nan() { "nan".into() }
-    else if n == f64::INFINITY { "inf".into() }
-    else if n == f64::NEG_INFINITY { "-inf".into() }
-    else { format!("{}", n) }
+    crate::resp::format_double(n)
+}
+fn double_to_lua(lua: &Lua, n: f64, mode: i64) -> mlua::Result<LuaValue> {
+    if mode >= 3 {
+        let t = lua.create_table_with_capacity(0, 1)?;
+        t.set("double", n)?;
+        let mt = lua.create_table()?;
+        mt.set("__yasql_double", true)?;
+        t.set_metatable(Some(mt))?;
+        Ok(LuaValue::Table(t))
+    } else {
+        Ok(LuaValue::String(lua.create_string(crate::resp::format_double(n))?))
+    }
 }
 
 fn resp_to_lua(lua: &Lua, reply: &RespValue, mode: i64) -> mlua::Result<LuaValue> {
@@ -153,7 +171,7 @@ fn resp_to_lua(lua: &Lua, reply: &RespValue, mode: i64) -> mlua::Result<LuaValue
             for (i, (m, sc)) in items.iter().enumerate() {
                 let pair = lua.create_table_with_capacity(2, 0)?;
                 pair.set(1, lua.create_string(m)?)?;
-                pair.set(2, LuaValue::Number(*sc))?;
+                pair.set(2, double_to_lua(lua, *sc, mode)?)?;
                 if mode >= 3 {
                     let mt = lua.create_table()?;
                     mt.set("__yasql_pair", true)?;
@@ -169,7 +187,7 @@ fn resp_to_lua(lua: &Lua, reply: &RespValue, mode: i64) -> mlua::Result<LuaValue
                 for (i, (m, sc)) in items.iter().enumerate() {
                     let pair = lua.create_table_with_capacity(2, 0)?;
                     pair.set(1, lua.create_string(m)?)?;
-                    pair.set(2, LuaValue::Number(*sc))?;
+                    pair.set(2, double_to_lua(lua, *sc, mode)?)?;
                     let mt = lua.create_table()?;
                     mt.set("__yasql_pair", true)?;
                     pair.set_metatable(Some(mt))?;
@@ -253,7 +271,7 @@ fn resp_to_lua(lua: &Lua, reply: &RespValue, mode: i64) -> mlua::Result<LuaValue
             }
         }
         RespValue::Bool(b) => LuaValue::Boolean(*b),
-        RespValue::Double(n) => LuaValue::Number(*n),
+        RespValue::Double(n) => double_to_lua(lua, *n, mode)?,
         RespValue::BigNumber(s) => LuaValue::String(lua.create_string(s)?),
     })
 }
@@ -337,7 +355,11 @@ fn call_redis(
 }
 
 
-fn lua_to_json(v: &LuaValue, null: &Table) -> mlua::Result<serde_json::Value> {
+#[derive(Clone, Copy)]
+struct CJsonNull;
+impl mlua::UserData for CJsonNull {}
+
+fn lua_to_json(v: &LuaValue) -> mlua::Result<serde_json::Value> {
     Ok(match v {
         LuaValue::Nil => serde_json::Value::Null,
         LuaValue::Boolean(b) => serde_json::Value::Bool(*b),
@@ -347,14 +369,15 @@ fn lua_to_json(v: &LuaValue, null: &Table) -> mlua::Result<serde_json::Value> {
             .ok_or_else(|| mlua::Error::RuntimeError("ERR Cannot serialise number: must not be NaN or Inf".into()))?,
         LuaValue::Function(_) => return Err(mlua::Error::RuntimeError("ERR Cannot serialise function: type not supported".into())),
         LuaValue::String(s) => serde_json::Value::String(String::from_utf8_lossy(&s.as_bytes()).into_owned()),
-        LuaValue::Table(t) if t.to_pointer() == null.to_pointer() => serde_json::Value::Null,
+        LuaValue::UserData(ud) if ud.is::<CJsonNull>() => serde_json::Value::Null,
+        LuaValue::UserData(_) => return Err(mlua::Error::RuntimeError("ERR Cannot serialise userdata: type not supported".into())),
         LuaValue::Table(t) => {
             let len = t.raw_len();
             if len > 0 {
                 let mut a = Vec::with_capacity(len);
                 for i in 1..=len {
                     let x: LuaValue = t.raw_get(i)?;
-                    a.push(lua_to_json(&x, null)?);
+                    a.push(lua_to_json(&x)?);
                 }
                 serde_json::Value::Array(a)
             } else {
@@ -365,20 +388,50 @@ fn lua_to_json(v: &LuaValue, null: &Table) -> mlua::Result<serde_json::Value> {
                         LuaValue::String(s) => String::from_utf8_lossy(&s.as_bytes()).into_owned(),
                         LuaValue::Integer(i) => i.to_string(),
                         LuaValue::Number(n) => n.to_string(),
-                        _ => return Err(mlua::Error::RuntimeError("ERR Cannot serialise table key".into())),
+                        LuaValue::UserData(_) => return Err(mlua::Error::RuntimeError("ERR Cannot serialise userdata: table key must be a number or string".into())),
+                        _ => return Err(mlua::Error::RuntimeError("ERR Cannot serialise table key: must be a number or string".into())),
                     };
-                    map.insert(key, lua_to_json(&val, null)?);
+                    map.insert(key, lua_to_json(&val)?);
                 }
                 serde_json::Value::Object(map)
             }
         }
-        _ => return Err(mlua::Error::RuntimeError("ERR Cannot serialise Lua value".into())),
+        _ => return Err(mlua::Error::RuntimeError("ERR Cannot serialise Lua value: type not supported".into())),
     })
 }
 
-fn json_to_lua(lua: &Lua, v: &serde_json::Value, null: &Table) -> mlua::Result<LuaValue> {
+fn cjson_number(n: &serde_json::Number) -> String {
+    if let Some(i) = n.as_i64() {
+        if let Some(f) = n.as_f64() { if f == 0.0 && f.is_sign_negative() { return "-0".into(); } }
+        return i.to_string();
+    }
+    if let Some(u) = n.as_u64() { return u.to_string(); }
+    let f = n.as_f64().unwrap_or(0.0);
+    if f == 0.0 { return if f.is_sign_negative() { "-0".into() } else { "0".into() }; }
+    let abs = f.abs();
+    if (1e-4..1e14).contains(&abs) {
+        return format!("{}", f);
+    }
+    let s = format!("{:e}", f);
+    if let Some((m, e)) = s.split_once('e') {
+        let ei: i32 = e.parse().unwrap_or(0);
+        if ei < 0 { format!("{}e-{:02}", m, -ei) } else { format!("{}e+{:02}", m, ei) }
+    } else { s }
+}
+fn cjson_encode(v: &serde_json::Value) -> String {
+    match v {
+        serde_json::Value::Null => "null".into(),
+        serde_json::Value::Bool(b) => b.to_string(),
+        serde_json::Value::Number(n) => cjson_number(n),
+        serde_json::Value::String(s) => serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into()),
+        serde_json::Value::Array(a) => format!("[{}]", a.iter().map(cjson_encode).collect::<Vec<_>>().join(",")),
+        serde_json::Value::Object(m) => format!("{{{}}}", m.iter().map(|(k, v)| format!("{}:{}", serde_json::to_string(k).unwrap_or_else(|_| "\"\"".into()), cjson_encode(v))).collect::<Vec<_>>().join(",")),
+    }
+}
+
+fn json_to_lua(lua: &Lua, v: &serde_json::Value, null: &AnyUserData) -> mlua::Result<LuaValue> {
     Ok(match v {
-        serde_json::Value::Null => LuaValue::Table(null.clone()),
+        serde_json::Value::Null => LuaValue::UserData(null.clone()),
         serde_json::Value::Bool(b) => LuaValue::Boolean(*b),
         serde_json::Value::Number(n) => {
             if let Some(i) = n.as_i64() { LuaValue::Integer(i) } else { LuaValue::Number(n.as_f64().unwrap_or(0.0)) }
@@ -396,7 +449,6 @@ fn json_to_lua(lua: &Lua, v: &serde_json::Value, null: &Table) -> mlua::Result<L
         }
     })
 }
-
 fn lua_u32(v: &LuaValue) -> mlua::Result<u32> {
     match v {
         LuaValue::Integer(i) => Ok(*i as u32),
@@ -692,10 +744,16 @@ fn eval_lua(
         Ok(l) => l,
         Err(e) => return RespValue::Error(format!("ERR Lua runtime initialization failed: {}", e)),
     };
-    // Redis Lua sandbox: remove filesystem/OS/module APIs.
+    // Redis Lua sandbox: restricted os table, hide process/filesystem and print/module.
     let globals = lua.globals();
-    for name in ["os", "io", "package", "debug", "dofile", "loadfile", "require"] {
+    for name in ["io", "package", "debug", "dofile", "loadfile", "require", "module", "print"] {
         let _ = globals.set(name, LuaValue::Nil);
+    }
+    if let Ok(os_tbl) = lua.create_table() {
+        if let Ok(clock) = lua.create_function(|_, _args: MultiValue| Ok(LuaValue::Number(0.0))) {
+            let _ = os_tbl.set("clock", clock);
+        }
+        let _ = globals.set("os", os_tbl);
     }
     let keys_tbl = match lua.create_table() {
         Ok(t) => t,
@@ -884,21 +942,20 @@ fn eval_lua(
     let _ = globals.set("redis", redis_tbl);
 
     // cjson library (Redis scripting compatibility subset).
-    let null_tbl = lua.create_table().ok();
-    if let Some(null_tbl) = null_tbl {
+    let null_ud = lua.create_userdata(CJsonNull).ok();
+    if let Some(null_ud) = null_ud {
         let cjson = lua.create_table().ok();
         if let Some(cjson) = cjson {
-            let _ = cjson.set("null", null_tbl.clone());
-            let null_enc = null_tbl.clone();
+            let _ = cjson.set("null", LuaValue::UserData(null_ud.clone()));
             let enc = lua.create_function(move |lua, vals: MultiValue| {
                 let mut it = vals.into_iter();
                 let Some(val) = it.next() else {
                     return Err(mlua::Error::RuntimeError("ERR bad argument #1 to 'encode' (expected 1 argument)".into()));
                 };
-                let j = lua_to_json(&val, &null_enc)?;
-                lua.create_string(serde_json::to_string(&j).unwrap_or_else(|_| "null".into()))
+                let j = lua_to_json(&val)?;
+                lua.create_string(cjson_encode(&j))
             });
-            let null_dec = null_tbl.clone();
+            let null_dec = null_ud.clone();
             let dec = lua.create_function(move |lua, s: mlua::String| {
                 let j: serde_json::Value = serde_json::from_slice(&s.as_bytes()).map_err(|e| {
                     let raw = e.to_string();

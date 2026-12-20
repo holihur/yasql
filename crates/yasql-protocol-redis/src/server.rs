@@ -641,10 +641,17 @@ fn handle_connection(
                     | "SSUBSCRIBE" | "SUNSUBSCRIBE" | "PING" | "QUIT" | "RESET"
             )
         {
-            let msg = format!(
-                "ERR Can't execute '{}': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context",
-                resolved.display_lower
-            );
+            let msg = if top == "EXEC" {
+                format!(
+                    "EXECABORT Transaction discarded because of: Can't execute '{}': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context",
+                    resolved.display_lower
+                )
+            } else {
+                format!(
+                    "ERR Can't execute '{}': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context",
+                    resolved.display_lower
+                )
+            };
             write_reply_ctl(&writer, &RespValue::Error(msg), &mut client)?;
             continue;
         }
