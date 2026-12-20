@@ -3,6 +3,10 @@
 set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN="${YASQL_BIN:-$ROOT/target/release/yasql}"
+case "$BIN" in
+    /*) ;;
+    *) BIN="$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")" ;;
+esac
 SERVICE="$ROOT/scripts/yasql-service.sh"
 WORK="$(mktemp -d -t yasql-daemon.XXXXXX)"
 PID=""
