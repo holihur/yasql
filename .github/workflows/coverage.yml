@@ -6,13 +6,15 @@ on:
   pull_request:
 
 permissions:
-  contents: read
+  contents: write
   id-token: write
 
 jobs:
   coverage:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
     steps:
       - uses: actions/checkout@v4
 
@@ -38,11 +40,83 @@ jobs:
       - name: Generate LCOV coverage
         run: cargo llvm-cov --workspace --lcov --output-path lcov.info
 
-      - name: Upload coverage to Codecov
+      - name: Compute coverage summary and badge data
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import pathlib
+
+          hit = 0
+          found = 0
+          with open("lcov.info", encoding="utf-8", errors="replace") as f:
+              for line in f:
+                  if line.startswith("DA:"):
+                      parts = line[3:].strip().split(",")
+                      if len(parts) >= 2:
+                          found += 1
+                          try:
+                              if int(parts[1]) > 0:
+                                  hit += 1
+                          except ValueError:
+                              pass
+          pct = (100.0 * hit / found) if found else 0.0
+          msg = f"{pct:.1f}%"
+          color = (
+              "brightgreen" if pct >= 80 else
+              "green" if pct >= 70 else
+              "yellowgreen" if pct >= 60 else
+              "yellow" if pct >= 50 else
+              "orange" if pct >= 40 else
+              "red"
+          )
+          out = pathlib.Path("badge-out")
+          out.mkdir(exist_ok=True)
+          (out / "coverage.json").write_text(
+              json.dumps({
+                  "schemaVersion": 1,
+                  "label": "coverage",
+                  "message": msg,
+                  "color": color,
+              }) + "\n",
+              encoding="utf-8",
+          )
+          (out / "index.md").write_text(
+              f"# yasql coverage\n\nLine coverage: **{msg}** ({hit}/{found} instrumented lines).\n",
+              encoding="utf-8",
+          )
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write(
+                  f"## Coverage\n\nLine coverage: **{msg}** ({hit}/{found} instrumented lines).\n"
+                  "LCOV report is attached as the `coverage-lcov` workflow artifact.\n"
+              )
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as gh:
+              gh.write(f"percent={msg}\n")
+          PY
+
+      - name: Upload LCOV report artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-lcov
+          path: lcov.info
+          if-no-files-found: error
+
+      - name: Publish coverage badge data
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: peaceiris/actions-gh-pages@v4
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_dir: ./badge-out
+          publish_branch: badge
+          commit_message: "chore: update coverage badge"
+          user_name: github-actions[bot]
+          user_email: 41898282+github-actions[bot]@users.noreply.github.com
+
+      - name: Upload coverage to Codecov (optional, when configured)
+        if: env.CODECOV_TOKEN != ''
         uses: codecov/codecov-action@v5
         continue-on-error: true
         with:
           files: lcov.info
           token: ${{ secrets.CODECOV_TOKEN }}
-          use_oidc: true
           fail_ci_if_error: false
