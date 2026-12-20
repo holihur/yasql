@@ -3,7 +3,9 @@
 [English](README.en.md) | [中文](README.md)
 
 [![CI](https://github.com/holihur/yasql/actions/workflows/ci.yml/badge.svg)](https://github.com/holihur/yasql/actions/workflows/ci.yml)
-[![coverage](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fholihur%2Fyasql%2Fbadge%2Fcoverage.json)](https://github.com/holihur/yasql/actions/workflows/coverage.yml)
+[![coverage](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fholihur%2Fyasql%2Fbadge%2Fcoverage.json&v=2)](https://github.com/holihur/yasql/actions/workflows/coverage.yml)
+
+[Coverage report](https://github.com/holihur/yasql/blob/badge/index.md) · [coverage workflow](https://github.com/holihur/yasql/actions/workflows/coverage.yml)
 
 A **single-node MySQL-protocol-compatible SQL server** written in Rust. The core
 (storage engines, WAL, MVCC, indexes, SQL lexer/parser/executor, MySQL protocol,

@@ -92,6 +92,7 @@ jobs:
               )
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as gh:
               gh.write(f"percent={msg}\n")
+          print(f"Line coverage: {msg} ({hit}/{found} instrumented lines)")
           PY
 
       - name: Upload LCOV report artifact
